@@ -1,7 +1,7 @@
 //! DeepSeek Sparse Attention (DSA) "lightning indexer" (GLM-5.2).
 //!
 //! Computes a single scalar importance score per (query, key) position pair,
-//! used upstream (in a later phase) to select the top-`k` past positions
+//! used (in a later phase) to select the top-`k` past positions
 //! that dense MLA attention actually attends to. Pinned from the published
 //! DeepSeek-V3.2 DSA description:
 //!

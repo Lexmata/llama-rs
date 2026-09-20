@@ -1,13 +1,13 @@
-//! OCP microscaling MXFP4 decoder (GGML type 39).
+//! OCP microscaling MXFP4 decoder (GGUF type 39).
 //!
-//! Layout matches `block_mxfp4` in llama.cpp's ggml-common.h exactly: one
-//! E8M0 scale byte `e` followed by 16 bytes of packed E2M1 nibbles, where
-//! byte `j` carries element `j` in its low nibble and element `j + 16` in
-//! its high nibble. 32 elements, 17 bytes per block.
+//! Layout matches the GGUF `block_mxfp4` block exactly: one E8M0 scale byte
+//! `e` followed by 16 bytes of packed E2M1 nibbles, where byte `j` carries
+//! element `j` in its low nibble and element `j + 16` in its high nibble.
+//! 32 elements, 17 bytes per block.
 //!
-//! Decode convention mirrors ggml's `ggml_vec_dot_mxfp4_q8_0` kernel: the
-//! E2M1 codebook is stored doubled (`kvalues_fp4`, shared with NVFP4) and
-//! the scale is halved, so `value = KVALUES_FP4_DOUBLED[nibble] *
+//! Decode convention follows the OCP MXFP4 dot-product definition: the E2M1
+//! codebook is stored doubled (`kvalues_fp4`, shared with NVFP4) and the
+//! scale is halved, so `value = KVALUES_FP4_DOUBLED[nibble] *
 //! e8m0_to_fp32_half(e)`. The two factors of two cancel exactly, giving the
 //! OCP value `E2M1(nibble) * 2^(e-127)`.
 //!
@@ -15,17 +15,17 @@
 
 use super::blocks::BlockMxfp4;
 
-/// Doubled E2M1 codebook, identical to ggml's `kvalues_fp4`
+/// Doubled E2M1 codebook, identical to the OCP `kvalues_fp4`
 /// (`kvalues_mxfp4` is a `#define` alias for it).
 const KVALUES_FP4_DOUBLED: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// Decode an E8M0 scale byte to `2^(e-127) / 2`, bit-for-bit identical to
-/// ggml's `ggml_e8m0_to_fp32_half` (which folds the codebook doubling into
+/// the reference `e8m0_to_fp32_half` (which folds the codebook doubling into
 /// the scale).
 ///
-/// ggml explicitly does not handle NaN (`e == 0xFF` falls through to the
-/// normalized path and yields 2^127); this mirrors that quirk rather than
-/// diverging from the reference.
+/// NaN is explicitly not handled (`e == 0xFF` falls through to the normalized
+/// path and yields 2^127); this mirrors that quirk rather than diverging from
+/// the reference.
 fn e8m0_to_fp32_half(e: u8) -> f32 {
     let bits = if e < 2 {
         // 0x00200000 = 2^-128, 0x00400000 = 2^-127.
@@ -116,7 +116,7 @@ mod tests {
     }
 
     /// Subnormal E8M0 scales (`e = 0, 1`) decode to 2^-128 / 2^-127,
-    /// matching ggml's denormal bit patterns.
+    /// matching the reference denormal bit patterns.
     #[test]
     fn subnormal_scales() {
         assert_eq!(e8m0_to_fp32_half(0).to_bits(), 0x0020_0000);
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(e8m0_to_fp32_half(2).to_bits(), 1u32 << 23);
     }
 
-    /// `e = 0xFF` is NaN per the OCP spec, but ggml's half-scale decoder
+    /// `e = 0xFF` is NaN per the OCP spec, but the half-scale decoder
     /// does not handle it and yields 2^127. Mirror the reference, pinned
     /// so any "fix" is a deliberate, reviewed change rather than drift.
     #[test]

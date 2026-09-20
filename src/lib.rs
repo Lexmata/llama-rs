@@ -1,4 +1,4 @@
-//! llama-rs: A Rust implementation of llama.cpp
+//! llama-rs: A Rust implementation of the llama model family and GGUF format
 //!
 //! High-performance LLM inference engine with support for GGUF and ONNX models.
 //!

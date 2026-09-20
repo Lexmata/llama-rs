@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 /// Read a GGUF split-shard index field (`split.count` / `split.no`).
 ///
-/// Accepts `Uint16` (llama.cpp/Unsloth convention) or `Uint32` (V41 packer
+/// Accepts `Uint16` (the Unsloth convention) or `Uint32` (V41 packer
 /// writes U32) iff it fits in `u16`. Returns `Ok(None)` when the key is
 /// absent so non-split files still take the single-shard path; a
 /// present-but-wrong-typed value errors loudly instead of silently

@@ -122,7 +122,7 @@ pub enum Architecture {
     Mamba,
     Mamba2,
 
-    // Additional architectures from llama.cpp
+    // Additional architectures supported by the loader
     Deci,
     Grok,
     Refact,
@@ -281,9 +281,9 @@ impl Architecture {
             "deepseek" => Self::DeepSeek,
             "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
             "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
-            // `deepseek41` is the arch string llama.cpp's V4.1 GGUFs use;
-            // it maps to the same base as V4 here and is promoted to
-            // `DeepSeekV41` by `resolve_deepseek4_arch`'s schedule check.
+            // `deepseek41` is the arch string V4.1 GGUFs use; it maps to the
+            // same base as V4 here and is promoted to `DeepSeekV41` by
+            // `resolve_deepseek4_arch`'s schedule check.
             "deepseek4" | "deepseek41" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
                 Self::DeepSeekV4
             }
@@ -1013,10 +1013,10 @@ mod tests {
         );
     }
 
-    /// llama.cpp writes V4.1 GGUFs under the `deepseek41` spelling: it
-    /// maps to the V4 base here (the loader's schedule discriminator then
-    /// promotes it to `DeepSeekV41`), and matching is case-insensitive
-    /// like every other `from_gguf_str` entry.
+    /// V4.1 GGUFs use the `deepseek41` spelling: it maps to the V4 base here
+    /// (the loader's schedule discriminator then promotes it to
+    /// `DeepSeekV41`), and matching is case-insensitive like every other
+    /// `from_gguf_str` entry.
     #[test]
     fn deepseek41_arch_string_maps_to_v4_base() {
         assert_eq!(

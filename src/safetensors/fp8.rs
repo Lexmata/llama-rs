@@ -258,7 +258,7 @@ impl PartialEq for Fp8Error {
 ///
 /// This matters more than anything else in this module.
 /// `SafeTensorsLoader::load_tensor` swaps 2-D shape metadata from
-/// `[out, in]` to GGML's `[in, out]` (metadata only — the bytes never
+/// `[out, in]` to the internal `[in, out]` (metadata only — the bytes never
 /// move). Building this grid from the *swapped* shape transposes the scale
 /// grid and silently corrupts every weight without erroring. The FP8
 /// branch in the loader is therefore placed physically before that swap,
@@ -880,7 +880,7 @@ mod tests {
     }
 
     /// The shape-swap trap: if the grid is ever built from the loader's
-    /// GGML `[in, out]` metadata instead of the stored `[out, in]` header
+    /// the internal `[in, out]` metadata instead of the stored `[out, in]` header
     /// shape, the companion shape check is what catches it.
     #[test]
     fn scale_grid_rejects_transposed_grid() {

@@ -943,7 +943,7 @@ fn build_nfa(ast: &Ast, states: &mut Vec<NfaState>) -> (usize, usize) {
 // GBNF grammar (stack-based CFG matcher)
 // ===========================================================================
 
-/// GBNF (GGML BNF) grammar constraint.
+/// GBNF grammar constraint.
 ///
 /// Enforced via a stack-based CFG matcher over a normalized form of the rule
 /// AST (see module docs). `parse` builds the rule tree; `allowed_chars` and

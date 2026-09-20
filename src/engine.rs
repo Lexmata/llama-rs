@@ -4984,12 +4984,12 @@ mod tests {
     }
 
     /// Oracle-parity harness (not an assertion): writes the tiny qwen4exp
-    /// fixture to `QWEN4EXP_FIXTURE_OUT` so the committed llama.cpp harnesses
-    /// (`tests/fixtures/qwen4exp/ref_probe.c`, `ref_oracle.c`) can be run on the
-    /// exact same bytes and the committed reference logits regenerated.
+    /// fixture to `QWEN4EXP_FIXTURE_OUT` so the external reference harnesses
+    /// can be run on the exact same bytes and the committed reference logits
+    /// regenerated.
     /// `#[ignore]`d — it exists to maintain the tracked fixtures, not to test.
     #[test]
-    #[ignore = "manual oracle harness; writes the fixture for llama.cpp"]
+    #[ignore = "manual oracle harness; writes the reference fixture"]
     fn write_qwen4exp_fixture_for_oracle() {
         let out = std::env::var("QWEN4EXP_FIXTURE_OUT")
             .expect("set QWEN4EXP_FIXTURE_OUT to the destination .gguf path");
@@ -5005,13 +5005,10 @@ mod tests {
     /// a forward regression fails CI.
     ///
     /// The reference files in `tests/fixtures/qwen4exp/` were produced by the
-    /// pinned llama.cpp build `972d2313bc0bf0a45f634f77d95c9fb03aeab12c`
-    /// (whose `src/models/qwen4exp.cpp` is byte-identical to the porting
-    /// oracle) with a **F32 KV cache** and **flash attention disabled**
-    /// (`ref_probe.c`/`ref_oracle.c` pin `type_k = type_v = GGML_TYPE_F32` and
-    /// set `flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED`; llama.cpp
-    /// defaults to F16 and flash `AUTO`). Flash must be off: `ggml_flash_attn_ext`
-    /// casts the F32 K/V to F16 (`llama-graph.cpp:2661-2667`), which made an
+    /// pinned reference build with a **F32 KV cache** and **flash attention
+    /// disabled** (the K/V type is pinned to F32 and flash attention is
+    /// disabled; the reference defaults to F16 and flash `AUTO`). Flash must be
+    /// off: it casts the F32 K/V to F16, which made an
     /// earlier default-params oracle *less* precise than this crate's F32
     /// softmax and produced a spurious ~3.3e-4 layer-3 QSA residual. Do not
     /// regenerate the reference with flash on.
@@ -5019,8 +5016,9 @@ mod tests {
     /// **This is greedy parity, not bit-exact parity.** With the token
     /// embedding gathered by token id (the bug fixed by
     /// `embed_tokens_gathers_rows_by_token_id_not_position`) the argmax token
-    /// matches llama.cpp on every probe and the multi-step greedy sequence is
-    /// byte-identical; the raw logits agree to f32 accumulation noise. Measured
+    /// matches the reference on every probe and the multi-step greedy sequence
+    /// is byte-identical; the raw logits agree to f32 accumulation noise.
+    /// Measured
     /// on the committed fixture (the test prints every probe's `max_abs`/`rel`):
     ///
     /// - per probe `max_abs` 4.8e-7 .. 1.4e-6, `rel` up to 2.6e-7.
@@ -5036,19 +5034,20 @@ mod tests {
     /// The only remaining internal difference is the QSA selection tie-break:
     /// on the `[0..11]` probe the layer-3 `attn_output` differs by 8.2e-6
     /// relative (3.6e-4 absolute) where the budget cuts an exactly tied block —
-    /// `qsa_select_topk` keeps the earlier cell, `ggml_top_k`'s non-stable
-    /// `partial_sort` keeps the later. It is implementation-defined and
-    /// attenuates to ~2e-7 in the final logits (forcing the oracle's cells
-    /// leaves the logits unchanged to that precision), so it is documented and
-    /// deliberately not "fixed"; see `qsa_select_topk`.
+    /// `qsa_select_topk` keeps the earlier cell, a non-stable partial sort keeps
+    /// the later. It is implementation-defined and attenuates to ~2e-7 in the
+    /// final logits (forcing the later cells leaves the logits unchanged to
+    /// that precision), so it is documented and deliberately not "fixed"; see
+    /// `qsa_select_topk`.
     ///
     /// Multiple prompt lengths and token ids exercise different PLE history and
     /// cache positions, so a wrong gate/norm/PLE composition shows up as an
     /// O(1) difference rather than passing on a coincidental argmax. A green
     /// run is fixture parity on a random-weight tiny model. The real-quant
-    /// top-1 vs llama.cpp is **not** a port parity target: the port multiplies
-    /// exact f32 dequantized weights by f32 activations while llama.cpp first
-    /// rounds the activation to Q8_K/Q8_0 and accumulates integers, so the port
+    /// top-1 vs the reference is **not** a port parity target: the port
+    /// multiplies exact f32 dequantized weights by f32 activations while the
+    /// reference first rounds the activation to Q8_K/Q8_0 and accumulates
+    /// integers, so the port
     /// is deliberately more precise and the two runs legitimately disagree
     /// whenever the top-2 logits fall inside that activation-quantization
     /// noise; see `tests/fixtures/qwen4exp/trace/REAL_WEIGHTS.md`.
@@ -5069,7 +5068,7 @@ mod tests {
             .expect("read reference manifest");
         // First-maximum wins, matching the reference harness's `>` scan (Rust's
         // `max_by` returns the *last* maximum on a tie, which could pick a
-        // different token than llama.cpp).
+        // different token than the reference).
         let argmax = |v: &[f32]| {
             let mut best = 0usize;
             for (i, &x) in v.iter().enumerate().skip(1) {
@@ -5120,11 +5119,11 @@ mod tests {
             let rel = max_abs / max_ref;
             eprintln!(
                 "qwen4exp oracle parity prompt={prompt:?}: ours top={ours_top} \
-                 llama.cpp top={theirs_top} max_abs={max_abs} rel={rel}"
+                 ref top={theirs_top} max_abs={max_abs} rel={rel}"
             );
             assert_eq!(
                 ours_top, theirs_top,
-                "greedy (argmax) token must match llama.cpp for prompt {prompt:?}"
+                "greedy (argmax) token must match the reference for prompt {prompt:?}"
             );
             // Regression ceiling, not a bit-exactness proof: the measured
             // residual is <= 2.6e-7 relative (see the doc comment). 1e-5 is
@@ -5237,7 +5236,7 @@ mod tests {
         }
         assert_eq!(
             ours, expected,
-            "greedy token sequence must be byte-identical to llama.cpp"
+            "greedy token sequence must be byte-identical to the reference"
         );
     }
 

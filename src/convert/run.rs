@@ -128,7 +128,7 @@ pub fn convert_directory(
         .collect();
 
     // Build the plan from the tensors as they will be WRITTEN (internal
-    // names, GGML shapes), not as the source stores them, so the byte
+    // names, GGUF shapes), not as the source stores them, so the byte
     // budget the partition is computed against is the output's.
     let mut sources = Vec::with_capacity(internal_names.len());
     for name in &internal_names {
@@ -358,7 +358,7 @@ fn write_shard(
 
         // The LOADED tensor's shape, not the plan's. The plan may have been
         // built from SafeTensors headers, which store `[out, in]`, while the
-        // loader swaps 2-D weights to GGML's `[in, out]`. Writing the header
+        // loader swaps 2-D weights to `[in, out]`. Writing the header
         // order would transpose every matrix -- and a transposed tensor loads
         // without complaint and produces garbage.
         writer.add_tensor(crate::gguf::TensorToWrite::new(

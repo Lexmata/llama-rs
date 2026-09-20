@@ -310,7 +310,7 @@ impl MoeRouter {
     }
 
     /// Create from existing weight tensor.
-    /// GGML shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
+    /// Shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
     ///
     /// Only a 2-D weight carries an expert count; a 1-D (or scalar) weight is
     /// recorded with a best-effort count here so construction cannot panic, and
@@ -355,7 +355,7 @@ impl MoeRouter {
         &self,
         hidden_states: &Tensor,
     ) -> Result<ExpertSelection, crate::backend::BackendError> {
-        // The per-expert slice below assumes the GGML 2-D convention
+        // The per-expert slice below assumes the 2-D convention
         // `[hidden_dim, num_experts]`. A 1-D weight makes `shape[0]` do double
         // duty as both width and expert count, so the `e = 1` slice reads past
         // the end; reject it before deriving `hidden_dim` from the shape.
@@ -1365,7 +1365,7 @@ mod tests {
     /// slicing `indexed_logits[..top_k]` past the end.
     #[test]
     fn router_rejects_top_k_above_num_experts() {
-        // GGML shape convention: [hidden_dim, num_experts] = [4, 2].
+        // Shape convention: [hidden_dim, num_experts] = [4, 2].
         let weight = Tensor::zeros(vec![4, 2], DType::F32);
         let router = MoeRouter::from_weight(weight, 3, false, false);
         let hidden = Tensor::zeros(vec![4], DType::F32);
@@ -1383,7 +1383,7 @@ mod tests {
     /// batched caller guards its own rows; `route` guards every caller.
     #[test]
     fn router_rejects_input_width_mismatch() {
-        // GGML shape convention: [hidden_dim, num_experts] = [4, 2].
+        // Shape convention: [hidden_dim, num_experts] = [4, 2].
         let weight = Tensor::zeros(vec![4, 2], DType::F32);
         let router = MoeRouter::from_weight(weight, 1, false, false);
 
@@ -1433,7 +1433,7 @@ mod tests {
     /// values directly).
     #[test]
     fn test_moe_router_renormalize_topk_false_yields_raw_full_softmax() {
-        // GGML shape convention: [hidden_dim, num_experts] = [1, 3].
+        // Shape convention: [hidden_dim, num_experts] = [1, 3].
         let weight = Tensor::from_f32(&[2.0, 1.0, 0.0], vec![1, 3]).unwrap();
         let router = MoeRouter::from_weight(weight, 2, false, false);
         let hidden = Tensor::from_f32(&[1.0], vec![1]).unwrap();
@@ -1526,7 +1526,7 @@ mod tests {
         };
         let mut layer = MoeLayer::new(HIDDEN, config);
 
-        // Router weights: GGML shape [hidden_dim, num_experts], data laid out
+        // Router weights: shape [hidden_dim, num_experts], data laid out
         // expert-major ([e*hidden_dim..]). Deterministic, spread so different
         // tokens pick different top-2 experts.
         let router_w: Vec<f32> = (0..4 * HIDDEN).map(|i| ((i as f32) * 0.37).sin()).collect();

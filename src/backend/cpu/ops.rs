@@ -1246,8 +1246,8 @@ pub fn rope(
 /// Internal function to apply RoPE to a tensor
 ///
 /// Supports two RoPE styles:
-/// - LLaMA/Standard (GGML_ROPE_TYPE_NORMAL): consecutive pairs (x[2i], x[2i+1])
-/// - NeoX (GGML_ROPE_TYPE_NEOX): first half paired with second half (x[i], x[i+d/2])
+/// - LLaMA/Standard (Normal RoPE): consecutive pairs (x[2i], x[2i+1])
+/// - NeoX (NeoX RoPE): first half paired with second half (x[i], x[i+d/2])
 ///
 /// Qwen2 uses NeoX style RoPE.
 #[allow(clippy::too_many_arguments)]

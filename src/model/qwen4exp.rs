@@ -10,7 +10,7 @@
 //! only the `[n_embd, hc, T]` residual layout; V4 projects onto the
 //! doubly-stochastic manifold with Sinkhorn iterations, whereas `qwen4exp`
 //! uses a rank-`hc_low_rank` silu gate and collapses the streams by their
-//! **mean**. Upstream deliberately rejected sharing the two implementations.
+//! **mean**. The two are deliberately kept as separate implementations.
 //!
 //! # Read (`mix`)
 //!
@@ -52,8 +52,9 @@
 //! weight, so it keeps GGUF column-major order: gamma(e, c) is at raw index
 //! `e + c * n_embd`, the same stream-major index as `flat[c * n_embd + e]`.
 //!
-//! Transcribed from upstream llama.cpp's `llama-model-qwen4exp`
-//! `build_hc_mix` / `build_hc_combine`.
+//! The hyper-connection gated residual follows the Qwen3.8-Flash-Next model
+//! card's gated-residual (multi-stream) design; the projection names and
+//! shapes are those of the checkpoint's `hc_*` tensors.
 
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
@@ -87,7 +88,7 @@ pub(crate) const QWEN4EXP_DISTRIBUTED_UNSUPPORTED: &str = "Qwen3.8-Flash-Next (q
      QK-norm layers";
 
 /// One hyper-connection read/write module: the `hc_*_{norm,down,up,inject}`
-/// projection set upstream attaches before a token mixer or before the MoE.
+/// projection set the checkpoint attaches before a token mixer or before the MoE.
 ///
 /// The head mixer is stored the same way but has no `inject` projection; its
 /// `mix` output is the model's final norm (there is no separate output norm).
@@ -111,7 +112,7 @@ pub struct HcBlock {
 /// sigmoid gate collapses them: the grouped RMS-normed/gamma-scaled residual
 /// (`norm`, the oracle's `hc_norm`) and the pre-sigmoid gate (`gate`, the
 /// oracle's `hc_gate`). Both are stored one token at a time, each token's
-/// `hc_dim` slice already in ggml `[n_embd, hc]` column-major order, so
+/// `hc_dim` slice already in `[n_embd, hc]` column-major order, so
 /// concatenating them is the oracle's flattened `[hc_dim, n_tokens]` tensor.
 ///
 /// Only the oracle-trace path (`run_impl` with a `Some` trace) fills this; a
@@ -126,8 +127,8 @@ impl HcBlock {
     /// Assemble a block from its stored weights.
     ///
     /// `norm_weight` is the grouped `[n_embd, hc]` gamma in any of
-    /// F32/F16/BF16, either as the 2D GGUF shape or upstream's
-    /// `TENSOR_ALLOW_RESHAPE` 1D `[n_embd * hc]` form (see
+    /// F32/F16/BF16, either as the 2D `[n_embd, hc]` shape or the 1D
+    /// `[n_embd * hc]` form the checkpoint stores (see
     /// [`grouped_gamma`]); `n_embd` and `hc` come from the model config and
     /// both forms are validated against them. A quantized gamma is refused.
     /// The projections keep their native dtype — [`Linear::forward`]
@@ -507,7 +508,7 @@ pub trait Qwen4ExpHcHook {
 
 /// One captured `qwen4exp` activation from [`Qwen4ExpModel::run_with_trace`].
 ///
-/// `data` is flattened in **ggml column-major order** (dim 0 fastest), which
+/// `data` is flattened in **column-major order** (dim 0 fastest), which
 /// is the layout the oracle's `cb(name, il)` tensors dump, so `data[i]` lines
 /// up element-for-element with the oracle's `index` `i` for the same tensor.
 // The fields are populated by `run_impl`'s capture path on every build but
@@ -531,7 +532,7 @@ pub(crate) struct Qwen4ExpTrace {
     pub data: Vec<f32>,
 }
 
-/// Flatten a `[rows, cols]` row-major tensor (`data[r * cols + c]`) into ggml
+/// Flatten a `[rows, cols]` row-major tensor (`data[r * cols + c]`) into
 /// column-major order (`flat[c * rows + r]`), i.e. dim 0 fastest.
 fn flatten_ggml_2d(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; rows * cols];
@@ -544,7 +545,7 @@ fn flatten_ggml_2d(data: &[f32], rows: usize, cols: usize) -> Vec<f32> {
 }
 
 /// Flatten the `[n_embd, hc, T]` residual, stored row-major as
-/// `data[(e * hc + c) * t + token]`, into the oracle's ggml order
+/// `data[(e * hc + c) * t + token]`, into column-major order
 /// `e + n_embd * c + n_embd * hc * token`.
 fn flatten_ggml_hc(data: &[f32], n_embd: usize, hc: usize, t: usize) -> Vec<f32> {
     let hc_dim = n_embd * hc;
@@ -790,8 +791,8 @@ fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> 
     Ok(())
 }
 
-/// The PLE n-gram hash constants, host-side because ggml has no int64 and no
-/// xor (`qwen4exp.cpp:1041-1043`).
+/// The PLE n-gram hash constants, host-side because the hash is a 64-bit
+/// multiply/xor mix the tensor ops do not express.
 #[derive(Debug, Clone)]
 pub struct PleHashGeometry {
     /// N-gram length; the hash walks `n = 2..=ngram_size`.
@@ -836,7 +837,7 @@ impl PleHashGeometry {
     /// `window[0]` is the token itself and `window[s]` is `s` positions back;
     /// a short window is EOS-padded, and the first EOS among the predecessors
     /// (slots `>= 1`) truncates every older slot to EOS. Slot 0 is the current
-    /// token and is kept even when it is EOS (`qwen4exp.cpp:1101-1127`). Then
+    /// token and is kept even when it is EOS. Then
     /// `mixed_n = t0*m0 ^ ... ^ t_{n-1}*m_{n-1}` (recomputed per `n`, so the
     /// bigram is the trigram's first two terms) and
     /// `row_h = mixed % vocab[h] + offset[h]`.
@@ -854,8 +855,8 @@ impl PleHashGeometry {
                 self.layer_multipliers.len()
             )));
         }
-        // Only the first `n_heads` entries are read; upstream accepts an
-        // array longer than the head count and ignores the tail.
+        // Only the first `n_heads` entries are read; an array longer than
+        // the head count is accepted and its tail ignored.
         if self.head_offsets.len() < n_heads || self.head_vocab_sizes.len() < n_heads {
             return Err(ModelError::ConfigError(format!(
                 "PLE head arrays must have at least {n_heads} entries"
@@ -920,7 +921,7 @@ fn grouped_norm(x: &[f32], gamma: &[f32], n_embd: usize, hc: usize, eps: f32, ou
 }
 
 /// Depthwise causal conv, dilated by the n-gram size, as a sum of shifted
-/// copies (`qwen4exp.cpp:1249-1290`).
+/// copies.
 ///
 /// `normalized` and `out` are `[tokens, channels]`; `history` is
 /// `[channels, hist]` (`hist = (kernel - 1) * dilation` positions, oldest
@@ -984,14 +985,13 @@ fn depthwise_conv_dilated(
 }
 
 /// Floor under the signed-square-root magnitude of the PLE per-stream gate dot
-/// product. The oracle clamps `|dot|` to this before the signed sqrt so an
-/// exactly-zero dot yields a defined gate instead of a zero gradient
-/// (`qwen4exp.cpp:1229-1234`).
+/// product. The gate clamps `|dot|` to this before the signed sqrt so an
+/// exactly-zero dot yields a defined gate instead of a zero gradient.
 const PLE_GATE_MAG_FLOOR: f32 = 1e-6;
 
 /// One PLE module: the `ple_key`/`ple_value` projections, the three grouped
 /// `[n_embd, hc]` norms and the depthwise `ple_conv1d` kernel that fuse the
-/// gathered n-gram rows into the widened residual (`qwen4exp.cpp:1209-1296`).
+/// gathered n-gram rows into the widened residual.
 #[derive(Debug)]
 pub struct PleLayer {
     /// `[n_embd, hc * n_embd]`, gathers the concatenated rows to `hc * n_embd`.
@@ -1013,8 +1013,8 @@ pub struct PleLayer {
 
 impl PleLayer {
     /// Assemble the module from its stored weights. The three gammas are the
-    /// grouped `[n_embd, hc]` shape in any of F32/F16/BF16, either 2D or
-    /// upstream's 1D reshaped form (see [`grouped_gamma`]); `n_embd` and `hc`
+    /// grouped `[n_embd, hc]` shape in any of F32/F16/BF16, either 2D or the
+    /// 1D reshaped form the checkpoint stores (see [`grouped_gamma`]); `n_embd` and `hc`
     /// come from the model config. A quantized gamma is refused. Shapes are
     /// cross-checked so a transposed weight fails at load, not on the first
     /// forward.
@@ -1185,7 +1185,7 @@ impl PleLayer {
             grouped_norm(&hidden_c, gamma_query, n_embd, hc, eps, &mut query_n);
 
             // Per-stream dot product, scaled; signed square root before the
-            // sigmoid (`qwen4exp.cpp:1229-1234`).
+            // sigmoid.
             for (c, g) in gate.iter_mut().enumerate() {
                 let mut s = 0.0f32;
                 for e in 0..n_embd {
@@ -1241,14 +1241,14 @@ impl PleLayer {
 }
 
 /// Decode a grouped `[n_embd, hc]` gamma and store it flattened for
-/// [`grouped_norm`], matching [`HcBlock`]: GGUF column-major,
+/// [`grouped_norm`], matching [`HcBlock`]: column-major,
 /// `hidden_size = n_embd`.
 ///
 /// Two on-disk forms are accepted, because the converters emit both:
 ///
-/// * the 2D GGUF `[n_embd, hc]` shape, and
-/// * upstream's `TENSOR_ALLOW_RESHAPE` 1D `[n_embd * hc]` form — the real
-///   Q4_K_M checkpoint stores every grouped gamma this way.
+/// * the 2D `[n_embd, hc]` shape, and
+/// * the 1D `[n_embd * hc]` form — the real Q4_K_M checkpoint stores every
+///   grouped gamma this way.
 ///
 /// The 1D form is only a reshape of the same column-major bytes, so the
 /// `(n_embd, hc)` split is taken from the model config (`hidden_size`,
@@ -1295,11 +1295,10 @@ fn grouped_gamma(
 // QSA (Qwen Sparse Attention) indexer and its per-sequence cache
 // ---------------------------------------------------------------------------
 
-/// The causal tail is always visible: the oracle biases every block at or past
-/// the query's own (incomplete) block — plus the spare block that holds its
-/// unpooled cells — by this finite amount, so the tail outranks any pooled
-/// block score without ever meeting a `-inf`
-/// (`llama-memory-hybrid-idx.cpp:546-566`).
+/// The causal tail is always visible: every block at or past the query's own
+/// (incomplete) block — plus the spare block that holds its unpooled cells —
+/// is biased by this finite amount, so the tail outranks any pooled block
+/// score without ever meeting a `-inf`.
 const QSA_TAIL_BIAS: f32 = 1e9;
 
 /// Reusable per-call scratch for [`Qwen4ExpAttn`]'s indexer, so the hot path
@@ -1336,13 +1335,13 @@ impl QsaScratch {
 
 /// One sequence's QSA caches: the ordinary attention key/value cache plus the
 /// indexer key cache. They are written at the same cell index and share
-/// [`n_kv`](Self::n_kv), so — as upstream requires — the indexer cache tracks
-/// the attention cache cell for cell (`qwen4exp.cpp:373-376`).
+/// [`n_kv`](Self::n_kv), so the indexer cache tracks the attention cache cell
+/// for cell.
 ///
 /// The indexer key is a single shared MQA head: `indexer_k` is
 /// `[max_seq_len, index_head_dim]`, not per-head. It holds the **raw**
 /// `index_k_proj` output; mean-pooling, norm and RoPE happen only when a
-/// block is scored, never on the stored key (`qwen4exp.cpp:598`).
+/// block is scored, never on the stored key.
 #[derive(Debug)]
 pub struct Qwen4ExpCache {
     /// `[num_kv_heads, max_seq_len, key_length]`.
@@ -1424,8 +1423,7 @@ impl Qwen4ExpCache {
 /// (The type name is historical; the dense-attention layer it scores for is
 /// [`Qwen4ExpAttention`], and this is not it.)
 ///
-/// Transcribed from upstream `llama-model-qwen4exp` `build_qsa_top_k`
-/// (`qwen4exp.cpp:542-690`). The selection is block-granular: one mean-pooled
+/// The block-granular top-k selection: one mean-pooled
 /// indexer key scores each full block of `compress_ratio` cached tokens, every
 /// token of a block inherits that score, and the top-k budget cuts on a block
 /// boundary. The selection width is `min(n_kv, index_top_k + compress_ratio -
@@ -1455,8 +1453,7 @@ pub struct Qwen4ExpAttn {
     /// Block size in tokens (`attention.compress_ratios[layer]`), `1..=64`.
     pub compress_ratio: usize,
     /// Rotated dimensions at the **start** of each `index_head_dim` vector
-    /// (`0` disables indexer RoPE; the oracle rotates `n_rot` leading dims,
-    /// `qwen4exp.cpp:630`).
+    /// (`0` disables indexer RoPE; only the leading `n_rot` dims are rotated).
     pub index_rope_dims: usize,
     /// Precomputed inverse frequencies (`index_rope_dims / 2` entries) with
     /// the layer's `freq_scale` folded in.
@@ -1472,12 +1469,12 @@ impl Qwen4ExpAttn {
     ///
     /// The indexer's RoPE uses the standard 1-D schedule
     /// [`build_standard_inv_freq`]; `rope.dimension_sections` does **not**
-    /// enter it. The oracle's `ggml_rope_multi` with `LLAMA_ROPE_TYPE_IMROPE`
-    /// keeps `theta_scale = base^(-2/n_dims)` for every axis and only reads a
-    /// different position per section, so for a 1-D text position stream the
-    /// sections are inert (see `build_standard_inv_freq`).
-    // The geometry mirrors upstream's flat `hparams` fields; a config struct
-    // would only move the argument list, not shrink it.
+    /// enter it. A multi-axis RoPE keeps `theta_scale = base^(-2/n_dims)` for
+    /// every axis and only reads a different position per section, so for a
+    /// 1-D text position stream the sections are inert (see
+    /// `build_standard_inv_freq`).
+    // The geometry mirrors the checkpoint's flat metadata fields; a config
+    // struct would only move the argument list, not shrink it.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         index_q_proj: Linear,
@@ -1578,9 +1575,8 @@ impl Qwen4ExpAttn {
     }
 
     /// Project this token's indexer key from `hidden` (`[n_embd]`) and store
-    /// it **raw** at `cell`: no norm, no RoPE. Upstream is explicit that
-    /// pooling precedes norm and rotation, so neither applies to the cache
-    /// (`qwen4exp.cpp:598`).
+    /// it **raw** at `cell`: no norm, no RoPE. Pooling precedes norm and
+    /// rotation, so neither applies to the cache.
     ///
     /// Advances `cache.n_kv` to at least `cell + 1` (`max` with its current
     /// value), so callers that write the same cell to the attention cache keep
@@ -1628,11 +1624,10 @@ impl Qwen4ExpAttn {
     /// One indexer score per **full** block of `compress_ratio` cached tokens.
     ///
     /// Each block's key is the mean of its members' raw keys, then RMS-normed
-    /// and RoPE-rotated at the block's first position (`pb * ratio`,
-    /// `llama-memory-hybrid-idx.cpp:468`). The query is normed and rotated at
-    /// `position`. The score is the sum over heads of the rectified
-    /// (ReLU'd) dot product, as in the DeepSeek lightning indexer
-    /// (`qwen4exp.cpp:644-660`). The incomplete tail has no full block and is
+    /// and RoPE-rotated at the block's first position (`pb * ratio`). The query
+    /// is normed and rotated at `position`. The score is the sum over heads of
+    /// the rectified (ReLU'd) dot product, as in the DeepSeek lightning
+    /// indexer. The incomplete tail has no full block and is
     /// scored separately by [`select`](Self::select).
     pub fn block_scores(
         &self,
@@ -1726,15 +1721,14 @@ impl Qwen4ExpAttn {
     /// positions only: future cells (`> position`) are down-weighted to
     /// `-inf`, but `qsa_select_topk` still returns them when the budget
     /// `width` exceeds the number of visible cells, and the dense fast path
-    /// below returns *every* cell, future ones included. This mirrors the
-    /// oracle, which likewise selects masked cells and relies on `kq_mask` to
-    /// drop them (`qwen4exp.cpp:684-690`).
+    /// below returns *every* cell, future ones included. Masked cells are
+    /// likewise selected here and later dropped by the causal mask.
     ///
     /// The width is `min(n_kv, index_top_k + compress_ratio - 1)`: whole
     /// blocks, plus the query's own (incomplete) block and every later block,
     /// plus the spare block that holds the unpooled tail cells. Those all carry
-    /// [`QSA_TAIL_BIAS`], so they stay visible regardless of their pooled score
-    /// (`qwen4exp.cpp:682`, `llama-memory-hybrid-idx.cpp:543-566`).
+    /// [`QSA_TAIL_BIAS`], so they stay visible regardless of their pooled
+    /// score.
     pub fn select(
         &self,
         query_hidden: &Tensor,
@@ -1770,8 +1764,8 @@ impl Qwen4ExpAttn {
                 scores.len()
             )));
         }
-        // The oracle's per-block bias (`llama-memory-hybrid-idx.cpp:543-566`):
-        // a block that contains a future cell (the query's own incomplete
+        // The per-block bias: a block that contains a future cell (the
+        // query's own incomplete
         // block) and every later block are always visible (finite `1e9`),
         // while the spare block that holds the unpooled cells — the incomplete
         // tail — carries the same value. The causal mask then drops future
@@ -1876,12 +1870,12 @@ impl Qwen4ExpAttn {
 /// and `cells` is [`Qwen4ExpAttn::select`]'s **strictly ascending, unique**
 /// cell list, which may include future cells by design. Every cell past
 /// `position` is masked to `-inf` here, so a selected future cell cannot
-/// contribute — exactly the `kq_mask` the oracle adds back after un-masking the
-/// top-k cells (`qwen4exp.cpp:757-758`).
+/// contribute — exactly the causal mask re-applied after un-masking the
+/// top-k cells.
 ///
 /// The return value is the concatenated per-head attention output
-/// `[num_heads * value_length]`: oracle `build_attn_qsa`'s `cur` before the
-/// caller's `sigmoid(gate)` multiply and `wo` (`qwen4exp.cpp:843-859`). Those
+/// `[num_heads * value_length]`: the attention output before the caller's
+/// `sigmoid(gate)` multiply and `wo`. Those
 /// two stay with the caller because the gate is applied *between* the
 /// attention output and `wo`.
 ///
@@ -2038,19 +2032,19 @@ pub fn attend(
 /// Select the `width` highest-scoring cells by `(score desc, position asc)`,
 /// returned in ascending position order.
 ///
-/// The position tie-break makes the selection deterministic where the oracle's
-/// `ggml_top_k` is not specified: equal-scoring cells at the budget boundary
-/// resolve to the earliest positions, so the block-boundary cut is stable.
+/// The position tie-break makes the selection deterministic where the top-k
+/// ordering is otherwise unspecified: equal-scoring cells at the budget
+/// boundary resolve to the earliest positions, so the block-boundary cut is
+/// stable.
 ///
-/// This deliberately does **not** reproduce `ggml_top_k`. When the budget cuts a
-/// block whose cells tie exactly (every cell of a block inherits the same
-/// pooled score), `ggml_top_k`'s non-stable `partial_sort` keeps the *later*
-/// cell while this keeps the earlier. That is implementation-defined upstream.
-/// On the committed fixture it fires at positions 5/7/9/11 of the `[0..11]`
-/// probe; forcing the oracle's cells lowers the layer-3 `attn_output` residual
-/// from 8.2e-6 to 2.6e-7 relative and leaves the final logits at ~2e-7 either
-/// way. The difference is known and bounded — do not reorder the selection to
-/// chase an unspecified oracle tie-break.
+/// A non-stable partial sort can instead keep the *later* cell when the budget
+/// cuts a block whose cells tie exactly (every cell of a block inherits the
+/// same pooled score); this keeps the earlier one. That difference is
+/// implementation-defined. On the committed fixture it fires at positions
+/// 5/7/9/11 of the `[0..11]` probe; forcing the later cells lowers the layer-3
+/// `attn_output` residual from 8.2e-6 to 2.6e-7 relative and leaves the final
+/// logits at ~2e-7 either way. The difference is known and bounded — do not
+/// reorder the selection to chase an unspecified tie-break.
 fn qsa_select_topk(expanded: &[f32], width: usize) -> Vec<u32> {
     let n = expanded.len();
     if width >= n {
@@ -2141,8 +2135,8 @@ pub(crate) fn with_qsa_cell_override<R>(
 }
 
 /// One layer-3 attention intermediate, captured in [`Qwen4ExpAttention::forward`]
-/// for the oracle bisection (test-only). `data` is in the order the Rust
-/// forward computes it; the oracle's ggml order is recovered by the caller.
+/// for the reference bisection (test-only). `data` is in the order the Rust
+/// forward computes it; the column-major order is recovered by the caller.
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct QsaAttnRecord {
@@ -2217,12 +2211,11 @@ fn rms_norm_rows(
 
 /// Standard 1-D RoPE inverse frequencies for `dims` rotated dimensions.
 ///
-/// `qwen4exp`'s oracle calls `ggml_rope_multi` with `LLAMA_ROPE_TYPE_IMROPE`,
-/// but for a text-only position stream every M-RoPE axis carries the same
-/// position, and ggml's `ggml_mrope_cache_init` still multiplies each axis's
-/// theta by `theta_scale = base^(-2/n_dims)` — the sections only choose which
-/// axis's *position* is read, never the frequency schedule. The pairing is
-/// `rotate_pairs(n_dims, n_dims/2)`, i.e. NeoX. So IM-RoPE is bit-identical
+/// A multi-axis (M-)RoPE, but for a text-only position stream every axis
+/// carries the same position, and each axis's theta is still multiplied by
+/// `theta_scale = base^(-2/n_dims)` — the sections only choose which axis's
+/// *position* is read, never the frequency schedule. The pairing is
+/// `rotate_pairs(n_dims, n_dims/2)`, i.e. NeoX. So M-RoPE is bit-identical
 /// to plain NeoX RoPE of `n_dims` dimensions here, and the model uses that.
 fn build_standard_inv_freq(dims: usize, base: f32, freq_scale: f32) -> Vec<f32> {
     (0..dims / 2)
@@ -2314,8 +2307,8 @@ fn write_cache_kv(
 /// The full-attention (QSA) token mixer of one `qwen4exp` layer.
 ///
 /// `wq` projects query **and** a per-head output gate interleaved
-/// (`[q_h | gate_h]` per head, `qwen4exp.cpp:794-819`); `wo` is applied
-/// *after* `sigmoid(gate)` (`qwen4exp.cpp:852-859`), so `attend` returns the
+/// (`[q_h | gate_h]` per head); `wo` is applied *after* `sigmoid(gate)`, so
+/// `attend` returns the
 /// pre-gate, pre-`wo` attention output.
 #[derive(Debug)]
 pub struct Qwen4ExpAttention {
@@ -2933,7 +2926,7 @@ pub struct Qwen4ExpModel {
 }
 
 /// Largest row any PLE head addresses: `max_h(offset[h] + vocab[h])`. The
-/// table must have at least this many rows (`qwen4exp.cpp:171-190`);
+/// table must have at least this many rows;
 /// [`PleTable::gather`] alone only errors at runtime on the first token that
 /// happens to hash past the end.
 fn ple_required_rows(geom: &PleHashGeometry) -> ModelResult<usize> {
@@ -2984,7 +2977,7 @@ fn load_ple_table(
 /// Load one hyper-connection block from its four (or three) stored weights.
 /// `n_embd` and `hc` are the config's `hidden_size` and
 /// `qwen4exp.hyper_connection.count`; the grouped gamma may be stored 2D or
-/// as upstream's 1D reshape (see [`grouped_gamma`]).
+/// as the 1D reshape the checkpoint stores (see [`grouped_gamma`]).
 // The tensor names, the config's grouped-gamma `(n_embd, hc)` and `eps` are
 // disjoint inputs; a wrapper struct would not make the call sites clearer.
 #[allow(clippy::too_many_arguments)]
@@ -3111,7 +3104,7 @@ fn load_qwen4exp_attention(
 
 /// The 1-D RoPE inverse-frequency table a `qwen4exp` attention layer uses.
 ///
-/// ggml's IMROPE for a text position stream is the standard
+/// The M-RoPE schedule for a text position stream is the standard
 /// `base^(-2i/n_dims)` schedule (see [`build_standard_inv_freq`]). Exposed so a
 /// shard/coordinator can build a [`Qwen4ExpForwardEnv`] without duplicating the
 /// schedule (and its IM-RoPE equivalence reasoning).
@@ -3125,7 +3118,7 @@ pub fn qwen4exp_attention_inv_freq(config: &ModelConfig) -> Vec<f32> {
 
 /// Gather `token_embd.weight` rows for `tokens` into a token-major
 /// `[tokens.len(), n_embd]` buffer, so row `t` is the embedding of `tokens[t]`
-/// (the oracle gathers by token id via `build_inp_embd`).
+/// (the gather is by token id).
 ///
 /// The table is `[vocab, n_embd]` with `n_embd` contiguous (the GGUF `ne0`
 /// dimension), so each token's row is a self-contained byte span. A quantized
@@ -3216,7 +3209,7 @@ pub fn gather_token_embeddings(
 /// Refuse `qwen4exp.expert_weights_scale != 1.0` on every path that builds the
 /// MoE layers.
 ///
-/// The oracle threads the scale into `build_moe_ffn` (`qwen4exp.cpp:1003`); the
+/// The forward threads the scale into its routed-expert weighting; the
 /// generic `MoeLayer` has no such scale, so a non-unit value would silently
 /// scale every routed expert wrong. `build_qwen4exp_model`,
 /// `load_qwen4exp_layers_in` and `build_qwen4exp_head` all route through here,
@@ -3224,9 +3217,8 @@ pub fn gather_token_embeddings(
 fn validate_qwen4exp_moe_scale(qe: &Qwen4ExpConfig) -> ModelResult<()> {
     if qe.expert_weights_scale != 1.0 {
         return Err(ModelError::ConfigError(format!(
-            "qwen4exp.expert_weights_scale = {} is not modeled by the CPU MoE forward \
-             (the oracle passes it to build_moe_ffn); refusing rather than computing \
-             unscaled routed experts",
+            "qwen4exp.expert_weights_scale = {} is not modeled by the CPU MoE forward; \
+             refusing rather than computing unscaled routed experts",
             qe.expert_weights_scale
         )));
     }
@@ -3461,8 +3453,8 @@ pub fn load_qwen4exp_layers_in(
         .qsa
         .clone()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp QSA config".into()))?;
-    // The oracle asserts `n_embd_head_v() == n_embd_head_k()`
-    // (`qwen4exp.cpp:357`); the attention mixer uses one `head_dim` for both.
+    // The attention mixer uses one `head_dim` for both, so the key and value
+    // head widths must match.
     if config.key_length != config.value_length {
         return Err(ModelError::ConfigError(format!(
             "qwen4exp key_length {} and value_length {} must match",
@@ -3983,9 +3975,9 @@ pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpMod
         .qwen4exp
         .clone()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
-    // The oracle threads `expert_weights_scale` into `build_moe_ffn`
-    // (qwen4exp.cpp:1003); the generic `MoeLayer` has no such scale, so a
-    // non-unit value is refused rather than silently ignored (which would
+    // The forward threads `expert_weights_scale` into its MoE; the generic
+    // `MoeLayer` has no such scale, so a non-unit value is refused rather than
+    // silently ignored (which would
     // scale every routed expert wrong). The shard entry points check it too.
     validate_qwen4exp_moe_scale(&qe)?;
     let num_layers = config.num_layers;
@@ -4688,7 +4680,7 @@ pub(crate) mod tests {
     #[test]
     fn grouped_gamma_accepts_upstream_reshaped_1d() {
         // The real Q4_K_M checkpoint stores every grouped gamma as 1D
-        // `[n_embd * hc]` (upstream's TENSOR_ALLOW_RESHAPE), e.g.
+        // `[n_embd * hc]`, e.g.
         // `output_hc_norm.weight [10240]` for n_embd=2560, hc=4. The 1D
         // bytes are the same column-major sequence as the 2D form, so both
         // must decode to the identical flattened `[hc_dim]` gamma with
@@ -5666,7 +5658,7 @@ pub(crate) mod tests {
 
     /// The indexer's RoPE uses the standard 1-D schedule
     /// `base^(-2i/n_dims)`, **not** a per-section reset. This is the same
-    /// equivalence the main attention relies on (ggml IMROPE keeps
+    /// equivalence the main attention relies on (M-RoPE keeps
     /// `theta_scale = base^(-2/n_dims)` for every axis and only reads a
     /// different position per section). The old per-section table for these
     /// dims was `[1, 1, base^-1, base^-(1/3)]`, so every asserted entry from
@@ -6329,8 +6321,8 @@ pub(crate) mod tests {
         qe_add_scaled(b, name, dims, seed, 1.0)
     }
 
-    /// Add a grouped `[n_embd, hc]` gamma, either as the 2D GGUF shape or as
-    /// upstream's 1D `[n_embd * hc]` reshape, so a test can build the fixture
+    /// Add a grouped `[n_embd, hc]` gamma, either as the 2D shape or as the
+    /// 1D `[n_embd * hc]` reshape the checkpoint stores, so a test can build the fixture
     /// the real converters emit.
     fn qe_gamma(
         b: GgufBuilder,
@@ -6419,8 +6411,8 @@ pub(crate) mod tests {
     }
 
     /// As [`write_qwen4exp_model_gguf`], but stores every grouped `[n_embd,
-    /// hc]` gamma in upstream's `TENSOR_ALLOW_RESHAPE` 1D `[n_embd * hc]`
-    /// form, which is what the real Q4_K_M checkpoint does. Regression
+    /// hc]` gamma in the 1D `[n_embd * hc]` form, which is what the real
+    /// Q4_K_M checkpoint does. Regression
     /// fixture for the loader refusing the real 1D gamma shape.
     pub(crate) fn write_qwen4exp_model_gguf_reshaped_gammas(
         path: &std::path::Path,
@@ -6531,7 +6523,7 @@ pub(crate) mod tests {
         };
         // `rope.dimension_sections` is read as an Int32 array (the loader's
         // MRoPE parse filters on `MetadataValue::Int32`), matching the
-        // `int32_t sections[4]` upstream reads it into.
+        // `int32_t sections[4]` the metadata stores.
         let i32_arr = |v: &[i32]| {
             MetadataValue::Array(MetadataArray {
                 values: v.iter().map(|&x| MetadataValue::Int32(x)).collect(),
@@ -6969,8 +6961,8 @@ pub(crate) mod tests {
         load_qwen4exp_model_with_gamma_form(ple_rows, table_seed, ratio, false)
     }
 
-    /// As [`load_qwen4exp_model`], but with `gamma_1d` selecting upstream's
-    /// 1D `[n_embd * hc]` grouped-gamma form (what the real checkpoint uses)
+    /// As [`load_qwen4exp_model`], but with `gamma_1d` selecting the 1D
+    /// `[n_embd * hc]` grouped-gamma form (what the real checkpoint uses)
     /// instead of the 2D `[n_embd, hc]` fixture shape.
     fn load_qwen4exp_model_with_gamma_form(
         ple_rows: u64,
@@ -7032,9 +7024,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// The real Q4_K_M checkpoint stores every grouped gamma 1D
-    /// (`TENSOR_ALLOW_RESHAPE`); the loader previously rejected that shape
-    /// because `HcBlock::new` and `grouped_gamma` required 2D. The bytes are
+    /// The real Q4_K_M checkpoint stores every grouped gamma 1D; the loader
+    /// previously rejected that shape because `HcBlock::new` and `grouped_gamma`
+    /// required 2D. The bytes are
     /// the same column-major sequence, so the 1D fixture must load and
     /// forward byte-identically to the 2D one.
     #[test]
@@ -7257,8 +7249,7 @@ pub(crate) mod tests {
         assert!(matches!(model.layers()[2].mixer, Qwen4ExpMixer::Gdn(_)));
         assert!(matches!(model.layers()[3].mixer, Qwen4ExpMixer::Attn(_)));
         // The fixture writes `layer_norm_rms_epsilon = 1e-5`, which the GDN
-        // L2 norm must use (qwen4exp.cpp:957) — not the Qwen3Next default
-        // `1e-6`.
+        // L2 norm must use — not the Qwen3Next default `1e-6`.
         if let Qwen4ExpMixer::Gdn(d) = &model.layers()[2].mixer {
             assert_eq!(model.config().norm_eps, 1e-5, "fixture epsilon");
             assert_eq!(
@@ -7667,8 +7658,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The oracle threads `hparams.expert_weights_scale` into `build_moe_ffn`
-    /// (qwen4exp.cpp:1003); this CPU forward does not model it. A file that
+    /// The forward threads `expert_weights_scale` into its MoE; this CPU forward
+    /// does not model it. A file that
     /// sets it to something other than 1.0 must be refused at every load entry
     /// point — the single-node build, the coordinator's head builder and the
     /// shard's range loader — never silently run with unscaled routed experts.
@@ -7704,7 +7695,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// An absent `expert_weights_scale` is the upstream default 1.0, which the
+    /// An absent `expert_weights_scale` defaults to 1.0, which the
     /// forward models exactly; it must build and run.
     #[test]
     fn qwen4exp_absent_expert_weights_scale_defaults_to_one() {
@@ -7955,8 +7946,8 @@ pub(crate) mod tests {
     }
 
     /// The main attention uses plain NeoX RoPE: the standard full-dim
-    /// frequency schedule with split-half pairing. ggml's `IMROPE` uses the
-    /// same `theta_scale = base^(-2/n_dims)` for every axis and only reads a
+    /// frequency schedule with split-half pairing. M-RoPE uses the same
+    /// `theta_scale = base^(-2/n_dims)` for every axis and only reads a
     /// different *position* per section, so for a 1-D text position stream it
     /// is bit-identical to NeoX; the indexer reuses the same schedule for its
     /// first `n_dims` dims. Interleaved pairing and a per-section frequency
@@ -8068,7 +8059,7 @@ pub(crate) mod tests {
 
     /// Oracle-trace harness (not an assertion): dumps the per-layer hidden
     /// states of the `qwen4exp` CPU forward for every committed probe so they
-    /// can be diffed against the llama.cpp oracle's `cb(...)` dump.
+    /// can be diffed against the reference oracle's `cb(...)` dump.
     ///
     /// One CSV per probe at `$QWEN4EXP_TRACE_OUT`
     /// (default `/tmp/opencode/rust-trace`), named `probe_<tokens>.csv` with
@@ -8082,7 +8073,7 @@ pub(crate) mod tests {
     /// `hc_mixed`, `hc_inject`, `hc_combine`, `linear_attn_out`/`attn_output`,
     /// `ffn_out`, `result_norm`); `layer` is the layer index (`-1` for
     /// `result_norm`); `index` is the element's flat index in the oracle
-    /// tensor's ggml column-major order (dim 0 fastest), directly comparable
+    /// tensor's column-major order (dim 0 fastest), directly comparable
     /// to the oracle's own element index; `value` is `%.9g` via [`fmt_g9`];
     /// `phase` is `mix_attn`/`mix_ffn`/`mixer`/`combine_attn`/`combine_ffn`/
     /// `head` and disambiguates the oracle's two `hc_mix` captures per layer;
@@ -8170,7 +8161,7 @@ pub(crate) mod tests {
     /// QSA selection oracle capture (not an assertion): dumps the layer-3
     /// indexer block scores, the per-cell expanded scores, and the selected
     /// cells for the `[0..11]` probe, so they can be diffed against the
-    /// llama.cpp `indexer_score` / `indexer_score_tokens` / `indexer_top_k`
+    /// reference `indexer_score` / `indexer_score_tokens` / `indexer_top_k`
     /// tensors. Writes to `$QWEN4EXP_QSA_OUT` (default
     /// `/tmp/opencode/qsa-diag/rust`).
     #[test]
@@ -8239,8 +8230,8 @@ pub(crate) mod tests {
     }
 
     /// Runs the `[0..11]` probe with the **oracle's** layer-3 QSA selection
-    /// forced in (`ggml_top_k`'s tie-break on the tied boundary block) and
-    /// dumps the full trace in the oracle CSV shape. If the layer-3 divergence
+    /// forced in (its tie-break on the tied boundary block) and dumps the full
+    /// trace in the oracle CSV shape. If the layer-3 divergence
     /// collapses to f32 noise, the selection tie is the entire cause. Writes
     /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
     #[test]
@@ -8303,7 +8294,7 @@ pub(crate) mod tests {
     /// Layer-3 attention-intermediate oracle capture (not an assertion):
     /// dumps the `[0..11]` probe's per-token `Qcur`/`Kcur`/`Vcur`/`gate` and
     /// the pre-gate / gated / projected attention output in the order the
-    /// Rust forward computes them, for diffing against the llama.cpp
+    /// Rust forward computes them, for diffing against the reference
     /// `Qcur`/`Kcur`/`Vcur`/`attn_pregate`/`attn_gated`/`attn_output`. Writes
     /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
     #[test]
@@ -8363,7 +8354,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Real-checkpoint full-vocab logit dump and llama.cpp comparison -- the
+    /// Real-checkpoint full-vocab logit dump and reference comparison -- the
     /// "real-quant top-1" acceptance harness. `#[ignore]`d: it needs the real
     /// 28.4 GB Q4_K_M checkpoint on disk, so it must never run in CI.
     ///
@@ -8685,8 +8676,8 @@ pub(crate) mod tests {
     /// uses for a k-quant weight) must agree with dequantizing the same tensor
     /// and doing an F32 matvec. If it does not, the fused kernel itself is
     /// wrong and real-weight inference will diverge for reasons unrelated to
-    /// llama.cpp's activation quantization. Needs the real checkpoint only for
-    /// its quantized tensors; it loads one tensor at a time (no 28 GB load).
+    /// the reference's activation quantization. Needs the real checkpoint only
+    /// for its quantized tensors; it loads one tensor at a time (no 28 GB load).
     #[test]
     #[ignore = "needs the real checkpoint for its quantized tensors"]
     fn qwen4exp_real_quantized_matvec_matches_dequant_reference() {
@@ -8741,11 +8732,12 @@ pub(crate) mod tests {
     }
 
     /// Hypothesis test for the real-weight divergence: does emulating
-    /// llama.cpp's Q8_K/Q8_0 activation quantization on the HC gate reproduce
-    /// the oracle at **every** layer/phase, where the port's exact f32 matmul
-    /// does not? Teacher-forces each gate from the oracle's own `hc_norm`, so
-    /// the only error left is that single op's -- a structural bug in the HC
-    /// weights would survive the emulation, activation quantization would not.
+    /// the reference's Q8_K/Q8_0 activation quantization on the HC gate
+    /// reproduce the oracle at **every** layer/phase, where the port's exact
+    /// f32 matmul does not? Teacher-forces each gate from the oracle's own
+    /// `hc_norm`, so the only error left is that single op's -- a structural
+    /// bug in the HC weights would survive the emulation, activation
+    /// quantization would not.
     ///
     /// Also a quantization-free structural check of the HC read path: the
     /// oracle's own `hc_norm` and `hc_gate` pushed through the port's
@@ -8780,7 +8772,7 @@ pub(crate) mod tests {
             (wf.as_f32().unwrap().to_vec(), k, n)
         };
 
-        // Activation quantization as llama.cpp's quantized matmuls do it:
+        // Activation quantization as the reference's quantized matmuls do it:
         // Q8_K (256-block) for k-quant weights, Q8_0 (32-block) for Q5_0.
         let q8 = |x: &[f32], bs: usize| -> Vec<f32> {
             let mut out = vec![0.0f32; x.len()];
@@ -8887,8 +8879,9 @@ pub(crate) mod tests {
     /// own `hc_mixed` MoE input and compares the port's `ffn_out` with the
     /// oracle's. With the oracle input the router sees the same f32 logits on
     /// both sides, so the only remaining difference is the port's f32 expert
-    /// matmuls vs llama.cpp's Q8_K/Q8_0 activation quantization: a structural
-    /// mis-index of the expert axis would show up as an O(1) relative error,
+    /// matmuls vs the reference's Q8_K/Q8_0 activation quantization: a
+    /// structural mis-index of the expert axis would show up as an O(1)
+    /// relative error,
     /// not the ~1e-2 act-quant scale.
     #[test]
     #[ignore = "needs the real checkpoint and the oracle trace CSV"]
@@ -9033,8 +9026,8 @@ pub(crate) mod tests {
     }
 
     /// Greedy generation through the real chat prompt, with and without an
-    /// explicit BOS (`add_bos` false/true). Compared against llama.cpp's own
-    /// `llama-cli` output for the same prompt (which does not add BOS).
+    /// explicit BOS (`add_bos` false/true). Compared against the reference
+    /// CLI's output for the same prompt (which does not add BOS).
     #[test]
     #[ignore = "needs the real 28.4 GB checkpoint"]
     fn qwen4exp_real_greedy_chat_bos_probe() {

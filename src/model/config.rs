@@ -272,8 +272,8 @@ impl SwigluClampConfig {
 /// Hybrid compressed-attention parameters (DeepSeek V4): the per-layer
 /// compress schedule plus the indexer geometry shared by all ratio-4
 /// (CSA) layers. Mirrors the loader's strictness: ratios validated to
-/// `{0, 4, 128}` at parse (upstream `deepseek4.cpp` accepts nothing
-/// else), indexer keys required iff any layer needs one.
+/// `{0, 4, 128}` at parse (nothing else is accepted), indexer keys required
+/// iff any layer needs one.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct V4AttnConfig {
     /// Per-layer compression ratio (`{arch}.attention.compress_ratios`),
@@ -398,16 +398,15 @@ pub struct QsaConfig {
 pub struct Qwen4ExpConfig {
     /// Per-layer QSA block size (`{arch}.attention.compress_ratios`), length
     /// `num_layers`. `0` = that layer attends densely; `1..=64` = QSA with
-    /// blocks of that many tokens. The oracle reads the key with
-    /// `required = false` (`qwen4exp.cpp:62`), so an absent key leaves every
-    /// layer dense.
+    /// blocks of that many tokens. The key is optional, so an absent key
+    /// leaves every layer dense.
     pub compress_ratios: Vec<u32>,
     /// `true` = Gated DeltaNet layer, `false` = QSA layer. Same length as
     /// `num_layers`. From `{arch}.attention.recurrent_layers`, else derived
-    /// from `{arch}.full_attention_interval` (optional upstream, default 4).
+    /// from `{arch}.full_attention_interval` (optional, default 4).
     pub recurrent_layers: Vec<bool>,
     /// `true` = the PLE n-gram table feeds this layer. Always a subset of
-    /// `recurrent_layers`: upstream rejects PLE on an attention layer.
+    /// `recurrent_layers`: PLE on an attention layer is rejected.
     pub ple_layers: Vec<bool>,
     /// Hyper-connection residual streams
     /// (`{arch}.hyper_connection.count`).
@@ -447,10 +446,10 @@ pub struct Qwen4ExpConfig {
     /// [`crate::model::qwen4exp::build_qwen4exp_model`] cross-checks that
     /// against the PLE table's own row width and `hidden_size`.
     pub ple_head_dim: usize,
-    /// Routed-expert scale (`{arch}.expert_weights_scale`), threaded into the
-    /// oracle's `build_moe_ffn` (`qwen4exp.cpp:1003`). Upstream default is
-    /// `1.0`; the CPU MoE path models only `1.0` and refuses anything else at
-    /// build, rather than silently running unscaled experts.
+    /// Routed-expert scale (`{arch}.expert_weights_scale`), applied to the
+    /// routed-expert weighting. The default is `1.0`; the CPU MoE path models
+    /// only `1.0` and refuses anything else at build, rather than silently
+    /// running unscaled experts.
     pub expert_weights_scale: f32,
 }
 
@@ -470,7 +469,7 @@ impl Default for Qwen4ExpConfig {
             ple_head_vocab_sizes: Vec::new(),
             ple_eos_token_id: 0,
             ple_head_dim: 0,
-            // The upstream default: an absent key means an unscaled MoE.
+            // The default: an absent key means an unscaled MoE.
             expert_weights_scale: 1.0,
         }
     }

@@ -310,8 +310,7 @@ impl DeepSeekMoeLayer {
             // GGUF stores the torch [vocab, top_k] table with dims reversed
             // ([top_k, vocab]) but bytes preserved, so token t's row is the
             // contiguous run data[t * top_k .. (t+1) * top_k] — the same
-            // layout `ggml_get_rows(tid2eid, tokens)` reads upstream
-            // (llama.cpp `src/models/deepseek4.cpp`). NOT `k * vocab + t`.
+            // layout the checkpoint's tid2eid table uses. NOT `k * vocab + t`.
             let vocab = table.shape()[1];
             if (id as usize) >= vocab {
                 return Err(ModelError::ConfigError(format!(
@@ -848,7 +847,7 @@ mod tests {
         // tid2eid [top_k, vocab] in GGUF dim order but torch [vocab,
         // top_k] byte order: token t's row is data[t * top_k ..]. Token 3
         // -> [1, 3]. (A row-major [top_k, vocab] reading would be the
-        // transpose — verified against upstream `ggml_get_rows`.)
+        // transpose.)
         let mut table = vec![0i32; top_k * vocab];
         table[3 * top_k] = 1;
         table[3 * top_k + 1] = 3;

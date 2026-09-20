@@ -1262,7 +1262,7 @@ impl DeepSeekModel {
 /// Slice a batched expert tensor (`[n_experts, out, in]` expert-major) into
 /// per-expert GGUF-convention `[in, out]` tensors, preserving the dtype
 /// (F32 / BF16 / F16). The bytes of each PyTorch row-major `[out, in]`
-/// block are identical to GGML column-major `[in, out]`, so this is a
+/// block are identical to column-major `[in, out]`, so this is a
 /// chunked byte copy with a shape stamp.
 pub(crate) fn split_experts(
     batched: &Tensor,
@@ -2480,7 +2480,7 @@ mod tests {
 
     /// In-memory ModelSource serving tensors under the loader's internal
     /// names, shaped exactly as SafeTensorsLoader delivers them (2D weights
-    /// transposed to GGML [in, out]; router as [hidden, n_experts]; batched
+    /// transposed to [in, out]; router as [hidden, n_experts]; batched
     /// expert tensors as [n_experts, out, in] expert-major).
     struct MockSource {
         config: ModelConfig,

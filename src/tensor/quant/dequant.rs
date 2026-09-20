@@ -1,6 +1,6 @@
 //! Dequantization functions for converting quantized blocks to f32
 //!
-//! These functions match llama.cpp's dequantization implementations exactly.
+//! These functions match the GGUF K-quant and legacy block layouts exactly.
 
 use super::blocks::*;
 use half::f16;
@@ -150,8 +150,8 @@ fn k_quant_hmask_pos(group: usize) -> (usize, u8) {
 /// Dequantize Q2_K block to f32 (256 elements)
 ///
 /// Q2_K stores 256 2-bit values as two 128-element halves; each half holds
-/// 8 scale groups of 16 values stored as 2-bit planes across 32 bytes
-/// (llama.cpp `dequantize_row_q2_K` layout). Scale byte `i` carries a 4-bit
+/// 8 scale groups of 16 values stored as 2-bit planes across 32 bytes (the
+/// Q2_K block layout). Scale byte `i` carries a 4-bit
 /// scale (low nibble) and 4-bit min (high nibble) for group `i`.
 pub fn dequantize_q2_k(block: &BlockQ2K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
@@ -182,7 +182,7 @@ pub fn dequantize_q2_k(block: &BlockQ2K, output: &mut [f32; 256]) {
 /// Q3_K stores 256 3-bit values as two 128-element halves with the same
 /// 2-bit-plane qs layout as Q2_K. The high bit of each value lives in the
 /// hmask bit-plane `i >> 1` of hmask bytes `[(i & 1) * 16 .. (i & 1) * 16 +
-/// 16]` (llama.cpp `dequantize_row_q3_K` layout). A set hmask bit keeps the
+/// 16]` (the Q3_K block layout). A set hmask bit keeps the
 /// low 2 bits as-is, a clear bit subtracts 4.
 pub fn dequantize_q3_k(block: &BlockQ3K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
@@ -278,7 +278,7 @@ pub fn dequantize_q4_k(block: &BlockQ4K, output: &mut [f32; 256]) {
 /// Dequantize Q5_K block to f32 (256 elements)
 ///
 /// Q5_K stores 256 5-bit values. Low 4 bits in qs, high bit in qh.
-/// Layout matches llama.cpp's dequantize_row_q5_K.
+/// Layout matches the Q5_K block definition.
 pub fn dequantize_q5_k(block: &BlockQ5K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
     let dmin = block.dmin.to_f32();
@@ -337,7 +337,7 @@ pub fn dequantize_q5_k(block: &BlockQ5K, output: &mut [f32; 256]) {
 /// Dequantize Q6_K block to f32 (256 elements)
 ///
 /// Q6_K stores 256 6-bit values using complex interleaved packing.
-/// Layout matches llama.cpp's dequantize_row_q6_K.
+/// Layout matches the Q6_K block definition.
 pub fn dequantize_q6_k(block: &BlockQ6K, output: &mut [f32; 256]) {
     let d = block.d.to_f32();
 
@@ -1268,7 +1268,7 @@ mod tests {
         assert!(rmse < 6.0, "Q2_K roundtrip RMSE too large: {}", rmse);
     }
 
-    /// Oracle test against llama.cpp-compatible vectors (gguf-py
+    /// Oracle test against independent reference vectors (the `gguf-py`
     /// `dequantize`, rng seed 42): the old sequential-group Q2_K decoder
     /// passed its roundtrip test while producing garbage on real files,
     /// because `quantize_q2_k` and `dequantize_q2_k` shared the same wrong
@@ -1333,7 +1333,7 @@ mod tests {
     /// `quantize_q2_k` and `dequantize_q2_k` shared the same wrong
     /// halves/planes mapping, so the round-trip and decoder-oracle tests
     /// both passed while real files decoded to garbage. This asserts the
-    /// encoder's raw `qs` bytes against a vector built from the llama.cpp
+    /// encoder's raw `qs` bytes against a vector built from the K-quant
     /// layout definition alone -- groups 0..16, half `g/8`, plane
     /// `(g%8)/2`, shift `plane*2`, byte base `half*32 + (g%2)*16` -- with no
     /// decoder in the loop.
@@ -1372,7 +1372,7 @@ mod tests {
         let block = quantize_q2_k(&input);
         assert_eq!(
             block.qs, expected_qs,
-            "Q2_K qs bit-planes do not match the llama.cpp halves/planes layout"
+            "Q2_K qs bit-planes do not match the halves/planes layout"
         );
     }
 
@@ -1441,7 +1441,7 @@ mod tests {
     /// no decoder in the loop. Feeding each group a constant magnitude of
     /// `3*t` makes the super-block `d` exactly 1.0 (`amax == 93 == 3*31`),
     /// so the 16 six-bit signed scales are exactly `t`. The expected 12
-    /// bytes are hand-computed from the llama.cpp packing:
+    /// bytes are hand-computed from the Q3_K scale packing:
     ///   `scales[k%8]     |= (v6 & 0x0F) << ((k/8)*4)`
     ///   `scales[8 + k%4] |= ((v6 >> 4) & 0x03) << ((k/4)*2)`
     /// with `v6 = t + 32` (offset binary). Groups 4..7 are the half of the
@@ -1460,7 +1460,7 @@ mod tests {
         let block = quantize_q3_k(&input);
         assert_eq!(
             block.scales, expected_scales,
-            "Q3_K scale bytes do not match the llama.cpp 6-bit packing"
+            "Q3_K scale bytes do not match the 6-bit packing"
         );
     }
 

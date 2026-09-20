@@ -114,9 +114,8 @@ const MAX_INDEX_N_HEADS: usize = 4096;
 /// of the pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
 /// Ceiling for a Qwen4Exp QSA `attention.compress_ratios` entry (block size
-/// in tokens). The oracle asserts `ratio <= 64` because the pooled-block
-/// membership is a 64-bit slot mask (`llama-memory-hybrid-idx.cpp:302`);
-/// a value above it is not a usable block size. `pub(crate)` so
+/// in tokens). A ratio above 64 is not a usable block size: the pooled-block
+/// membership is a 64-bit slot mask, so only 64 members fit. `pub(crate)` so
 /// `Qwen4ExpAttn::new` (the QSA indexer constructor) validates against the
 /// same bound.
 pub(crate) const MAX_QSA_COMPRESS_RATIO: u32 = 64;
@@ -130,16 +129,13 @@ const MAX_MHC_MULT: usize = 64;
 /// `[count * n_embd, low_rank]` projection; the bound is deliberately far
 /// above any real checkpoint so it only rejects absurd metadata (CWE-789).
 const MAX_HC_LOW_RANK: usize = 8192;
-/// Ceiling for PLE's n-gram length, mirroring upstream's
-/// `LLAMA_MAX_PLE_NGRAM` bound (`qwen4exp.cpp:97`). It multiplies the head
-/// count, which sizes a `[n_head * n_tokens]` gather buffer, so an unbounded
-/// value would let a crafted file request an arbitrarily large allocation
-/// (CWE-789).
+/// Ceiling for PLE's n-gram length. It multiplies the head count, which
+/// sizes a `[n_head * n_tokens]` gather buffer, so an unbounded value would
+/// let a crafted file request an arbitrarily large allocation (CWE-789).
 const MAX_PLE_NGRAM: usize = 16;
 /// Ceiling for the derived PLE head count
-/// `(ngram_size - 1) * heads_per_ngram` (`qwen4exp.cpp:100`). Same
-/// allocation rationale as [`MAX_PLE_NGRAM`]; real checkpoints are two
-/// orders of magnitude below this.
+/// `(ngram_size - 1) * heads_per_ngram`. Same allocation rationale as
+/// [`MAX_PLE_NGRAM`]; real checkpoints are two orders of magnitude below this.
 const MAX_PLE_HEADS: usize = 4096;
 
 /// Validated PLE hash geometry. Zeroed when no layer uses PLE, so a
@@ -177,7 +173,7 @@ pub(crate) fn resolve_deepseek4_arch(data: &GgufData, arch_str: &str) -> Archite
     }
 }
 
-/// Normalize a V4.1 GGUF's metadata namespace: llama.cpp writes the
+/// Normalize a V4.1 GGUF's metadata namespace: V4.1 GGUFs use the
 /// `deepseek41` arch string with a `deepseek41.*` key namespace, while
 /// the readers use `deepseek4.*`. Mirrors the namespace in place and
 /// returns true when it was a known V4.1 arch spelling. Remove this
@@ -513,7 +509,7 @@ const MAX_CANDIDATE_TOPK_BLOCKS: usize = 65536;
 const MAX_CANDIDATE_BLOCK_SIZE: usize = 1024;
 
 /// V41 per-layer schedule: `compress_ratios` must cover every layer
-/// (`len >= num_layers`, mirroring upstream) with entries in `{0, 1, 2}`.
+/// (`len >= num_layers`) with entries in `{0, 1, 2}`.
 /// A missing schedule is `MissingMetadata` — the per-layer mode is
 /// unknowable without it, the same rationale as V4; a present-but-
 /// wrong-typed value is `InvalidMetadata`. Absurdly overlong schedules
@@ -914,7 +910,7 @@ fn parse_v41_grouped_o(
 ///
 /// Returns `None` for every other family (or, more precisely, for every
 /// architecture that is not `DeepSeekV41`). When present: the schedule
-/// must cover every layer (`len >= num_layers`, mirroring upstream) with
+/// must cover every layer (`len >= num_layers`) with
 /// entries in `{0, 1, 2}` (`0` = dense, `1` = Reuse-group, `2` =
 /// compressing layer). A missing schedule on a V41 arch is
 /// `MissingMetadata` — the per-layer mode is unknowable without it, the
@@ -1160,10 +1156,10 @@ impl ModelLoader {
             .ok_or_else(|| ModelError::MissingMetadata("general.architecture".into()))?
             .to_string();
 
-        // llama.cpp writes V4.1 GGUFs under the `deepseek41` arch with a
-        // `deepseek41.*` metadata namespace; the reader's keys are
-        // `deepseek4.*`. Mirror the namespace so the V4/V4.1 parsers read
-        // these files unchanged (the schedule key also promotes to V4.1).
+        // V4.1 GGUFs use the `deepseek41` arch with a `deepseek41.*` metadata
+        // namespace; the reader's keys are `deepseek4.*`. Mirror the namespace
+        // so the V4/V4.1 parsers read these files unchanged (the schedule key
+        // also promotes to V4.1).
         let was_v41_arch = normalize_v41_arch_keys(&mut gguf.data, &arch_str);
 
         // V4.1 reuses the `deepseek4` GGUF arch string: promotion goes
@@ -1397,7 +1393,7 @@ impl ModelLoader {
     ///
     /// Returns `None` for every other family (or when the checkpoint
     /// carries no `compress_ratios` key). When present: the schedule must
-    /// cover every layer (`len >= num_layers`, mirroring upstream) with
+    /// cover every layer (`len >= num_layers`) with
     /// entries in `{0, 4, 128}`; the indexer keys are required iff any
     /// layer runs the indexer (ratio 4); the compress rope base is
     /// required iff any layer compresses at all.
@@ -1636,20 +1632,16 @@ impl ModelLoader {
     }
 
     /// Parse the `qwen4exp` per-layer schedule, hyper-connection geometry,
-    /// indexer geometry and PLE layer list. Mirrors upstream `qwen4exp.cpp`
-    /// `load_arch_hparams`:
+    /// indexer geometry and PLE layer list:
     ///
     /// - Schedule: `attention.recurrent_layers` when present, else derived
     ///   from `full_attention_interval` as `(i + 1) % interval != 0`. The
-    ///   interval key has no `.attention.` segment (`llama-arch.cpp:247`,
-    ///   `LLM_KV_FULL_ATTENTION_INTERVAL`) and is optional upstream,
-    ///   defaulting to 4 (`qwen4exp.cpp:126-135`).
-    /// - Hyper-connection and indexer geometry are required
-    ///   (`qwen4exp.cpp:45-61`).
-    /// - PLE: `ple.layers` may name at most one layer (`qwen4exp.cpp:68-83`).
-    ///   The PLE hash geometry is required only when a layer is named, and
-    ///   its arrays are length-checked against the n-gram length and the
-    ///   derived head count (`qwen4exp.cpp:85-125`).
+    ///   interval key has no `.attention.` segment and is optional,
+    ///   defaulting to 4.
+    /// - Hyper-connection and indexer geometry are required.
+    /// - PLE: `ple.layers` may name at most one layer. The PLE hash geometry
+    ///   is required only when a layer is named, and its arrays are
+    ///   length-checked against the n-gram length and the derived head count.
     fn parse_qwen4exp_config(
         data: &GgufData,
         arch: &str,
@@ -1659,7 +1651,7 @@ impl ModelLoader {
                 .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.{suffix}")))
         };
         // PLE head ranges are stored at uint64 width and validated before
-        // narrowing (`qwen4exp.cpp:110-114`), so read them wide.
+        // narrowing, so read them wide.
         let req_u64_arr = |suffix: &str| -> ModelResult<Vec<u64>> {
             let key = format!("{arch}.{suffix}");
             data.get_u64_array(&key)
@@ -1684,9 +1676,7 @@ impl ModelLoader {
                 }
                 None => {
                     // `{arch}.full_attention_interval` — no `.attention.`
-                    // segment (llama-arch.cpp:247 `LLM_KV_FULL_ATTENTION_INTERVAL`,
-                    // read at qwen4exp.cpp:130). Optional upstream with a
-                    // default of 4 (qwen4exp.cpp:129-131).
+                    // segment. Optional, with a default of 4.
                     let interval = data
                         .get_u32(&format!("{arch}.full_attention_interval"))
                         .unwrap_or(4) as usize;
@@ -1737,8 +1727,8 @@ impl ModelLoader {
         let ple_layers: Vec<bool> = {
             let mut v = vec![false; n_layers];
             if let Some(arr) = data.get_u32_array(&format!("{arch}.ple.layers")) {
-                // `hparams` holds one set of hash constants, so several PLE
-                // modules cannot be represented: qwen4exp.cpp:73-77.
+                // The model holds one set of hash constants, so several PLE
+                // modules cannot be represented.
                 if arr.len() > 1 {
                     return Err(ModelError::InvalidMetadata {
                         key: format!("{arch}.ple.layers"),
@@ -1773,8 +1763,8 @@ impl ModelLoader {
         }
 
         // ---- PLE geometry ----
-        // Required only once `ple.layers` names a layer; upstream otherwise
-        // leaves every hash field zero (qwen4exp.cpp:64-69,85-125).
+        // Required only once `ple.layers` names a layer; otherwise every hash
+        // field stays zero.
         let mut ple = PleGeometry::default();
         if ple_layers.iter().any(|p| *p) {
             let ngram_size = req_u32("ple.ngram_size")? as usize;
@@ -1816,10 +1806,9 @@ impl ModelLoader {
                 });
             }
 
-            // `qwen4exp_require_arr_len` only rejects a *short* array
-            // (`qwen4exp.cpp:17-24`): the hash reads the first `ngram_size`
-            // multipliers and the first `n_heads` head entries, so any
-            // trailing spare entries are dropped.
+            // Only a *short* array is rejected: the hash reads the first
+            // `ngram_size` multipliers and the first `n_heads` head entries, so
+            // any trailing spare entries are dropped.
             let mut multipliers = req_u64_arr("ple.layer_multipliers")?;
             if multipliers.len() < ngram_size {
                 return Err(ModelError::InvalidMetadata {
@@ -1849,7 +1838,7 @@ impl ModelLoader {
                 }
             }
             // The gather indexes rows as int32, so validate the range before
-            // narrowing the uint64 file values (qwen4exp.cpp:116-121).
+            // narrowing the uint64 file values.
             let i32_max = i32::MAX as u64;
             let mut head_offsets = Vec::with_capacity(n_heads);
             let mut head_vocab_sizes = Vec::with_capacity(n_heads);
@@ -1885,11 +1874,10 @@ impl ModelLoader {
         }
 
         // ---- QSA compress schedule ----
-        // Optional upstream (`qwen4exp.cpp:62`, `required = false`): an absent
-        // key leaves every layer dense (all-zero ratios). A present key must
-        // cover every layer; each entry is a block size in `0..=64` (`0` =
-        // dense, and the oracle's pooled-block slot mask is 64 bits wide —
-        // `llama-memory-hybrid-idx.cpp:302`).
+        // Optional: an absent key leaves every layer dense (all-zero ratios).
+        // A present key must cover every layer; each entry is a block size in
+        // `0..=64` (`0` = dense, and the pooled-block slot mask is 64 bits
+        // wide).
         let compress_ratios: Vec<u32> = {
             let key = format!("{arch}.attention.compress_ratios");
             match data.metadata.get(&key) {
@@ -1958,7 +1946,7 @@ impl ModelLoader {
         }
 
         // ---- routed-expert scale ----
-        // Upstream default is 1.0 (an absent key leaves the MoE unscaled);
+        // The default is 1.0 (an absent key leaves the MoE unscaled);
         // a present-but-unparseable value is an error, not a silent 1.0.
         let expert_weights_scale = {
             let key = format!("{arch}.expert_weights_scale");
@@ -2075,7 +2063,7 @@ impl ModelLoader {
                 }
                 // Last resort: infer from embedding tensor shape
                 if let Some(emb_info) = gguf.data.get_tensor("token_embd.weight") {
-                    // Shape is [hidden_size, vocab_size] in llama.cpp convention
+                    // Shape is [hidden_size, vocab_size] in GGUF convention
                     if emb_info.dims.len() == 2 {
                         return emb_info.dims[1] as usize;
                     }
@@ -3237,7 +3225,7 @@ impl ModelLoader {
     /// This is the GGUF-specific implementation used by the [`ModelSource`] trait.
     fn gguf_try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
         // Resolve the bare canonical name against both the bare and the
-        // `.weight`-suffixed storage (llama.cpp writes the latter).
+        // `.weight`-suffixed storage (the latter is what the files carry).
         let Some((resolved, tensor_info)) = self.gguf.data.get_tensor_resolved(name) else {
             return Ok(None);
         };
@@ -4150,9 +4138,9 @@ pub(crate) fn load_deltanet_layer(
         } else {
             DeltaNetGateActivation::Silu
         },
-        // Only Qwen4Exp's oracle feeds `layer_norm_rms_epsilon` into the GDN
-        // L2 norm (qwen4exp.cpp:957); every other architecture keeps the
-        // default so their output is unchanged.
+        // Only Qwen4Exp feeds `layer_norm_rms_epsilon` into the GDN L2 norm;
+        // every other architecture keeps the default so their output is
+        // unchanged.
         norm_eps: if matches!(arch, Architecture::Qwen4Exp) {
             cfg.norm_eps
         } else {
@@ -4742,10 +4730,10 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
 /// Two producer conventions coexist for this fused tensor, both expert-major
 /// in raw byte layout (each expert's block is contiguous, in expert-index
 /// order) but disagreeing on where the shape vector places the experts axis:
-///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, GGML's
+///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, the
 ///    slowest-varying axis (last in the shape vec).
 ///  * SafeTensors' `load_batched_expert_tensor` now normalizes its fused
-///    tensor to the same GGML-style `[ne0, ne1, n_expert]` shape at the
+///    tensor to the same `[ne0, ne1, n_expert]` shape at the
 ///    fusion site (bytes are already expert-major, unchanged) — so both
 ///    producers agree on a single convention: the expert axis is always
 ///    `shape[2]`, and the expert count is derived from the tensor's own
@@ -4912,9 +4900,9 @@ mod tests {
     }
 
     /// The gated DeltaNet's output gate is silu for every Qwen3Next/Qwen3.5
-    /// model and sigmoid only for Qwen4Exp (qwen4exp.cpp:481-483). Its L2
-    /// epsilon is the pre-existing `1e-6` for Qwen3Next/Qwen3.5 and the
-    /// model's `layer_norm_rms_epsilon` for Qwen4Exp (qwen4exp.cpp:957).
+    /// model and sigmoid only for Qwen4Exp. Its L2 epsilon is the pre-existing
+    /// `1e-6` for Qwen3Next/Qwen3.5 and the model's
+    /// `layer_norm_rms_epsilon` for Qwen4Exp.
     #[test]
     fn test_deltanet_gate_activation_and_norm_eps_by_architecture() {
         let config = ModelConfig {
@@ -6571,8 +6559,8 @@ mod tests {
     }
 
     /// Same bare fixture under a caller-chosen arch string and key
-    /// namespace, so the `deepseek41` spelling llama.cpp writes can be
-    /// exercised without duplicating every key.
+    /// namespace, so the `deepseek41` spelling can be exercised without
+    /// duplicating every key.
     fn write_v41_bare_gguf_arch(
         dir: &tempfile::TempDir,
         file_name: &str,
@@ -6741,8 +6729,8 @@ mod tests {
         assert_eq!(attn.kv_source, vec![2]);
     }
 
-    /// llama.cpp's `deepseek41` spelling with a `deepseek41.*` namespace:
-    /// the loader must mirror the keys onto `deepseek4.*`, promote to
+    /// The `deepseek41` spelling with a `deepseek41.*` namespace: the loader
+    /// must mirror the keys onto `deepseek4.*`, promote to
     /// `DeepSeekV41`, and parse the full config (the sidecar supplies the
     /// aux keys, exactly as for the `deepseek4`-spelled fixture).
     #[test]
@@ -8781,7 +8769,7 @@ mod plan_tests {
     /// (`rope.freq_base`, `expert_weights_scale`,
     /// `compress_rope_freq_base`, `hyper_connection.epsilon` all arrive
     /// as strings, which the strict reader skipped). Reference
-    /// material lives in `~/.cache/llama-rs-v4ref/` (upstream
+    /// material lives in `~/.cache/llama-rs-v4ref/` (the checkpoint's
     /// `model.py`, `config.json`, split headers — not in the repo).
     ///
     /// ```sh
@@ -8854,7 +8842,7 @@ mod plan_tests {
     }
 
     /// A GGUF `Uint64` array: the PLE head offsets/sizes are stored at that
-    /// width upstream (`qwen4exp.cpp:110-114`).
+    /// width in the checkpoint.
     fn u64_array(vals: &[u64]) -> MetadataValue {
         MetadataValue::Array(crate::gguf::MetadataArray {
             values: vals.iter().map(|&v| MetadataValue::Uint64(v)).collect(),
@@ -8924,8 +8912,8 @@ mod plan_tests {
                 .metadata("qwen4exp.ple.head_vocab_sizes", u64_array(&[4, 4]));
         }
         if let Some(interval) = full_attention_interval {
-            // Upstream key is `%s.full_attention_interval` with no `.attention.`
-            // segment: llama-arch.cpp:247 `LLM_KV_FULL_ATTENTION_INTERVAL`.
+            // The key is `%s.full_attention_interval` with no `.attention.`
+            // segment.
             b = b.metadata(
                 "qwen4exp.full_attention_interval",
                 MetadataValue::Uint32(interval),
@@ -9024,10 +9012,8 @@ mod plan_tests {
     }
 
     /// The scalar schedule key is `{arch}.full_attention_interval` — no
-    /// `.attention.` segment (`llama-arch.cpp:247`,
-    /// `LLM_KV_FULL_ATTENTION_INTERVAL`; read at `qwen4exp.cpp:130`). Interval
-    /// 2 is deliberately not the default 4, so this can only pass by reading
-    /// the key.
+    /// `.attention.` segment. Interval 2 is deliberately not the default 4,
+    /// so this can only pass by reading the key.
     #[test]
     fn qwen4exp_reads_upstream_full_attention_interval_key() {
         let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 2);
@@ -9058,10 +9044,9 @@ mod plan_tests {
     }
 
     /// `compress_ratios` is the per-layer QSA block schedule
-    /// (`{arch}.attention.compress_ratios`, `qwen4exp.cpp:62`): `0` = dense
-    /// attention for that layer, `1..=64` = QSA with that block size. The
-    /// oracle reads it with `required = false`, so an absent key leaves every
-    /// layer dense.
+    /// (`{arch}.attention.compress_ratios`): `0` = dense attention for that
+    /// layer, `1..=64` = QSA with that block size. The key is optional, so an
+    /// absent key leaves every layer dense.
     #[test]
     fn qwen4exp_reads_compress_ratios() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9083,8 +9068,7 @@ mod plan_tests {
     }
 
     /// A present schedule must cover every layer; a short one names a block
-    /// size for only some layers, which the oracle's `get_key_or_arr` would
-    /// silently zero-fill (`qwen4exp.cpp:62`).
+    /// size for only some layers, which must not be silently zero-filled.
     #[test]
     fn qwen4exp_rejects_short_compress_ratios() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9100,9 +9084,8 @@ mod plan_tests {
         }
     }
 
-    /// The oracle pools block members into a 64-bit slot mask (`r <= 64`,
-    /// `llama-memory-hybrid-idx.cpp:302`), so a ratio above 64 is not a
-    /// usable block size.
+    /// Block members are pooled into a 64-bit slot mask (`r <= 64`), so a
+    /// ratio above 64 is not a usable block size.
     #[test]
     fn qwen4exp_rejects_out_of_range_compress_ratio() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9136,7 +9119,7 @@ mod plan_tests {
 
     #[test]
     fn qwen4exp_rejects_ple_on_attention_layer() {
-        // ple.layers naming a QSA layer is malformed (upstream throws).
+        // ple.layers naming a QSA layer is malformed.
         let (_dir, gguf) = write_tiny_qwen4exp_gguf_ple_layer(4, 4, 3);
         let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
         assert!(
@@ -9265,9 +9248,9 @@ mod plan_tests {
         }
     }
 
-    /// Upstream holds one set of hash constants, so `ple.layers` may name at
-    /// most one layer (`qwen4exp.cpp:73-77`). Both entries here are recurrent
-    /// layers, so only the cardinality check can reject them.
+    /// The model holds one set of hash constants, so `ple.layers` may name at
+    /// most one layer. Both entries here are recurrent layers, so only the
+    /// cardinality check can reject them.
     #[test]
     fn qwen4exp_rejects_multiple_ple_layers() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9282,9 +9265,8 @@ mod plan_tests {
         }
     }
 
-    /// Upstream treats `full_attention_interval` as optional and defaults it
-    /// to 4 (`qwen4exp.cpp:129-130`), so an absent schedule derives one-in-four
-    /// rather than failing load.
+    /// `full_attention_interval` is optional and defaults to 4, so an absent
+    /// schedule derives one-in-four rather than failing load.
     #[test]
     fn qwen4exp_absent_interval_defaults_to_four() {
         let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, (4, 128, 512), &[2]);
@@ -9330,7 +9312,7 @@ mod plan_tests {
         assert_eq!(q.ple_eos_token_id, 2);
         assert_eq!(q.ple_head_dim, 32);
         assert_eq!(q.ple_layer_multipliers, vec![1, 2, 3]);
-        // Stored at uint64 width, narrowed to the i32 row index upstream.
+        // Stored at uint64 width, narrowed to the i32 row index.
         assert_eq!(q.ple_head_offsets, vec![0, 4]);
         assert_eq!(q.ple_head_vocab_sizes, vec![4, 4]);
     }
@@ -9358,7 +9340,7 @@ mod plan_tests {
     }
 
     /// Without `ple.layers` the whole group is inert: no PLE key is required
-    /// and every geometry field stays zero/empty (`qwen4exp.cpp:64-69`).
+    /// and every geometry field stays zero/empty.
     #[test]
     fn qwen4exp_ple_absent_leaves_geometry_inert() {
         let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 4, (4, 128, 512), &[]);
@@ -9398,9 +9380,8 @@ mod plan_tests {
     }
 
     /// `layer_multipliers` must span the n-gram, and `head_offsets` /
-    /// `head_vocab_sizes` must have one entry per head
-    /// (`qwen4exp.cpp:104-106`). A *short* array is refused
-    /// (`qwen4exp_require_arr_len`, `qwen4exp.cpp:17-24`).
+    /// `head_vocab_sizes` must have one entry per head. A *short* array is
+    /// refused.
     #[test]
     fn qwen4exp_ple_rejects_wrong_array_lengths() {
         for (key, value) in [
@@ -9419,9 +9400,9 @@ mod plan_tests {
         }
     }
 
-    /// Upstream's `qwen4exp_require_arr_len` only rejects short arrays: the
-    /// hash drops trailing spare entries, so an over-long array still loads
-    /// and is truncated to the values the hash reads.
+    /// Only short arrays are rejected: the hash drops trailing spare entries,
+    /// so an over-long array still loads and is truncated to the values the
+    /// hash reads.
     #[test]
     fn qwen4exp_ple_accepts_over_long_arrays() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9446,7 +9427,7 @@ mod plan_tests {
     }
 
     /// A zero conv kernel or row width cannot size an allocation; a zero
-    /// head vocab cannot take a modulus (`qwen4exp.cpp:92-93,116-121`).
+    /// head vocab cannot take a modulus.
     #[test]
     fn qwen4exp_ple_rejects_zero_geometry() {
         for key in [
@@ -9469,7 +9450,7 @@ mod plan_tests {
     }
 
     /// The gather indexes rows as int32, so a head range that cannot fit is
-    /// refused rather than truncated (`qwen4exp.cpp:116-121`).
+    /// refused rather than truncated.
     #[test]
     fn qwen4exp_ple_rejects_head_range_past_int32() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
@@ -9489,8 +9470,8 @@ mod plan_tests {
         }
     }
 
-    /// Upstream bounds the n-gram length and the derived head count before
-    /// either sizes a buffer (`qwen4exp.cpp:97-102`).
+    /// The n-gram length and the derived head count are bounded before either
+    /// sizes a buffer.
     #[test]
     fn qwen4exp_ple_rejects_out_of_range_ngram_and_heads() {
         let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);

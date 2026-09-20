@@ -118,9 +118,9 @@ impl GgufData {
     }
 
     /// Resolve a tensor by canonical (bare) name, also accepting the
-    /// llama.cpp `.weight` suffix. The V4.1 reader's canonical names are
-    /// bare (`blk.0.attn_q_a`) against the apetersson pack, while
-    /// llama.cpp-written V4.1 GGUFs store `blk.0.attn_q_a.weight`; both
+    /// `.weight` suffix. The V4.1 reader's canonical names are
+    /// bare (`blk.0.attn_q_a`) against the apetersson pack, while some
+    /// V4.1 GGUFs store `blk.0.attn_q_a.weight`; both
     /// must load. When both forms resolve to distinct tensors the bare
     /// name takes precedence (a warning is logged). Returns the resolved
     /// name and its info.
@@ -235,9 +235,9 @@ impl GgufData {
     ///
     /// Like [`get_u32_array`](Self::get_u32_array) but widening instead of
     /// truncating: a UINT32 array widens element-wise and is returned as
-    /// `u64`. PLE stores its per-head row ranges as uint64
-    /// (`qwen4exp.cpp:110-114`) and validates them against `INT32_MAX`
-    /// before narrowing, so the truncating `u32` getter cannot be used
+    /// `u64`. PLE stores its per-head row ranges as uint64 and validates
+    /// them against `INT32_MAX` before narrowing, so the truncating `u32`
+    /// getter cannot be used
     /// there. Returns `None` if the key is absent or holds a non-integer
     /// value.
     pub fn get_u64_array(&self, key: &str) -> Option<Vec<u64>> {
@@ -322,8 +322,8 @@ mod tests {
         d
     }
 
-    /// The V4.1 reader's canonical names are bare, while llama.cpp-written
-    /// GGUFs store `*.weight`; resolution must find both.
+    /// The V4.1 reader's canonical names are bare, while some GGUFs store
+    /// `*.weight`; resolution must find both.
     #[test]
     fn get_tensor_resolved_accepts_bare_and_weight_suffix() {
         let bare = data_with_tensor("blk.0.attn_q_a");
@@ -343,7 +343,7 @@ mod tests {
     }
 
     /// The `deepseek41` namespace must be mirrored under `deepseek4` so
-    /// the V4 parsers read llama.cpp V4.1 GGUFs; existing target keys win.
+    /// the V4 parsers read V4.1 GGUFs; existing target keys win.
     #[test]
     fn alias_key_prefix_mirrors_only_absent_keys() {
         let mut d = data_with("deepseek41.block_count", MetadataValue::Uint32(40));
@@ -399,9 +399,9 @@ mod tests {
         assert_eq!(w.get_u32_array("k"), None);
     }
 
-    /// PLE stores its head ranges as uint64 (`qwen4exp.cpp:110-114`), and
-    /// the parser validates them before narrowing. A widening getter keeps
-    /// that order possible; the u32 getter would truncate first.
+    /// PLE stores its head ranges as uint64, and the parser validates them
+    /// before narrowing. A widening getter keeps that order possible; the u32
+    /// getter would truncate first.
     #[test]
     fn test_get_u64_array_widens_without_truncation() {
         let arr = MetadataValue::Array(MetadataArray {

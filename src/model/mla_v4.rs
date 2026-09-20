@@ -840,7 +840,7 @@ fn rope_pair(dst: &mut [f32], base: usize, half: usize, pos: f32, inv_freq: &[f3
 // Reference: `Compressor` / `Indexer` in `inference/model.py`. Two
 // deliberate divergences, both documented at the use sites:
 // - QAT activation simulations (`act_quant` FP8, `fp4_act_quant`) are NOT
-//   reproduced: upstream llama.cpp (the parity target) omits them too,
+//   reproduced: the parity target omits them too,
 //   and skipping round-trip noise is quality-neutral-to-better for a
 //   QAT-trained model. Revisit if parity gaps demand it.
 // - The indexer's Hadamard `rotate_activation` is omitted alongside the
@@ -1293,7 +1293,7 @@ impl Dsv4Compressor {
 /// divergences (same rationale as the compressor header): the Hadamard
 /// `rotate_activation` and the FP4/FP8 activation simulations are
 /// omitted — with the simulations skipped the rotation is orthogonal
-/// noise, and upstream llama.cpp omits them too.
+/// noise, and the parity target omits them too.
 #[derive(Debug)]
 pub struct Dsv4Indexer {
     /// Indexer heads (64).

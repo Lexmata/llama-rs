@@ -1,7 +1,7 @@
 //! Gated DeltaNet (linear attention with delta rule) for Qwen3Next recurrent layers.
 //!
-//! Implements the autoregressive path of the delta rule following llama.cpp's
-//! `build_delta_net_autoregressive` and `build_qwen3next_linear_attn`.
+//! Implements the autoregressive path of the delta rule used by the
+//! Qwen3Next/Qwen3.8 Gated DeltaNet layers.
 //!
 //! The state update per value head:
 //!   S_t = S_{t-1} * exp(gate) + beta * (v - S_{t-1}^T @ k) ⊗ k^T
@@ -29,12 +29,11 @@ pub struct DeltaNetConfig {
     pub qkv_dim: usize,
     /// Output-gate activation. Qwen3Next/Qwen3.5 use silu; Qwen3.8
     /// (qwen4exp) uses sigmoid — the sole numerical difference between the
-    /// two GDN implementations (llama.cpp `qwen4exp.cpp:481-483`).
+    /// two GDN implementations.
     pub gate_activation: DeltaNetGateActivation,
     /// Epsilon for the per-head L2 normalization of Q and K inside the GDN
     /// layer. Qwen3Next/Qwen3.5 have always used [`DEFAULT_NORM_EPS`];
-    /// Qwen4Exp must use the model's `layer_norm_rms_epsilon` instead, to
-    /// match the oracle (`qwen4exp.cpp:957`).
+    /// Qwen4Exp must use the model's `layer_norm_rms_epsilon` instead.
     ///
     /// [`DEFAULT_NORM_EPS`]: DeltaNetConfig::DEFAULT_NORM_EPS
     pub norm_eps: f32,
@@ -387,7 +386,7 @@ impl DeltaNetLayer {
     /// the state positions for kernel taps 0..ks-2, and the current input qkv
     /// for the final tap (ks-1). The state is updated AFTER the convolution.
     ///
-    /// Conv weight layout (GGML): [kernel_size, channels] → data[ch * kernel_size + ki]
+    /// Conv weight layout: [kernel_size, channels] → data[ch * kernel_size + ki]
     fn apply_conv1d(&self, qkv: &[f32], state: &mut DeltaNetState) -> ModelResult<Vec<f32>> {
         let cfg = &self.config;
         let channels = cfg.qkv_dim;

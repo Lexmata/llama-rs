@@ -6,7 +6,7 @@
 //! Key differences from GGUF loading:
 //!
 //! - **Shape transposition**: SafeTensors stores 2D weight matrices as
-//!   `[out_features, in_features]` (PyTorch convention). The internal GGML
+//!   `[out_features, in_features]` (PyTorch convention). The internal
 //!   convention is `[in_features, out_features]`. The raw bytes are identical;
 //!   only the shape metadata is swapped.
 //!
@@ -675,7 +675,7 @@ impl ModelSource for SafeTensorsLoader {
         // the same reason it sits here — the scale grid is indexed in
         // STORED `[out, in]` orientation, so it must be built before the
         // metadata swap. The stored header shape is `[out, in / 2]`, so
-        // the GGML shape comes from the grid's own logical column count
+        // the internal shape comes from the grid's own logical column count
         // rather than from `info.shape`, which would stamp a tensor half
         // as wide as the bytes it carries.
         if let Some(group_size) = self.nvfp4_group_size
@@ -741,8 +741,8 @@ impl ModelSource for SafeTensorsLoader {
             Self::apply_norm_offset(&mut f32_data);
         }
 
-        // Swap 2D shape from PyTorch [out, in] to GGML [in, out].
-        // GGML uses column-major storage: W[i,j] at index i + j*k.
+        // Swap 2D shape from PyTorch [out, in] to [in, out].
+        // Storage is column-major: W[i,j] at index i + j*k.
         // PyTorch uses row-major [out, in]: W[o,i] at index o*k + i.
         // These produce identical memory layouts, so only the shape metadata
         // needs to change — no data reordering required.
@@ -1020,11 +1020,11 @@ impl SafeTensorsLoader {
             }
         };
 
-        // GGML ne-order convention: [in_dim, out_dim, n_experts] — the
-        // expert axis is shape[2] (GGML's slowest-varying axis), matching
+        // The shape-vector convention is [in_dim, out_dim, n_experts] — the
+        // expert axis is shape[2] (the slowest-varying axis), matching
         // GGUF's own batched expert tensors so `extract_expert_tensor` (the
         // sole consumer) needs only one convention. Each PyTorch row-major
-        // [out, in] block is byte-identical to GGML [in, out]; bytes stay
+        // [out, in] block is byte-identical to [in, out]; bytes stay
         // expert-major (unchanged) — only the shape *metadata* changes here.
         let shape = vec![logical_in_dim, out_dim, n_experts];
         let mut tensor = Tensor::new(batched_data, shape, dtype)?;
@@ -1153,7 +1153,7 @@ pub(crate) mod tests {
 
         let embd = loader.load_tensor("token_embd.weight").unwrap();
         assert_eq!(embd.dtype(), crate::tensor::DType::BF16, "2D stays BF16");
-        // PyTorch [8, 64] -> GGML [64, 8]
+        // PyTorch [8, 64] -> [64, 8]
         assert_eq!(embd.shape(), &[64, 8]);
         assert_eq!(embd.data().len(), 512 * 2, "bf16 bytes, not f32");
 
@@ -1215,7 +1215,7 @@ pub(crate) mod tests {
 
         // Load the embedding tensor
         let embd = loader.load_tensor("token_embd.weight").unwrap();
-        // SafeTensors shape [8, 64] -> GGML shape [64, 8] (transposed)
+        // SafeTensors shape [8, 64] -> shape [64, 8] (transposed)
         assert_eq!(embd.shape(), &[64, 8]);
 
         // 1D norm tensor shape should not be transposed
@@ -1499,7 +1499,7 @@ pub(crate) mod tests {
 
         // The per-expert spec's transposed 2D shape must match what the
         // fused eager path (`load_batched_expert_tensor`) stamps per-expert:
-        // GGML ne-order [in_dim, out_dim, n_experts] sliced to [in_dim, out_dim].
+        // The shape-vector order [in_dim, out_dim, n_experts] sliced to [in_dim, out_dim].
         // gate/up: HF [out=8, in=4] -> transposed [in=4, out=8].
         let gate_spec = loader.try_per_expert_spec(0, 0, ExpertProj::Gate).unwrap();
         assert_eq!(gate_spec.shape, vec![4, 8]);

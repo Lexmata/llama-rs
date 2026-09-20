@@ -1,4 +1,4 @@
-//! Bidirectional mapper between HuggingFace and llama.cpp-style tensor names.
+//! Bidirectional mapper between HuggingFace and GGUF-style tensor names.
 
 use crate::model::Architecture;
 use std::collections::HashMap;
@@ -76,8 +76,8 @@ impl TensorNameMapper {
                     // names (`token_embd`, `blk.2.attn_q_a`) while the mapping
                     // produces the `.weight`-suffixed form, exactly the
                     // mismatch GGUF absorbs in `get_tensor_resolved`
-                    // ("llama.cpp writes blk.0.attn_q.weight, the reader asks
-                    // for blk.0.attn_q"). Without the bare alias every single
+                    // (the files store blk.0.attn_q.weight, the reader asks
+                    // for blk.0.attn_q). Without the bare alias every single
                     // lookup misses with "no HuggingFace mapping found".
                     if let Some(bare) = internal.strip_suffix(".weight") {
                         internal_to_hf.insert(bare.to_string(), hf_name.clone());

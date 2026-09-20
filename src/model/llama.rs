@@ -407,7 +407,7 @@ impl LlamaModel {
         let mut output = vec![0.0f32; seq_len * hidden_size];
 
         // GGUF stores embeddings with shape listed as [hidden_size, vocab_size]
-        // but in GGML convention, this means the data is laid out as [vocab_size][hidden_size]
+        // but in the file's convention, this means the data is laid out as [vocab_size][hidden_size]
         // i.e., each row is a token's embedding vector
         // So embedding for token t starts at t * hidden_size
         for (i, &token) in tokens.iter().enumerate() {

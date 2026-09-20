@@ -2583,7 +2583,7 @@ pub(in crate::server) mod tests {
     /// will or won't emit, so generation length is controllable.
     ///
     /// `dominant` optionally forces a deterministic argmax: the LM-head
-    /// (`output.weight`, ggml layout `[hidden, vocab]`, so each vocab row is a
+    /// (`output.weight`, column-major `[hidden, vocab]`, so each vocab row is a
     /// contiguous `hidden`-length block) row for `(token, weight)` is filled
     /// with `weight` while every other row stays a small constant. Choosing a
     /// `weight` whose sign matches the sign of the normed hidden's component sum

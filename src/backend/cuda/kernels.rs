@@ -527,8 +527,8 @@ __global__ void vec_mat_q4_0(const unsigned char* weight,  // [num_blocks, n, 18
 // MXFP4 block layout (17 bytes for 32 values):
 // - e: u8 E8M0 shared scale (value multiplier 2^(e-127))
 // - qs: [16] u8 - 32 E2M1 values packed (low nibble = elements 0..16,
-//   high nibble = elements 16..32). Matches `BlockMxfp4` and ggml's
-//   `block_mxfp4` exactly.
+//   high nibble = elements 16..32). Matches `BlockMxfp4` and the GGUF
+//   `block_mxfp4` layout exactly.
 
 __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 17]
                                const float* vec,             // [k]
@@ -538,7 +538,7 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
     if (col >= n) return;
 
     // Doubled E2M1 codebook in nibble order, matching the host
-    // `KVALUES_FP4_DOUBLED` and ggml's `kvalues_fp4`: the halved scale
+    // `KVALUES_FP4_DOUBLED` and the OCP `kvalues_fp4`: the halved scale
     // below cancels the doubling, yielding the OCP value
     // `E2M1(nibble) * 2^(e-127)` (same convention as `dequantize_mxfp4`).
     static const float E2M1[16] = {
@@ -553,9 +553,9 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
         const unsigned char* block = weight + (block_idx * n + col) * 17;
 
         unsigned char e = block[0];
-        // Bit-exact with ggml's `ggml_e8m0_to_fp32_half` (which folds the
+        // Bit-exact with the reference `e8m0_to_fp32_half` (which folds the
         // codebook doubling into the scale): subnormals via denormal bit
-        // patterns, and 0xFF falls through to 2^127 like ggml.
+        // patterns, and 0xFF falls through to 2^127.
         float scale;
         if (e < 2) {
             scale = __uint_as_float(0x00200000u << e);
@@ -1098,7 +1098,7 @@ __global__ void scaled_add_f32(float* out, const float* x, float scale, int n) {
 //
 // conv_state: [(kernel_size-1), channels] ring buffer
 // qkv_in: [channels] current input
-// conv_w: [channels * kernel_size] (GGML: weight[ch * ks + ki])
+// conv_w: [channels * kernel_size] (weight[ch * ks + ki])
 // conv_out: [channels] = silu(conv(state, qkv))
 // Updates conv_state in-place.
 
@@ -1200,7 +1200,7 @@ __global__ void deltanet_recurrent(
 
     // Q, K, V offsets into conv_out
     // Layout: [Q: num_k_heads*head_k_dim | K: num_k_heads*head_k_dim | V: d_inner]
-    // Q and K are tiled (ggml_repeat pattern): v-head maps to k-head via modulo
+    // Q and K are tiled (repeat pattern): v-head maps to k-head via modulo
     int q_dim = num_k_heads * head_k_dim;
     int qk_head = vh % num_k_heads;
     int q_offset = qk_head * head_k_dim;
@@ -4057,7 +4057,7 @@ impl CudaKernels {
     ///
     /// * `conv_state` — `[(kernel_size-1), channels]` ring buffer (modified).
     /// * `qkv_in` — `[channels]` current input.
-    /// * `conv_w` — `[channels * kernel_size]`, GGML layout (`w[ch*ks + ki]`).
+    /// * `conv_w` — `[channels * kernel_size]`, `w[ch*ks + ki]` layout.
     /// * `conv_out` — `[channels]` = `silu(conv(state, qkv))`.
     // 8 args: each is a distinct device slice of the caller's arena; grouping
     // them into a struct would only add a lifetime without removing coupling.
