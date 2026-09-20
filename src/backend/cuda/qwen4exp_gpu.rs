@@ -2504,7 +2504,7 @@ mod tests {
         );
     }
 
-    /// Important 2: a required HC weight that is not device-resident must fail
+    /// A required HC weight that is not device-resident must fail
     /// init (engaging the dispatch's degrade) rather than build an engine that errors
     /// on every token. Drop the head mixer's gamma from the store and drive the
     /// same construction path `from_model` uses.
@@ -2547,7 +2547,7 @@ mod tests {
         );
     }
 
-    /// Important 2: the residency probe must reject an HC projection uploaded
+    /// The residency probe must reject an HC projection uploaded
     /// in a quant dtype `hc_matmul` has no kernel for. Presence alone would let
     /// the engine build and then error on every forward token, bypassing the
     /// degrade. Stage an MXFP4 entry under a required projection's name (the
@@ -2596,7 +2596,7 @@ mod tests {
         );
     }
 
-    /// Important 1: the fused tier's wrapper must hand back the model's no-KV
+    /// The fused tier's wrapper must hand back the model's no-KV
     /// context. The default `Model::create_context` allocates the full generic
     /// `[num_layers, num_kv_heads, max_seq_len, key_length]` K+V cache (tens of
     /// GiB at the real config, once per request) that no fused engine reads.
@@ -2985,7 +2985,7 @@ mod tests {
         );
     }
 
-    /// Important 2 from the whole-branch review: `prefill_tokens` splits a
+    /// `prefill_tokens` splits a
     /// prompt at `max_t`, and the only state carrying across a chunk boundary is
     /// `ctx.position` advancing inside each `run_hidden`. Every other test uses
     /// a prompt shorter than the batch cap, so a seam regression (a per-chunk
@@ -3069,7 +3069,7 @@ mod tests {
         );
     }
 
-    /// Important 1: a device-owned dense attention layer must not allocate a
+    /// A device-owned dense attention layer must not allocate a
     /// host K/V cache (the device block never falls back to it); a QSA/indexer
     /// layer is host-only and must keep its cache. On the real config the
     /// skipped half is ~12 GiB.

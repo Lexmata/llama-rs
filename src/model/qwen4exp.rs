@@ -8114,7 +8114,7 @@ pub(crate) mod tests {
                 .run_with_trace(&prompt, &mut ctx)
                 .expect("trace forward must run");
             // The trace must be in the oracle's per-layer order: 12 captures
-            // per layer (4 per hc_mix, the mixer, and a combine after each)
+            // per layer (4 per hc_mix, the mixer, an `hc_combine` after each, and `ffn_out`)
             // plus the head norm.
             let names: Vec<&str> = trace.iter().map(|e| e.name).collect();
             assert_eq!(
