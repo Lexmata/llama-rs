@@ -204,6 +204,8 @@ Note: Mistral and other instruction-tuned models work best with proper prompt fo
 
 ## Test Environment
 
+Original compatibility run; later model additions (e.g. `qwen4exp`, 2026-09) were validated separately and the crate has since moved to 0.22.0.
+
 - **llama-rs version**: 0.1.0
 - **Test date**: February 2026
 - **Platform**: Linux x86_64

@@ -6472,7 +6472,7 @@ pub(crate) mod tests {
         PleRowWidth(usize),
     }
 
-    // Test-only writer: its eight knobs (fixture size, seed, compress ratio,
+    // Test-only writer: its seven knobs (fixture size, seed, compress ratio,
     // expert scale, gamma form, RoPE width, top-k) are independent and only
     // the test call sites vary them, so a config struct would add more ceremony
     // than it removes.
@@ -7542,7 +7542,6 @@ pub(crate) mod tests {
         assert!(!state.is_poisoned(), "a fresh bundle must be usable");
 
         state.poison();
-        assert!(state.is_poisoned());
         assert!(
             state.is_poisoned(),
             "poisoning is not consumed by being observed"
