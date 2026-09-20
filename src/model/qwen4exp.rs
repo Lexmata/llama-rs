@@ -6829,6 +6829,58 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
         let model = build_qwen4exp_model(&loader).unwrap();
+        assert_hf_reference_parity(&model, &reference);
+    }
+
+    /// The Rust SafeTensors -> GGUF converter must reproduce the Python
+    /// oracle: `convert` the committed HF fixture, load the result, and run
+    /// the identical HF-parity assertions. This pins the converter's tensor
+    /// naming, the two fused splits, the `1 + w` / `-exp` transforms, the
+    /// dim swap and every `qwen4exp.*` metadata key the loader reads (in
+    /// particular the per-layer `attention.compress_ratios` QSA schedule,
+    /// which silently disables QSA if emitted as all zeros).
+    #[test]
+    fn converted_safetensors_matches_the_hf_reference() {
+        let ref_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/qwen4exp/hf_reference"
+        );
+        let reference: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{ref_dir}/reference.json")).unwrap())
+                .unwrap();
+
+        let out = tempfile::TempDir::new().unwrap();
+        let gguf_path = out.path().join("tiny_rust.gguf");
+        let opts = crate::convert::run::ConvertOptions {
+            target: crate::gguf::GgmlType::F32,
+            max_shard_bytes: None,
+            resume: false,
+            threads: None,
+        };
+        let summary = crate::convert::run::convert_directory(
+            std::path::Path::new(ref_dir),
+            &gguf_path,
+            &opts,
+        )
+        .unwrap();
+        // 111 HF keys minus the three PLE hash buffers (metadata, not
+        // tensors) plus the five split companions.
+        assert_eq!(summary.tensors, 113, "converted tensor count");
+        assert!(
+            summary.unmapped.is_empty(),
+            "the fixture has no unmapped tensors, got {:?}",
+            summary.unmapped
+        );
+
+        let loader = ModelLoader::load(&gguf_path).unwrap();
+        assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
+        let model = build_qwen4exp_model(&loader).unwrap();
+        assert_hf_reference_parity(&model, &reference);
+    }
+
+    /// Shared HF-parity assertions, run against both the Python-emitted
+    /// oracle GGUF and the Rust converter's output.
+    fn assert_hf_reference_parity(model: &Qwen4ExpModel, reference: &serde_json::Value) {
         let n_embd = model.config.hidden_size;
         let hc = model.config.qwen4exp.as_ref().unwrap().hc_count;
         let hc_dim = n_embd * hc;
