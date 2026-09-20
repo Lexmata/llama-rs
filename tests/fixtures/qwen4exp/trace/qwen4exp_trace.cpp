@@ -24,7 +24,8 @@
 //              result_norm, ...)
 //     layer  = layer index, or -1 for head/global tensors
 //     phase  = mix_attn|mix_ffn|combine_attn|combine_ffn|mixer|mixer_pre|ffn|
-//              head|logits|init|input_embed (matches Qwen4ExpTrace.phase)
+//              head|logits|init|input_embed (matches Qwen4ExpTrace.phase);
+//              gdn_inner is oracle-only (no Rust Qwen4ExpTrace counterpart)
 //     occ    = occurrence of that (name, layer) in build order (0 or 1)
 //     index  = row-major element index (dim 0 fastest) = the Rust `data` index
 //     value  = %.9g

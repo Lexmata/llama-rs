@@ -14,7 +14,8 @@
 //! fixture is all-F32 with `n_embd = 16`, below the 32-element quantization
 //! block, so it cannot carry a quantized tensor).
 //!
-//! Every test is `#[cfg(feature = "cuda")]` and needs a real device; run with:
+//! The whole file is gated on `#![cfg(feature = "cuda")]` and needs a real
+//! device; run with:
 //!
 //!   cargo test --release --features cuda --test qwen4exp_gpu
 //!

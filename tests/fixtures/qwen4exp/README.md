@@ -9,7 +9,8 @@ pinned port `common::write_tiny_qwen4exp_gguf`; `tests/qwen4exp_fixture_drift.rs
 keeps the two byte-identical.
 
 The KV cache is pinned to **F32** and flash attention is **disabled** in every
-harness (`ref_probe.c`, `ref_oracle.c`, `trace/qwen4exp_trace.cpp`); see
+harness (`ref_probe.c`, `ref_oracle.c`, `trace/qwen4exp_trace.cpp`,
+`trace/real_weights_oracle.cpp`, `discriminating/qe_batch.c`); see
 `trace/README.md` for why. Do not regenerate these with llama.cpp defaults.
 
 ## Contents

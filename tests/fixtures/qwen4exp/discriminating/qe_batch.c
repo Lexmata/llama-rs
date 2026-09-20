@@ -13,6 +13,9 @@ int main(int argc, char **argv) {
     struct llama_context_params cp = llama_context_default_params();
     cp.n_ctx = 512; cp.n_batch = 512;
     cp.type_k = GGML_TYPE_F32; cp.type_v = GGML_TYPE_F32;
+    // F32 K/V are only meaningful with flash off: `ggml_flash_attn_ext` casts
+    // them to F16 (llama-graph.cpp:2661-2667). See ../ref_probe.c.
+    cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     struct llama_context *ctx = llama_init_from_model(model, cp);
     if (!ctx) { fprintf(stderr, "ctx failed\n"); return 1; }
     const int n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(model));
