@@ -930,7 +930,7 @@ impl Tokenizer {
         let b2u = self.gpt2_byte_to_unicode.as_ref().unwrap();
         let mut result = Vec::new();
 
-        for segment in self.gpt2_pretokenize(text) {
+        for segment in self.gpt2_pretokenize(text)? {
             if segment.is_empty() {
                 continue;
             }
@@ -973,7 +973,7 @@ impl Tokenizer {
     /// `def fibonacci(n):` tokenized to six ids where the reference gives
     /// four, and generating from a raw prompt then diverged from a forward
     /// over the reference ids.
-    fn gpt2_pretokenize(&self, text: &str) -> Vec<String> {
+    fn gpt2_pretokenize(&self, text: &str) -> TokenizerResult<Vec<String>> {
         use fancy_regex::Regex;
         use std::sync::OnceLock;
 
@@ -1009,7 +1009,9 @@ impl Tokenizer {
 
         let mut chunks = Vec::new();
         let mut last = 0usize;
-        for m in re.find_iter(text).flatten() {
+        for m in re.find_iter(text) {
+            let m =
+                m.map_err(|e| TokenizerError::EncodingError(format!("pre-tokenizer regex: {e}")))?;
             if m.start() > last {
                 // The alternation covers every character class, so a gap
                 // should not occur; keep an unmatched span rather than drop
@@ -1022,7 +1024,7 @@ impl Tokenizer {
         if last < text.len() {
             chunks.push(text[last..].to_string());
         }
-        chunks
+        Ok(chunks)
     }
 
     /// Apply BPE merges iteratively until no more merges are possible.
@@ -2016,7 +2018,7 @@ impl Tokenizer {
             control_token_strings,
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
-            byte_level_pre: None,
+            byte_level_pre: Self::byte_level_family(&root),
         })
     }
 
@@ -2092,6 +2094,31 @@ impl Tokenizer {
             "Precompiled" => Some(Normalizer::NFC),
             _ => None,
         }
+    }
+
+    /// The byte-level pre-tokenizer family named by `tokenizer.ggml.pre`,
+    /// derived from the `Split` regex in a HuggingFace `tokenizer.json`. The
+    /// families differ only in their digit rule, but that rule decides how
+    /// number runs tokenize, so it must survive a convert -> reload round trip.
+    fn byte_level_family(root: &serde_json::Value) -> Option<String> {
+        let re = root
+            .get("pre_tokenizer")?
+            .get("pretokenizers")?
+            .as_array()?
+            .iter()
+            .find_map(|p| p.get("pattern")?.get("Regex")?.as_str())?;
+        Some(
+            if re.contains("{1,3}") {
+                "deepseek-llm"
+            } else if re.contains(r"\p{N}+") {
+                "gpt2"
+            } else if re.contains(r"\p{N}") {
+                "qwen2"
+            } else {
+                "gpt2"
+            }
+            .to_string(),
+        )
     }
 
     fn parse_pre_tokenizer(value: &serde_json::Value) -> Option<PreTokenizer> {
@@ -2257,6 +2284,14 @@ impl Tokenizer {
 
         let mut kv: Vec<(String, MetadataValue)> = Vec::new();
 
+        if self.is_byte_level_bpe()
+            && let Some(pre) = &self.byte_level_pre
+        {
+            kv.push((
+                "tokenizer.ggml.pre".to_string(),
+                MetadataValue::String(pre.clone()),
+            ));
+        }
         kv.push((
             "tokenizer.ggml.model".to_string(),
             MetadataValue::String(
@@ -2436,12 +2471,12 @@ mod tests {
         let tok = Tokenizer::empty_for_test();
         assert!(!tok.is_byte_level_bpe());
         assert_eq!(
-            tok.gpt2_pretokenize("def fibonacci(n):"),
+            tok.gpt2_pretokenize("def fibonacci(n):").unwrap(),
             vec!["def", " fibonacci", "(n", "):"]
         );
         // Lossless: the chunks always rejoin to the input, whatever the regex.
         let s = "a\r\nb 1 2 3 \u{00e9}\u{0301} x";
-        assert_eq!(tok.gpt2_pretokenize(s).concat(), s);
+        assert_eq!(tok.gpt2_pretokenize(s).unwrap().concat(), s);
     }
 
     /// The three pre-tokenizer families disagree on digit runs, and the GGUF
@@ -2450,16 +2485,19 @@ mod tests {
     fn byte_level_pretokenize_selects_the_family_pattern() {
         let mut deepseek = Tokenizer::empty_for_test();
         deepseek.byte_level_pre = Some("deepseek-llm".to_string());
-        assert_eq!(deepseek.gpt2_pretokenize("12345"), vec!["123", "45"]);
+        assert_eq!(
+            deepseek.gpt2_pretokenize("12345").unwrap(),
+            vec!["123", "45"]
+        );
 
         let mut gpt2 = Tokenizer::empty_for_test();
         gpt2.byte_level_pre = Some("gpt2".to_string());
-        assert_eq!(gpt2.gpt2_pretokenize("12345"), vec!["12345"]);
+        assert_eq!(gpt2.gpt2_pretokenize("12345").unwrap(), vec!["12345"]);
 
         // No `pre` (and any Qwen family) uses the one-digit Qwen pattern.
         let qwen = Tokenizer::empty_for_test();
         assert_eq!(
-            qwen.gpt2_pretokenize("12345"),
+            qwen.gpt2_pretokenize("12345").unwrap(),
             vec!["1", "2", "3", "4", "5"]
         );
     }

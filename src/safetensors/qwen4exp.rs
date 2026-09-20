@@ -12,6 +12,11 @@
 use crate::model::hf_config::HfConfig;
 use crate::model::{ModelError, ModelResult};
 
+/// Ceiling on `num_hidden_layers` for a conversion. The converter builds
+/// several vectors sized from this value, so an unbounded one is a
+/// memory-amplification vector (CWE-789).
+const MAX_QWEN4EXP_LAYERS: usize = 1024;
+
 /// Converter geometry needed to split the two fused tensors.
 #[derive(Debug, Clone)]
 pub(crate) struct Qwen4ExpGeometry {
@@ -22,10 +27,16 @@ pub(crate) struct Qwen4ExpGeometry {
 
 impl Qwen4ExpGeometry {
     pub(crate) fn from_hf(cfg: &HfConfig) -> ModelResult<Self> {
-        if cfg.num_hidden_layers.unwrap_or(0) == 0 {
+        let layers = cfg.num_hidden_layers.unwrap_or(0);
+        if layers == 0 {
             return Err(ModelError::ConfigError(
                 "qwen4exp: num_hidden_layers is missing or zero".into(),
             ));
+        }
+        if layers > MAX_QWEN4EXP_LAYERS {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp: num_hidden_layers {layers} exceeds {MAX_QWEN4EXP_LAYERS}"
+            )));
         }
         let index_n_heads = cfg
             .indexer_n_heads
@@ -34,7 +45,9 @@ impl Qwen4ExpGeometry {
             .indexer_head_dim
             .ok_or_else(|| ModelError::ConfigError("qwen4exp: missing indexer_head_dim".into()))?;
         Ok(Self {
-            index_q_rows: index_n_heads * index_head_dim,
+            index_q_rows: index_n_heads.checked_mul(index_head_dim).ok_or_else(|| {
+                ModelError::ConfigError("qwen4exp: indexer head geometry overflows".into())
+            })?,
         })
     }
 }

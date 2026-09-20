@@ -103,7 +103,8 @@ impl ConversionPlan {
 ///   size falls back** to Q8_0, then F32. K-quants need 256-element blocks
 ///   and the encoder refuses a partial one; aborting a multi-hour conversion
 ///   over a single odd-shaped tensor is the wrong trade.
-/// * **Routers and the MTP head are forced to Q8_0** because they are tiny
+/// * **Routers and the MTP head are forced to Q8_0** (except in a BF16/F16
+///   matching-precision run, where the source dtype wins) because they are tiny
 ///   and disproportionately sensitive -- the streaming spec records that an
 ///   int4 MTP head measured ~0% draft acceptance, which makes speculative
 ///   decoding worse than useless.

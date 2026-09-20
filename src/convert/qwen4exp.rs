@@ -66,7 +66,10 @@ fn read_u64_buffer(loader: &SafeTensorsLoader, hf_name: &str) -> Result<Vec<u64>
         .iter()
         .try_fold(1usize, |acc, &d| acc.checked_mul(d))
         .ok_or_else(|| GgufError::InvalidData(format!("qwen4exp: {hf_name} shape overflows")))?;
-    if data.len() != elements * 8 {
+    let bytes = elements
+        .checked_mul(8)
+        .ok_or_else(|| GgufError::InvalidData(format!("qwen4exp: {hf_name} size overflows")))?;
+    if data.len() != bytes {
         return Err(GgufError::InvalidData(format!(
             "qwen4exp: {hf_name} has {} bytes for {elements} int64 elements",
             data.len()
@@ -372,4 +375,73 @@ pub(crate) fn metadata(
     }
 
     Ok(kv)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A minimal but complete qwen4exp config, with `extra` spliced in.
+    fn config(extra: &str) -> HfConfig {
+        let json = format!(
+            r#"{{"model_type":"qwen4_exp","hidden_size":64,"vocab_size":128,
+                "num_hidden_layers":4,"num_attention_heads":4,"head_dim":16,
+                "hc_count":4,"hc_lowrank":8,"indexer_n_heads":2,"indexer_head_dim":8,
+                "indexer_budget":8,"indexer_compress_ratio":2,"num_experts":4,
+                "num_experts_per_tok":2,"moe_intermediate_size":16,
+                "linear_conv_kernel_dim":4,"linear_num_value_heads":4,
+                "linear_value_head_dim":8,"linear_key_head_dim":8,
+                "linear_num_key_heads":2,"ple_layer_ids":[]{extra}}}"#
+        );
+        HfConfig::from_json(&json).unwrap()
+    }
+
+    fn err(hf: &HfConfig) -> String {
+        match metadata(hf, "qwen4exp", None) {
+            Err(GgufError::InvalidData(m)) => m,
+            other => panic!("expected InvalidData, got {other:?}"),
+        }
+    }
+
+    /// An unrecognised sparse-layer spelling must be refused, not silently
+    /// emitted as a zero block schedule (which disables QSA).
+    #[test]
+    fn refuses_an_unknown_layer_type() {
+        let m = err(&config(
+            r#","layer_types":["linear_attention","mystery","linear_attention","linear_attention"]"#,
+        ));
+        assert!(
+            m.contains("neither linear_attention nor qwen_sparse_attention"),
+            "{m}"
+        );
+    }
+
+    /// A zero interval would divide by zero in the derived schedule.
+    #[test]
+    fn refuses_a_zero_attention_interval() {
+        let m = err(&config(r#","full_attention_interval":0"#));
+        assert!(m.contains("full_attention_interval must be nonzero"), "{m}");
+    }
+
+    /// A `layer_types` array that does not cover every layer is refused.
+    #[test]
+    fn refuses_a_layer_types_length_mismatch() {
+        let m = err(&config(r#","layer_types":["linear_attention"]"#));
+        assert!(m.contains("layer_types has 1 entries, expected 4"), "{m}");
+    }
+
+    /// Missing `ple_layer_ids` is an error, not "no PLE": defaulting it would
+    /// silently drop the per-layer embedding path from a checkpoint that has
+    /// the tensors.
+    #[test]
+    fn refuses_a_missing_ple_layer_ids() {
+        let json = r#"{"model_type":"qwen4_exp","hidden_size":64,"vocab_size":128,
+            "num_hidden_layers":4,"num_attention_heads":4,"head_dim":16,"hc_count":4,
+            "hc_lowrank":8,"indexer_n_heads":2,"indexer_head_dim":8,"indexer_budget":8,
+            "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":16,
+            "linear_conv_kernel_dim":4,"linear_num_value_heads":4,
+            "linear_value_head_dim":8,"linear_key_head_dim":8,"linear_num_key_heads":2}"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert!(err(&hf).contains("missing ple_layer_ids"), "{}", err(&hf));
+    }
 }
