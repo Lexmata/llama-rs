@@ -108,12 +108,17 @@ pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType
     if shape.len() == 1 {
         return GgmlType::F32;
     }
-    // Block quantizers operate on a flat element stream, and the existing
-    // conversion leaves higher-rank tensors F32. An unquantized run (F32,
-    // F16, BF16) may carry any rank, so a bf16 export covers its 3-D routed
-    // experts instead of doubling them to F32.
-    let unquantized = matches!(default, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
-    if shape.len() != 2 && !unquantized {
+    // Block quantizers write blocks along the contiguous axis (ne0), whose
+    // length a block must not straddle. Rank above 3 is not a weight layout
+    // they handle at all. A 3-D routed-expert stack IS quantizable -- the
+    // released MoE GGUFs are -- but only when ne0 is a whole number of
+    // blocks, so the fit test below additionally requires `ne0 % bs == 0`
+    // for rank 3. (The former blanket "higher rank stays F32" left the
+    // experts -- the bulk of a MoE checkpoint -- unquantized, so no
+    // CPU-runnable export of such a model could be produced.) An unquantized
+    // run (F32, F16, BF16) may carry any rank up to 3, so a bf16 export
+    // covers its experts instead of doubling them to F32.
+    if shape.len() > 3 {
         return GgmlType::F32;
     }
 
@@ -133,7 +138,12 @@ pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType
     };
 
     for candidate in [wanted, GgmlType::Q8_0, GgmlType::F32] {
-        if numel.is_multiple_of(candidate.block_size()) {
+        let bs = candidate.block_size();
+        // `numel` alone is not the constraint: a [640, 2560] down projection
+        // has an element count divisible by Q4_K's 256 while its rows
+        // (ne0 = 640) are not, and the resulting file is unloadable. Require
+        // the row alignment at every rank.
+        if numel.is_multiple_of(bs) && shape[0].is_multiple_of(bs) {
             return candidate;
         }
     }
@@ -404,8 +414,10 @@ mod tests {
             resolve_target_type("blk.0.ffn_down_exps.weight", &[16, 6, 3], GgmlType::BF16),
             GgmlType::BF16
         );
-        // Same tensor under the quantized default keeps the historical F32
-        // fallback.
+        // Under the quantized default the same tensor stays F32 -- not
+        // because rank 3 is barred, but because ne0 = 16 is not a whole
+        // number of blocks, so a block would straddle a row. A block-aligned
+        // expert stack IS quantized; see `quantized_exports_cover_block_aligned_3d_experts`.
         assert_eq!(
             resolve_target_type("blk.0.ffn_down_exps.weight", &[16, 6, 3], GgmlType::Q4K),
             GgmlType::F32
@@ -418,6 +430,55 @@ mod tests {
         // 1-D norm stays F32.
         assert_eq!(
             resolve_target_type("blk.0.hc_attn_norm.weight", &[48], GgmlType::BF16),
+            GgmlType::F32
+        );
+    }
+
+    #[test]
+    fn quantized_exports_cover_block_aligned_3d_experts() {
+        // ne0 = 2560 is a multiple of every block size in use, so the stack
+        // takes the default.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.ffn_gate_exps.weight",
+                &[2560, 640, 160],
+                GgmlType::Q4K
+            ),
+            GgmlType::Q4K
+        );
+        // ne0 = 640 is a multiple of Q8_0's 32 but not Q4_K's 256, so it
+        // steps down one tier rather than to F32.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.ffn_down_exps.weight",
+                &[640, 2560, 160],
+                GgmlType::Q4K
+            ),
+            GgmlType::Q8_0
+        );
+        // ne0 = 16 cannot be block-aligned, so the stack stays F32.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.ffn_down_exps.weight",
+                &[16, 2560, 160],
+                GgmlType::Q4K
+            ),
+            GgmlType::F32
+        );
+        // A 2-D tensor is bound by the same rule: ne0 = 640 is not a
+        // multiple of Q4_K's 256 even though the element count is, so it
+        // steps down to Q8_0 rather than writing a block across two rows.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.shared_expert.down_proj.weight",
+                &[640, 2560],
+                GgmlType::Q4K
+            ),
+            GgmlType::Q8_0
+        );
+        // Rank 4 is never quantized.
+        assert_eq!(
+            resolve_target_type("w", &[256, 256, 4, 2], GgmlType::Q8_0),
             GgmlType::F32
         );
     }

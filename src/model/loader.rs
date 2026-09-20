@@ -15,6 +15,7 @@ use super::config::{
     ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, QsaConfig, Qwen4ExpConfig,
     RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
+use super::deepseek::tensor_to_f32;
 use super::deepseek_moe::DeepSeekMoeLayer;
 use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetGateActivation, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
@@ -4477,8 +4478,13 @@ pub(crate) fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> Mode
             })?
     };
 
-    // Router/gate weights: [hidden_dim, num_experts]
-    let router_weight = source.load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?;
+    // Router/gate weights: [hidden_dim, num_experts]. `MoeRouter::route`
+    // reads the weight as raw f32 (`as_f32`), so a quantized router -- what a
+    // `--quantize q4_k`/`q8_0` conversion emits by policy -- must be widened
+    // at load or the first route fails with `InvalidDType`. DeepSeek's loader
+    // already does this via the same helper.
+    let router_weight =
+        tensor_to_f32(source.load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?)?;
     let router = MoeRouter::from_weight(
         router_weight,
         config.num_experts_per_token,
@@ -4672,12 +4678,12 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     // file. `DeepSeekMoeLayer` expects the HF row-major convention
     // `[num_experts, hidden_dim]`, so just relabel the shape; no data
     // permutation is needed since the bytes are already in that order.
-    let router_weight = source
-        .load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?
-        .reshape(vec![num_experts, hidden_dim])
-        .map_err(|e| {
-            ModelError::ConfigError(format!("failed to reshape router weight: {:?}", e))
-        })?;
+    let router_weight =
+        tensor_to_f32(source.load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?)?
+            .reshape(vec![num_experts, hidden_dim])
+            .map_err(|e| {
+                ModelError::ConfigError(format!("failed to reshape router weight: {:?}", e))
+            })?;
 
     let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
     let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
