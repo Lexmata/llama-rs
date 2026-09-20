@@ -1082,8 +1082,9 @@ impl PleLayer {
     /// `table.row_width()` and the concatenated rows fill `n_embd`.
     /// `conv_history` is the previous tokens' normalized signal laid out
     /// `[hc * n_embd, hist]` channel-major (`ch * hist + p`, oldest first)
-    /// with `hist = (kernel - 1) * dilation`; pass an empty slice for a
-    /// sequence's first chunk. `dilation` is the n-gram size.
+    /// with `hist = (kernel - 1) * dilation`; a sequence's first chunk passes
+    /// a zero-initialized buffer of that full length (a fresh `PleHistory`).
+    /// `dilation` is the n-gram size.
     pub fn forward(
         &self,
         table: &PleTable,

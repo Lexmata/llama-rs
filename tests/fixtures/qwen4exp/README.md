@@ -7,7 +7,7 @@ layers 0-2 gated DeltaNet with PLE on layer 2, and layer 3 QSA compressed
 attention (compress ratio 2)). The
 fixture bytes are written by `write_qwen4exp_model_gguf` (in-crate) and its
 pinned port `common::write_tiny_qwen4exp_gguf`; `tests/qwen4exp_fixture_drift.rs`
-pins the port against the same FNV-1a literal the in-crate writer pins (kept in sync by convention; see the test's doc).
+pins the port against the same FNV-1a value the in-crate test pins over its writer's bytes (kept in sync by convention; see the test's doc).
 
 The KV cache is pinned to **F32** and flash attention is **disabled** in every
 harness (`ref_probe.c`, `ref_oracle.c`, `trace/qwen4exp_trace.cpp`,

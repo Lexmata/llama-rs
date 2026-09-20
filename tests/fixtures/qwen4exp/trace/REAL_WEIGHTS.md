@@ -86,8 +86,9 @@ git archive --format=tar HEAD | ssh spark1 \
 ssh spark1 'cd ~/llama-rs-qwen4exp && ~/.cargo/bin/cargo build --release'
 ```
 
-The three `#[ignore]`d tests in `src/model/qwen4exp.rs` are the harness; they
-skip unless their env vars are set, so CI never touches them:
+The three real-weight numeric-parity tests below are `#[ignore]`d (there are
+further ignored oracle-dump/probe tests in the same file); they skip unless
+their env vars are set, so CI never touches them:
 
 - `dump_and_compare_qwen4exp_real_weights` — tokenizes the prompt, runs the
   port and the oracle on the same tokens, writes `rust/oracle.logits.f32`,
