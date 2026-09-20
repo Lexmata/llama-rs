@@ -6953,6 +6953,239 @@ pub(crate) mod tests {
         b.write_to_file(path).unwrap();
     }
 
+    // ------------------------------------------------------------------
+    // HuggingFace reference oracle (clean-room, Phase 6 Task 1)
+    // ------------------------------------------------------------------
+
+    /// Backend for the HF parity oracle. CPU by default; set
+    /// `QWEN4EXP_HF_BACKEND=cuda` (with `--features cuda`) to run the identical
+    /// comparisons through the per-op CUDA backend.
+    fn hf_test_backend() -> Arc<dyn Backend> {
+        match std::env::var("QWEN4EXP_HF_BACKEND").ok().as_deref() {
+            #[cfg(feature = "cuda")]
+            Some("cuda") => Arc::new(
+                crate::backend::cuda::CudaBackend::new().expect("QWEN4EXP_HF_BACKEND=cuda"),
+            ),
+            _ => Arc::new(CpuBackend::new()),
+        }
+    }
+
+    /// The port's logits, final mixed hidden state and per-layer widened
+    /// residuals must match the HF `Qwen4ExpForCausalLM` reference computed on
+    /// the same weights.
+    ///
+    /// `tests/fixtures/qwen4exp/hf_reference/model_hf.gguf` is emitted from
+    /// the HF `model.safetensors` by `make_hf_gguf.py`; `reference.json` holds
+    /// the HF fp32 logits (every position and the incremental decode), the
+    /// `hyper_connection_mixer` output and each decoder layer's output.
+    /// Compared here: every-position logits, `mixer_out` -> the `result_norm`
+    /// capture, `layer_{i}_mixer_out` -> the token-mixer capture
+    /// (`linear_attn_out`/`attn_output`), and `layer_{i}_out` -> the
+    /// `hc_combine`/`combine_ffn` capture (the widened residual returned by the
+    /// HF decoder layer), plus the incremental (cache) step logits.
+    ///
+    /// fp32 vs fp32 is not bit-exact (torch and the port sum in different
+    /// orders), so the gate is an absolute ceiling justified by the geometry,
+    /// not a fitted tolerance; a real disagreement (a transposed weight, a
+    /// wrong norm convention, a missed tensor) fails far past it and is named
+    /// with its first divergent element.
+    #[test]
+    #[ignore = "known HF divergence owned by Phase 6 Task 3 (QSA selection): the port \
+                selects QSA cells with a flat per-cell top-k of width \
+                `index_top_k + compress_ratio - 1` plus a tail bias, so when the flat \
+                top-k spills it attends one cell from an otherwise-unselected compressed \
+                block. HF selects whole blocks (`block_topk = indexer_budget / \
+                compress_ratio`) plus the unpooled tail. Forcing HF's selection (the \
+                `with_qsa_cell_override` test in the crate) makes every compared tensor \
+                match to fp32 noise, so the selection is the whole divergence; layer 3 \
+                (the QSA layer) is the first tensor that differs. Remove this ignore when \
+                Task 3 re-grounds the selection."]
+    fn hf_reference_oracle_matches_logits_and_intermediates() {
+        let ref_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/qwen4exp/hf_reference"
+        );
+        let reference: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{ref_dir}/reference.json")).unwrap())
+                .unwrap();
+        let loader = ModelLoader::load(
+            std::path::Path::new(ref_dir)
+                .join("model_hf.gguf")
+                .as_path(),
+        )
+        .unwrap();
+        assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let n_embd = model.config.hidden_size;
+        let hc = model.config.qwen4exp.as_ref().unwrap().hc_count;
+        let hc_dim = n_embd * hc;
+        let vocab = model.config.vocab_size;
+
+        // Flatten an HF `[1, T, D]` nested list to token-major `[T, D]`.
+        fn ref_3d(v: &serde_json::Value, t: usize, d: usize) -> Vec<f32> {
+            let rows = v[0].as_array().expect("HF batch dim");
+            assert_eq!(rows.len(), t, "reference token count");
+            let mut out = Vec::with_capacity(t * d);
+            for row in rows {
+                let cells = row.as_array().expect("HF token dim");
+                assert_eq!(cells.len(), d, "reference feature dim");
+                out.extend(cells.iter().map(|x| x.as_f64().unwrap() as f32));
+            }
+            out
+        }
+        // Worst |port - HF|, panicking on the first tensor past `tol`.
+        fn check(what: &str, ours: &[f32], theirs: &[f32], tol: f32) -> f32 {
+            assert_eq!(ours.len(), theirs.len(), "{what}: length");
+            let mut worst = 0.0f32;
+            let mut at = 0usize;
+            for (i, (a, b)) in ours.iter().zip(theirs).enumerate() {
+                let d = (a - b).abs();
+                if d > worst {
+                    worst = d;
+                    at = i;
+                }
+            }
+            assert!(
+                worst <= tol,
+                "HF parity: `{what}` first divergent element {at}: port {} vs HF {} \
+                 (max|diff| {worst} > {tol})",
+                ours[at],
+                theirs[at]
+            );
+            worst
+        }
+        fn argmax(v: &[f32]) -> usize {
+            let mut best = 0usize;
+            for i in 1..v.len() {
+                if v[i] > v[best] {
+                    best = i;
+                }
+            }
+            best
+        }
+
+        // Both sides run in fp32; only accumulation order differs. The tiny
+        // geometry (matmul K <= 48, 4 layers) keeps that far under this
+        // geometry-justified ceiling.
+        const TOL: f32 = 1e-4;
+
+        let probes = reference["probes"].as_array().expect("probes");
+        assert!(!probes.is_empty(), "the HF reference must carry probes");
+        let backend = hf_test_backend();
+        let mut worst_all = 0.0f32;
+        for probe in probes {
+            let ids: Vec<u32> = probe["input_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_u64().unwrap() as u32)
+                .collect();
+            let n = ids.len();
+
+            let mut ctx = model.create_context(Arc::clone(&backend));
+            let (hidden, trace) = model.run_with_trace(&ids, &mut ctx).unwrap();
+            assert_eq!(hidden.shape(), vec![n_embd, n]);
+            let hdata = hidden.as_f32().unwrap();
+
+            // Per-layer token-mixer output and widened residual.
+            for i in 0..model.layers.len() {
+                let mixer_name = if matches!(model.layers[i].mixer, Qwen4ExpMixer::Gdn(_)) {
+                    "linear_attn_out"
+                } else {
+                    "attn_output"
+                };
+                let mix = trace
+                    .iter()
+                    .find(|e| e.name == mixer_name && e.phase == "mixer" && e.layer == i as i32)
+                    .unwrap_or_else(|| panic!("layer {i} {mixer_name} capture"));
+                let mix_key = format!("layer_{i}_mixer_out");
+                let ref_mix = ref_3d(&probe[&mix_key]["values"], n, n_embd);
+                worst_all = worst_all.max(check(&mix_key, &mix.data, &ref_mix, TOL));
+
+                let key = format!("layer_{i}_out");
+                let cap = trace
+                    .iter()
+                    .find(|e| {
+                        e.name == "hc_combine" && e.phase == "combine_ffn" && e.layer == i as i32
+                    })
+                    .unwrap_or_else(|| panic!("layer {i} hc_combine capture"));
+                let ref_layer = ref_3d(&probe[&key]["values"], n, hc_dim);
+                worst_all = worst_all.max(check(&key, &cap.data, &ref_layer, TOL));
+            }
+
+            // Final mixed hidden (`hyper_connection_mixer` output).
+            let mixer = trace
+                .iter()
+                .find(|e| e.name == "result_norm")
+                .expect("result_norm capture");
+            let ref_mixer = ref_3d(&probe["mixer_out"]["values"], n, n_embd);
+            worst_all = worst_all.max(check("mixer_out", &mixer.data, &ref_mixer, TOL));
+
+            // Every-position logits, computed from the shared final mixed
+            // hidden exactly as `Qwen4ExpModel::forward` does for the last one.
+            let ref_logits = ref_3d(&probe["logits"], n, vocab);
+            let mut col = Tensor::zeros(vec![n_embd], DType::F32);
+            let mut logits_t = Tensor::zeros(vec![vocab], DType::F32);
+            let mut ours_logits = vec![0.0f32; n * vocab];
+            for t in 0..n {
+                {
+                    let cd = col.as_f32_mut().unwrap();
+                    for e in 0..n_embd {
+                        cd[e] = hdata[e * n + t];
+                    }
+                }
+                model
+                    .output
+                    .forward_no_bias(&col, &mut logits_t, backend.as_ref())
+                    .unwrap();
+                ours_logits[t * vocab..(t + 1) * vocab].copy_from_slice(logits_t.as_f32().unwrap());
+            }
+            for t in 0..n {
+                assert_eq!(
+                    argmax(&ours_logits[t * vocab..(t + 1) * vocab]),
+                    argmax(&ref_logits[t * vocab..(t + 1) * vocab]),
+                    "HF parity: logits argmax at probe {ids:?} position {t}"
+                );
+            }
+            worst_all = worst_all.max(check("logits", &ours_logits, &ref_logits, TOL));
+
+            // Incremental (cache) decode must match HF's cached step logits.
+            let ref_inc: Vec<Vec<f32>> = probe["incremental"]["step_logits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    s[0].as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|x| x.as_f64().unwrap() as f32)
+                        .collect()
+                })
+                .collect();
+            assert_eq!(ref_inc.len(), n, "one reference step per prompt token");
+            let mut ictx = model.create_context(Arc::clone(&backend));
+            for (t, &tok) in ids.iter().enumerate() {
+                let got = model.forward(&[tok], &mut ictx).unwrap();
+                let got = got.as_f32().unwrap();
+                assert_eq!(
+                    argmax(got),
+                    argmax(&ref_inc[t]),
+                    "HF parity: incremental argmax at probe {ids:?} step {t}"
+                );
+                worst_all = worst_all.max(check(
+                    &format!("incremental step {t}"),
+                    got,
+                    &ref_inc[t],
+                    TOL,
+                ));
+            }
+        }
+        eprintln!(
+            "qwen4exp HF reference parity: {} probes, worst |port-HF| = {worst_all} (tol {TOL})",
+            probes.len()
+        );
+    }
+
     fn load_qwen4exp_model(
         ple_rows: u64,
         table_seed: u32,
