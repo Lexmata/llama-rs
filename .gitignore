@@ -68,3 +68,9 @@ docs/plans/
 docs/superpowers/
 .superpowers/
 .notes/
+
+# Tiny clean-room oracle fixtures (Phase 6 Task 1): ~71 KiB GGUF + ~73 KiB
+# SafeTensors. These are deliberately committed reference data, not model
+# weights; everything larger stays ignored.
+!tests/fixtures/qwen4exp/hf_reference/model_hf.gguf
+!tests/fixtures/qwen4exp/hf_reference/model.safetensors
