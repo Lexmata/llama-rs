@@ -4093,6 +4093,25 @@ fn validate_deltanet_geometry(
             ),
         });
     }
+    // `DeltaNetLayer::forward` computes `kv_ratio = num_v_heads / num_k_heads`
+    // (integer) and tiles Q/K to `num_k_heads * kv_ratio` heads before
+    // indexing that tile per value head. A `num_v_heads` that is not a
+    // multiple of `num_k_heads` -- including `num_k_heads > num_v_heads`,
+    // whose ratio floors to 0 -- leaves the tile shorter than
+    // `num_v_heads * head_k_dim`, so the first recurrent token indexes past
+    // its end. The fused device twin rejects the same shape
+    // (`qwen4exp_gpu.rs` `DnDeviceState::new`).
+    if !cfg.ssm_dt_rank.is_multiple_of(cfg.ssm_n_group) {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{namespace}.ssm.group_count"),
+            message: format!(
+                "DeltaNet layer {layer}: ssm.group_count {} must divide \
+                 ssm.time_step_rank {} (num_v_heads must be a multiple of \
+                 num_k_heads)",
+                cfg.ssm_n_group, cfg.ssm_dt_rank
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -4989,6 +5008,46 @@ mod tests {
                 other => {
                     panic!("conv_kernel {conv_kernel}: expected InvalidMetadata, got {other:?}")
                 }
+            }
+        }
+    }
+
+    /// `DeltaNetLayer::forward` computes `kv_ratio = num_v_heads / num_k_heads`
+    /// and tiles Q/K to `num_k_heads * kv_ratio`, so a `num_v_heads` that is
+    /// not a multiple of `num_k_heads` (including `num_k_heads > num_v_heads`)
+    /// leaves the tile too short and indexes past its end on the first
+    /// recurrent token. The loader's geometry guard must mirror the fused
+    /// device twin and reject it as `InvalidMetadata` naming `ssm.group_count`.
+    #[test]
+    fn deltanet_group_count_not_dividing_time_step_rank_is_an_error_not_a_panic() {
+        // (d_inner, dt_rank, n_group): d_inner is a multiple of dt_rank so the
+        // earlier inner_size check passes; 4 % 3 and 2 % 4 are both nonzero,
+        // the second exercising the group-larger-than-v-heads (ratio 0) case.
+        for (d_inner, dt_rank, n_group) in [(8usize, 4usize, 3usize), (4, 2, 4)] {
+            let mock = MockSource {
+                tensors: HashMap::new(),
+                config: ModelConfig {
+                    ssm_d_inner: d_inner,
+                    ssm_d_state: 2,
+                    ssm_n_group: n_group,
+                    ssm_dt_rank: dt_rank,
+                    ssm_conv_kernel: 4,
+                    ..Default::default()
+                },
+                arch: Architecture::Qwen4Exp,
+            };
+            match load_deltanet_layer(&mock, 0).unwrap_err() {
+                ModelError::InvalidMetadata { key, message } => {
+                    assert!(key.ends_with("group_count"), "got key {key}");
+                    assert!(
+                        message.contains("group_count") && message.contains("time_step_rank"),
+                        "the error must name both fields: {message}"
+                    );
+                }
+                other => panic!(
+                    "d_inner {d_inner}, dt_rank {dt_rank}, n_group {n_group}: \
+                     expected InvalidMetadata, got {other:?}"
+                ),
             }
         }
     }

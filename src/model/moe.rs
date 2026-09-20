@@ -274,7 +274,10 @@ pub struct ExpertSelection {
 /// Router/Gating network for MoE
 #[derive(Debug)]
 pub struct MoeRouter {
-    /// Router weights [num_experts, hidden_dim]
+    /// Router weights, flat expert-major: expert `e` occupies
+    /// `weight[e*hidden_dim..(e+1)*hidden_dim]`. The declared shape is
+    /// `[hidden_dim, num_experts]` (the GGUF `ffn_gate_inp.weight` convention
+    /// `from_weight` receives and `route` reads its width from).
     pub weight: Tensor,
     /// Number of experts
     num_experts: usize,
@@ -296,7 +299,7 @@ impl MoeRouter {
         normalize: bool,
         renormalize_topk: bool,
     ) -> Self {
-        let weight = Tensor::zeros(vec![num_experts, hidden_dim], DType::F32);
+        let weight = Tensor::zeros(vec![hidden_dim, num_experts], DType::F32);
         Self {
             weight,
             num_experts,
@@ -355,6 +358,19 @@ impl MoeRouter {
 
         let hidden_dim = self.weight.shape()[0];
         let h_shape = hidden_states.shape();
+
+        // The loop below slices `h_data[..hidden_dim]` and walks a
+        // `hidden_dim`-wide stride, both read off the router weight's own
+        // `ne0`. A token narrower or wider than the weight (a router whose
+        // `ne0` disagrees with the model's `hidden_size`) would panic on the
+        // short slice or silently read across tokens. The batched caller
+        // checks its rows against `expected_hidden_dim`; the bare `[n_embd]`
+        // callers do not, so guard the router itself.
+        if h_shape.last() != Some(&hidden_dim) {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router weight expects hidden width {hidden_dim}, got input shape {h_shape:?}"
+            )));
+        }
 
         // Handle both batched and unbatched inputs
         let (batch_size, h_offset_stride) = if h_shape.len() == 1 {
@@ -1329,6 +1345,35 @@ mod tests {
             matches!(err, crate::backend::BackendError::InvalidArgument(_)),
             "expected InvalidArgument, got {err:?}"
         );
+    }
+
+    /// The per-token path reads its slice width and stride off
+    /// `weight.shape()[0]`, so a token whose width disagrees with the router
+    /// weight must be an `InvalidArgument` error rather than an out-of-bounds
+    /// slice (too narrow) or a silent read across tokens (too wide). The
+    /// batched caller guards its own rows; `route` guards every caller.
+    #[test]
+    fn router_rejects_input_width_mismatch() {
+        // GGML shape convention: [hidden_dim, num_experts] = [4, 2].
+        let weight = Tensor::zeros(vec![4, 2], DType::F32);
+        let router = MoeRouter::from_weight(weight, 1, false, false);
+
+        for hidden in [
+            Tensor::zeros(vec![3], DType::F32),
+            Tensor::zeros(vec![1, 5], DType::F32),
+        ] {
+            let err = router.route(&hidden).unwrap_err();
+            assert!(
+                matches!(err, crate::backend::BackendError::InvalidArgument(_)),
+                "input shape {:?}: expected InvalidArgument, got {err:?}",
+                hidden.shape()
+            );
+        }
+
+        // The matching width still routes.
+        let hidden = Tensor::zeros(vec![4], DType::F32);
+        let selection = router.route(&hidden).unwrap();
+        assert_eq!(selection.indices[0].len(), 1);
     }
 
     /// A1: `renormalize_topk=false` (HF `norm_topk_prob=false`) must yield

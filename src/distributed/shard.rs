@@ -1169,6 +1169,19 @@ fn forward_on(
                 )
                 .map_err(|e| Status::internal(format!("qwen4exp sequence state: {e}")))
             })?;
+            // A forward that died partway wrote some of this sequence's QSA
+            // and PLE caches and its DeltaNet recurrence but only commits
+            // `ple_tokens` on success, so continuing would re-apply the aborted
+            // attempt's updates. `aborted` is the honest code: the state is
+            // gone and the coordinator must restart the sequence at position
+            // 0, which `admit` rebuilds fresh. Mirrors the fused GPU arm.
+            if seq.is_poisoned() {
+                return Err(Status::aborted(format!(
+                    "sequence {seq_id}'s qwen4exp state on layers {}..{} is inconsistent \
+                     after a failed forward; restart the sequence at position 0",
+                    range.start, range.end
+                )));
+            }
             // The chunk's own token ids, one per row. `Qwen4ExpState` appends
             // them to its per-sequence PLE history, so only the current chunk
             // travels the wire -- the accumulated n-gram window stays on the
@@ -1184,7 +1197,7 @@ fn forward_on(
             // row at its own position, exactly as the single-node forward
             // does, so causality holds across the rows.
             let fwd_env = env.env();
-            let out = qwen4exp_forward_range(
+            let out = match qwen4exp_forward_range(
                 &fwd_env,
                 layers,
                 &req.tokens,
@@ -1193,13 +1206,21 @@ fn forward_on(
                 &mut seq.qwen4exp,
                 &mut seq.recurrent,
                 backend.as_ref(),
-            )
-            .map_err(|e| {
-                Status::internal(format!(
-                    "qwen4exp forward failed at layers {}..{}: {e}",
-                    range.start, range.end
-                ))
-            })?;
+            ) {
+                Ok(out) => {
+                    seq.commit();
+                    out
+                }
+                Err(e) => {
+                    // The caches and recurrence may hold a partial write; a
+                    // retry must rebuild rather than resume over it.
+                    seq.poison();
+                    return Err(Status::internal(format!(
+                        "qwen4exp forward failed at layers {}..{}: {e}",
+                        range.start, range.end
+                    )));
+                }
+            };
             let widened = qwen4exp_residual_to_wire(&out, n_embd, hc, rows)?;
             row_tensors = split_rows(&widened, width)?;
         }

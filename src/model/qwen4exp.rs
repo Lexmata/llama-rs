@@ -2796,6 +2796,14 @@ pub struct Qwen4ExpSequenceState {
     pub qwen4exp: Qwen4ExpState,
     /// DeltaNet state, `None` when the range holds no recurrent layer.
     pub recurrent: Option<RecurrentState>,
+    /// Whether a forward on this bundle failed partway. `qwen4exp_forward_range`
+    /// writes the QSA/PLE caches and the DeltaNet recurrence as it goes but
+    /// only commits `ple_tokens` after the whole range, so a failure leaves the
+    /// state inconsistent with the coordinator's position. A retry at that
+    /// position would re-apply the updates; refusing every later forward until
+    /// the bundle is rebuilt at position 0 turns that into one loud `aborted`
+    /// instead. Mirrors `GpuSequenceCache::poisoned`.
+    poisoned: bool,
 }
 
 impl Qwen4ExpSequenceState {
@@ -2823,15 +2831,37 @@ impl Qwen4ExpSequenceState {
         Ok(Self {
             qwen4exp,
             recurrent,
+            poisoned: false,
         })
     }
 
-    /// Forget the sequence: reset both halves.
+    /// Forget the sequence: reset both halves and clear any poison, since the
+    /// zeroed state is as trustworthy as a freshly built one.
     pub fn reset(&mut self) {
         self.qwen4exp.reset();
         if let Some(recurrent) = self.recurrent.as_mut() {
             recurrent.reset();
         }
+        self.poisoned = false;
+    }
+
+    /// Whether a forward on this bundle failed partway and left its QSA/PLE
+    /// caches and DeltaNet recurrence inconsistent with the committed
+    /// position. A poisoned bundle must not forward again; the only recovery is
+    /// a rebuild (`for_layers`) at position 0.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Record that a forward touched the state and did not complete.
+    pub fn poison(&mut self) {
+        self.poisoned = true;
+    }
+
+    /// Record that a forward completed consistently through the end of the
+    /// range, clearing any earlier poison.
+    pub fn commit(&mut self) {
+        self.poisoned = false;
     }
 
     /// Resident bytes of this bundle: the QSA/PLE caches plus the DeltaNet
@@ -7390,6 +7420,48 @@ pub(crate) mod tests {
         assert!(
             err.to_string().contains("hyper_connection.low_rank"),
             "the head builder must cross-check hc_low_rank, got: {err}"
+        );
+    }
+
+    /// A failed forward leaves the QSA/PLE caches and DeltaNet recurrence
+    /// mutated while `ple_tokens` is only committed at the end, so retrying at
+    /// the reported position would re-apply those updates. The bundle records
+    /// the failure and refuses until a rebuild at position 0, mirroring
+    /// `GpuSequenceCache`'s poison bit; `reset` clears it because it zeroes the
+    /// state.
+    #[test]
+    fn qwen4exp_sequence_state_poison_refuses_until_rebuilt() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-poison.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let config = loader.config().clone();
+        let model = build_qwen4exp_model(&loader).unwrap();
+        let layers = load_qwen4exp_layers_in(&loader, 0..4, &config).unwrap();
+        let hc = model.hc_count();
+        let ngram = model.ple_geometry.ngram_size;
+        let kernel = config.qwen4exp.as_ref().unwrap().ple_conv_kernel;
+
+        let mut state =
+            Qwen4ExpSequenceState::for_layers(&layers, &config, hc, kernel, ngram).unwrap();
+        assert!(!state.is_poisoned(), "a fresh bundle must be usable");
+
+        state.poison();
+        assert!(state.is_poisoned());
+        assert!(
+            state.is_poisoned(),
+            "poisoning is not consumed by being observed"
+        );
+
+        // Only a rebuild at position 0 recovers, exactly as `admit` rebuilds.
+        let fresh = Qwen4ExpSequenceState::for_layers(&layers, &config, hc, kernel, ngram).unwrap();
+        assert!(!fresh.is_poisoned());
+
+        // A reset zeroes the state, so it is as good as a fresh bundle.
+        state.reset();
+        assert!(
+            !state.is_poisoned(),
+            "reset must clear the poison it zeroed"
         );
     }
 
