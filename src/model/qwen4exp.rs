@@ -1295,12 +1295,6 @@ fn grouped_gamma(
 // QSA (Qwen Sparse Attention) indexer and its per-sequence cache
 // ---------------------------------------------------------------------------
 
-/// The causal tail is always visible: every block at or past the query's own
-/// (incomplete) block — plus the spare block that holds its unpooled cells —
-/// is biased by this finite amount, so the tail outranks any pooled block
-/// score without ever meeting a `-inf`.
-const QSA_TAIL_BIAS: f32 = 1e9;
-
 /// Reusable per-call scratch for [`Qwen4ExpAttn`]'s indexer, so the hot path
 /// does not heap-allocate its projection outputs and RoPE staging on every
 /// token of every QSA layer.
@@ -1314,9 +1308,6 @@ pub struct QsaScratch {
     pooled: Tensor,
     /// RoPE staging `[1, 1, index_rope_dims]` (one row at a time).
     rope: Tensor,
-    /// Selection-bias staging `[n_kv]`, reused across tokens so the QSA top-k
-    /// does not reallocate it on every token.
-    expanded: Vec<f32>,
 }
 
 impl QsaScratch {
@@ -1328,7 +1319,6 @@ impl QsaScratch {
             q: Tensor::zeros(vec![index_n_heads * index_head_dim], DType::F32),
             pooled: Tensor::zeros(vec![index_head_dim], DType::F32),
             rope: Tensor::zeros(vec![1, 1, rope_dims.max(1)], DType::F32),
-            expanded: Vec::new(),
         }
     }
 }
@@ -1423,17 +1413,16 @@ impl Qwen4ExpCache {
 /// (The type name is historical; the dense-attention layer it scores for is
 /// [`Qwen4ExpAttention`], and this is not it.)
 ///
-/// The block-granular top-k selection: one mean-pooled
-/// indexer key scores each full block of `compress_ratio` cached tokens, every
-/// token of a block inherits that score, and the top-k budget cuts on a block
-/// boundary. The selection width is `min(n_kv, index_top_k + compress_ratio -
-/// 1)` — whole blocks plus the incomplete tail.
+/// The block-granular top-k selection: one mean-pooled indexer key scores each
+/// full block of `compress_ratio` cached tokens, and the
+/// `index_top_k / compress_ratio` top-scoring blocks are selected whole; the
+/// query's own incomplete block (the unpooled tail) always joins them.
 ///
 /// This type implements the indexer and the selection only; [`attend`]
 /// consumes the selection and re-applies the causal mask. Below the budget
-/// `n_kv <= index_top_k + compress_ratio - 1`, [`select`](Self::select)
-/// returns every cell, so attending densely is bit-identical to sparse
-/// attention there.
+/// `n_visible / compress_ratio <= index_top_k / compress_ratio`,
+/// [`select`](Self::select) returns every visible cell, so attending densely is
+/// bit-identical to sparse attention there.
 #[derive(Debug)]
 pub struct Qwen4ExpAttn {
     /// `[n_embd, index_n_heads * index_head_dim]`.
@@ -1448,7 +1437,8 @@ pub struct Qwen4ExpAttn {
     pub index_n_heads: usize,
     /// Per-head / per-key dimension (`d_I`).
     pub index_head_dim: usize,
-    /// Block budget (`attention.indexer.top_k`).
+    /// Token budget (`attention.indexer.top_k`, HF `indexer_budget`). The
+    /// indexer selects `index_top_k / compress_ratio` whole blocks.
     pub index_top_k: usize,
     /// Block size in tokens (`attention.compress_ratios[layer]`), `1..=64`.
     pub compress_ratio: usize,
@@ -1714,21 +1704,17 @@ impl Qwen4ExpAttn {
     }
 
     /// Select the cached cells the layer may attend to, returned in ascending
-    /// cache order. Below the budget every cell is selected, which is the
-    /// dense-equivalence fast path.
+    /// cache order, following HF `Qwen4ExpTextQSAIndexer`: the budget
+    /// `index_top_k` is a **token** budget and selection is whole-block. The
+    /// complete visible blocks are scored by their pooled indexer key, the
+    /// `index_top_k / compress_ratio` top-scoring blocks are taken and every
+    /// cell of a selected block is attended; the query's own incomplete block
+    /// (the unpooled tail) always joins them. Below the budget every complete
+    /// block is selected and QSA is dense.
     ///
-    /// **The caller must re-apply the causal mask.** This returns cache
-    /// positions only: future cells (`> position`) are down-weighted to
-    /// `-inf`, but `qsa_select_topk` still returns them when the budget
-    /// `width` exceeds the number of visible cells, and the dense fast path
-    /// below returns *every* cell, future ones included. Masked cells are
-    /// likewise selected here and later dropped by the causal mask.
-    ///
-    /// The width is `min(n_kv, index_top_k + compress_ratio - 1)`: whole
-    /// blocks, plus the query's own (incomplete) block and every later block,
-    /// plus the spare block that holds the unpooled tail cells. Those all carry
-    /// [`QSA_TAIL_BIAS`], so they stay visible regardless of their pooled
-    /// score.
+    /// The selection is causal: it is built from the visible cells
+    /// `0..=position` only, so no future cell is returned. [`attend`] still
+    /// re-applies the causal mask as a defensive check.
     pub fn select(
         &self,
         query_hidden: &Tensor,
@@ -1750,48 +1736,39 @@ impl Qwen4ExpAttn {
             });
         }
         let r = self.compress_ratio;
-        let width = (self.index_top_k + r - 1).min(n_kv);
-        if n_kv <= width {
-            // Whole budget available: QSA is dense by construction.
-            return Ok((0..n_kv as u32).collect());
+        // HF: `block_topk = indexer_budget // compress_ratio` whole blocks.
+        let block_topk = self.index_top_k / r;
+        // The cache is written in order, so cells `0..=position` are visible
+        // and the query's own incomplete block is the unpooled tail.
+        let n_visible = position + 1;
+        let n_complete = n_visible / r;
+        if n_complete <= block_topk {
+            // Every complete block is selected and the tail joins them, so the
+            // whole visible range is attended (the dense-equivalence path).
+            return Ok((0..n_visible as u32).collect());
         }
 
         let scores = self.block_scores(query_hidden, position, cache, scratch, backend)?;
-        let n_full = n_kv / r;
-        if scores.len() != n_full {
+        if scores.len() < n_complete {
             return Err(ModelError::ConfigError(format!(
-                "qwen4exp indexer produced {} block scores for {n_full} full blocks",
+                "qwen4exp indexer produced {} block scores for {n_complete} complete blocks",
                 scores.len()
             )));
         }
-        // The per-block bias: a block that contains a future cell (the
-        // query's own incomplete
-        // block) and every later block are always visible (finite `1e9`),
-        // while the spare block that holds the unpooled cells — the incomplete
-        // tail — carries the same value. The causal mask then drops future
-        // cells.
-        let tail_start = (position + 1) / r * r;
-        scratch.expanded.clear();
-        scratch.expanded.resize(n_kv, 0.0);
-        let expanded = &mut scratch.expanded;
-        for (cell, slot) in expanded.iter_mut().enumerate().take(n_full * r) {
-            let block_start = (cell / r) * r;
-            *slot = scores[cell / r]
-                + if block_start >= tail_start {
-                    QSA_TAIL_BIAS
-                } else {
-                    0.0
-                };
-        }
-        for slot in expanded.iter_mut().take(n_kv).skip(n_full * r) {
-            *slot = QSA_TAIL_BIAS;
-        }
-        for (cell, slot) in expanded.iter_mut().enumerate() {
-            if cell > position {
-                *slot = f32::NEG_INFINITY;
+        // Whole-block top-k over the complete visible blocks, then expand each
+        // selected block to all its cells and append the unpooled tail.
+        let blocks = qsa_select_topk(&scores[..n_complete], block_topk);
+        let mut cells = Vec::with_capacity(block_topk * r + (n_visible - n_complete * r));
+        for &b in &blocks {
+            let start = b as usize * r;
+            for c in start..start + r {
+                cells.push(c as u32);
             }
         }
-        let cells = qsa_select_topk(expanded, width);
+        for c in n_complete * r..n_visible {
+            cells.push(c as u32);
+        }
+        cells.sort_unstable();
         #[cfg(test)]
         let cells = QSA_CELL_OVERRIDE
             .with(|cell| {
@@ -1804,9 +1781,8 @@ impl Qwen4ExpAttn {
         qsa_selection_capture(QsaSelectionRecord {
             position,
             n_kv,
-            width,
-            block_scores: scores,
-            expanded: expanded.clone(),
+            block_topk,
+            block_scores: scores[..n_complete].to_vec(),
             cells: cells.clone(),
         });
         Ok(cells)
@@ -2029,56 +2005,45 @@ pub fn attend(
     Ok(Tensor::from_f32(&out, vec![num_heads * vl])?)
 }
 
-/// Select the `width` highest-scoring cells by `(score desc, position asc)`,
-/// returned in ascending position order.
+/// Select the `count` highest-scoring entries by `(score desc, index asc)`,
+/// returned in ascending index order. Applied to the per-block indexer scores
+/// so the selected entries are whole blocks.
 ///
-/// The position tie-break makes the selection deterministic where the top-k
-/// ordering is otherwise unspecified: equal-scoring cells at the budget
-/// boundary resolve to the earliest positions, so the block-boundary cut is
-/// stable.
-///
-/// A non-stable partial sort can instead keep the *later* cell when the budget
-/// cuts a block whose cells tie exactly (every cell of a block inherits the
-/// same pooled score); this keeps the earlier one. That difference is
-/// implementation-defined. On the committed fixture it fires at positions
-/// 5/7/9/11 of the `[0..11]` probe; forcing the later cells lowers the layer-3
-/// `attn_output` residual from 8.2e-6 to 2.6e-7 relative and leaves the final
-/// logits at ~2e-7 either way. The difference is known and bounded — do not
-/// reorder the selection to chase an unspecified tie-break.
-fn qsa_select_topk(expanded: &[f32], width: usize) -> Vec<u32> {
-    let n = expanded.len();
-    if width >= n {
+/// HF calls `torch.topk`, whose tie-break among equal scores is unspecified;
+/// taking the earliest index keeps the selection deterministic. No tie
+/// straddles the block boundary on the committed fixture, so this choice does
+/// not affect parity. (An un-normalized NaN would make the comparator a
+/// non-total order, so NaN is normalized to `-inf` first.)
+fn qsa_select_topk(scores: &[f32], count: usize) -> Vec<u32> {
+    let n = scores.len();
+    if count >= n {
         return (0..n as u32).collect();
     }
     let mut order: Vec<u32> = (0..n as u32).collect();
     order.sort_unstable_by(|&a, &b| {
-        // Normalize NaN to -inf before comparing so the comparator is a total
-        // order (`partial_cmp` alone is transitive-inconsistent when a NaN is
-        // involved, which is undefined behaviour for `sort_unstable_by`).
         let key = |s: f32| if s.is_nan() { f32::NEG_INFINITY } else { s };
-        let (sa, sb) = (key(expanded[a as usize]), key(expanded[b as usize]));
-        // Higher score first, NaN (now -inf) last, then earlier position.
+        let (sa, sb) = (key(scores[a as usize]), key(scores[b as usize]));
+        // Higher score first, NaN (now -inf) last, then earlier index.
         sb.partial_cmp(&sa)
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.cmp(&b))
     });
-    order.truncate(width);
+    order.truncate(count);
     order.sort_unstable();
     order
 }
 
 /// One `Qwen4ExpAttn::select` call, captured for the oracle selection
-/// bisection (test-only). `block_scores` is the pre-bias per-block indexer
-/// score, `expanded` the per-cell score after the tail bias and causal mask,
-/// and `cells` the selection [`qsa_select_topk`] returned.
+/// bisection (test-only). `block_scores` is the per-block indexer score,
+/// `block_topk` the number of whole blocks selected, and `cells` the selection
+/// [`qsa_select_topk`] returned.
 #[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct QsaSelectionRecord {
     pub position: usize,
     pub n_kv: usize,
-    pub width: usize,
+    pub block_topk: usize,
     pub block_scores: Vec<f32>,
-    pub expanded: Vec<f32>,
     pub cells: Vec<u32>,
 }
 
@@ -2793,12 +2758,8 @@ impl Qwen4ExpState {
             bytes += (c.k.numel() + c.v.numel() + c.indexer_k.numel()) * f32_bytes;
         }
         for s in self.scratches.iter().flatten() {
-            bytes += (s.k_raw.numel()
-                + s.q.numel()
-                + s.pooled.numel()
-                + s.rope.numel()
-                + s.expanded.len())
-                * f32_bytes;
+            bytes +=
+                (s.k_raw.numel() + s.q.numel() + s.pooled.numel() + s.rope.numel()) * f32_bytes;
         }
         for h in self.ple_history.iter().flatten() {
             bytes += h.buf.len() * f32_bytes;
@@ -5366,29 +5327,28 @@ pub(crate) mod tests {
         );
     }
 
-    /// Hand-computed block selection, so a test that passes for any selection
-    /// (or a token-level top-k) cannot pass.
-    ///
-    /// `r = 4`, `top_k = 2`, `n_kv = 8` gives width
-    /// `min(8, 2 + 4 - 1) = 5`. With unit norms and RoPE off, a block's score
-    /// is `q_norm . pooled_norm`:
-    ///   block 0 (cells 0-3): keys `[1,0,0,0]` -> mean/norm `[2,0,0,0]` -> 4
-    ///   block 1 (cells 4-7): three `[0,1,0,0]` and one `[1,0,0,0]` ->
-    ///       mean `[0.25,0.75,0,0]`, norm `[0.63246,1.89737,0,0]` -> 1.26491
-    /// Query `[1,0,0,0]` -> `q_norm [2,0,0,0]`.
-    /// The 5 cells are block 0's four, plus one of the tied runner-up cells;
-    /// the position tie-break takes cell 4.
+    /// Hand-computed whole-block selection, so a test that passes for a flat
+    /// per-cell top-k cannot pass. `r = 2`, `top_k = 4` gives
+    /// `block_topk = top_k / r = 2` blocks. With `n_kv = 8` and the query at
+    /// position 7 there are four complete blocks and no tail. Keys are chosen
+    /// so the block scores are `[4, 0, 2.828, 0]` (unit norms, RoPE off, query
+    /// `[1,0,0,0]`): block 0's raw keys are `[1,0,0,0]` (pooled/norm `[2,0,0,0]`),
+    /// block 2's are `[1,1,0,0]` (pooled/norm `[sqrt2,sqrt2,0,0]`), and blocks
+    /// 1/3 are orthogonal to the query. The two selected blocks are 0 and 2, so
+    /// the selection is `{0,1} + {4,5}`; a flat per-cell top-k of the old width
+    /// `top_k + r - 1 = 5` would additionally pull in cell 2.
     #[test]
     fn qsa_block_selection_is_hand_computed() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 2);
+        let idx = unit_indexer(4, 1, 2, 4);
         let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
         let rows: Vec<[f32; 4]> = (0..8)
             .map(|cell| match cell {
-                0..=3 => [1.0, 0.0, 0.0, 0.0],
-                4..=6 => [0.0, 1.0, 0.0, 0.0],
-                _ => [1.0, 0.0, 0.0, 0.0],
+                0..=1 => [1.0, 0.0, 0.0, 0.0],
+                2..=3 => [0.0, 1.0, 0.0, 0.0],
+                4..=5 => [1.0, 1.0, 0.0, 0.0],
+                _ => [0.0, 0.0, 1.0, 0.0],
             })
             .collect();
         write_keys(&idx, &mut cache, &mut scratch, &rows);
@@ -5404,10 +5364,12 @@ pub(crate) mod tests {
             .unwrap();
         assert!((scores[0] - 4.0).abs() < 1e-5, "block 0 = {}", scores[0]);
         assert!(
-            (scores[1] - 1.264_911).abs() < 1e-5,
-            "block 1 = {}",
-            scores[1]
+            (scores[2] - 2.828_427).abs() < 1e-5,
+            "block 2 = {}",
+            scores[2]
         );
+        assert!(scores[1].abs() < 1e-6, "block 1 = {}", scores[1]);
+        assert!(scores[3].abs() < 1e-6, "block 3 = {}", scores[3]);
 
         let sel = idx
             .select(
@@ -5419,10 +5381,10 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-        assert_eq!(sel, vec![0, 1, 2, 3, 4]);
-        // A token-level top-5 (raw keys, no pooling) would pick cell 7 instead
-        // of cell 4; the block-granular cut is what makes this pass.
-        assert_ne!(sel, vec![0, 1, 2, 3, 7]);
+        assert_eq!(sel, vec![0, 1, 4, 5]);
+        // The old flat top-k width (5) would also take cell 2 from the
+        // unselected block 1; whole-block selection excludes it.
+        assert_ne!(sel, vec![0, 1, 2, 4, 5]);
     }
 
     /// Two sequences have independent indexer caches: the same cell holds each
@@ -5476,23 +5438,23 @@ pub(crate) mod tests {
     }
 
     /// Below the budget QSA is dense by construction, so the selection covers
-    /// every cell; one cell past it, the width caps the selection.
+    /// every visible cell; one cell past it, whole-block selection caps it.
     ///
-    /// `top_k = 2`, `r = 4` gives `width = top_k + r - 1 = 5`, so `n_kv = 5`
-    /// satisfies `n_kv <= width` and takes the dense fast path at
-    /// `qwen4exp.rs` `select`. `n_kv = 6` is one over and takes the sparse
-    /// path, whose own-block/tail bias puts the two tail cells ahead of the
-    /// pooled block.
+    /// `top_k = 4`, `r = 2` gives `block_topk = 2`. At `n_visible = 5`
+    /// (position 4) there are two complete blocks, all selected, plus the tail
+    /// cell 4: dense. At `n_visible = 6` (position 5) there are three complete
+    /// blocks but only two are selected, so the block holding cells 4-5 is
+    /// dropped and the selection is blocks 0 and 1.
     #[test]
     fn qsa_dense_below_budget_selects_every_cell() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 2);
+        let idx = unit_indexer(4, 1, 2, 4);
         let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
         let rows: Vec<[f32; 4]> = (0..6).map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
         write_keys(&idx, &mut cache, &mut scratch, &rows[..5]);
 
-        // n_kv = 5 == width 5: the dense fast path returns 0..n_kv.
+        // n_visible = 5 == the dense budget: every visible cell is selected.
         let sel = idx
             .select(
                 &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
@@ -5504,8 +5466,8 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(sel, vec![0, 1, 2, 3, 4]);
 
-        // n_kv = 6 > width 5: the sparse path caps it at five cells, with the
-        // two tail cells (4 and 5) outranking the pooled block.
+        // n_visible = 6 > the budget: only two of the three complete blocks are
+        // selected, and the unselected block's cells 4-5 are excluded.
         idx.write_indexer_key(
             &t(&rows[5], &[4]),
             5,
@@ -5523,7 +5485,7 @@ pub(crate) mod tests {
                 backend.as_ref(),
             )
             .unwrap();
-        assert_eq!(sel, vec![0, 1, 2, 4, 5]);
+        assert_eq!(sel, vec![0, 1, 2, 3]);
     }
 
     #[test]
@@ -5554,26 +5516,26 @@ pub(crate) mod tests {
         assert!(matches!(err, ModelError::ConfigError(_)), "got {err:?}");
     }
 
-    /// Chunked prefill: the cache already holds the whole chunk (`n_kv = 8`)
-    /// but the query is at position 4. Its own block (cells 4-7) is a real
-    /// pooled block that scores 0, yet the oracle biases every block at or
-    /// past `tail_start = (pos + 1) / r * r = 4` by `1e9`, so cell 4 is always
-    /// selected; the future cells 5-7 are masked. Width is
-    /// `min(8, top_k 1 + r 4 - 1) = 4`, so the selection is block 0's three
-    /// best cells plus cell 4.
+    /// The query's own incomplete block is the unpooled tail and is always
+    /// selected, and the selection stays causal: a future cell in the cache is
+    /// never returned.
+    ///
+    /// `top_k = 4`, `r = 4` gives `block_topk = 1`. The cache holds 12 cells
+    /// but the query is at position 8, so only cells `0..=8` are visible: two
+    /// complete blocks (0 and 1) plus the tail cell 8. Block 0 scores highest,
+    /// so the selection is block 0's cells plus the tail cell 8; the future
+    /// cells 9-11 stay out.
     #[test]
-    fn qsa_current_block_is_always_visible() {
+    fn qsa_tail_block_is_always_selected() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 1);
-        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
+        let idx = unit_indexer(4, 1, 4, 4);
+        let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 12).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
-        let rows: Vec<[f32; 4]> = (0..8)
-            .map(|cell| {
-                if cell < 4 {
-                    [1.0, 0.0, 0.0, 0.0]
-                } else {
-                    [0.0, 1.0, 0.0, 0.0]
-                }
+        let rows: Vec<[f32; 4]> = (0..12)
+            .map(|cell| match cell {
+                0..=3 => [1.0, 0.0, 0.0, 0.0],
+                4..=7 => [1.0, 1.0, 0.0, 0.0],
+                _ => [0.0, 1.0, 0.0, 0.0],
             })
             .collect();
         write_keys(&idx, &mut cache, &mut scratch, &rows);
@@ -5581,43 +5543,35 @@ pub(crate) mod tests {
         let sel = idx
             .select(
                 &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
-                4,
+                8,
                 &cache,
                 &mut scratch,
                 backend.as_ref(),
             )
             .unwrap();
 
-        assert_eq!(sel, vec![0, 1, 2, 4]);
+        assert_eq!(sel, vec![0, 1, 2, 3, 8]);
         assert!(
-            !sel.contains(&5),
-            "with width 4 <= the 5 finite cells, the future cell loses to them"
+            sel.contains(&8),
+            "the query's own tail block is always visible"
         );
+        assert!(!sel.contains(&9), "future cells are never selected");
+        assert!(!sel.contains(&10), "future cells are never selected");
+        assert!(!sel.contains(&11), "future cells are never selected");
     }
 
-    /// The selection does **not** itself enforce causality: when the budget
-    /// exceeds the number of visible cells, `qsa_select_topk` still hands back
-    /// `-inf` future cells, exactly as the oracle does. The caller re-applies
-    /// the causal mask.
-    ///
-    /// `unit_indexer(4, 1, 4, 3)`, 8 keys, query at 4: `width =
-    /// min(8, 3 + 4 - 1) = 6`, but only cells 0-4 are visible (cell 4 via the
-    /// `1e9` own-block bias), so the sixth slot is the future cell 5.
+    /// The dense fast path is causal too: it returns only the visible cells,
+    /// never the future cells a larger cache may hold. `top_k = 8`, `r = 2`
+    /// gives `block_topk = 4`, so at `n_visible = 5` the two complete blocks
+    /// and the tail are all within budget and the selection is `0..=4`, while
+    /// the cached cells 5-7 stay out.
     #[test]
-    fn qsa_future_cells_may_be_returned_when_width_exceeds_visible() {
+    fn qsa_dense_selection_excludes_future_cells() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 3);
+        let idx = unit_indexer(4, 1, 2, 8);
         let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
-        let rows: Vec<[f32; 4]> = (0..8)
-            .map(|cell| {
-                if cell < 4 {
-                    [1.0, 0.0, 0.0, 0.0]
-                } else {
-                    [0.0, 1.0, 0.0, 0.0]
-                }
-            })
-            .collect();
+        let rows: Vec<[f32; 4]> = (0..8).map(|_| [1.0, 0.0, 0.0, 0.0]).collect();
         write_keys(&idx, &mut cache, &mut scratch, &rows);
 
         let sel = idx
@@ -5630,12 +5584,10 @@ pub(crate) mod tests {
             )
             .unwrap();
 
-        assert_eq!(sel, vec![0, 1, 2, 3, 4, 5]);
-        assert!(
-            sel.contains(&5),
-            "a future cell is returned when width exceeds the visible cells; \
-             the caller must re-apply the causal mask"
-        );
+        assert_eq!(sel, vec![0, 1, 2, 3, 4]);
+        assert!(!sel.contains(&5), "dense selection is still causal");
+        assert!(!sel.contains(&6), "dense selection is still causal");
+        assert!(!sel.contains(&7), "dense selection is still causal");
     }
 
     /// `qsa_select_topk` must order deterministically even when a score is
@@ -5913,12 +5865,13 @@ pub(crate) mod tests {
 
     /// Below the budget QSA is dense by construction, so `select` returns
     /// every cell and `attend` must reproduce a from-scratch dense GQA
-    /// attention exactly, bit for bit. `unit_indexer(4, 1, 4, 2)` with five
-    /// cached cells takes the dense fast path (`n_kv 5 <= width 5`).
+    /// attention exactly, bit for bit. `unit_indexer(4, 1, 4, 8)` has
+    /// `block_topk = 2`, which covers the one complete block at `n_visible = 5`,
+    /// so it takes the dense fast path.
     #[test]
     fn qsa_attend_dense_below_budget_is_bit_identical_to_dense() {
         let backend = default_backend();
-        let idx = unit_indexer(4, 1, 4, 2);
+        let idx = unit_indexer(4, 1, 4, 8);
         let mut cache = Qwen4ExpCache::new(2, 4, 4, 4, 8).unwrap();
         let mut scratch = QsaScratch::new(1, 4, 0);
         let rows: Vec<[f32; 4]> = (0..5).map(|c| [1.0, 0.25 * c as f32, 0.5, 0.0]).collect();
@@ -5964,8 +5917,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// `select` may return a future cell (`-inf`, not dropped), and `attend`
-    /// must re-apply the causal mask. The mask is tested **structurally**: two
+    /// `attend` must re-apply the causal mask even when handed a future cell
+    /// (the selection itself is causal; the mask is defensive). Tested
+    /// **structurally**: two
     /// caches that agree on every visible cell but hold *different finite* data
     /// at the future cell 5 must produce exactly the same output. Any path that
     /// lets future content reach the output — directly, or through a
@@ -5973,7 +5927,6 @@ pub(crate) mod tests {
     /// and fails, without relying on the leaked value being huge.
     #[test]
     fn qsa_attend_reapplies_the_causal_mask() {
-        let backend = default_backend();
         let idx = unit_indexer(4, 1, 4, 3);
         let rows: Vec<[f32; 4]> = (0..8)
             .map(|cell| {
@@ -6017,20 +5970,9 @@ pub(crate) mod tests {
         let q_data: Vec<f32> = (0..16).map(|i| 0.25 + 0.03 * i as f32).collect();
         let q = t(&q_data, &[4, 4]);
 
-        let sel = idx
-            .select(
-                &t(&[1.0, 0.0, 0.0, 0.0], &[4]),
-                4,
-                &a,
-                &mut sa,
-                backend.as_ref(),
-            )
-            .unwrap();
-        assert_eq!(sel, vec![0, 1, 2, 3, 4, 5]);
-        assert!(
-            sel.contains(&5),
-            "the fixture must actually return a future cell"
-        );
+        // The selection itself is causal; hand `attend` a selection that
+        // includes the future cell 5 to exercise its defensive mask.
+        let sel = vec![0u32, 1, 2, 3, 4, 5];
 
         let masked_a = attend(&q, &sel, 4, &a, 0.5).unwrap();
         let masked_b = attend(&q, &sel, 4, &b, 0.5).unwrap();
@@ -6990,16 +6932,16 @@ pub(crate) mod tests {
     /// wrong norm convention, a missed tensor) fails far past it and is named
     /// with its first divergent element.
     #[test]
-    #[ignore = "known HF divergence owned by Phase 6 Task 3 (QSA selection): the port \
-                selects QSA cells with a flat per-cell top-k of width \
-                `index_top_k + compress_ratio - 1` plus a tail bias, so when the flat \
-                top-k spills it attends one cell from an otherwise-unselected compressed \
-                block. HF selects whole blocks (`block_topk = indexer_budget / \
-                compress_ratio`) plus the unpooled tail. Forcing HF's selection (the \
-                `with_qsa_cell_override` test in the crate) makes every compared tensor \
-                match to fp32 noise, so the selection is the whole divergence; layer 3 \
-                (the QSA layer) is the first tensor that differs. Remove this ignore when \
-                Task 3 re-grounds the selection."]
+    #[ignore = "QSA selection is now HF-exact (layer 3 matches to ~7e-7), but the \
+                final `mixer_out` of the `[0..11]` probe still differs by 1.83e-4 at \
+                element 0 (token id 0). That token's widened residual is ~1.6e-3, so \
+                its RMS is at the `rms_norm_eps` floor (1e-6) and the head mixer's \
+                RMSNorm divides by a near-eps norm, amplifying the port's pre-existing \
+                ~7e-7 fp32 accumulation difference in the layer-2/3 residual; HF's own \
+                fp32-vs-fp64 noise on `mixer_out` is 2.4e-7. Feeding HF's exact layer-3 \
+                residual to the port's head mixer reproduces HF's `mixer_out`, so the \
+                mixer is correct and this residual is not selection. Remove this ignore \
+                when the residual accuracy or the head-mixer conditioning is re-grounded."]
     fn hf_reference_oracle_matches_logits_and_intermediates() {
         let ref_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -8391,12 +8333,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// QSA selection oracle capture (not an assertion): dumps the layer-3
-    /// indexer block scores, the per-cell expanded scores, and the selected
-    /// cells for the `[0..11]` probe, so they can be diffed against the
-    /// reference `indexer_score` / `indexer_score_tokens` / `indexer_top_k`
-    /// tensors. Writes to `$QWEN4EXP_QSA_OUT` (default
-    /// `/tmp/opencode/qsa-diag/rust`).
+    /// QSA selection capture (not an assertion): dumps the layer-3 indexer
+    /// block scores and the selected cells for the `[0..11]` probe, so they can
+    /// be diffed against HF `Qwen4ExpTextQSAIndexer`. Writes to
+    /// `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
     #[test]
     #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
     fn dump_qwen4exp_qsa_selection_for_oracle() {
@@ -8422,7 +8362,7 @@ pub(crate) mod tests {
         );
         records.sort_by_key(|r| r.position);
 
-        let mut body = String::from("position,n_kv,width,kind,index,value\n");
+        let mut body = String::from("position,n_kv,block_topk,kind,index,value\n");
         for r in &records {
             for (b, v) in r.block_scores.iter().enumerate() {
                 writeln!(
@@ -8430,20 +8370,8 @@ pub(crate) mod tests {
                     "{},{},{},block,{},{}",
                     r.position,
                     r.n_kv,
-                    r.width,
+                    r.block_topk,
                     b,
-                    fmt_g9(*v)
-                )
-                .expect("write to a String");
-            }
-            for (i, v) in r.expanded.iter().enumerate() {
-                writeln!(
-                    body,
-                    "{},{},{},expanded,{},{}",
-                    r.position,
-                    r.n_kv,
-                    r.width,
-                    i,
                     fmt_g9(*v)
                 )
                 .expect("write to a String");
@@ -8452,7 +8380,7 @@ pub(crate) mod tests {
                 writeln!(
                     body,
                     "{},{},{},cell,{},{}",
-                    r.position, r.n_kv, r.width, i, c
+                    r.position, r.n_kv, r.block_topk, i, c
                 )
                 .expect("write to a String");
             }
@@ -8462,11 +8390,10 @@ pub(crate) mod tests {
         eprintln!("wrote {name}");
     }
 
-    /// Runs the `[0..11]` probe with the **oracle's** layer-3 QSA selection
-    /// forced in (its tie-break on the tied boundary block) and dumps the full
-    /// trace in the oracle CSV shape. If the layer-3 divergence
-    /// collapses to f32 noise, the selection tie is the entire cause. Writes
-    /// to `$QWEN4EXP_QSA_OUT` (default `/tmp/opencode/qsa-diag/rust`).
+    /// Runs the `[0..11]` probe with HF's layer-3 QSA selection forced in and
+    /// dumps the full trace in the oracle CSV shape, so the port's own
+    /// selection can be shown to reproduce it. Writes to `$QWEN4EXP_QSA_OUT`
+    /// (default `/tmp/opencode/qsa-diag/rust`).
     #[test]
     #[ignore = "writes oracle-trace files under /tmp; run explicitly"]
     fn dump_qwen4exp_trace_with_oracle_qsa_selection() {
@@ -8476,18 +8403,20 @@ pub(crate) mod tests {
             .unwrap_or_else(|_| "/tmp/opencode/qsa-diag/rust".to_string());
         std::fs::create_dir_all(&out_dir).expect("create the qsa output dir");
 
-        // The oracle's `indexer_top_k` rows from
-        // `tests/fixtures/qwen4exp/trace/probe_0_1_2_..._11.trace.csv`, sorted
-        // ascending. Positions <= the budget take the dense path, so only
-        // these need an override.
+        // The tiny Rust fixture's whole-block selections for the `[0..11]`
+        // probe (`block_topk = 2` blocks plus the unpooled tail), which the
+        // port's own `select` now produces. Forcing them must therefore be a
+        // no-op: the override trace has to match the un-overridden one.
+        // Positions at or below the budget take the dense path, so only these
+        // need an override.
         let oracle_cells: [(usize, &[u32]); 7] = [
-            (5, &[0, 1, 3, 4, 5]),
+            (5, &[0, 1, 4, 5]),
             (6, &[0, 1, 4, 5, 6]),
-            (7, &[0, 1, 3, 6, 7]),
+            (7, &[0, 1, 6, 7]),
             (8, &[0, 1, 2, 3, 8]),
-            (9, &[2, 3, 5, 8, 9]),
+            (9, &[2, 3, 8, 9]),
             (10, &[2, 3, 4, 5, 10]),
-            (11, &[4, 5, 7, 10, 11]),
+            (11, &[4, 5, 10, 11]),
         ];
         let by_pos: HashMap<usize, Vec<u32>> =
             oracle_cells.iter().map(|(p, c)| (*p, c.to_vec())).collect();

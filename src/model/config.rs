@@ -384,8 +384,8 @@ pub struct QsaConfig {
     /// Indexer head dim; one shared key head
     /// (`{arch}.attention.indexer.key_length`).
     pub index_head_dim: usize,
-    /// Block budget (`{arch}.attention.indexer.top_k`). The selection width
-    /// is `index_top_k + compress_ratio - 1`.
+    /// Token budget (`{arch}.attention.indexer.top_k`, HF `indexer_budget`).
+    /// The indexer selects `index_top_k / compress_ratio` whole blocks.
     pub index_top_k: usize,
 }
 
