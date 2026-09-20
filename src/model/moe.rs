@@ -344,6 +344,12 @@ impl MoeRouter {
         &self,
         hidden_states: &Tensor,
     ) -> Result<ExpertSelection, crate::backend::BackendError> {
+        if self.top_k > self.num_experts {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router top_k {} exceeds num_experts {}",
+                self.top_k, self.num_experts
+            )));
+        }
         let h_data = hidden_states.as_f32()?;
         let w_data = self.weight.as_f32()?;
 
@@ -1306,6 +1312,23 @@ mod tests {
         // Weights should sum to ~1.0
         let weight_sum: f32 = selection.weights[0].iter().sum();
         assert!((weight_sum - 1.0).abs() < 0.01);
+    }
+
+    /// `from_weight` derives `num_experts` from the router weight's shape and
+    /// takes `top_k` separately, so a malformed config can declare more
+    /// selections than experts. `route` must return an error rather than
+    /// slicing `indexed_logits[..top_k]` past the end.
+    #[test]
+    fn router_rejects_top_k_above_num_experts() {
+        // GGML shape convention: [hidden_dim, num_experts] = [4, 2].
+        let weight = Tensor::zeros(vec![4, 2], DType::F32);
+        let router = MoeRouter::from_weight(weight, 3, false, false);
+        let hidden = Tensor::zeros(vec![4], DType::F32);
+        let err = router.route(&hidden).unwrap_err();
+        assert!(
+            matches!(err, crate::backend::BackendError::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
     }
 
     /// A1: `renormalize_topk=false` (HF `norm_topk_prob=false`) must yield

@@ -368,7 +368,10 @@ impl DistributedModel {
     fn run_pipeline(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let backend = ctx.backend.as_ref();
 
-        let new_pos = ctx.position + tokens.len();
+        let new_pos = ctx
+            .position
+            .checked_add(tokens.len())
+            .ok_or_else(|| ModelError::ConfigError("distributed position overflow".into()))?;
         if new_pos > self.config.max_seq_len {
             return Err(ModelError::ContextLengthExceeded {
                 current: new_pos,

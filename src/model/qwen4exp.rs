@@ -1314,6 +1314,9 @@ pub struct QsaScratch {
     pooled: Tensor,
     /// RoPE staging `[1, 1, index_rope_dims]` (one row at a time).
     rope: Tensor,
+    /// Selection-bias staging `[n_kv]`, reused across tokens so the QSA top-k
+    /// does not reallocate it on every token.
+    expanded: Vec<f32>,
 }
 
 impl QsaScratch {
@@ -1325,6 +1328,7 @@ impl QsaScratch {
             q: Tensor::zeros(vec![index_n_heads * index_head_dim], DType::F32),
             pooled: Tensor::zeros(vec![index_head_dim], DType::F32),
             rope: Tensor::zeros(vec![1, 1, rope_dims.max(1)], DType::F32),
+            expanded: Vec::new(),
         }
     }
 }
@@ -1771,7 +1775,9 @@ impl Qwen4ExpAttn {
         // unpooled cells — the incomplete tail — carries the same value. The
         // causal mask then drops future cells.
         let tail_start = (position + 1) / r * r;
-        let mut expanded = vec![0.0f32; n_kv];
+        scratch.expanded.clear();
+        scratch.expanded.resize(n_kv, 0.0);
+        let expanded = &mut scratch.expanded;
         for (cell, slot) in expanded.iter_mut().enumerate().take(n_full * r) {
             let block_start = (cell / r) * r;
             *slot = scores[cell / r]
@@ -1789,7 +1795,7 @@ impl Qwen4ExpAttn {
                 *slot = f32::NEG_INFINITY;
             }
         }
-        let cells = qsa_select_topk(&expanded, width);
+        let cells = qsa_select_topk(expanded, width);
         #[cfg(test)]
         let cells = QSA_CELL_OVERRIDE
             .with(|cell| {
@@ -1804,7 +1810,7 @@ impl Qwen4ExpAttn {
             n_kv,
             width,
             block_scores: scores,
-            expanded,
+            expanded: expanded.clone(),
             cells: cells.clone(),
         });
         Ok(cells)
@@ -2553,13 +2559,18 @@ impl PleHistory {
     /// `hist` positions (the conv's receptive field, `(kernel - 1) * ngram`).
     /// The buffer starts all-zero and `valid == 0`, so the conv's oldest taps
     /// read pre-sequence padding until tokens are pushed.
-    pub fn new(channels: usize, hist: usize) -> Self {
-        Self {
-            buf: vec![0.0; channels * hist],
+    pub fn new(channels: usize, hist: usize) -> ModelResult<Self> {
+        let len = channels.checked_mul(hist).ok_or_else(|| {
+            ModelError::ConfigError(format!(
+                "PLE history {channels} channels * {hist} positions overflows usize"
+            ))
+        })?;
+        Ok(Self {
+            buf: vec![0.0; len],
             valid: 0,
             hist,
             channels,
-        }
+        })
     }
 
     /// The `[channels, hist]` history slice `PleLayer::forward` expects.
@@ -2717,8 +2728,12 @@ impl Qwen4ExpState {
                         config.hidden_size
                     ))
                 })?;
-                let hist = (ple_conv_kernel - 1) * ngram_size;
-                ple_history.push(Some(PleHistory::new(channels, hist)));
+                let hist = (ple_conv_kernel - 1).checked_mul(ngram_size).ok_or_else(|| {
+                    ModelError::ConfigError(format!(
+                        "qwen4exp layer {i}: PLE history depth ({ple_conv_kernel} - 1) * ngram_size {ngram_size} overflows usize"
+                    ))
+                })?;
+                ple_history.push(Some(PleHistory::new(channels, hist)?));
             } else {
                 ple_history.push(None);
             }
@@ -2754,8 +2769,12 @@ impl Qwen4ExpState {
             bytes += (c.k.numel() + c.v.numel() + c.indexer_k.numel()) * f32_bytes;
         }
         for s in self.scratches.iter().flatten() {
-            bytes +=
-                (s.k_raw.numel() + s.q.numel() + s.pooled.numel() + s.rope.numel()) * f32_bytes;
+            bytes += (s.k_raw.numel()
+                + s.q.numel()
+                + s.pooled.numel()
+                + s.rope.numel()
+                + s.expanded.len())
+                * f32_bytes;
         }
         for h in self.ple_history.iter().flatten() {
             bytes += h.buf.len() * f32_bytes;
@@ -3146,6 +3165,40 @@ fn validate_qwen4exp_moe_scale(qe: &Qwen4ExpConfig) -> ModelResult<()> {
     Ok(())
 }
 
+/// Reject an expert mesh the generic `load_moe_layer` cannot build.
+///
+/// qwen4exp is always MoE, but the shared classifier reads `expert_count`,
+/// `expert_used_count` and `expert_feed_forward_length` with `unwrap_or(0)`.
+/// `load_moe_layer` divides `intermediate_size` by `expert_used_count` when the
+/// expert width is absent (division by zero) and the router slices
+/// `[..expert_used_count]` (a range panic when it exceeds `expert_count`), so a
+/// malformed GGUF would abort `Engine::load` instead of returning a named
+/// error. The V41 builder guards the identical class (`deepseek_v41.rs:5379`).
+fn validate_qwen4exp_moe_geometry(config: &ModelConfig) -> ModelResult<()> {
+    if config.num_experts == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: "qwen4exp.expert_count".into(),
+            message: "qwen4exp is always MoE: expert_count must be nonzero".into(),
+        });
+    }
+    if config.num_experts_per_token == 0 || config.num_experts_per_token > config.num_experts {
+        return Err(ModelError::InvalidMetadata {
+            key: "qwen4exp.expert_used_count".into(),
+            message: format!(
+                "must be within [1, expert_count {}], got {}",
+                config.num_experts, config.num_experts_per_token
+            ),
+        });
+    }
+    if config.expert_intermediate_size == 0 {
+        return Err(ModelError::InvalidMetadata {
+            key: "qwen4exp.expert_feed_forward_length".into(),
+            message: "qwen4exp is always MoE: expert_feed_forward_length must be nonzero".into(),
+        });
+    }
+    Ok(())
+}
+
 /// Cross-check the loaded hyper-connection blocks, PLE conv kernels and PLE
 /// table against the `qwen4exp.*` metadata that describes them.
 ///
@@ -3329,6 +3382,7 @@ pub fn load_qwen4exp_layers_in(
         .as_ref()
         .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
     validate_qwen4exp_moe_scale(qe)?;
+    validate_qwen4exp_moe_geometry(config)?;
     if qe.recurrent_layers.len() != num_layers || qe.ple_layers.len() != num_layers {
         return Err(ModelError::InvalidMetadata {
             key: "qwen4exp.attention.recurrent_layers".into(),
@@ -3524,9 +3578,11 @@ fn ple_row_indices(
     let ngram = geometry.ngram_size;
     let eos = geometry.eos_token_id;
     let mut rows = Vec::with_capacity(n_heads * tokens.len());
+    // Reuse one window across tokens; every slot is reassigned each pass, so
+    // the hot path does not allocate a window per token.
+    let mut window = vec![eos; ngram];
     for (t, &tok) in tokens.iter().enumerate() {
         let cur = base_pos + t;
-        let mut window = vec![eos; ngram];
         for (s, slot) in window.iter_mut().enumerate() {
             *slot = if s == 0 {
                 tok
@@ -5065,7 +5121,7 @@ pub(crate) mod tests {
     #[test]
     fn ple_history_right_aligns_the_live_tokens() {
         // channels = 2, hist = 3.
-        let mut h = PleHistory::new(2, 3);
+        let mut h = PleHistory::new(2, 3).unwrap();
         // One token: (ch0=1, ch1=2).
         h.push(&[1.0, 2.0], 1);
         // Right-aligned: column 2 holds the token, columns 0-1 are zero.
@@ -5092,7 +5148,7 @@ pub(crate) mod tests {
         let hist = 3; // (kernel-1)*dilation with kernel 2, dilation 3
 
         // Two tokens decoded one at a time; only 2 < hist positions are live.
-        let mut h = PleHistory::new(channels, hist);
+        let mut h = PleHistory::new(channels, hist).unwrap();
         h.push(&[10.0, 11.0], 1);
         h.push(&[20.0, 21.0], 1);
 
@@ -5117,7 +5173,7 @@ pub(crate) mod tests {
     /// rest, never reading past the slice or writing a partial token.
     #[test]
     fn ple_history_truncates_a_short_norm_instead_of_panicking() {
-        let mut h = PleHistory::new(2, 3);
+        let mut h = PleHistory::new(2, 3).unwrap();
         // Claims 2 tokens but supplies one token (2 values) plus a stray third
         // value: floor(3 / 2) = 1 usable token, so only (10, 11) is kept.
         h.push(&[10.0, 11.0, 12.0], 2);
@@ -5125,7 +5181,7 @@ pub(crate) mod tests {
 
         // A `norm` shorter than one token contributes nothing at all (no
         // partial-channel write) and must not panic either.
-        let mut h = PleHistory::new(2, 3);
+        let mut h = PleHistory::new(2, 3).unwrap();
         h.push(&[99.0], 1);
         assert_eq!(h.as_slice(), &[0.0; 6]);
     }
@@ -5136,13 +5192,25 @@ pub(crate) mod tests {
     /// leaves untouched.
     #[test]
     fn ple_history_empty_geometry_is_a_noop() {
-        let mut zero_hist = PleHistory::new(2, 0);
+        let mut zero_hist = PleHistory::new(2, 0).unwrap();
         zero_hist.push(&[1.0, 2.0], 1);
         assert!(zero_hist.as_slice().is_empty());
 
-        let mut zero_channels = PleHistory::new(0, 3);
+        let mut zero_channels = PleHistory::new(0, 3).unwrap();
         zero_channels.push(&[1.0, 2.0], 1);
         assert!(zero_channels.as_slice().is_empty());
+    }
+
+    /// `PleHistory::new` is public; an overflowing `channels * hist` must be
+    /// a config error rather than wrapping into a bogus buffer length (debug:
+    /// a multiply-overflow panic; release: a far-too-small allocation).
+    #[test]
+    fn ple_history_rejects_overflowing_allocation() {
+        match PleHistory::new(usize::MAX, 2) {
+            Err(ModelError::ConfigError(_)) => {}
+            other => panic!("expected ConfigError, got {other:?}"),
+        }
+        assert_eq!(PleHistory::new(2, 3).unwrap().as_slice().len(), 6);
     }
 
     // ------------------------------------------------------------------
@@ -7364,6 +7432,72 @@ pub(crate) mod tests {
         // The boundary still builds: the configured kernel is a valid history.
         Qwen4ExpState::for_layers(&layers, &config, hc, kernel, ngram)
             .expect("the configured kernel must still build");
+    }
+
+    /// qwen4exp is always MoE, but the shared classifier reads the expert mesh
+    /// with `unwrap_or(0)`. `load_moe_layer` divides `intermediate_size` by
+    /// `expert_used_count` when the expert width is absent and the router
+    /// slices `[..expert_used_count]`, so each malformed mesh must be a named
+    /// `InvalidMetadata` at load, not a division-by-zero or slice panic.
+    #[test]
+    fn qwen4exp_rejects_malformed_expert_mesh() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-mesh.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let base = loader.config().clone();
+        let n_layers = base.num_layers;
+
+        type Mutator = fn(&mut ModelConfig);
+        let cases: [(&str, Mutator); 4] = [
+            ("expert_count", |c: &mut ModelConfig| c.num_experts = 0),
+            ("expert_used_count", |c: &mut ModelConfig| {
+                c.num_experts_per_token = 0;
+                // Also drop the expert width so the absent-width fallback
+                // would divide by zero without the guard.
+                c.expert_intermediate_size = 0;
+            }),
+            ("expert_used_count", |c: &mut ModelConfig| {
+                c.num_experts_per_token = c.num_experts + 1
+            }),
+            ("expert_feed_forward_length", |c: &mut ModelConfig| {
+                c.expert_intermediate_size = 0
+            }),
+        ];
+        for (key, mutate) in cases {
+            let mut cfg = base.clone();
+            mutate(&mut cfg);
+            let err = load_qwen4exp_layers_in(&loader, 0..n_layers, &cfg)
+                .expect_err("a malformed expert mesh must be rejected at load");
+            match err {
+                ModelError::InvalidMetadata { key: k, .. } => {
+                    assert!(k.ends_with(key), "expected key ending in {key}, got {k}");
+                }
+                other => panic!("{key}: expected InvalidMetadata, got {other:?}"),
+            }
+        }
+    }
+
+    /// `ple.conv_kernel == 1` sizes `Qwen4ExpState`'s PLE history depth as
+    /// `conv_kernel - 1 == 0` while the loaded conv still has taps, so the
+    /// checkpoint would load and then fail at forward. The parser must reject
+    /// it, mirroring the GDN `ssm.conv_kernel < 2` guard.
+    #[test]
+    fn qwen4exp_parse_rejects_ple_conv_kernel_below_two() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp-ple-kernel.gguf");
+        write_qwen4exp_model_gguf_with_geometry_override(&path, GeometryOverride::PleConvKernel(1));
+        // `ModelLoader` is not `Debug`, so `unwrap_err` is unavailable.
+        let err = match ModelLoader::load(&path) {
+            Ok(_) => panic!("ple.conv_kernel 1 must be rejected at parse"),
+            Err(err) => err,
+        };
+        match err {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("ple.conv_kernel"), "got key {key}");
+            }
+            other => panic!("expected InvalidMetadata, got {other:?}"),
+        }
     }
 
     /// The oracle threads `hparams.expert_weights_scale` into `build_moe_ffn`

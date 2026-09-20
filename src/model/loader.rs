@@ -1783,10 +1783,12 @@ impl ModelLoader {
             let eos_token_id = req_u32("ple.eos_token_id")?;
             let head_dim = req_u32("embedding_length_per_layer_input")? as usize;
 
-            if conv_kernel == 0 {
+            if conv_kernel < 2 {
                 return Err(ModelError::InvalidMetadata {
                     key: format!("{arch}.ple.conv_kernel"),
-                    message: "must be nonzero".into(),
+                    message: format!(
+                        "must be at least 2 (the PLE history depth is conv_kernel - 1), got {conv_kernel}"
+                    ),
                 });
             }
             if head_dim == 0 {
@@ -4433,7 +4435,14 @@ pub(crate) fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> Mode
     let expert_ffn_dim = if config.expert_intermediate_size > 0 {
         config.expert_intermediate_size
     } else {
-        config.intermediate_size / config.num_experts_per_token
+        config
+            .intermediate_size
+            .checked_div(config.num_experts_per_token)
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "MoE layer {layer_idx}: expert_used_count is 0 and the expert width is absent, so it cannot be derived"
+                ))
+            })?
     };
 
     // Router/gate weights: [hidden_dim, num_experts]
