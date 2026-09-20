@@ -9031,8 +9031,8 @@ pub(crate) mod tests {
         );
     }
 
-    /// Greedy generation through the real chat prompt, with and without the
-    /// BOS the port currently prepends. Compared against llama.cpp's own
+    /// Greedy generation through the real chat prompt, with and without an
+    /// explicit BOS (`add_bos` false/true). Compared against llama.cpp's own
     /// `llama-cli` output for the same prompt (which does not add BOS).
     #[test]
     #[ignore = "needs the real 28.4 GB checkpoint"]

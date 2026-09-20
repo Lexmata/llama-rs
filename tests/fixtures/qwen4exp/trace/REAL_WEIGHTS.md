@@ -762,3 +762,14 @@ faster than CPU; the end-to-end CLI wall is load-dominated.
   fused engine never sees them; only the tiny fixture covers them.
 - At the full 262144 context the device KV cache alone is ~12 GiB, so the
   fused engine moves the host KV to the device rather than eliminating KV.
+
+# Follow-up #2 resolved: BOS default (2026-09-19)
+
+The secondary BOS bug in the Verdict above and recommended follow-up #2 are
+fixed in `208370a` ("qwen4exp: fix src-side review findings"): when
+`tokenizer.ggml.add_bos_token` is absent, the port now uses the
+tokenizer-family default (`Tokenizer::default_add_bos`) instead of falling
+back to "a BOS id exists". Byte-level BPE (Qwen/GPT-2) adds no synthetic
+BOS; other families still add one when defined. The earlier statement that
+the BOS default "is orthogonal and still worth fixing" is historical; no
+follow-up remains.

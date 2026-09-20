@@ -19,8 +19,8 @@
 #
 # Addresses are the 10.99.0.x interconnect IPs: short hostnames do not resolve
 # between the sparks. `use_gpu = false` keeps both stages on the CPU (the
-# per-op CUDA shard is a later task); `streaming` is off because a `local_load`
-# qwen4exp shard owns its whole range resident.
+# per-op CUDA shard lives in cluster-qwen4exp-pipeline-gpu.toml); `streaming`
+# is off because a `local_load` qwen4exp shard owns its whole range resident.
 #
 # Shards (run one per remote host BEFORE the coordinator):
 #   llama-rs shard --port 50052 --name spark2
