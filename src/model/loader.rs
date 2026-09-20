@@ -1950,6 +1950,23 @@ impl ModelLoader {
             }
         }
 
+        // A model whose full-attention layers carry no QSA block size runs those
+        // layers dense, silently skipping the indexer even though the file
+        // supplies its geometry and weights (the ratio is not re-derivable from
+        // the indexer keys alone: a global `indexer_compress_ratio` is not part
+        // of this format). Dense is a valid mode -- the unit fixtures rely on it
+        // -- so warn rather than refuse, but make the divergence visible.
+        let attention_layers = (0..n_layers).filter(|&i| !recurrent_layers[i]).count();
+        if attention_layers > 0 && compress_ratios.iter().take(n_layers).all(|&r| r == 0) {
+            tracing::warn!(
+                arch = arch,
+                attention_layers = attention_layers,
+                index_top_k = index_top_k,
+                "qwen4exp: full-attention layers present but every compress_ratio is 0; \
+                 QSA is not engaged and those layers run dense attention"
+            );
+        }
+
         // ---- routed-expert scale ----
         // Qwen4Exp defines no routed-expert scale (HF's `Qwen4ExpTextTopKRouter`
         // softmaxes, top-k's and renormalizes; its config has no
@@ -9046,6 +9063,58 @@ mod plan_tests {
         assert_eq!(q.index_n_heads, 4);
         assert_eq!(q.index_head_dim, 128);
         assert_eq!(q.index_top_k, 512);
+    }
+
+    /// The dense-QSA schedule (attention layers present, every
+    /// `compress_ratios` entry 0) is accepted -- the indexer weights load and
+    /// are never used -- but must be announced. Capture the warning with a
+    /// scoped subscriber so the guard cannot regress to silence.
+    #[test]
+    fn qwen4exp_warns_when_attention_layers_have_no_qsa_schedule() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Flag(Arc<AtomicBool>);
+        impl tracing::Subscriber for Flag {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct V<'a>(&'a AtomicBool);
+                impl tracing::field::Visit for V<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message"
+                            && format!("{value:?}").contains("QSA is not engaged")
+                        {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut v = V(&self.0);
+                event.record(&mut v);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
+            ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
+        });
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "a full-attention layer with no QSA block must warn"
+        );
     }
 
     /// `compress_ratios` is the per-layer QSA block schedule
