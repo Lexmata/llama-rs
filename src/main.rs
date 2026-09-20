@@ -3026,9 +3026,12 @@ fn run_convert(
         "q6_k" | "q6k" => GgmlType::Q6K,
         "q8_0" | "q8" => GgmlType::Q8_0,
         "f32" => GgmlType::F32,
+        "bf16" => GgmlType::BF16,
+        "f16" => GgmlType::F16,
         other => {
             return Err(format!(
-                "unknown quantization {other:?}; expected one of q4_k, q5_k, q6_k, q8_0, f32"
+                "unknown quantization {other:?}; expected one of q4_k, q5_k, q6_k, q8_0, \
+                 f32, bf16, f16"
             )
             .into());
         }

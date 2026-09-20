@@ -125,6 +125,7 @@ pub fn convert_directory(
         .unmapped_tensor_names()
         .into_iter()
         .filter(|n| !crate::safetensors::is_quant_scale_companion(n))
+        .filter(|n| !crate::safetensors::qwen4exp::is_metadata_buffer(n))
         .collect();
 
     // Build the plan from the tensors as they will be WRITTEN (internal
@@ -166,7 +167,14 @@ pub fn convert_directory(
     // Architecture + tokenizer metadata. Both go in shard 1 only, which is
     // where `GgufFile::open` reads the canonical copy from.
     let arch = arch_key_prefix(&loader.architecture());
-    let mut metadata = model_config_to_metadata(loader.config(), arch);
+    let mut metadata = if loader.architecture() == crate::model::Architecture::Qwen4Exp {
+        // Qwen4Exp's schedule/PLE/SSM geometry is not representable in
+        // `ModelConfig`, so it is emitted from the HF config directly.
+        let ple = super::qwen4exp::ple_consts(&loader)?;
+        super::qwen4exp::metadata(loader.hf_config(), arch, ple.as_ref())?
+    } else {
+        model_config_to_metadata(loader.config(), arch)
+    };
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => {
@@ -230,7 +238,14 @@ pub(crate) fn checkpoint_metadata(
     src_dir: &Path,
 ) -> Result<Vec<(String, MetadataValue)>, GgufError> {
     let arch = arch_key_prefix(&loader.architecture());
-    let mut metadata = model_config_to_metadata(loader.config(), arch);
+    let mut metadata = if loader.architecture() == crate::model::Architecture::Qwen4Exp {
+        // Qwen4Exp's schedule/PLE/SSM geometry is not representable in
+        // `ModelConfig`, so it is emitted from the HF config directly.
+        let ple = super::qwen4exp::ple_consts(loader)?;
+        super::qwen4exp::metadata(loader.hf_config(), arch, ple.as_ref())?
+    } else {
+        model_config_to_metadata(loader.config(), arch)
+    };
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => tracing::warn!(
@@ -328,14 +343,32 @@ fn write_shard(
         // block sizes cannot divide land there -- but it is not a
         // QUANTIZATION, and `quantize_from_f32` rejects it. Write the
         // little-endian f32 bytes directly.
-        let bytes = if planned.target == GgmlType::F32 {
-            let mut raw = Vec::with_capacity(f32_data.len() * 4);
-            for v in f32_data.iter() {
-                raw.extend_from_slice(&v.to_le_bytes());
+        // F32, F16 and BF16 are storage dtypes, not quantizations, so they
+        // are written as raw little-endian elements; `quantize_from_f32`
+        // only handles the block-quantized targets.
+        let bytes = match planned.target {
+            GgmlType::F32 => {
+                let mut raw = Vec::with_capacity(f32_data.len() * 4);
+                for v in f32_data.iter() {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                raw
             }
-            raw
-        } else {
-            crate::gguf::quantize::quantize_from_f32(&f32_data, planned.target)?
+            GgmlType::BF16 => {
+                let mut raw = Vec::with_capacity(f32_data.len() * 2);
+                for v in f32_data.iter() {
+                    raw.extend_from_slice(&half::bf16::from_f32(*v).to_le_bytes());
+                }
+                raw
+            }
+            GgmlType::F16 => {
+                let mut raw = Vec::with_capacity(f32_data.len() * 2);
+                for v in f32_data.iter() {
+                    raw.extend_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+                }
+                raw
+            }
+            _ => crate::gguf::quantize::quantize_from_f32(&f32_data, planned.target)?,
         };
         // A hard check, not a debug_assert. The planner's byte figure is what
         // `split.tensors.count` and the shard partition were computed from,

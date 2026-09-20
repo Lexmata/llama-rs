@@ -103,7 +103,17 @@ impl ConversionPlan {
 ///   int4 MTP head measured ~0% draft acceptance, which makes speculative
 ///   decoding worse than useless.
 pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType) -> GgmlType {
-    if shape.len() != 2 {
+    // 1-D tensors are norms and biases: a rounding error of the file's size,
+    // consumed as raw f32 slices, so they always stay F32.
+    if shape.len() == 1 {
+        return GgmlType::F32;
+    }
+    // Block quantizers operate on a flat element stream, and the existing
+    // conversion leaves higher-rank tensors F32. An unquantized run (F32,
+    // F16, BF16) may carry any rank, so a bf16 export covers its 3-D routed
+    // experts instead of doubling them to F32.
+    let unquantized = matches!(default, GgmlType::F32 | GgmlType::F16 | GgmlType::BF16);
+    if shape.len() != 2 && !unquantized {
         return GgmlType::F32;
     }
 
@@ -114,7 +124,9 @@ pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType
         || name.ends_with(".gate.weight")
         || name.contains("e_score_correction");
 
-    let wanted = if forced_high_precision {
+    // A bf16/f16 run is a matching-precision export: every 2-D weight should
+    // carry the source dtype, so the Q8_0 router/MTP override is suppressed.
+    let wanted = if forced_high_precision && !matches!(default, GgmlType::BF16 | GgmlType::F16) {
         GgmlType::Q8_0
     } else {
         default
@@ -381,6 +393,35 @@ mod tests {
     /// size must degrade, not abort. K-quants need 256-element blocks, and
     /// failing a multi-hour conversion over one odd-shaped tensor is the
     /// wrong trade.
+    /// A bf16 export is a matching-precision file, so the 3-D routed-expert
+    /// tensors (the bulk of a MoE checkpoint) must carry bf16 rather than
+    /// falling back to F32, while 1-D norms stay F32 and the Q8_0 router
+    /// override is suppressed.
+    #[test]
+    fn bf16_export_covers_3d_experts_and_suppresses_the_router_override() {
+        // 3-D expert: [hidden, ffn, experts].
+        assert_eq!(
+            resolve_target_type("blk.0.ffn_down_exps.weight", &[16, 6, 3], GgmlType::BF16),
+            GgmlType::BF16
+        );
+        // Same tensor under the quantized default keeps the historical F32
+        // fallback.
+        assert_eq!(
+            resolve_target_type("blk.0.ffn_down_exps.weight", &[16, 6, 3], GgmlType::Q4K),
+            GgmlType::F32
+        );
+        // Router is no longer forced to Q8_0 under a bf16 export.
+        assert_eq!(
+            resolve_target_type("blk.0.mlp.gate.weight", &[256, 16], GgmlType::BF16),
+            GgmlType::BF16
+        );
+        // 1-D norm stays F32.
+        assert_eq!(
+            resolve_target_type("blk.0.hc_attn_norm.weight", &[48], GgmlType::BF16),
+            GgmlType::F32
+        );
+    }
+
     #[test]
     fn a_non_divisible_tensor_falls_back_instead_of_failing() {
         // 32 * 3 = 96: a multiple of Q8_0's block (32) but not Q4_K's (256),
