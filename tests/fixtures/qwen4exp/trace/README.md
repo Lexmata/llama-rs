@@ -121,7 +121,7 @@ same tensor. The join key is `(name, layer, phase)`:
 | `hc_norm/hc_gate/hc_mixed/hc_inject`, `mix_attn` | same | `occ == 0` |
 | `hc_norm/hc_gate/hc_mixed/hc_inject`, `mix_ffn` | same | `occ == 1` |
 | `linear_attn_out`, `mixer` (layers 0-2) | `linear_attn_out`, `mixer` | GDN recurrent layers |
-| `attn_output`, `mixer` (layer 3) | `attn_output`, `mixer` | full-attention layer |
+| `attn_output`, `mixer` (layer 3) | `attn_output`, `mixer` | QSA compressed-attention layer (compress ratio 2) |
 | `ffn_out`, `ffn` | `ffn_out`, `ffn` | all layers |
 | `hc_combine`, `combine_attn` | `hc_combine`, `combine_attn` | after attention |
 | **`l_last`, `combine_ffn`** | **`hc_combine`, `combine_ffn`** | llama.cpp cb()s the second combine as `l_last` on the same tensor, so it is only observable as `l_last` |
@@ -142,8 +142,9 @@ attention on recurrent layers; the Rust mixer for those layers is
   layer's FFN/combine and the head, by **≤ 1.0e-6 absolute** (f32 matmul
   blocking), far below the ~1e-3 residual. The traces are the full-graph
   variant precisely because Rust is a full-graph implementation.
-- **Layer 3 has no `linear_attn_out`** (it is full attention; the fixture's
-  `compress_ratios = [0,0,0,2]`). `linear_attn_out` is present for layers 0-2.
+- **Layer 3 has no `linear_attn_out`** (it is QSA compressed attention; the
+  fixture's `compress_ratios = [0,0,0,2]` makes `compress_ratios[3] = 2` the only
+  compressed-attention layer). `linear_attn_out` is present for layers 0-2.
 - The head mixer's `hc_mixed` tensor is the same tensor as `result_norm`, so it
   appears only as `result_norm`.
 - `result_output` for the last token equals the harness's logits exactly; it is
