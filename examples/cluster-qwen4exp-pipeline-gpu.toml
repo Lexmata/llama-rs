@@ -34,7 +34,7 @@
 #     --distributed examples/cluster-qwen4exp-pipeline-gpu.toml \
 #     -p "The quick brown fox jumps over the lazy dog." -n 16 -t 0.0 --ctx-len 512
 
-model_path = "/home/joseph/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf"
+model_path = "/home/joseph/models/qwen4-q4/qwen3.8-flash-coder-q4-00001-of-00002.gguf"
 
 # Every shard opens `model_path` on its own disk instead of receiving tensors
 # from the coordinator. This is the only mode the qwen4exp shard supports.
