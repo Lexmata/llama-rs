@@ -184,6 +184,20 @@ impl DistributedModel {
     /// while building it. A row is a few KB.
     fn embedding_row(&self, token: usize, backend: &dyn Backend) -> ModelResult<Vec<f32>> {
         let hidden = self.config.hidden_size;
+        // `row_bytes` is derived from the config, so a table narrower than
+        // `hidden` silently gathers a prefix of each row. The buffer-length
+        // guard below only catches rows past the end, so check the width here
+        // as `gather_token_embeddings` does on the single-node path.
+        let table_width = self.token_embedding.shape().first().copied().unwrap_or(0);
+        if table_width != hidden {
+            return Err(ModelError::InvalidMetadata {
+                key: "token_embd.weight".into(),
+                message: format!(
+                    "token_embd.weight row width {table_width} does not match hidden_size \
+                     {hidden}"
+                ),
+            });
+        }
         let dtype = self.token_embedding.dtype();
         let bs = dtype.block_size();
         if !hidden.is_multiple_of(bs) {

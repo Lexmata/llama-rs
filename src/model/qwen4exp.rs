@@ -2858,12 +2858,6 @@ impl Qwen4ExpSequenceState {
         self.poisoned = true;
     }
 
-    /// Record that a forward completed consistently through the end of the
-    /// range, clearing any earlier poison.
-    pub fn commit(&mut self) {
-        self.poisoned = false;
-    }
-
     /// Resident bytes of this bundle: the QSA/PLE caches plus the DeltaNet
     /// recurrent state. Mamba variants are not used by `qwen4exp`, so a
     /// non-DeltaNet layer (impossible for this architecture) contributes
@@ -3123,6 +3117,19 @@ pub fn gather_token_embeddings(
                 message: format!("Token ID {t} exceeds vocab size {vocab}"),
             });
         }
+    }
+    // The row stride below is derived from the caller's `n_embd`, so a table
+    // whose own row width disagrees silently gathers a prefix of each row
+    // (wrong logits, no error). The token-id bound cannot see that, and the
+    // buffer-length guard only fires for rows past the end.
+    let table_width = table.shape().first().copied().unwrap_or(0);
+    if table_width != n_embd {
+        return Err(ModelError::InvalidMetadata {
+            key: "token_embd.weight".into(),
+            message: format!(
+                "token_embd.weight row width {table_width} does not match hidden_size {n_embd}"
+            ),
+        });
     }
     let dtype = table.dtype();
     let block = dtype.block_size();
@@ -7332,6 +7339,30 @@ pub(crate) mod tests {
         );
         // Row 2 is all 3.0 and row 0 all 1.0: the order is not sorted.
         assert!((got[0] - 3.0).abs() < 1e-2 && (got[n_embd] - 1.0).abs() < 1e-2);
+    }
+
+    /// `gather_token_embeddings` derives its row stride from the caller's
+    /// `n_embd`. A table whose own row width disagrees would otherwise gather
+    /// a prefix of each row -- wrong logits with no error -- so the width must
+    /// be cross-checked and reported as `InvalidMetadata`.
+    #[test]
+    fn gather_token_embeddings_rejects_table_width_mismatch() {
+        let backend = CpuBackend::new();
+        // Table rows are 8 wide; the caller claims 4.
+        let table = Tensor::zeros(vec![8, 3], DType::F32);
+        let err = gather_token_embeddings(&table, 3, 4, &[0], &backend).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "expected InvalidMetadata, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("row width"),
+            "the error must name the width mismatch: {err}"
+        );
+
+        // The matching width still gathers the full row.
+        let got = gather_token_embeddings(&table, 3, 8, &[0], &backend).unwrap();
+        assert_eq!(got.len(), 8);
     }
 
     /// Public `forward` entry points must reject empty input and an over-long

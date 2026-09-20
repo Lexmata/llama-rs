@@ -1207,13 +1207,13 @@ fn forward_on(
                 &mut seq.recurrent,
                 backend.as_ref(),
             ) {
-                Ok(out) => {
-                    seq.commit();
-                    out
-                }
+                Ok(out) => out,
                 Err(e) => {
                     // The caches and recurrence may hold a partial write; a
-                    // retry must rebuild rather than resume over it.
+                    // retry must rebuild rather than resume over it. The
+                    // poison bit is never cleared here: the `is_poisoned`
+                    // guard above refuses the next forward, and only a
+                    // rebuild at position 0 (or `reset`) starts clean again.
                     seq.poison();
                     return Err(Status::internal(format!(
                         "qwen4exp forward failed at layers {}..{}: {e}",

@@ -311,6 +311,10 @@ impl MoeRouter {
 
     /// Create from existing weight tensor.
     /// GGML shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
+    ///
+    /// Only a 2-D weight carries an expert count; a 1-D (or scalar) weight is
+    /// recorded with a best-effort count here so construction cannot panic, and
+    /// [`route`](Self::route) rejects it before any per-expert slice.
     pub fn from_weight(
         weight: Tensor,
         top_k: usize,
@@ -318,7 +322,11 @@ impl MoeRouter {
         renormalize_topk: bool,
     ) -> Self {
         let shape = weight.shape();
-        let num_experts = if shape.len() >= 2 { shape[1] } else { shape[0] };
+        let num_experts = match shape.len() {
+            0 => 0,
+            1 => shape[0],
+            _ => shape[1],
+        };
         Self {
             weight,
             num_experts,
@@ -347,6 +355,16 @@ impl MoeRouter {
         &self,
         hidden_states: &Tensor,
     ) -> Result<ExpertSelection, crate::backend::BackendError> {
+        // The per-expert slice below assumes the GGML 2-D convention
+        // `[hidden_dim, num_experts]`. A 1-D weight makes `shape[0]` do double
+        // duty as both width and expert count, so the `e = 1` slice reads past
+        // the end; reject it before deriving `hidden_dim` from the shape.
+        let w_shape = self.weight.shape();
+        if w_shape.len() != 2 {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router weight must be 2-D [hidden_dim, num_experts], got shape {w_shape:?}"
+            )));
+        }
         if self.top_k > self.num_experts {
             return Err(crate::backend::BackendError::InvalidArgument(format!(
                 "MoE router top_k {} exceeds num_experts {}",
@@ -356,8 +374,19 @@ impl MoeRouter {
         let h_data = hidden_states.as_f32()?;
         let w_data = self.weight.as_f32()?;
 
-        let hidden_dim = self.weight.shape()[0];
+        let hidden_dim = w_shape[0];
         let h_shape = hidden_states.shape();
+
+        // Belt-and-braces against a tensor whose buffer is shorter than its
+        // declared shape: every `e` slice must stay inside `w_data`.
+        if w_data.len() < self.num_experts.saturating_mul(hidden_dim) {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router weight holds {} values, fewer than num_experts {} * hidden_dim \
+                 {hidden_dim}",
+                w_data.len(),
+                self.num_experts
+            )));
+        }
 
         // The loop below slices `h_data[..hidden_dim]` and walks a
         // `hidden_dim`-wide stride, both read off the router weight's own
@@ -1374,6 +1403,26 @@ mod tests {
         let hidden = Tensor::zeros(vec![4], DType::F32);
         let selection = router.route(&hidden).unwrap();
         assert_eq!(selection.indices[0].len(), 1);
+    }
+
+    /// A 1-D router weight makes `shape[0]` serve as both `hidden_dim` and
+    /// `num_experts`, so the per-expert slice for `e = 1` reads past the end.
+    /// The Round-17 input-width guard cannot see it (the input width matches
+    /// `shape[0]`), so `route` must reject the weight shape outright.
+    #[test]
+    fn router_rejects_non_2d_weight() {
+        let weight = Tensor::from_f32(&[1.0, 2.0, 3.0], vec![3]).unwrap();
+        let router = MoeRouter::from_weight(weight, 1, false, false);
+        let hidden = Tensor::zeros(vec![3], DType::F32);
+        let err = router.route(&hidden).unwrap_err();
+        assert!(
+            matches!(err, crate::backend::BackendError::InvalidArgument(_)),
+            "a 1-D router weight must be InvalidArgument, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("2-D"),
+            "the error must name the required rank, got: {err}"
+        );
     }
 
     /// A1: `renormalize_topk=false` (HF `norm_topk_prob=false`) must yield
