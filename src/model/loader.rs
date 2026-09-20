@@ -4138,14 +4138,13 @@ pub(crate) fn load_deltanet_layer(
         } else {
             DeltaNetGateActivation::Silu
         },
-        // Only Qwen4Exp feeds `layer_norm_rms_epsilon` into the GDN L2 norm;
-        // every other architecture keeps the default so their output is
-        // unchanged.
-        norm_eps: if matches!(arch, Architecture::Qwen4Exp) {
-            cfg.norm_eps
-        } else {
-            DeltaNetConfig::DEFAULT_NORM_EPS
-        },
+        // The GDN Q/K L2 norm's epsilon is the default `1e-6` for every
+        // architecture: the reference's delta-rule kernels L2-normalize with a
+        // hard-coded `eps=1e-6`, independent of the model's `rms_norm_eps`
+        // (which only scales the post-recurrence gated output norm, built
+        // below). Feeding `layer_norm_rms_epsilon` here would diverge from the
+        // reference whenever the two differ.
+        norm_eps: DeltaNetConfig::DEFAULT_NORM_EPS,
     };
 
     let attn_qkv = Linear::new(
@@ -4841,11 +4840,9 @@ pub fn deltanet_config_from_source(source: &dyn ModelSource) -> Option<DeltaNetC
         } else {
             DeltaNetGateActivation::Silu
         },
-        norm_eps: if matches!(arch, Architecture::Qwen4Exp) {
-            config.norm_eps
-        } else {
-            DeltaNetConfig::DEFAULT_NORM_EPS
-        },
+        // The Q/K L2 epsilon is the reference's hard-coded `1e-6` for every
+        // architecture (see `load_deltanet_layer`).
+        norm_eps: DeltaNetConfig::DEFAULT_NORM_EPS,
     })
 }
 
@@ -4900,9 +4897,8 @@ mod tests {
     }
 
     /// The gated DeltaNet's output gate is silu for every Qwen3Next/Qwen3.5
-    /// model and sigmoid only for Qwen4Exp. Its L2 epsilon is the pre-existing
-    /// `1e-6` for Qwen3Next/Qwen3.5 and the model's
-    /// `layer_norm_rms_epsilon` for Qwen4Exp.
+    /// model and sigmoid only for Qwen4Exp. Its Q/K L2 epsilon is the
+    /// reference's hard-coded `1e-6` for every architecture.
     #[test]
     fn test_deltanet_gate_activation_and_norm_eps_by_architecture() {
         let config = ModelConfig {
@@ -4913,7 +4909,6 @@ mod tests {
             ssm_conv_kernel: 4,
             ..Default::default()
         };
-        let model_eps = config.norm_eps;
 
         let qwen3next = MockSource {
             tensors: HashMap::new(),
@@ -4933,8 +4928,9 @@ mod tests {
         let dn_qwen4exp = deltanet_config_from_source(&qwen4exp).expect("Qwen4Exp has SSM layers");
         assert_eq!(dn_qwen4exp.gate_activation, DeltaNetGateActivation::Sigmoid);
         assert_eq!(
-            dn_qwen4exp.norm_eps, model_eps,
-            "Qwen4Exp must use the model's layer_norm_rms_epsilon"
+            dn_qwen4exp.norm_eps,
+            DeltaNetConfig::DEFAULT_NORM_EPS,
+            "the reference's delta-rule kernels hard-code the Q/K L2 epsilon"
         );
     }
 

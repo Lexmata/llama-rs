@@ -28,22 +28,21 @@ pub struct DeltaNetConfig {
     pub conv_kernel: usize,
     pub qkv_dim: usize,
     /// Output-gate activation. Qwen3Next/Qwen3.5 use silu; Qwen3.8
-    /// (qwen4exp) uses sigmoid — the sole numerical difference between the
-    /// two GDN implementations.
+    /// (qwen4exp) uses sigmoid.
     pub gate_activation: DeltaNetGateActivation,
     /// Epsilon for the per-head L2 normalization of Q and K inside the GDN
-    /// layer. Qwen3Next/Qwen3.5 have always used [`DEFAULT_NORM_EPS`];
-    /// Qwen4Exp must use the model's `layer_norm_rms_epsilon` instead.
+    /// layer. Every architecture uses [`DEFAULT_NORM_EPS`]: the reference's
+    /// delta-rule kernels L2-normalize with a hard-coded `eps=1e-6`, not the
+    /// model's `layer_norm_rms_epsilon` (that epsilon only scales the
+    /// post-recurrence gated output norm, `ssm_norm`).
     ///
     /// [`DEFAULT_NORM_EPS`]: DeltaNetConfig::DEFAULT_NORM_EPS
     pub norm_eps: f32,
 }
 
 impl DeltaNetConfig {
-    /// The GDN L2 epsilon every Qwen3Next/Qwen3.5 layer has used since the
-    /// layer was hardcoded; kept as the default so those architectures are
-    /// byte-for-byte unchanged. Qwen4Exp overrides it with the model's
-    /// `layer_norm_rms_epsilon`.
+    /// The GDN Q/K L2 epsilon, matching the reference delta-rule kernels'
+    /// hard-coded `1e-6`.
     pub const DEFAULT_NORM_EPS: f32 = 1e-6;
 }
 

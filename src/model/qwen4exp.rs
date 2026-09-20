@@ -1192,8 +1192,19 @@ impl PleLayer {
                     s += key_n[c * n_embd + e] * query_n[c * n_embd + e];
                 }
                 s *= inv_sqrt_n;
+                // HF computes `gate.abs().clamp_min(1e-6).sqrt() * gate.sign()`.
+                // `torch.sign(±0.0)` is `0`, so an exactly-zero dot product
+                // leaves the gate at zero (sigmoid `0.5`). `is_sign_negative`
+                // maps `+0.0` to `+sqrt(1e-6)` and would move the gate to
+                // `0.50024998`; reproduce HF's signed-zero semantics exactly.
                 let mag = s.abs().max(PLE_GATE_MAG_FLOOR).sqrt();
-                let signed = if s.is_sign_negative() { -mag } else { mag };
+                let signed = if s > 0.0 {
+                    mag
+                } else if s < 0.0 {
+                    -mag
+                } else {
+                    0.0
+                };
                 *g = 1.0 / (1.0 + (-signed).exp());
             }
 
@@ -6931,17 +6942,20 @@ pub(crate) mod tests {
     /// not a fitted tolerance; a real disagreement (a transposed weight, a
     /// wrong norm convention, a missed tensor) fails far past it and is named
     /// with its first divergent element.
+    ///
+    /// The former residual at the `[0..11]` probe's `mixer_out` (1.83e-4 at
+    /// element 0) was the PLE per-stream gate: HF computes
+    /// `gate.abs().clamp_min(1e-6).sqrt() * gate.sign()`, and `torch.sign(±0.0)`
+    /// is `0`. Token id 0 has a zero embedding (its `padding_idx`), so its PLE
+    /// query norm and the gate dot product are exactly zero; the port's
+    /// `is_sign_negative` mapped that to `+sqrt(1e-6)` (gate `0.50024998` vs
+    /// HF's `0.5`). The head mixer's RMSNorm amplified the resulting residual
+    /// difference because that token's residual sits at the `rms_norm_eps`
+    /// floor. With HF's signed-zero semantics reproduced, the worst
+    /// `|port-HF|` over all five probes — every per-layer and mixer capture,
+    /// every position's logits, and the incremental decode — is `3.58e-7`, one
+    /// ULP of the `[0..11]` residual peak and far under this ceiling.
     #[test]
-    #[ignore = "QSA selection is now HF-exact (layer 3 matches to ~7e-7), but the \
-                final `mixer_out` of the `[0..11]` probe still differs by 1.83e-4 at \
-                element 0 (token id 0). That token's widened residual is ~1.6e-3, so \
-                its RMS is at the `rms_norm_eps` floor (1e-6) and the head mixer's \
-                RMSNorm divides by a near-eps norm, amplifying the port's pre-existing \
-                ~7e-7 fp32 accumulation difference in the layer-2/3 residual; HF's own \
-                fp32-vs-fp64 noise on `mixer_out` is 2.4e-7. Feeding HF's exact layer-3 \
-                residual to the port's head mixer reproduces HF's `mixer_out`, so the \
-                mixer is correct and this residual is not selection. Remove this ignore \
-                when the residual accuracy or the head-mixer conditioning is re-grounded."]
     fn hf_reference_oracle_matches_logits_and_intermediates() {
         let ref_dir = concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -7423,13 +7437,20 @@ pub(crate) mod tests {
         assert!(model.ple_table().is_some());
         assert!(matches!(model.layers()[2].mixer, Qwen4ExpMixer::Gdn(_)));
         assert!(matches!(model.layers()[3].mixer, Qwen4ExpMixer::Attn(_)));
-        // The fixture writes `layer_norm_rms_epsilon = 1e-5`, which the GDN
-        // L2 norm must use — not the Qwen3Next default `1e-6`.
+        // The GDN Q/K L2 epsilon is the reference's hard-coded `1e-6`, even
+        // though this fixture's `layer_norm_rms_epsilon` is `1e-5`; that
+        // epsilon only scales the post-recurrence gated output norm
+        // (`ssm_norm`), which still follows the model.
         if let Qwen4ExpMixer::Gdn(d) = &model.layers()[2].mixer {
             assert_eq!(model.config().norm_eps, 1e-5, "fixture epsilon");
             assert_eq!(
-                d.config.norm_eps, 1e-5,
-                "GDN L2 epsilon must come from the model, not the 1e-6 default"
+                d.config.norm_eps,
+                crate::model::deltanet::DeltaNetConfig::DEFAULT_NORM_EPS,
+                "GDN Q/K L2 epsilon is the reference's hard-coded 1e-6"
+            );
+            assert_eq!(
+                d.ssm_norm.eps, 1e-5,
+                "the GDN gated output norm follows the model's rms norm epsilon"
             );
         }
 
