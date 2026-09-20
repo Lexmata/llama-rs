@@ -3,12 +3,17 @@
 Reference data for the tiny synthetic `qwen4exp` fixture. The reference
 implementation is HuggingFace `transformers`' own `Qwen4ExpForCausalLM`
 (module `qwen4_exp`) — the model's own reference, not an inference engine.
+The earlier inference-engine-derived fixtures (`probe_*.logits`, `greedy.tokens`,
+`trace/*.trace.csv`, `discriminating/*`) were retired in Phase 6; this
+directory is the only reference set.
 
 ## The reference oracle is HuggingFace `transformers`
 
 `hf_reference/` holds a *tiny* `Qwen4ExpForCausalLM` (vocab 32, hidden 16, 4
-layers, 4/2 heads, `hc_count` 3, 3 experts top-1, PLE on layer index 2, QSA
-compressed attention on layer index 3 with compress ratio 2) built from a local
+layers, 4/2 attention heads, `hc_count` 3, 3 experts top-1, GatedDeltaNet 6
+value / 2 key heads (ratio 3, exercising the reference's `repeat_interleave`
+Q/K expansion), PLE on layer index 2, QSA compressed attention on layer index 3
+with compress ratio 2) built from a local
 config with random weights at a fixed seed — no hub download — plus the
 reference tensors it produced.
 
@@ -25,7 +30,8 @@ The in-crate test `hf_reference_oracle_matches_logits_and_intermediates` (in
 with `QWEN4EXP_HF_BACKEND=cuda`) and compares the port against `reference.json`:
 every-position logits, each decoder layer's mixer output and widened residual,
 the final mixer output, the incremental decode, a differencing check, and the
-greedy token stream. Worst `|port-HF|` is `3.6e-7` against a `1e-4`
+greedy token stream. Worst `|port-HF|` is `1.8e-7` on CPU (`2.4e-7` on the
+per-op CUDA backend, `QWEN4EXP_HF_BACKEND=cuda`) against a `1e-4`
 geometry-justified ceiling.
 
 ## Contents
