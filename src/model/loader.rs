@@ -8788,9 +8788,6 @@ mod plan_tests {
         assert!(msg.contains("expert_gating_func"), "got: {msg}");
     }
 
-    /// Minimal llama GGUF writer for f32-knob validation: base keys plus
-    /// any extra metadata, so present-but-unparseable values can be pinned
-    /// to the key that carries them.
     /// `attention.head_count` is file-controlled; a zero must not divide.
     #[test]
     fn test_gguf_zero_head_count_does_not_panic() {
@@ -8816,6 +8813,9 @@ mod plan_tests {
         assert_eq!(cfg.key_length, 8, "hidden_size / nh.max(1)");
     }
 
+    /// Minimal llama GGUF writer for f32-knob validation: base keys plus
+    /// any extra metadata, so present-but-unparseable values can be pinned
+    /// to the key that carries them.
     fn write_llama_f32_case(
         extra: Vec<(&str, MetadataValue)>,
     ) -> (tempfile::TempDir, std::path::PathBuf) {

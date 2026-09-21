@@ -335,8 +335,7 @@ impl<R: Read + Seek> GgufReader<R> {
                 GgufMetadataValueType::Int64 => MetadataValue::Int64(self.read_i64()?),
                 GgufMetadataValueType::Float64 => MetadataValue::Float64(self.read_f64()?),
                 GgufMetadataValueType::Array => {
-                    // Nested arrays
-                    MetadataValue::Array(self.read_metadata_array()?)
+                    unreachable!("nested metadata arrays are rejected before the element loop")
                 }
             };
             values.push(value);

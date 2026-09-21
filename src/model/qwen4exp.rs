@@ -7308,6 +7308,26 @@ pub(crate) mod tests {
     /// retired second emitter bypassed: the converter now emits through
     /// `model_config_to_metadata`, so `parse_config` must rebuild the same
     /// `Qwen4ExpConfig`/`QsaConfig` from the file.
+    /// Partial RoPE: `to_model_config` must put the rotated width (not the
+    /// head dim) into `rope_config.n_dims`, or the emitted
+    /// `rope.dimension_count` rotates the wrong number of pairs. The fixture
+    /// has no `partial_rotary_factor`, so only a case like this pins it.
+    #[test]
+    fn qwen4exp_partial_rotary_sets_the_rope_dimension_count() {
+        let json = r#"{"model_type":"qwen4_exp","hidden_size":64,"vocab_size":128,
+            "num_hidden_layers":4,"num_attention_heads":4,"head_dim":16,
+            "rope_parameters":{"rope_theta":10000.0,"partial_rotary_factor":0.25},
+            "hc_count":4,"hc_lowrank":8,"indexer_n_heads":2,"indexer_head_dim":8,
+            "indexer_budget":8,"indexer_compress_ratio":2,"num_experts":4,
+            "num_experts_per_tok":2,"moe_intermediate_size":16,
+            "linear_conv_kernel_dim":4,"linear_num_value_heads":4,
+            "linear_value_head_dim":8,"linear_key_head_dim":8,
+            "linear_num_key_heads":2,"ple_layer_ids":[]}"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        let config = hf.to_model_config().unwrap();
+        assert_eq!(config.rope_config.n_dims, 4, "head_dim 16 * prf 0.25");
+    }
+
     #[test]
     fn qwen4exp_metadata_round_trips_through_model_config() {
         use crate::gguf::{GgmlType, GgufBuilder, GgufFile, TensorToWrite};

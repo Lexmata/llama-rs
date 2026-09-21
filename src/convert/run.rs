@@ -95,11 +95,10 @@ pub struct ConvertSummary {
     pub unmapped: Vec<String>,
 }
 
-/// The metadata for a checkpoint's architecture. Qwen4Exp reads its
-/// schedule/PLE/SSM geometry straight from the HF config (it is not
-/// representable in `ModelConfig`); every other architecture goes through the
-/// canonical `ModelConfig` emitter. One definition so the two conversion
-/// paths cannot drift.
+/// Metadata for a checkpoint's architecture. Qwen4Exp's geometry is already
+/// on `ModelConfig` (built from the HF config by `to_model_config`); only
+/// the PLE hash buffers -- not in `config.json` -- are injected here.
+/// Everything then goes through the one canonical emitter.
 fn architecture_metadata(
     loader: &SafeTensorsLoader,
     arch: &str,
