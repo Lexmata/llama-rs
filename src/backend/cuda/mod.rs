@@ -63,6 +63,10 @@ pub mod gpu_only;
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
+/// Fused Qwen3.8-Flash-Next engine. `Engine::select_qwen4exp_model` tries it
+/// first under `--gpu`, before the per-op CUDA path and CPU.
+#[cfg(feature = "cuda")]
+pub(crate) mod qwen4exp_gpu;
 /// Fused DeepSeek-V4.1-Flash engine. Separate from [`v4_gpu`] because the
 /// V4 engine's per-layer state layout is keyed to V4's ratio vocabulary
 /// `{0, 4, 128}`; V4.1's is `{0, 1, 2}` (see the module docs).
@@ -281,10 +285,65 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a Qwen3.8-Flash-Next (`qwen4exp`) model's matmul weights for the
+    /// per-op CUDA path. The model stays CPU-orchestrated (activation-sized
+    /// transfers); the forward's `vec_mat`/`vec_mat_q` calls hit the GPU
+    /// kernels by tensor name. Unlike V4.1, routed experts are uploaded
+    /// per-expert (qwen4exp has no fused/streamed expert path) — see
+    /// `upload_qwen4exp_weights`.
+    #[cfg(feature = "cuda")]
+    pub fn load_qwen4exp_weights(
+        &mut self,
+        model: &crate::model::qwen4exp::Qwen4ExpModel,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_qwen4exp_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
+    /// Upload one layer range's `qwen4exp` matmul weights for a pipeline
+    /// shard's per-op CUDA path. A shard owns only its range (`local_load`) and
+    /// never the head, which the coordinator holds, so this is the range-aware
+    /// counterpart of [`Self::load_qwen4exp_weights`]: it uploads only the
+    /// layers it is handed, not all 48.
+    #[cfg(feature = "cuda")]
+    pub fn load_qwen4exp_layer_weights(
+        &mut self,
+        layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+    ) -> Result<(), BackendError> {
+        let store =
+            dequant_weights::upload_qwen4exp_layer_weights(Arc::clone(&self.stream), layers)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {
         self.gpu_weights.is_some()
+    }
+
+    /// Whether a weight with `name` is resident in the loaded GPU store
+    /// (either the f32 or the quantized table). Used by upload tests to prove
+    /// every name the forward will dispatch actually resolved.
+    #[cfg(feature = "cuda")]
+    pub fn has_gpu_weight(&self, name: &str) -> bool {
+        self.gpu_weights.as_ref().is_some_and(|w| w.contains(name))
+    }
+
+    /// The dtype the loaded GPU store holds `name` at, or `None` if the name
+    /// is not resident.
+    ///
+    /// This is the *uploaded store entry's* dtype, not the source tensor's:
+    /// a weight the store holds as f32 reports [`DType::F32`] even when the
+    /// GGUF tensor was quantized and dequantized on the host before upload,
+    /// while one held in its compressed block format reports that block dtype.
+    /// It lets a test prove the arm exercised the quantized store and its
+    /// `vec_mat_q*` kernels rather than a silent dequantize-to-f32 fallback --
+    /// which [`Self::has_gpu_weight`] cannot, since it is true either way.
+    #[cfg(feature = "cuda")]
+    pub fn gpu_weight_dtype(&self, name: &str) -> Option<crate::tensor::DType> {
+        self.gpu_weights.as_ref().and_then(|w| w.weight_dtype(name))
     }
 
     /// Get VRAM usage of loaded weights
@@ -1146,6 +1205,25 @@ impl Backend for CudaBackend {
         _scale: f32,
     ) -> BackendResult<()> {
         Err(BackendError::NotAvailable("CUDA".to_string()))
+    }
+}
+
+/// Shared test guard for every device test in the crate: returns whether a
+/// CUDA device is present. `LLAMA_RS_REQUIRE_CUDA=1` turns an absent device
+/// into a hard failure so a GPU host cannot go vacuously green, and the reason
+/// is logged on skip. Crate-wide so `engine.rs`/`model::qwen4exp` tests use the
+/// same policy as the `backend::cuda` ones.
+#[cfg(test)]
+pub(crate) fn cuda_present_or_skip(what: &str) -> bool {
+    match CudaBackend::new() {
+        Ok(_) => true,
+        Err(e) => {
+            if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                panic!("LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}: {e}");
+            }
+            eprintln!("skipping {what} (no CUDA device): {e}");
+            false
+        }
     }
 }
 

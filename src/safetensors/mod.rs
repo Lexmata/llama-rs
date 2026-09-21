@@ -7,6 +7,7 @@ pub(crate) mod fp8;
 pub(crate) mod loader;
 mod names;
 pub(crate) mod nvfp4;
+pub(crate) mod qwen4exp;
 pub(crate) mod reader;
 
 pub use loader::SafeTensorsLoader;

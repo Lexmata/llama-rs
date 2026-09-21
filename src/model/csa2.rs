@@ -5,8 +5,7 @@
 //! the V4.1 `inference_model.py` (batch 1, text-only). Three deliberate
 //! divergences, all shared with the V4 sibling (`mla_v4.rs`):
 //! - The FP8/FP4 activation-quantization simulations (`act_quant`,
-//!   `fp4_act_quant`) are NOT reproduced: upstream llama.cpp (the parity
-//!   target) omits them too.
+//!   `fp4_act_quant`) are NOT reproduced: the parity target omits them too.
 //! - The indexer's Hadamard `rotate_activation` is omitted alongside the FP4
 //!   sim it feeds: rotation is orthogonal, so with the sim skipped the scores
 //!   are exact without it (up to fp rounding).

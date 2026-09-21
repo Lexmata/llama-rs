@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- Clean-room: design only from `zai-org/GLM-5.2` `config.json`, the GLM-5.2/DeepSeek-V3.2 model card, and GGUF inspection. Never read llama.cpp or any engine source.
+- Clean-room: design only from `zai-org/GLM-5.2` `config.json`, the GLM-5.2/DeepSeek-V3.2 model card, and GGUF inspection. Never read any external inference-engine source.
 - Reuse existing DeepSeek MLA/MoE code; do not fork it. GLM-specific bits live in `model/glm.rs` / `config.rs` additions.
 - No behavior change to existing DeepSeek/other architectures — every existing test stays green.
 - Errors are `Result` (`ModelError`/`ConfigError`), never panics on bad config/tensors.

@@ -152,6 +152,24 @@ impl GpuWeightStore {
         self.weights.contains_key(name) || self.quantized_weights.contains_key(name)
     }
 
+    /// The dtype the store actually holds `name` at, or `None` if the name is
+    /// not resident.
+    ///
+    /// This is the *stored* dtype, not the source tensor's: an f32 entry is
+    /// [`DType::F32`] even when it was uploaded from a quantized tensor after
+    /// a host-side dequantize (the IQ/TQ families and any dtype without a
+    /// device matmul kernel take that fallback), while a quantized entry
+    /// reports its real block dtype. It is what lets a test distinguish a
+    /// genuinely quantized device store from one that silently dequantized to
+    /// f32 and exercised only the dense kernels -- a distinction
+    /// [`Self::contains`] cannot make.
+    pub fn weight_dtype(&self, name: &str) -> Option<DType> {
+        if self.weights.contains_key(name) {
+            return Some(DType::F32);
+        }
+        self.quantized_weights.get(name).map(|w| w.dtype)
+    }
+
     /// Remove a previously-uploaded weight (f32 or quantized) and decrement
     /// the VRAM accounting. Used by `GpuExpertUploader::free` to reclaim a
     /// streamed expert's scratch slots on VRAM cache eviction. No-op if the
@@ -282,8 +300,8 @@ pub(crate) fn transpose_quantized_bytes(
 /// Ring-eligible: a 2D quantized tensor with a GPU matmul kernel (the common
 /// case for real GGUF MoE experts) whose transposed byte size fits in one
 /// ring slot. Everything else (f32 experts, unsupported quant types,
-/// oversized tensors) uploads synchronously via `store`'s own stream,
-/// exactly as in Task 5.
+/// oversized tensors) uploads synchronously via `store`'s own stream, the
+/// same path a non-ring upload takes.
 pub fn upload_expert_weight_via_ring(
     store: &mut GpuWeightStore,
     ring: &mut super::vram_uploader::StagingRing,
@@ -588,6 +606,225 @@ pub fn upload_deepseek_v41_weights(
         // the next residency slice. Dense projections, the router, the
         // shared expert, and the head are the immediate GPU-resident win.
     }
+    Ok(store)
+}
+
+/// Upload a weight the `qwen4exp` forward will dispatch by tensor name. An
+/// unnamed matmul weight is a bug — its `vec_mat`/`vec_mat_q` lookup would fall
+/// through to the CPU forever — so this fails the upload rather than skipping
+/// it quietly. Named tensors land in the store under their own name, the key
+/// the backend resolves at call time.
+fn upload_required(store: &mut GpuWeightStore, t: &Tensor) -> BackendResult<()> {
+    match t.name() {
+        Some(name) => {
+            let name = name.to_string();
+            upload_weight(store, &name, t)
+        }
+        None => Err(BackendError::OperationFailed(
+            "qwen4exp weight upload: a matmul weight has no tensor name; the \
+             forward would silently fall back to the CPU"
+                .to_string(),
+        )),
+    }
+}
+
+/// Best-effort upload: an unnamed tensor (or a host-only one, e.g. an F32
+/// norm) simply stays CPU-side. Shared by the single-node and range uploads.
+fn qwen4exp_up_best_effort(store: &mut GpuWeightStore, t: &Tensor) -> BackendResult<()> {
+    match t.name() {
+        Some(name) => {
+            let name = name.to_string();
+            upload_weight(store, &name, t)
+        }
+        None => Ok(()),
+    }
+}
+
+/// Upload a `Linear`'s weight. A weight `vec_mat`/`vec_mat_q` will dispatch by
+/// name, so it must be named and must land in the store under that name (see
+/// `upload_required`). Shared by the single-node and range uploads.
+fn qwen4exp_up_linear(
+    store: &mut GpuWeightStore,
+    l: &crate::model::layers::Linear,
+) -> BackendResult<()> {
+    upload_required(store, &l.weight)
+}
+
+/// Upload one hyper-connection block's projections (required) and norm
+/// (best-effort). Shared by the single-node and range uploads.
+fn qwen4exp_up_hc(
+    store: &mut GpuWeightStore,
+    hc: &crate::model::qwen4exp::HcBlock,
+) -> BackendResult<()> {
+    upload_required(store, &hc.down.weight)?;
+    upload_required(store, &hc.up.weight)?;
+    if let Some(ref inject) = hc.inject {
+        upload_required(store, &inject.weight)?;
+    }
+    qwen4exp_up_best_effort(store, &hc.norm.weight)
+}
+
+/// Upload a Qwen3.8-Flash-Next (`qwen4exp`) model's matmul weights to the GPU
+/// store for the per-op CUDA path. The model stays CPU-orchestrated; the
+/// forward reads every projection through the `Backend` trait, so
+/// `vec_mat`/`vec_mat_q` resolve these by tensor name at call time and the
+/// matmul FLOPs run on the GPU with activation-sized transfers.
+///
+/// Every tensor is keyed by its own `name()` — the name `Linear::forward`
+/// presents to the backend. Unlike the V4.1 upload, routed experts here are
+/// **not** skipped: qwen4exp's CPU forward splits the fused expert tensors at
+/// load time into per-expert `MoeExpert`s named
+/// `blk.{l}.ffn_{gate,up,down}.{e}.weight` (see `loader::load_moe_layer`), and
+/// `MoeExpert::forward` presents exactly those names to `vec_mat_q`. There is
+/// no fused/streamed expert path on this architecture, so an expert left
+/// unuploaded would silently fall back to the CPU on every token — the point
+/// of this path is to avoid that. (A streamed `ExpertBank`, from the opt-in
+/// `--streaming` path, holds no resident tensors and is skipped, exactly as
+/// V4.1 skips its streamed layers; those expert matmuls stay on the CPU until
+/// a streamed VRAM upload lands.) A matmul weight that carries no name is a
+/// bug (its `vec_mat` dispatch would fall through to the CPU forever), so
+/// `upload_required` fails the upload rather than skipping it quietly; norms
+/// and other host-computed tensors are uploaded best-effort and never gate the
+/// load.
+pub fn upload_qwen4exp_weights(
+    stream: Arc<CudaStream>,
+    model: &crate::model::qwen4exp::Qwen4ExpModel,
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+
+    // The token embedding is deliberately NOT uploaded: the forward gathers it
+    // host-side (`Qwen4ExpModel::embed_tokens`), so it never reaches a
+    // `vec_mat`/`vec_mat_q` dispatch by name. Uploading it would waste VRAM on
+    // an untied checkpoint and double-count it on a tied one (there
+    // `token_embedding` and `output().weight` share the tensor name, and
+    // `GpuWeightStore` replaces the entry but still adds its bytes again). The
+    // head IS required: the final logits matmul resolves `output.weight` by
+    // name, tied or not.
+    qwen4exp_up_linear(&mut store, model.output())?;
+    qwen4exp_up_hc(&mut store, model.hc_head())?;
+
+    upload_qwen4exp_layers_into(&mut store, model.layers())?;
+
+    Ok(store)
+}
+
+/// Upload one contiguous range of `qwen4exp` layers' weights into `store`.
+///
+/// Shared by the single-node upload (every layer) and a pipeline shard's
+/// range-aware upload (its own slice), so the two cannot drift: both walk the
+/// identical tensor set through the identical dispatch rules. Layer tensors are
+/// named `blk.{absolute_layer}...`, so uploading a range uploads exactly the
+/// names that range's forward will dispatch and never the whole model.
+fn upload_qwen4exp_layers_into(
+    store: &mut GpuWeightStore,
+    layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+) -> BackendResult<()> {
+    use crate::model::deltanet::BetaAlphaProjection;
+    use crate::model::layers::FfnLayer;
+    use crate::model::qwen4exp::Qwen4ExpMixer;
+
+    let up = qwen4exp_up_best_effort;
+    let up_linear = qwen4exp_up_linear;
+    let up_hc = qwen4exp_up_hc;
+
+    for layer in layers {
+        up_hc(&mut *store, &layer.hc_attn)?;
+        up_hc(&mut *store, &layer.hc_ffn)?;
+
+        match &layer.mixer {
+            Qwen4ExpMixer::Gdn(dn) => {
+                up_linear(&mut *store, &dn.attn_qkv)?;
+                up_linear(&mut *store, &dn.attn_gate)?;
+                match &dn.ssm_ba {
+                    BetaAlphaProjection::Combined(l) => up_linear(&mut *store, l)?,
+                    BetaAlphaProjection::Separate { beta, alpha } => {
+                        up_linear(&mut *store, beta)?;
+                        up_linear(&mut *store, alpha)?;
+                    }
+                }
+                up_linear(&mut *store, &dn.ssm_out)?;
+                // Host-computed recurrent inputs/decays: upload best-effort.
+                up(&mut *store, &dn.ssm_conv1d_weight)?;
+                up(&mut *store, &dn.ssm_a)?;
+                up(&mut *store, &dn.ssm_dt_bias)?;
+                up(&mut *store, &dn.ssm_norm.weight)?;
+            }
+            Qwen4ExpMixer::Attn(a) => {
+                up_linear(&mut *store, &a.wq)?;
+                up_linear(&mut *store, &a.wk)?;
+                up_linear(&mut *store, &a.wv)?;
+                up_linear(&mut *store, &a.wo)?;
+                up(&mut *store, &a.q_norm.weight)?;
+                up(&mut *store, &a.k_norm.weight)?;
+                if let Some(idx) = &a.indexer {
+                    up_linear(&mut *store, &idx.index_q_proj)?;
+                    up_linear(&mut *store, &idx.index_k_proj)?;
+                    up(&mut *store, &idx.index_q_norm.weight)?;
+                    up(&mut *store, &idx.index_k_norm.weight)?;
+                }
+            }
+        }
+
+        match &layer.ffn {
+            FfnLayer::Moe(moe) => {
+                // Router runs on the host (`MoeRouter::route` does its own
+                // dot products), but upload it anyway so the weight is
+                // reachable if a GPU router lands.
+                up(&mut *store, &moe.router.weight)?;
+                // Routed experts: resident per-expert tensors the CPU forward
+                // presents to `vec_mat_q` by name — required.
+                if let Some(routed) = moe.experts.as_resident() {
+                    for e in routed {
+                        upload_required(&mut *store, &e.gate_proj)?;
+                        upload_required(&mut *store, &e.up_proj)?;
+                        upload_required(&mut *store, &e.down_proj)?;
+                    }
+                }
+                // Shared experts run on every token — required.
+                for e in &moe.shared_experts {
+                    upload_required(&mut *store, &e.gate_proj)?;
+                    upload_required(&mut *store, &e.up_proj)?;
+                    upload_required(&mut *store, &e.down_proj)?;
+                }
+                if let Some(ref gate) = moe.shared_expert_gate {
+                    up(&mut *store, gate)?;
+                }
+            }
+            other => {
+                return Err(BackendError::OperationFailed(format!(
+                    "qwen4exp weight upload: unexpected FFN variant {other:?}; \
+                     qwen4exp layers are MoE"
+                )));
+            }
+        }
+
+        if let Some(ple) = &layer.ple {
+            up_linear(&mut *store, &ple.key)?;
+            up_linear(&mut *store, &ple.value)?;
+            up(&mut *store, &ple.norm_key.weight)?;
+            up(&mut *store, &ple.norm_query.weight)?;
+            up(&mut *store, &ple.norm_conv.weight)?;
+            up(&mut *store, &ple.conv1d)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Upload just a contiguous layer range's matmul weights for a `qwen4exp`
+/// pipeline shard's per-op CUDA path.
+///
+/// A shard owns only its range of `Qwen4ExpLayer`s (`load_qwen4exp_layers_in`)
+/// and never the `hc_head`/`output` (the coordinator holds those), so this
+/// uploads the layers and nothing else. Layer tensors are named
+/// `blk.{absolute_layer}...`, so a shard's range uploads exactly the names its
+/// forward will dispatch and never all 48.
+pub fn upload_qwen4exp_layer_weights(
+    stream: Arc<CudaStream>,
+    layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+) -> BackendResult<GpuWeightStore> {
+    let mut store = GpuWeightStore::new(stream);
+    upload_qwen4exp_layers_into(&mut store, layers)?;
     Ok(store)
 }
 
@@ -958,4 +1195,46 @@ pub fn upload_expert_weight_to_store(
     tensor: &Tensor,
 ) -> BackendResult<()> {
     upload_weight(store, name, tensor)
+}
+
+#[cfg(all(test, feature = "cuda"))]
+mod tests {
+    use super::*;
+
+    /// `upload_required` is the seam that turns "a matmul weight has no name"
+    /// from a silent per-token CPU fallback into an upload failure. The named
+    /// path is exercised by every `upload_qwen4exp_weights` call; the no-name
+    /// branch needs its own pin, so this drives the helper directly.
+    #[test]
+    fn upload_required_rejects_an_unnamed_matmul_weight() {
+        let ctx = match cudarc::driver::CudaContext::new(0) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
+                    "LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device: {e}"
+                );
+                eprintln!("Skipping: no CUDA device available ({e})");
+                return;
+            }
+        };
+        let mut store = GpuWeightStore::new(ctx.default_stream());
+
+        let unnamed = Tensor::zeros(vec![4], DType::F32);
+        assert!(unnamed.name().is_none(), "fixture tensor must be unnamed");
+        let err = upload_required(&mut store, &unnamed)
+            .expect_err("an unnamed matmul weight must fail the upload");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no tensor name"),
+            "the error must name the cause, got: {msg}"
+        );
+
+        let named = Tensor::zeros(vec![4], DType::F32).with_name("blk.0.test.weight");
+        upload_required(&mut store, &named).expect("a named weight must upload");
+        assert!(
+            store.get("blk.0.test.weight").is_some(),
+            "the weight must land under the name the forward dispatches on"
+        );
+    }
 }

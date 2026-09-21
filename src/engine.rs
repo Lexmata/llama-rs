@@ -55,6 +55,42 @@ pub enum EngineError {
     Other(String),
 }
 
+/// Longest token span a single prefill forward processes. The fused CUDA
+/// engine sizes its persistent arena to this, and `forward_prefill` uses it to
+/// bound the activation memory a long qwen4exp prompt would otherwise allocate
+/// in one pass. A prompt no longer than this takes exactly one forward, so
+/// short prompts are unchanged.
+pub const PREFILL_CHUNK: usize = 512;
+
+/// Run a prefill through `model` in bounded chunks, returning the final
+/// chunk's logits (the last token's, as [`Model::forward`] defines them). The
+/// model is stateful, so each chunk advances the KV/recurrent state and the
+/// result equals a single uncapped pass; only the final chunk's logits are
+/// kept.
+///
+/// Chunking is applied to `qwen4exp` only. Its CPU forward widens the residual
+/// to `[n_embd, hc, T]` and runs the full MoE over every token, so an
+/// unbounded prompt can OOM where the fused GPU path already chunks; the other
+/// architectures have their own prefill batching (e.g. the streamed-MoE path)
+/// and are left on their existing single-pass behaviour.
+fn forward_prefill(
+    model: &dyn Model,
+    tokens: &[u32],
+    ctx: &mut InferenceContext,
+    chunk: usize,
+) -> Result<crate::tensor::Tensor, EngineError> {
+    let chunk = if model.architecture() == Architecture::Qwen4Exp {
+        chunk.max(1)
+    } else {
+        tokens.len().max(1)
+    };
+    let mut logits = None;
+    for part in tokens.chunks(chunk) {
+        logits = Some(model.forward(part, ctx)?);
+    }
+    logits.ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
+}
+
 // ============================================================================
 // Configuration
 // ============================================================================
@@ -1095,12 +1131,13 @@ impl Engine {
     /// Shared by every GGUF-backed constructor so they cannot drift.
     fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
         let chat_template = ChatTemplate::detect(gguf);
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise only
-        // add BOS when the model actually defines a bos_token_id.
+        // If the GGUF explicitly says add_bos_token, use that. Otherwise fall
+        // back to the tokenizer-family default: non-byte-level models add BOS
+        // when they define one, byte-level BPE models (Qwen, GPT-2, ...) do not.
         let add_bos = gguf
             .data
             .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or(tokenizer.has_explicit_bos);
+            .unwrap_or_else(|| tokenizer.default_add_bos());
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
             top_k: config.top_k,
@@ -1126,6 +1163,46 @@ impl Engine {
         Err(EngineError::Other(format!(
             "--distributed {cluster_path} requires a build with --features distributed"
         )))
+    }
+
+    /// Qwen4exp + `--distributed`: `local_load = true` takes the local-load
+    /// pipeline (its only sharded mode); anything else keeps the refusal,
+    /// because the streamed `LoadLayers` path cannot carry its layers.
+    #[cfg(feature = "distributed")]
+    fn load_qwen4exp_distributed_or_refuse(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::ClusterConfig;
+
+        let cluster = ClusterConfig::from_file(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        if !cluster.local_load {
+            return Err(Self::qwen4exp_distributed_refusal());
+        }
+        Self::load_distributed(config, gguf, tokenizer, cluster_path)
+    }
+
+    /// Qwen4exp + `--distributed` without the feature: there is no
+    /// local-load pipeline to take, so the refusal stands.
+    #[cfg(not(feature = "distributed"))]
+    fn load_qwen4exp_distributed_or_refuse(
+        _config: EngineConfig,
+        _gguf: GgufFile,
+        _tokenizer: Tokenizer,
+        _cluster_path: &str,
+    ) -> Result<Self, EngineError> {
+        Err(Self::qwen4exp_distributed_refusal())
+    }
+
+    /// The qwen4exp distributed refusal, worded once so the engine arm and
+    /// the shard's own gate cannot drift apart.
+    fn qwen4exp_distributed_refusal() -> EngineError {
+        EngineError::Model(crate::model::ModelError::UnsupportedArchitecture(
+            crate::model::qwen4exp::QWEN4EXP_DISTRIBUTED_UNSUPPORTED.to_string(),
+        ))
     }
 
     /// The Plan-1 V41 distributed refusal, worded once so the pipeline arm
@@ -1371,6 +1448,20 @@ impl Engine {
                             ),
                         ));
                     }
+                    // qwen4exp's layers are only reachable through
+                    // `local_load` (its own layer type, its own range
+                    // forward, no MoE or QK-norm on the streamed wire).
+                    // Refuse before any cluster setup unless the cluster says
+                    // `local_load = true`; the streamed path would otherwise
+                    // distribute layers the shards themselves refuse.
+                    Architecture::Qwen4Exp => {
+                        return Self::load_qwen4exp_distributed_or_refuse(
+                            config,
+                            gguf,
+                            tokenizer,
+                            &cluster_path,
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -1446,6 +1537,8 @@ impl Engine {
         } else if arch == Architecture::DeepSeekV4 {
             let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
             Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
+        } else if arch == Architecture::Qwen4Exp {
+            Self::select_qwen4exp_model(&loader, &model_config, &config)?
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -1626,6 +1719,8 @@ impl Engine {
                 // V4 fields; until then the builder error is the contract.
                 let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
                 Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture == Architecture::Qwen4Exp {
+                Self::select_qwen4exp_model(&loader, &model_config, &config)?
             } else if architecture.uses_mla() {
                 let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
                 Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
@@ -2247,6 +2342,15 @@ impl Engine {
     ///
     /// Create an InferenceContext respecting the configured KV cache type.
     pub fn create_inference_context(&self) -> InferenceContext {
+        // Qwen4Exp owns its per-sequence attention state (`qwen4exp_state`)
+        // and never reads `ctx.kv_cache`, so route it straight through the
+        // model's own context. Both the generic cache and a TurboQuant cache
+        // are dead weight for it, so the `kv_cache_type` branch below is
+        // deliberately skipped; the fused tier's wrapper delegates to the
+        // engine's no-KV context.
+        if matches!(self.model.architecture(), Architecture::Qwen4Exp) {
+            return self.model.create_context(self.backend.clone());
+        }
         if self.engine_config.kv_cache_type.is_turboquant() {
             InferenceContext::new_with_cache_type(
                 &self.config,
@@ -2513,6 +2617,142 @@ impl Engine {
         ))
     }
 
+    /// Per-op CUDA backend for `qwen4exp` with uploaded weights, or `None`
+    /// when CUDA is unavailable or the upload fails (the caller falls back to
+    /// CPU — neither case fails the load, since the selector borrows the
+    /// model and never consumes it).
+    #[cfg(feature = "cuda")]
+    fn select_qwen4exp_cuda_backend(
+        model: &crate::model::qwen4exp::Qwen4ExpModel,
+    ) -> Option<Arc<dyn Backend>> {
+        let mut cuda = match crate::backend::cuda::CudaBackend::new() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("CUDA backend init failed ({e}); qwen4exp falls back to CPU");
+                return None;
+            }
+        };
+        match cuda.load_qwen4exp_weights(model) {
+            Ok(()) => {
+                tracing::info!("Qwen3.8-Flash-Next matmul weights uploaded to CUDA (per-op path)");
+                Some(Arc::new(cuda))
+            }
+            Err(e) => {
+                tracing::warn!("qwen4exp CUDA weight upload failed ({e}); falling back to CPU");
+                None
+            }
+        }
+    }
+
+    /// Qwen3.8-Flash-Next (`qwen4exp`) model selection: builds the real CPU
+    /// model, then, when `--gpu` was passed and the CUDA feature is compiled
+    /// in, tries the fused CUDA engine first (`Qwen4ExpGpuInference`) and the
+    /// per-op CUDA backend second (`select_qwen4exp_cuda_backend`). Any GPU
+    /// failure warns and degrades to the next tier — fused → per-op → CPU — so
+    /// it never fails the load and never `exit`s (the same posture as
+    /// `select_v41_model`). The fused constructor consumes the model, so its
+    /// error arm rebuilds it from `source` before falling through.
+    ///
+    /// Fallible only through the builder: `build_qwen4exp_model` validates the
+    /// parsed config (schedule length, key/value geometry, PLE table size) and
+    /// returns a named `ModelError`, so a config reaching here without a
+    /// forward-capable geometry fails `Engine::load` rather than serving a
+    /// model that panics mid-forward.
+    fn select_qwen4exp_model(
+        source: &dyn crate::model::ModelSource,
+        model_config: &ModelConfig,
+        engine_config: &EngineConfig,
+    ) -> Result<SelectedModel, EngineError> {
+        // qwen4exp has no MLA and no streamed-expert GPU path. Under
+        // `--streaming` the routed expert bank holds no resident tensors, so
+        // the per-op GPU path would leave every expert matmul on the CPU —
+        // a mixed GPU/CPU path that is slower and gives no speedup, not the
+        // streaming tier. Refuse the combination loudly before the build
+        // (the same guard every other non-MLA dispatch uses) rather than
+        // silently ignoring `--streaming`; the check is arch-specific because
+        // the architecture is only known after the loader parses the model.
+        reject_non_mla_gpu_streaming(engine_config)?;
+        let model =
+            crate::model::qwen4exp::build_qwen4exp_model(source).map_err(EngineError::Model)?;
+
+        // Only the fused tier below reads `model_config`; without the cuda
+        // feature it has no reader, so keep the borrow explicitly live rather
+        // than add an unused-parameter allow.
+        #[cfg(not(feature = "cuda"))]
+        let _ = model_config;
+
+        #[cfg(feature = "cuda")]
+        if engine_config.use_gpu {
+            // Tier 1: the fused engine, which keeps the HC residuals
+            // device-resident and fuses the hyper-connection blocks. The arena
+            // is sized to a prefill chunk (never the 262144-token context,
+            // which would turn a recoverable init into an OOM) and
+            // `prefill_tokens` chunks the prompt through it, so prompt tokens
+            // do not pay the per-token LM head. `min` keeps tiny-context
+            // fixtures on the fused tier instead of degrading on the cap.
+            let prefill_chunk = PREFILL_CHUNK.min(model_config.max_seq_len).max(1);
+            match crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(
+                model,
+                prefill_chunk,
+            ) {
+                Ok(fused) => {
+                    tracing::info!("Qwen3.8-Flash-Next on fused CUDA");
+                    let wrapper = crate::backend::GpuModelWrapper::new(
+                        fused,
+                        model_config.clone(),
+                        Architecture::Qwen4Exp,
+                    );
+                    return Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(wrapper),
+                    ));
+                }
+                Err(e) => {
+                    // `from_model` consumed `model`; rebuild it so the per-op
+                    // and CPU tiers below can still serve the same weights.
+                    tracing::warn!(
+                        "qwen4exp fused CUDA init failed ({e}); trying the per-op CUDA path"
+                    );
+                    let model = crate::model::qwen4exp::build_qwen4exp_model(source)
+                        .map_err(EngineError::Model)?;
+                    return Ok(Self::qwen4exp_per_op_or_cpu(model, engine_config));
+                }
+            }
+        }
+
+        Ok(Self::qwen4exp_per_op_or_cpu(model, engine_config))
+    }
+
+    /// Tiers 2 and 3 of the qwen4exp GPU degrade chain: the per-op CUDA
+    /// backend when the weight upload succeeds, CPU otherwise. Never fails —
+    /// the caller's model is handed back either way so the load completes.
+    fn qwen4exp_per_op_or_cpu(
+        model: crate::model::qwen4exp::Qwen4ExpModel,
+        engine_config: &EngineConfig,
+    ) -> SelectedModel {
+        if engine_config.use_gpu {
+            #[cfg(feature = "cuda")]
+            {
+                if let Some(backend) = Self::select_qwen4exp_cuda_backend(&model) {
+                    return (backend, Box::new(model));
+                }
+                tracing::warn!(
+                    "qwen4exp per-op CUDA unavailable; running on CPU even though --gpu was passed"
+                );
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                tracing::warn!(
+                    "GPU requested but the cuda feature is not enabled; using CPU for qwen4exp"
+                );
+            }
+        }
+        (
+            Arc::new(crate::backend::cpu::CpuBackend::new()),
+            Box::new(model),
+        )
+    }
+
     /// V41 attention-geometry gate shared by the single-node and
     /// expert-parallel CPU builders: a config reaching either without a
     /// parsed schedule (or with degenerate grouped-O geometry, or a short
@@ -2697,7 +2937,8 @@ impl Engine {
                 &tokens[tokens.len() - 1..]
             };
 
-            let logits = self.model.forward(input_tokens, &mut ctx)?;
+            let logits =
+                forward_prefill(self.model.as_ref(), input_tokens, &mut ctx, PREFILL_CHUNK)?;
             let next_token = sampler.sample(&logits, &tokens);
 
             // Check for EOS
@@ -2842,11 +3083,16 @@ impl<'a> Iterator for GenerationStream<'a> {
             &self.tokens[self.tokens.len() - 1..]
         };
 
-        let logits = match self.engine.model.forward(input_tokens, &mut self.ctx) {
+        let logits = match forward_prefill(
+            self.engine.model.as_ref(),
+            input_tokens,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        ) {
             Ok(l) => l,
             Err(e) => {
                 self.done = true;
-                return Some(Err(EngineError::Model(e)));
+                return Some(Err(e));
             }
         };
 
@@ -3019,7 +3265,12 @@ impl ChatEngine {
             return Ok(response_text);
         }
 
-        let prefill_logits = self.engine.model.forward(&new_tokens, &mut self.ctx)?;
+        let prefill_logits = forward_prefill(
+            self.engine.model.as_ref(),
+            &new_tokens,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        )?;
         let first_token = self
             .sampler
             .sample(&prefill_logits, &self.conversation_tokens);
@@ -3113,7 +3364,12 @@ impl ChatEngine {
             return Ok(response_text);
         }
 
-        let prefill_logits = self.engine.model.forward(&new_tokens, &mut self.ctx)?;
+        let prefill_logits = forward_prefill(
+            self.engine.model.as_ref(),
+            &new_tokens,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        )?;
         let first_token = self
             .sampler
             .sample(&prefill_logits, &self.conversation_tokens);
@@ -3198,7 +3454,12 @@ impl ChatEngine {
 
         // Batch-prefill all prompt tokens in a single forward pass.
         let prefill_logits = if !new_tokens.is_empty() {
-            Some(self.engine.model.forward(&new_tokens, &mut self.ctx)?)
+            Some(forward_prefill(
+                self.engine.model.as_ref(),
+                &new_tokens,
+                &mut self.ctx,
+                PREFILL_CHUNK,
+            )?)
         } else {
             None
         };
@@ -4424,6 +4685,304 @@ mod tests {
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
     }
 
+    /// A chunked prefill must equal a single uncapped forward. The tiny
+    /// qwen4exp fixture is stateful (KV, GDN recurrence and PLE history all
+    /// carry across calls), so splitting the prompt at an arbitrary boundary
+    /// must not change the final logits.
+    #[test]
+    fn forward_prefill_chunking_matches_a_single_pass() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let loader = ModelLoader::load(&path).unwrap();
+        let model = crate::model::qwen4exp::build_qwen4exp_model(&loader).unwrap();
+
+        let tokens = [1u32, 2, 3, 4, 5];
+        let backend = || Arc::new(CpuBackend::new()) as Arc<dyn Backend>;
+        let single = model
+            .forward(&tokens, &mut model.create_context(backend()))
+            .unwrap();
+        let chunked = forward_prefill(&model, &tokens, &mut model.create_context(backend()), 2)
+            .expect("chunked prefill");
+        assert_eq!(
+            chunked.as_f32().unwrap(),
+            single.as_f32().unwrap(),
+            "a 2-token chunk size must reproduce the single-pass logits"
+        );
+    }
+
+    /// The qwen4exp dispatch arm loads the tiny synthetic checkpoint through
+    /// `Engine::load` and runs a real forward: `[1, 2, 3]` yields finite,
+    /// non-zero vocab logits. `--gpu` is requested on purpose: where no CUDA
+    /// device is available the load must degrade to CPU, never fail. This test
+    /// therefore asserts the *CPU fallback*; with a device the fused engine is
+    /// selected instead and the CPU-selection assertion is skipped.
+    /// `qwen4exp_dispatch_selects_fused_engine_when_device_present` pins the
+    /// selection instead.
+    #[test]
+    fn qwen4exp_dispatch_degrades_to_cpu_without_a_device() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .expect("qwen4exp must load (CPU forward or per-op CUDA), even with --gpu");
+        #[cfg(feature = "cuda")]
+        let cuda_device =
+            crate::backend::cuda::cuda_present_or_skip("qwen4exp dispatch CPU degrade");
+        #[cfg(not(feature = "cuda"))]
+        let cuda_device = false;
+        if !cuda_device {
+            assert_eq!(
+                engine.backend().name(),
+                "cpu",
+                "with no CUDA device, --gpu must degrade to CPU"
+            );
+        }
+        assert_eq!(engine.model().architecture(), Architecture::Qwen4Exp);
+        assert!(
+            engine.model_config().qwen4exp.is_some(),
+            "a dispatched qwen4exp engine must carry the parsed config"
+        );
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("qwen4exp forward must run, not refuse");
+        let vocab = engine.model_config().vocab_size;
+        assert_eq!(logits.shape(), &[vocab]);
+        let data = logits.as_f32().unwrap();
+        assert!(
+            data.iter().all(|v| v.is_finite()),
+            "qwen4exp engine logits must be finite"
+        );
+        assert!(
+            data.iter().any(|&v| v != 0.0),
+            "qwen4exp engine logits must not be all zero"
+        );
+    }
+
+    /// qwen4exp must ignore `kv_cache_type` entirely: it owns its attention
+    /// state and reads no generic cache, so `create_inference_context` routes
+    /// straight through the model's no-KV context even when a TurboQuant type
+    /// is requested. A TurboQuant context would allocate a full compressed KV
+    /// cache that the forward never touches — and the pre-fix branch would have
+    /// taken exactly that path. Pin that the routing allocates no cache.
+    #[test]
+    fn qwen4exp_ignores_turboquant_kv_cache_type() {
+        use crate::model::KVCacheType;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            kv_cache_type: KVCacheType::TurboQuantMSE { bits: 2 },
+            ..Default::default()
+        })
+        .expect("qwen4exp must load with a TurboQuant kv-cache type");
+
+        let ctx = engine.create_inference_context();
+        assert!(
+            ctx.tq_cache.is_none(),
+            "qwen4exp must not build a TurboQuant cache it never reads"
+        );
+        assert_eq!(ctx.kv_cache.num_layers, 0);
+        assert!(
+            ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty(),
+            "qwen4exp must allocate no generic KV cache"
+        );
+        // And the forward still runs through that context.
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("qwen4exp forward must run with a TurboQuant type requested");
+        assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    /// With a CUDA device present, the qwen4exp dispatch arm must actually
+    /// select the *fused* engine for `--gpu` (not the per-op CUDA tier) and run
+    /// the forward through it. The fused engine hands back a trampoline whose
+    /// backend name is `"cpu"` (it owns its CUDA context internally), so a
+    /// `"cpu"` name on a CUDA host is what proves fused won. Skips cleanly when
+    /// no device is available; the GPU-only build on spark1 actually runs it.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn qwen4exp_dispatch_selects_fused_engine_when_device_present() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+
+        if !crate::backend::cuda::cuda_present_or_skip("qwen4exp fused dispatch") {
+            return; // no CUDA device: skip cleanly
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        })
+        .expect("qwen4exp must load with --gpu on a CUDA host");
+        // The fused tier hands back a `GpuModelWrapper` whose trampoline is the
+        // CPU backend (the engine owns its CUDA context internally); the per-op
+        // tier would report "cuda" here. On a CUDA host "cpu" therefore proves
+        // the fused engine won — if fused init regressed and per-op took over,
+        // this assertion would read "cuda" and fail. The forced-failure test
+        // below pins the "cuda" side of that alternative.
+        assert_eq!(
+            engine.backend().name(),
+            "cpu",
+            "with a CUDA device, --gpu must select the fused engine (CPU trampoline)"
+        );
+        assert_eq!(engine.model().architecture(), Architecture::Qwen4Exp);
+
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("qwen4exp fused forward must run");
+        assert!(
+            logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
+            "qwen4exp fused logits must be finite"
+        );
+    }
+
+    /// The degrade contract: when the fused constructor fails, the dispatch
+    /// must fall through to the per-op CUDA backend (or CPU off-device) and
+    /// still serve the same weights. The failure is injected on this test's
+    /// thread so it cannot perturb the parity tests.
+    #[test]
+    #[cfg(feature = "cuda")]
+    fn qwen4exp_dispatch_falls_back_to_per_op_when_fused_init_fails() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+
+        if !crate::backend::cuda::cuda_present_or_skip("qwen4exp fused-init fallback") {
+            return; // no CUDA device: the CPU fallback is covered elsewhere
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+
+        crate::backend::cuda::qwen4exp_gpu::force_fused_init_failure_for_test(true);
+        let loaded = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            use_gpu: true,
+            ..Default::default()
+        });
+        crate::backend::cuda::qwen4exp_gpu::force_fused_init_failure_for_test(false);
+
+        let engine = loaded.expect("a fused-init failure must not fail the load");
+        assert_eq!(
+            engine.backend().name(),
+            "cuda",
+            "a failed fused init must degrade to the per-op CUDA backend, not fail"
+        );
+        let logits = engine
+            .model()
+            .forward(&[1, 2, 3], &mut engine.create_inference_context())
+            .expect("per-op forward must run after the fused fallback");
+        assert!(
+            logits.as_f32().unwrap().iter().all(|v| v.is_finite()),
+            "per-op fallback logits must be finite"
+        );
+    }
+
+    /// qwen4exp runs distributed only through `local_load = true`: a cluster
+    /// that does not set it must refuse by name *before* any cluster setup,
+    /// because the streamed `LoadLayers` path cannot carry qwen4exp's layers.
+    #[test]
+    fn qwen4exp_without_local_load_is_refused_before_setup() {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let cluster = dir.path().join("cluster.toml");
+        // A real TOML with local_load left at its false default and a
+        // syntactic shard, so the refusal comes from the mode check rather
+        // than a parse or validation error (the shard is never contacted --
+        // the refusal happens before any connection).
+        std::fs::write(
+            &cluster,
+            "use_gpu = false\n\n[[shards]]\nname = \"unused\"\naddress = \"127.0.0.1:1\"\n",
+        )
+        .unwrap();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            distributed_cluster: Some(cluster.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let err = Engine::load(config)
+            .err()
+            .expect("qwen4exp + distributed without local_load must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("qwen4exp") && msg.contains("local_load"),
+            "the refusal must name the model and the supported mode, got: {msg}"
+        );
+    }
+
+    /// qwen4exp has neither MLA nor a streamed-expert GPU path, so
+    /// `--gpu --streaming` must be refused loudly rather than silently
+    /// ignored. The guard runs before the build, so a dummy source proves it
+    /// is wired into the qwen4exp dispatch itself. Feature-independent: the
+    /// arch-specific check runs on every build, unlike the top-level
+    /// `validate_gpu_streaming` gate (which rejects `--gpu --streaming`
+    /// without the `cuda` feature before dispatch is ever reached).
+    #[test]
+    fn qwen4exp_gpu_streaming_is_refused_before_build() {
+        use crate::model::streaming::{CacheMode, StreamingConfig};
+        use crate::model::{ModelError, ModelResult, ModelSource};
+        use crate::tensor::Tensor;
+
+        struct DummySource {
+            config: ModelConfig,
+        }
+        impl ModelSource for DummySource {
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn config_mut(&mut self) -> &mut ModelConfig {
+                &mut self.config
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::Qwen4Exp
+            }
+            fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+                Err(ModelError::MissingTensor(name.into()))
+            }
+            fn try_load_tensor(&self, _name: &str) -> ModelResult<Option<Tensor>> {
+                Ok(None)
+            }
+        }
+
+        let source = DummySource {
+            config: ModelConfig::default(),
+        };
+        let config = EngineConfig {
+            use_gpu: true,
+            streaming: Some(StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let err = Engine::select_qwen4exp_model(&source, &ModelConfig::default(), &config)
+            .err()
+            .expect("qwen4exp --gpu --streaming must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("MLA"),
+            "the refusal must explain the MLA/streaming restriction, got: {msg}"
+        );
+    }
+
     /// `select_v41_model` validates the parsed CSA2 config at both dispatch
     /// sites: a missing schedule, zeroed grouped-O geometry, or a schedule
     /// shorter than the layer count fails `Engine::load` instead of serving
@@ -5060,6 +5619,29 @@ mod unimplemented_forward_path_tests {
     fn a_hybrid_linear_attention_architecture_is_refused_by_name() {
         let err = reject_unimplemented_forward_path(Architecture::Glm5Next)
             .expect_err("Glm5Next has no forward path yet and must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("glm5_next"),
+            "the refusal must name the architecture: {msg}"
+        );
+        assert!(
+            msg.contains("linear-attention"),
+            "the refusal must say why: {msg}"
+        );
+    }
+
+    /// qwen4exp has a CPU forward: the pre-dispatch refusal must
+    /// lift for it *only*. Glm5Next keeps refusing for the same reason it
+    /// always did (no forward path for its linear-attention mix). A lift that
+    /// was not per-arch would wave Glm5Next into the MLA builder.
+    #[test]
+    fn qwen4exp_is_not_refused_and_glm5next_still_is() {
+        assert!(
+            reject_unimplemented_forward_path(Architecture::Qwen4Exp).is_ok(),
+            "qwen4exp has a CPU forward and must load"
+        );
+        let err = reject_unimplemented_forward_path(Architecture::Glm5Next)
+            .expect_err("Glm5Next still has no forward path and must be refused");
         let msg = err.to_string();
         assert!(
             msg.contains("glm5_next"),

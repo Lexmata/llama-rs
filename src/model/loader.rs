@@ -12,11 +12,12 @@ use crate::tensor::{DType, Tensor};
 use super::Architecture;
 use super::bert::{BertLayer, BertModel};
 use super::config::{
-    ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, RopeConfig, RopeScalingType,
-    RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
+    ActivationType, DeepSeekMoeConfig, DsaConfig, ModelConfig, QsaConfig, Qwen4ExpConfig,
+    RopeConfig, RopeScalingType, RopeType, ScoringFunc, TopkMethod, hunyuan_ntk_alpha_freq_base,
 };
+use super::deepseek::tensor_to_f32;
 use super::deepseek_moe::DeepSeekMoeLayer;
-use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetLayer};
+use super::deltanet::{BetaAlphaProjection, DeltaNetConfig, DeltaNetGateActivation, DeltaNetLayer};
 use super::error::{ModelError, ModelResult};
 use super::hf_config::HfConfig;
 use super::layers::{
@@ -91,19 +92,60 @@ pub trait ModelSource {
     ) -> Option<TensorSpec> {
         None
     }
+
+    /// The retained GGUF mapping, for tensors that must stay mmap-backed
+    /// rather than be copied into RAM (Qwen4Exp's `per_layer_token_embd`).
+    /// Defaults to `None`; only GGUF sources can return one.
+    fn gguf(&self) -> Option<Arc<GgufFile>> {
+        None
+    }
 }
 
 /// Ceilings for DSA "lightning indexer" geometry, shared by the
-/// DeepSeek-V4 (`parse_v4_attn`) and GLM-MoE-DSA paths. These size per-layer
+/// DeepSeek-V4 (`parse_v4_attn`), GLM-MoE-DSA and Qwen4Exp
+/// (`parse_qwen4exp_config`) paths. These size per-layer
 /// `[max_seq_len, index_head_dim]` selection buffers, so unbounded
 /// metadata values let a crafted file request an arbitrarily large
 /// allocation (CWE-789). Real checkpoints ship `index_head_dim: 128` /
 /// `index_n_heads: 32`; these ceilings give an 8x/128x margin over that.
 const MAX_INDEX_HEAD_DIM: usize = 1024;
 const MAX_INDEX_N_HEADS: usize = 4096;
-/// V4-only ceiling for `attention.indexer.top_k` (the GLM path checks only
-/// `top_k != 0`, so this stays out of the shared pair above).
+/// Ceiling for `attention.indexer.top_k`, used by the DeepSeek-V4 and
+/// Qwen4Exp paths (the GLM path checks only `top_k != 0`, so this stays out
+/// of the pair above).
 const MAX_INDEX_TOP_K: usize = 65536;
+/// Anti-absurdity ceiling for `hyper_connection.count` (real checkpoints: 4
+/// for DeepSeek-V4 and 4 for Qwen4Exp). The count multiplies the residual
+/// width of every layer (`count * n_embd`), so an unbounded value lets a
+/// crafted file request an arbitrarily large allocation (CWE-789).
+const MAX_MHC_MULT: usize = 64;
+/// Anti-absurdity ceiling for Qwen4Exp's `hyper_connection.low_rank`
+/// bottleneck (the released checkpoint uses 320). It sizes a
+/// `[count * n_embd, low_rank]` projection; the bound is deliberately far
+/// above any real checkpoint so it only rejects absurd metadata (CWE-789).
+const MAX_HC_LOW_RANK: usize = 8192;
+/// Ceiling for PLE's n-gram length. It multiplies the head count, which
+/// sizes a `[n_head * n_tokens]` gather buffer, so an unbounded value would
+/// let a crafted file request an arbitrarily large allocation (CWE-789).
+const MAX_PLE_NGRAM: usize = 16;
+/// Ceiling for the derived PLE head count
+/// `(ngram_size - 1) * heads_per_ngram`. Same allocation rationale as
+/// [`MAX_PLE_NGRAM`]; real checkpoints are two orders of magnitude below this.
+const MAX_PLE_HEADS: usize = 4096;
+
+/// Validated PLE hash geometry. Zeroed when no layer uses PLE, so a
+/// non-PLE `qwen4exp` file leaves the fields inert.
+#[derive(Default)]
+struct PleGeometry {
+    ngram_size: usize,
+    heads_per_ngram: usize,
+    conv_kernel: usize,
+    layer_multipliers: Vec<u64>,
+    head_offsets: Vec<u32>,
+    head_vocab_sizes: Vec<u32>,
+    eos_token_id: u32,
+    head_dim: usize,
+}
 /// Generous slack for spare trailing schedule entries past the layer
 /// count: schedules longer than `num_layers + slack` are rejected before
 /// copying (M2), instead of being materialized twice and warned about.
@@ -126,7 +168,7 @@ pub(crate) fn resolve_deepseek4_arch(data: &GgufData, arch_str: &str) -> Archite
     }
 }
 
-/// Normalize a V4.1 GGUF's metadata namespace: llama.cpp writes the
+/// Normalize a V4.1 GGUF's metadata namespace: V4.1 GGUFs use the
 /// `deepseek41` arch string with a `deepseek41.*` key namespace, while
 /// the readers use `deepseek4.*`. Mirrors the namespace in place and
 /// returns true when it was a known V4.1 arch spelling. Remove this
@@ -462,7 +504,7 @@ const MAX_CANDIDATE_TOPK_BLOCKS: usize = 65536;
 const MAX_CANDIDATE_BLOCK_SIZE: usize = 1024;
 
 /// V41 per-layer schedule: `compress_ratios` must cover every layer
-/// (`len >= num_layers`, mirroring upstream) with entries in `{0, 1, 2}`.
+/// (`len >= num_layers`) with entries in `{0, 1, 2}`.
 /// A missing schedule is `MissingMetadata` — the per-layer mode is
 /// unknowable without it, the same rationale as V4; a present-but-
 /// wrong-typed value is `InvalidMetadata`. Absurdly overlong schedules
@@ -863,7 +905,7 @@ fn parse_v41_grouped_o(
 ///
 /// Returns `None` for every other family (or, more precisely, for every
 /// architecture that is not `DeepSeekV41`). When present: the schedule
-/// must cover every layer (`len >= num_layers`, mirroring upstream) with
+/// must cover every layer (`len >= num_layers`) with
 /// entries in `{0, 1, 2}` (`0` = dense, `1` = Reuse-group, `2` =
 /// compressing layer). A missing schedule on a V41 arch is
 /// `MissingMetadata` — the per-layer mode is unknowable without it, the
@@ -1109,10 +1151,10 @@ impl ModelLoader {
             .ok_or_else(|| ModelError::MissingMetadata("general.architecture".into()))?
             .to_string();
 
-        // llama.cpp writes V4.1 GGUFs under the `deepseek41` arch with a
-        // `deepseek41.*` metadata namespace; the reader's keys are
-        // `deepseek4.*`. Mirror the namespace so the V4/V4.1 parsers read
-        // these files unchanged (the schedule key also promotes to V4.1).
+        // V4.1 GGUFs use the `deepseek41` arch with a `deepseek41.*` metadata
+        // namespace; the reader's keys are `deepseek4.*`. Mirror the namespace
+        // so the V4/V4.1 parsers read these files unchanged (the schedule key
+        // also promotes to V4.1).
         let was_v41_arch = normalize_v41_arch_keys(&mut gguf.data, &arch_str);
 
         // V4.1 reuses the `deepseek4` GGUF arch string: promotion goes
@@ -1346,7 +1388,7 @@ impl ModelLoader {
     ///
     /// Returns `None` for every other family (or when the checkpoint
     /// carries no `compress_ratios` key). When present: the schedule must
-    /// cover every layer (`len >= num_layers`, mirroring upstream) with
+    /// cover every layer (`len >= num_layers`) with
     /// entries in `{0, 4, 128}`; the indexer keys are required iff any
     /// layer runs the indexer (ratio 4); the compress rope base is
     /// required iff any layer compresses at all.
@@ -1560,10 +1602,9 @@ impl ModelLoader {
                 message: "hyper_connection count must be nonzero".into(),
             });
         }
-        // Anti-absurdity ceiling (real checkpoint: 4): `mult` multiplies
-        // the residual width of every layer, so an unbounded value lets a
-        // crafted file request an arbitrarily large allocation.
-        const MAX_MHC_MULT: usize = 64;
+        // `MAX_MHC_MULT` multiplies the residual width of every layer, so an
+        // unbounded value lets a crafted file request an arbitrarily large
+        // allocation.
         if mult > MAX_MHC_MULT {
             return Err(ModelError::InvalidMetadata {
                 key: format!("{arch}.hyper_connection.count"),
@@ -1583,6 +1624,411 @@ impl ModelLoader {
             sinkhorn_iters,
             eps,
         }))
+    }
+
+    /// Parse the `qwen4exp` per-layer schedule, hyper-connection geometry,
+    /// indexer geometry and PLE layer list:
+    ///
+    /// - Schedule: `attention.recurrent_layers` when present, else derived
+    ///   from `full_attention_interval` as `(i + 1) % interval != 0`. The
+    ///   interval key has no `.attention.` segment and is optional,
+    ///   defaulting to 4.
+    /// - Hyper-connection and indexer geometry are required.
+    /// - PLE: `ple.layers` may name at most one layer. The PLE hash geometry
+    ///   is required only when a layer is named, and its arrays are
+    ///   length-checked against the n-gram length and the derived head count.
+    fn parse_qwen4exp_config(
+        data: &GgufData,
+        arch: &str,
+    ) -> ModelResult<(Qwen4ExpConfig, QsaConfig)> {
+        let req_u32 = |suffix: &str| -> ModelResult<u32> {
+            data.get_u32(&format!("{arch}.{suffix}"))
+                .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.{suffix}")))
+        };
+        // PLE head ranges are stored at uint64 width and validated before
+        // narrowing, so read them wide.
+        let req_u64_arr = |suffix: &str| -> ModelResult<Vec<u64>> {
+            let key = format!("{arch}.{suffix}");
+            data.get_u64_array(&key)
+                .ok_or(ModelError::MissingMetadata(key))
+        };
+        let n_layers = data
+            .get_u32(&format!("{arch}.block_count"))
+            .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.block_count")))?
+            as usize;
+        // The layer count sizes several vectors below, so a crafted file must
+        // not be able to request a multi-gigabyte allocation from it (CWE-789).
+        if n_layers > crate::safetensors::qwen4exp::MAX_QWEN4EXP_LAYERS {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.block_count"),
+                message: format!(
+                    "block_count {n_layers} exceeds the supported maximum {}",
+                    crate::safetensors::qwen4exp::MAX_QWEN4EXP_LAYERS
+                ),
+            });
+        }
+
+        // ---- layer schedule ----
+        let recurrent_layers: Vec<bool> =
+            match data.get_u32_array(&format!("{arch}.attention.recurrent_layers")) {
+                Some(arr) => {
+                    if arr.len() != n_layers {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{arch}.attention.recurrent_layers"),
+                            message: format!("has {} entries, expected {n_layers}", arr.len()),
+                        });
+                    }
+                    arr.iter().map(|v| *v != 0).collect()
+                }
+                None => {
+                    // `{arch}.full_attention_interval` — no `.attention.`
+                    // segment. Optional, with a default of 4.
+                    let interval = data
+                        .get_u32(&format!("{arch}.full_attention_interval"))
+                        .unwrap_or(4) as usize;
+                    if interval == 0 {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{arch}.full_attention_interval"),
+                            message: "must be nonzero".into(),
+                        });
+                    }
+                    (0..n_layers).map(|i| (i + 1) % interval != 0).collect()
+                }
+            };
+
+        // ---- hyper-connection ----
+        let hc_count = req_u32("hyper_connection.count")? as usize;
+        let hc_low_rank = req_u32("hyper_connection.low_rank")? as usize;
+        if hc_count == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.count"),
+                message: "hyper_connection count must be nonzero".into(),
+            });
+        }
+        if hc_count > MAX_MHC_MULT {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.count"),
+                message: format!(
+                    "hyper_connection count {hc_count} exceeds supported maximum {MAX_MHC_MULT}"
+                ),
+            });
+        }
+        if hc_low_rank == 0 {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.low_rank"),
+                message: "hyper_connection low_rank must be nonzero".into(),
+            });
+        }
+        if hc_low_rank > MAX_HC_LOW_RANK {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.hyper_connection.low_rank"),
+                message: format!(
+                    "hyper_connection low_rank {hc_low_rank} exceeds supported maximum \
+                     {MAX_HC_LOW_RANK}"
+                ),
+            });
+        }
+
+        // ---- PLE ----
+        let ple_layers: Vec<bool> = {
+            let mut v = vec![false; n_layers];
+            if let Some(arr) = data.get_u32_array(&format!("{arch}.ple.layers")) {
+                // The model holds one set of hash constants, so several PLE
+                // modules cannot be represented.
+                if arr.len() > 1 {
+                    return Err(ModelError::InvalidMetadata {
+                        key: format!("{arch}.ple.layers"),
+                        message: format!(
+                            "lists {} layers, but only one PLE layer is supported",
+                            arr.len()
+                        ),
+                    });
+                }
+                for l in arr {
+                    let l = l as usize;
+                    if l >= n_layers {
+                        return Err(ModelError::InvalidMetadata {
+                            key: format!("{arch}.ple.layers"),
+                            message: format!("layer {l} out of range for {n_layers} layers"),
+                        });
+                    }
+                    v[l] = true;
+                }
+            }
+            v
+        };
+        if ple_layers
+            .iter()
+            .zip(&recurrent_layers)
+            .any(|(p, r)| *p && !*r)
+        {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.ple.layers"),
+                message: "a PLE layer must also be a recurrent (GDN) layer".into(),
+            });
+        }
+
+        // ---- PLE geometry ----
+        // Required only once `ple.layers` names a layer; otherwise every hash
+        // field stays zero.
+        let mut ple = PleGeometry::default();
+        if ple_layers.iter().any(|p| *p) {
+            let ngram_size = req_u32("ple.ngram_size")? as usize;
+            let heads_per_ngram = req_u32("ple.heads_per_ngram")? as usize;
+            let conv_kernel = req_u32("ple.conv_kernel")? as usize;
+            let eos_token_id = req_u32("ple.eos_token_id")?;
+            let head_dim = req_u32("embedding_length_per_layer_input")? as usize;
+
+            if conv_kernel < 2 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.conv_kernel"),
+                    message: format!(
+                        "must be at least 2 (the PLE history depth is conv_kernel - 1), got {conv_kernel}"
+                    ),
+                });
+            }
+            if head_dim == 0 {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.embedding_length_per_layer_input"),
+                    message: "must be nonzero".into(),
+                });
+            }
+            if !(2..=MAX_PLE_NGRAM).contains(&ngram_size) {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.ngram_size"),
+                    message: format!("{ngram_size} outside [2, {MAX_PLE_NGRAM}]"),
+                });
+            }
+            let n_heads = (ngram_size - 1)
+                .checked_mul(heads_per_ngram)
+                .ok_or_else(|| ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.heads_per_ngram"),
+                    message: "(ngram_size - 1) * heads_per_ngram overflows usize".into(),
+                })?;
+            if n_heads == 0 || n_heads > MAX_PLE_HEADS {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.heads_per_ngram"),
+                    message: format!("derived head count {n_heads} outside (0, {MAX_PLE_HEADS}]"),
+                });
+            }
+
+            // Only a *short* array is rejected: the hash reads the first
+            // `ngram_size` multipliers and the first `n_heads` head entries, so
+            // any trailing spare entries are dropped.
+            let mut multipliers = req_u64_arr("ple.layer_multipliers")?;
+            if multipliers.len() < ngram_size {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.ple.layer_multipliers"),
+                    message: format!(
+                        "has {} entries, expected at least ngram_size {ngram_size}",
+                        multipliers.len()
+                    ),
+                });
+            }
+            multipliers.truncate(ngram_size);
+
+            let offsets = req_u64_arr("ple.head_offsets")?;
+            let vocab_sizes = req_u64_arr("ple.head_vocab_sizes")?;
+            for (name, arr) in [
+                ("ple.head_offsets", &offsets),
+                ("ple.head_vocab_sizes", &vocab_sizes),
+            ] {
+                if arr.len() < n_heads {
+                    return Err(ModelError::InvalidMetadata {
+                        key: format!("{arch}.{name}"),
+                        message: format!(
+                            "has {} entries, expected at least {n_heads} heads",
+                            arr.len()
+                        ),
+                    });
+                }
+            }
+            // The gather indexes rows as int32, so validate the range before
+            // narrowing the uint64 file values.
+            let i32_max = i32::MAX as u64;
+            let mut head_offsets = Vec::with_capacity(n_heads);
+            let mut head_vocab_sizes = Vec::with_capacity(n_heads);
+            for h in 0..n_heads {
+                let (off, voc) = (offsets[h], vocab_sizes[h]);
+                if voc == 0 || off > i32_max || voc > i32_max || off + voc > i32_max {
+                    let key = if voc == 0 {
+                        "ple.head_vocab_sizes"
+                    } else {
+                        "ple.head_offsets"
+                    };
+                    return Err(ModelError::InvalidMetadata {
+                        key: format!("{arch}.{key}"),
+                        message: format!(
+                            "head {h} range offset {off} + vocab {voc} does not fit the int32 row index"
+                        ),
+                    });
+                }
+                head_offsets.push(off as u32);
+                head_vocab_sizes.push(voc as u32);
+            }
+
+            ple = PleGeometry {
+                ngram_size,
+                heads_per_ngram,
+                conv_kernel,
+                layer_multipliers: multipliers,
+                head_offsets,
+                head_vocab_sizes,
+                eos_token_id,
+                head_dim,
+            };
+        }
+
+        // ---- QSA compress schedule ----
+        // Optional: an absent key leaves every layer dense (all-zero ratios).
+        // A present key must cover every layer; each entry is a block size in
+        // tokens (`0` = dense). A nonzero ratio must divide the indexer token
+        // budget — HF's only constraint on it (see the check after the budget
+        // is parsed below).
+        let compress_ratios: Vec<u32> = {
+            let key = format!("{arch}.attention.compress_ratios");
+            match data.metadata.get(&key) {
+                None => vec![0u32; n_layers],
+                Some(raw) => {
+                    let ratios = validate_u32_entries(&key, raw)?;
+                    if ratios.len() < n_layers {
+                        return Err(ModelError::InvalidMetadata {
+                            key,
+                            message: format!(
+                                "compress_ratios len {} < num_layers {n_layers}",
+                                ratios.len()
+                            ),
+                        });
+                    }
+                    if ratios.len() > n_layers {
+                        tracing::warn!(
+                            "compress_ratios len {} > num_layers {n_layers}; extra trailing \
+                             entries ignored",
+                            ratios.len()
+                        );
+                    }
+                    ratios.into_iter().take(n_layers).collect()
+                }
+            }
+        };
+
+        // ---- indexer ----
+        // These are the same `attention.indexer.*` keys the DeepSeek DSA
+        // paths bound, and they size the QSA selection buffer, so reuse
+        // the shared ceilings: an unbounded value (CWE-789) would let a
+        // crafted file request an arbitrarily large selection.
+        let index_n_heads = req_u32("attention.indexer.head_count")? as usize;
+        let index_head_dim = req_u32("attention.indexer.key_length")? as usize;
+        let index_top_k = req_u32("attention.indexer.top_k")? as usize;
+        if index_n_heads == 0 || index_n_heads > MAX_INDEX_N_HEADS {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.attention.indexer.head_count"),
+                message: format!("index_n_heads {index_n_heads} outside (0, {MAX_INDEX_N_HEADS}]"),
+            });
+        }
+        if index_head_dim == 0 || index_head_dim > MAX_INDEX_HEAD_DIM {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.attention.indexer.key_length"),
+                message: format!(
+                    "index_head_dim {index_head_dim} outside (0, {MAX_INDEX_HEAD_DIM}]"
+                ),
+            });
+        }
+        if index_top_k == 0 || index_top_k > MAX_INDEX_TOP_K {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.attention.indexer.top_k"),
+                message: format!("index_top_k {index_top_k} outside (0, {MAX_INDEX_TOP_K}]"),
+            });
+        }
+        // HF's `Qwen4ExpTextConfig.validate_architecture` is the only bound on
+        // a QSA block size: it requires `indexer_budget % indexer_compress_ratio
+        // == 0` (both positive), which also caps the ratio at the budget. A
+        // dense layer's `0` is exempt. This replaces a former fixed 64 ceiling
+        // (which claimed a 64-bit block-membership mask that does not exist:
+        // selection pools whole blocks and top-k's `index_top_k / ratio` of
+        // them). `index_top_k` is already ceilinged above, so this bound is
+        // itself bounded (CWE-789).
+        for (i, &r) in compress_ratios.iter().enumerate().take(n_layers) {
+            let r = r as usize;
+            if r != 0 && (r > index_top_k || !index_top_k.is_multiple_of(r)) {
+                return Err(ModelError::InvalidMetadata {
+                    key: format!("{arch}.attention.compress_ratios"),
+                    message: format!(
+                        "compress_ratios[{i}] = {r} must divide the indexer token \
+                         budget {index_top_k} (HF indexer_budget % \
+                         indexer_compress_ratio == 0)"
+                    ),
+                });
+            }
+        }
+
+        // A model whose full-attention layers carry no QSA block size runs those
+        // layers dense, silently skipping the indexer even though the file
+        // supplies its geometry and weights (the ratio is not re-derivable from
+        // the indexer keys alone: a global `indexer_compress_ratio` is not part
+        // of this format). Dense is a valid mode -- the unit fixtures rely on it
+        // -- so warn rather than refuse, but make the divergence visible.
+        let attention_layers = (0..n_layers).filter(|&i| !recurrent_layers[i]).count();
+        if attention_layers > 0 && compress_ratios.iter().take(n_layers).all(|&r| r == 0) {
+            tracing::warn!(
+                arch = arch,
+                attention_layers = attention_layers,
+                index_top_k = index_top_k,
+                "qwen4exp: full-attention layers present but every compress_ratio is 0; \
+                 QSA is not engaged and those layers run dense attention"
+            );
+        }
+
+        // ---- routed-expert scale ----
+        // Qwen4Exp defines no routed-expert scale (HF's `Qwen4ExpTextTopKRouter`
+        // softmaxes, top-k's and renormalizes; its config has no
+        // `routed_scaling_factor`), and the released GGUF has no such key. The
+        // key is still read defensively: an absent key leaves the MoE unscaled,
+        // and a present-but-unparseable value is an error, not a silent 1.0. A
+        // parseable non-unit value is refused at build.
+        let expert_weights_scale = {
+            let key = format!("{arch}.expert_weights_scale");
+            match data.get_f32_lossy(&key) {
+                Some(v) => v,
+                None if data.metadata.contains_key(&key) => {
+                    return Err(ModelError::InvalidMetadata {
+                        key,
+                        message: "expected a Float32 (or numeric string) value".into(),
+                    });
+                }
+                None => 1.0,
+            }
+        };
+
+        Ok((
+            Qwen4ExpConfig {
+                compress_ratios,
+                recurrent_layers,
+                ple_layers,
+                hc_count,
+                hc_low_rank,
+                ple_ngram_size: ple.ngram_size,
+                ple_heads_per_ngram: ple.heads_per_ngram,
+                ple_conv_kernel: ple.conv_kernel,
+                ple_layer_multipliers: ple.layer_multipliers,
+                ple_head_offsets: ple.head_offsets,
+                ple_head_vocab_sizes: ple.head_vocab_sizes,
+                ple_eos_token_id: ple.eos_token_id,
+                ple_head_dim: ple.head_dim,
+                shared_expert_ff: data
+                    .get_u32(&format!("{arch}.expert_shared_feed_forward_length"))
+                    .unwrap_or(0) as usize,
+                full_attention_interval: data
+                    .get_u32(&format!("{arch}.full_attention_interval"))
+                    .unwrap_or(4) as usize,
+                expert_weights_scale,
+            },
+            QsaConfig {
+                index_n_heads,
+                index_head_dim,
+                index_top_k,
+            },
+        ))
     }
 
     /// Strict GGUF-only entry point for the unit tests (including the GGUF
@@ -1661,7 +2107,7 @@ impl ModelLoader {
                 }
                 // Last resort: infer from embedding tensor shape
                 if let Some(emb_info) = gguf.data.get_tensor("token_embd.weight") {
-                    // Shape is [hidden_size, vocab_size] in llama.cpp convention
+                    // Shape is [hidden_size, vocab_size] in GGUF convention
                     if emb_info.dims.len() == 2 {
                         return emb_info.dims[1] as usize;
                     }
@@ -1752,7 +2198,8 @@ impl ModelLoader {
                     as usize;
                 let hd = get_u32(&format!("{}.attention.key_length", arch))
                     .map(|v| v as usize)
-                    .unwrap_or(hidden_size / nh);
+                    // `nh` is file-controlled; a zero would divide by zero.
+                    .unwrap_or(hidden_size / nh.max(1));
                 (nh, nkv, hd)
             };
 
@@ -1830,6 +2277,7 @@ impl ModelLoader {
             | Architecture::Qwen35Moe
             | Architecture::Qwen3Moe
             | Architecture::Qwen3Next
+            | Architecture::Qwen4Exp
             | Architecture::GPTNeoX
             | Architecture::Falcon
             | Architecture::Phi
@@ -2148,6 +2596,17 @@ impl ModelLoader {
             ActivationType::SiLU
         };
 
+        // `qwen4exp` schedule, hyper-connection, indexer and PLE metadata.
+        // Strict by design: every listed key is required and bad values are
+        // named errors (see `parse_qwen4exp_config`). `None` for every other
+        // family.
+        let (qwen4exp_cfg, qsa_cfg) = if matches!(architecture, Architecture::Qwen4Exp) {
+            let (q, s) = Self::parse_qwen4exp_config(&gguf.data, arch)?;
+            (Some(q), Some(s))
+        } else {
+            (None, None)
+        };
+
         let mut config = ModelConfig {
             vocab_size,
             hidden_size,
@@ -2240,6 +2699,8 @@ impl ModelLoader {
             // A present-but-malformed key is a loud error, never a silent
             // unclamp: clamping changes outputs ~300x in the extreme, so
             // "parse what you can" would corrupt inference quietly.
+            qsa: qsa_cfg,
+            qwen4exp: qwen4exp_cfg,
             swiglu_clamp: Self::parse_swiglu_clamp(&gguf.data, arch, architecture, num_layers)?,
             // Evaluated after v4_attn/swiglu_clamp (struct fields run
             // top-to-bottom): schedule/clamp errors, pinned by tests,
@@ -2809,7 +3270,7 @@ impl ModelLoader {
     /// This is the GGUF-specific implementation used by the [`ModelSource`] trait.
     fn gguf_try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
         // Resolve the bare canonical name against both the bare and the
-        // `.weight`-suffixed storage (llama.cpp writes the latter).
+        // `.weight`-suffixed storage (the latter is what the files carry).
         let Some((resolved, tensor_info)) = self.gguf.data.get_tensor_resolved(name) else {
             return Ok(None);
         };
@@ -2874,6 +3335,10 @@ impl ModelSource for ModelLoader {
 
     fn architecture(&self) -> Architecture {
         self.architecture
+    }
+
+    fn gguf(&self) -> Option<Arc<GgufFile>> {
+        Some(self.gguf.clone())
     }
 
     fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
@@ -3608,10 +4073,90 @@ fn load_combined_qkv_attention(
     }
 }
 
+/// Validate the SSM geometry a DeltaNet layer divides by, returning
+/// `InvalidMetadata` instead of panicking on a malformed checkpoint (e.g. a
+/// `qwen4exp` GGUF with a recurrent layer but no `ssm.time_step_rank`, which
+/// `parse_qwen4exp_config` does not require). `deltanet_config_from_source`
+/// only clamps to 1, so this is the guard that keeps the division safe.
+fn validate_deltanet_geometry(
+    cfg: &ModelConfig,
+    arch: Architecture,
+    layer: usize,
+) -> ModelResult<()> {
+    let namespace = arch.as_str();
+    let missing = |suffix: &str| ModelError::InvalidMetadata {
+        key: format!("{namespace}.ssm.{suffix}"),
+        message: format!("DeltaNet layer {layer} needs a nonzero {namespace}.ssm.{suffix}"),
+    };
+    if cfg.ssm_d_inner == 0 {
+        return Err(missing("inner_size"));
+    }
+    if cfg.ssm_d_state == 0 {
+        return Err(missing("state_size"));
+    }
+    if cfg.ssm_dt_rank == 0 {
+        return Err(missing("time_step_rank"));
+    }
+    if cfg.ssm_n_group == 0 {
+        return Err(missing("group_count"));
+    }
+    // `DeltaNetLayer::apply_conv1d` sizes its ring buffer as `conv_kernel - 1`
+    // and indexes `(buf_len - 1) * channels`, so `conv_kernel < 2` underflows on
+    // the first GDN token. The CUDA `deltanet_conv1d_silu` twin rejects the same
+    // range; `deltanet_config_from_source` only clamps to 1, so this is the
+    // guard that keeps the host/per-op path safe. A `conv_kernel == 1` GGUF
+    // would otherwise load and panic on the first recurrent token.
+    if cfg.ssm_conv_kernel < 2 {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{namespace}.ssm.conv_kernel"),
+            message: format!(
+                "DeltaNet layer {layer} needs {namespace}.ssm.conv_kernel >= 2, \
+                 got {}",
+                cfg.ssm_conv_kernel
+            ),
+        });
+    }
+    if !cfg.ssm_d_inner.is_multiple_of(cfg.ssm_dt_rank) {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{namespace}.ssm.inner_size"),
+            message: format!(
+                "DeltaNet layer {layer}: ssm.inner_size {} is not a multiple of \
+                 ssm.time_step_rank {}",
+                cfg.ssm_d_inner, cfg.ssm_dt_rank
+            ),
+        });
+    }
+    // `DeltaNetLayer::forward` computes `kv_ratio = num_v_heads / num_k_heads`
+    // (integer) and tiles Q/K to `num_k_heads * kv_ratio` heads before
+    // indexing that tile per value head. A `num_v_heads` that is not a
+    // multiple of `num_k_heads` -- including `num_k_heads > num_v_heads`,
+    // whose ratio floors to 0 -- leaves the tile shorter than
+    // `num_v_heads * head_k_dim`, so the first recurrent token indexes past
+    // its end. The fused device twin rejects the same shape
+    // (`qwen4exp_gpu.rs` `DnDeviceState::new`).
+    if !cfg.ssm_dt_rank.is_multiple_of(cfg.ssm_n_group) {
+        return Err(ModelError::InvalidMetadata {
+            key: format!("{namespace}.ssm.group_count"),
+            message: format!(
+                "DeltaNet layer {layer}: ssm.group_count {} must divide \
+                 ssm.time_step_rank {} (num_v_heads must be a multiple of \
+                 num_k_heads)",
+                cfg.ssm_n_group, cfg.ssm_dt_rank
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Load a DeltaNet (recurrent) layer from SSM tensors.
-fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<DeltaNetLayer> {
+pub(crate) fn load_deltanet_layer(
+    source: &dyn ModelSource,
+    layer_idx: usize,
+) -> ModelResult<DeltaNetLayer> {
     let prefix = format!("blk.{}", layer_idx);
     let cfg = source.config();
+    let arch = source.architecture();
+    validate_deltanet_geometry(cfg, arch, layer_idx)?;
 
     let d_inner = cfg.ssm_d_inner;
     let d_state = cfg.ssm_d_state;
@@ -3633,6 +4178,18 @@ fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResul
         head_k_dim,
         conv_kernel,
         qkv_dim,
+        gate_activation: if matches!(arch, Architecture::Qwen4Exp) {
+            DeltaNetGateActivation::Sigmoid
+        } else {
+            DeltaNetGateActivation::Silu
+        },
+        // The GDN Q/K L2 norm's epsilon is the default `1e-6` for every
+        // architecture: the reference's delta-rule kernels L2-normalize with a
+        // hard-coded `eps=1e-6`, independent of the model's `rms_norm_eps`
+        // (which only scales the post-recurrence gated output norm, built
+        // below). Feeding `layer_norm_rms_epsilon` here would diverge from the
+        // reference whenever the two differ.
+        norm_eps: DeltaNetConfig::DEFAULT_NORM_EPS,
     };
 
     let attn_qkv = Linear::new(
@@ -3657,11 +4214,37 @@ fn load_deltanet_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResul
             }
         };
 
+    // The recurrent forward and its fused device twin index these tensors by
+    // element (`deltanet.rs` reads `num_v_heads` gates, `conv_kernel * qkv_dim`
+    // conv taps and `head_v_dim` norm scales), so a short tensor would panic on
+    // the host or out-of-bounds-read on the device. Mamba2 already validates
+    // its SSM lengths via `check_numel`; DeltaNet was missed.
+    let check_numel = |name: &str, t: &Tensor, expected: usize| -> ModelResult<()> {
+        if t.numel() != expected {
+            return Err(ModelError::TensorShapeMismatch {
+                name: format!("{}.{}", prefix, name),
+                expected: vec![expected],
+                got: t.shape().to_vec(),
+            });
+        }
+        Ok(())
+    };
+
     let ssm_conv1d_weight = source.load_tensor(&format!("{}.ssm_conv1d.weight", prefix))?;
+    check_numel(
+        "ssm_conv1d.weight",
+        &ssm_conv1d_weight,
+        conv_kernel * qkv_dim,
+    )?;
     let ssm_a = source.load_tensor(&format!("{}.ssm_a", prefix))?;
+    check_numel("ssm_a", &ssm_a, num_v_heads)?;
     let ssm_dt_bias = source.load_tensor(&format!("{}.ssm_dt.bias", prefix))?;
+    check_numel("ssm_dt.bias", &ssm_dt_bias, num_v_heads)?;
 
     let ssm_norm_weight = source.load_tensor(&format!("{}.ssm_norm.weight", prefix))?;
+    // The DeltaNet norm is per-value-head (`deltanet.rs`: `norm_w[d]` for
+    // `d in 0..head_v_dim`, shared across heads), unlike Mamba2's `d_inner`.
+    check_numel("ssm_norm.weight", &ssm_norm_weight, head_v_dim)?;
     let ssm_norm = RMSNorm::new(ssm_norm_weight, cfg.norm_eps)?;
 
     let ssm_out = Linear::new(
@@ -3892,7 +4475,7 @@ fn load_mamba2_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<
 }
 
 /// Load MoE layer tensors for a given layer index.
-fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<FfnLayer> {
+pub(crate) fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<FfnLayer> {
     let prefix = format!("blk.{}", layer_idx);
     let config = source.config();
     let num_experts = config.num_experts;
@@ -3903,11 +4486,23 @@ fn load_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelResult<Ffn
     let expert_ffn_dim = if config.expert_intermediate_size > 0 {
         config.expert_intermediate_size
     } else {
-        config.intermediate_size / config.num_experts_per_token
+        config
+            .intermediate_size
+            .checked_div(config.num_experts_per_token)
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "MoE layer {layer_idx}: expert_used_count is 0 and the expert width is absent, so it cannot be derived"
+                ))
+            })?
     };
 
-    // Router/gate weights: [hidden_dim, num_experts]
-    let router_weight = source.load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?;
+    // Router/gate weights: [hidden_dim, num_experts]. `MoeRouter::route`
+    // reads the weight as raw f32 (`as_f32`), so a quantized router -- what a
+    // `--quantize q4_k`/`q8_0` conversion emits by policy -- must be widened
+    // at load or the first route fails with `InvalidDType`. DeepSeek's loader
+    // already does this via the same helper.
+    let router_weight =
+        tensor_to_f32(source.load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?)?;
     let router = MoeRouter::from_weight(
         router_weight,
         config.num_experts_per_token,
@@ -4101,12 +4696,12 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
     // file. `DeepSeekMoeLayer` expects the HF row-major convention
     // `[num_experts, hidden_dim]`, so just relabel the shape; no data
     // permutation is needed since the bytes are already in that order.
-    let router_weight = source
-        .load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?
-        .reshape(vec![num_experts, hidden_dim])
-        .map_err(|e| {
-            ModelError::ConfigError(format!("failed to reshape router weight: {:?}", e))
-        })?;
+    let router_weight =
+        tensor_to_f32(source.load_tensor(&format!("{}.ffn_gate_inp.weight", prefix))?)?
+            .reshape(vec![num_experts, hidden_dim])
+            .map_err(|e| {
+                ModelError::ConfigError(format!("failed to reshape router weight: {:?}", e))
+            })?;
 
     let gate_exps = source.load_tensor(&format!("{}.ffn_gate_exps.weight", prefix))?;
     let up_exps = source.load_tensor(&format!("{}.ffn_up_exps.weight", prefix))?;
@@ -4184,10 +4779,10 @@ fn load_hunyuan_moe_layer(source: &dyn ModelSource, layer_idx: usize) -> ModelRe
 /// Two producer conventions coexist for this fused tensor, both expert-major
 /// in raw byte layout (each expert's block is contiguous, in expert-index
 /// order) but disagreeing on where the shape vector places the experts axis:
-///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, GGML's
+///  * GGUF: `[ne0, ne1, n_expert]` — the expert dim is `ne[2]`, the
 ///    slowest-varying axis (last in the shape vec).
 ///  * SafeTensors' `load_batched_expert_tensor` now normalizes its fused
-///    tensor to the same GGML-style `[ne0, ne1, n_expert]` shape at the
+///    tensor to the same `[ne0, ne1, n_expert]` shape at the
 ///    fusion site (bytes are already expert-major, unchanged) — so both
 ///    producers agree on a single convention: the expert axis is always
 ///    `shape[2]`, and the expert count is derived from the tensor's own
@@ -4288,6 +4883,16 @@ pub fn deltanet_config_from_source(source: &dyn ModelSource) -> Option<DeltaNetC
         head_k_dim,
         conv_kernel,
         qkv_dim,
+        // Qwen4Exp gates with sigmoid; every other DeltaNet architecture
+        // (Qwen3Next/Qwen3.5) uses silu.
+        gate_activation: if matches!(arch, Architecture::Qwen4Exp) {
+            DeltaNetGateActivation::Sigmoid
+        } else {
+            DeltaNetGateActivation::Silu
+        },
+        // The Q/K L2 epsilon is the reference's hard-coded `1e-6` for every
+        // architecture (see `load_deltanet_layer`).
+        norm_eps: DeltaNetConfig::DEFAULT_NORM_EPS,
     })
 }
 
@@ -4341,6 +4946,220 @@ mod tests {
         }
     }
 
+    /// The gated DeltaNet's output gate is silu for every Qwen3Next/Qwen3.5
+    /// model and sigmoid only for Qwen4Exp. Its Q/K L2 epsilon is the
+    /// reference's hard-coded `1e-6` for every architecture.
+    #[test]
+    fn test_deltanet_gate_activation_and_norm_eps_by_architecture() {
+        let config = ModelConfig {
+            ssm_d_inner: 4,
+            ssm_d_state: 2,
+            ssm_n_group: 1,
+            ssm_dt_rank: 1,
+            ssm_conv_kernel: 4,
+            ..Default::default()
+        };
+
+        let qwen3next = MockSource {
+            tensors: HashMap::new(),
+            config: config.clone(),
+            arch: Architecture::Qwen3Next,
+        };
+        let dn_qwen3next =
+            deltanet_config_from_source(&qwen3next).expect("Qwen3Next has SSM layers");
+        assert_eq!(dn_qwen3next.gate_activation, DeltaNetGateActivation::Silu);
+        assert_eq!(dn_qwen3next.norm_eps, DeltaNetConfig::DEFAULT_NORM_EPS);
+
+        let qwen4exp = MockSource {
+            tensors: HashMap::new(),
+            config,
+            arch: Architecture::Qwen4Exp,
+        };
+        let dn_qwen4exp = deltanet_config_from_source(&qwen4exp).expect("Qwen4Exp has SSM layers");
+        assert_eq!(dn_qwen4exp.gate_activation, DeltaNetGateActivation::Sigmoid);
+        assert_eq!(
+            dn_qwen4exp.norm_eps,
+            DeltaNetConfig::DEFAULT_NORM_EPS,
+            "the reference's delta-rule kernels hard-code the Q/K L2 epsilon"
+        );
+    }
+
+    /// A malformed DeltaNet metadata set (zero `time_step_rank`) must be an
+    /// `InvalidMetadata` error, not a divide-by-zero panic. The loader's guard
+    /// is what covers a `qwen4exp` GGUF whose recurrent schedule is present but
+    /// whose `ssm.*` keys are absent, since `parse_qwen4exp_config` does not
+    /// require them.
+    #[test]
+    fn deltanet_zero_time_step_rank_is_an_error_not_a_panic() {
+        let mock = MockSource {
+            tensors: HashMap::new(),
+            config: ModelConfig {
+                ssm_d_inner: 4,
+                ssm_d_state: 2,
+                ssm_n_group: 1,
+                ssm_dt_rank: 0,
+                ssm_conv_kernel: 4,
+                ..Default::default()
+            },
+            arch: Architecture::Qwen4Exp,
+        };
+        match load_deltanet_layer(&mock, 0).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("time_step_rank"), "got key {key}");
+            }
+            other => panic!("expected InvalidMetadata, got {other:?}"),
+        }
+    }
+
+    /// `conv_kernel == 1` makes `DeltaNetLayer::apply_conv1d`'s ring buffer
+    /// empty, so `(buf_len - 1) * channels` underflows and panics on the first
+    /// GDN token. The geometry guard must reject it at load, mirroring the
+    /// device twin's `kernel_size >= 2`. Both `1` (the underflowing value) and
+    /// the old accepted `0` must error; the previous guard only rejected `0`.
+    #[test]
+    fn deltanet_conv_kernel_below_two_is_an_error_not_a_panic() {
+        for conv_kernel in [0usize, 1] {
+            let mock = MockSource {
+                tensors: HashMap::new(),
+                config: ModelConfig {
+                    ssm_d_inner: 4,
+                    ssm_d_state: 2,
+                    ssm_n_group: 1,
+                    ssm_dt_rank: 1,
+                    ssm_conv_kernel: conv_kernel,
+                    ..Default::default()
+                },
+                arch: Architecture::Qwen4Exp,
+            };
+            match load_deltanet_layer(&mock, 0).unwrap_err() {
+                ModelError::InvalidMetadata { key, message } => {
+                    assert!(key.ends_with("conv_kernel"), "got key {key}");
+                    assert!(
+                        message.contains(">= 2"),
+                        "the error must name the minimum: {message}"
+                    );
+                }
+                other => {
+                    panic!("conv_kernel {conv_kernel}: expected InvalidMetadata, got {other:?}")
+                }
+            }
+        }
+    }
+
+    /// `DeltaNetLayer::forward` computes `kv_ratio = num_v_heads / num_k_heads`
+    /// and tiles Q/K to `num_k_heads * kv_ratio`, so a `num_v_heads` that is
+    /// not a multiple of `num_k_heads` (including `num_k_heads > num_v_heads`)
+    /// leaves the tile too short and indexes past its end on the first
+    /// recurrent token. The loader's geometry guard must mirror the fused
+    /// device twin and reject it as `InvalidMetadata` naming `ssm.group_count`.
+    #[test]
+    fn deltanet_group_count_not_dividing_time_step_rank_is_an_error_not_a_panic() {
+        // (d_inner, dt_rank, n_group): d_inner is a multiple of dt_rank so the
+        // earlier inner_size check passes; 4 % 3 and 2 % 4 are both nonzero,
+        // the second exercising the group-larger-than-v-heads (ratio 0) case.
+        for (d_inner, dt_rank, n_group) in [(8usize, 4usize, 3usize), (4, 2, 4)] {
+            let mock = MockSource {
+                tensors: HashMap::new(),
+                config: ModelConfig {
+                    ssm_d_inner: d_inner,
+                    ssm_d_state: 2,
+                    ssm_n_group: n_group,
+                    ssm_dt_rank: dt_rank,
+                    ssm_conv_kernel: 4,
+                    ..Default::default()
+                },
+                arch: Architecture::Qwen4Exp,
+            };
+            match load_deltanet_layer(&mock, 0).unwrap_err() {
+                ModelError::InvalidMetadata { key, message } => {
+                    assert!(key.ends_with("group_count"), "got key {key}");
+                    assert!(
+                        message.contains("group_count") && message.contains("time_step_rank"),
+                        "the error must name both fields: {message}"
+                    );
+                }
+                other => panic!(
+                    "d_inner {d_inner}, dt_rank {dt_rank}, n_group {n_group}: \
+                     expected InvalidMetadata, got {other:?}"
+                ),
+            }
+        }
+    }
+
+    /// `load_deltanet_layer` must element-check each SSM tensor, as
+    /// `load_mamba2_layer` does. Its forward indexes `ssm_a`/`ssm_dt.bias` per
+    /// value head, `ssm_conv1d.weight` over `conv_kernel * qkv_dim` taps and
+    /// `ssm_norm.weight` over `head_v_dim`; a short tensor would panic on the
+    /// host and out-of-bounds-read in the fused device recurrence.
+    #[test]
+    fn deltanet_short_ssm_tensors_are_errors_not_panics() {
+        // d_inner = 4, num_v_heads = ssm_dt_rank = 2, so head_v_dim = 2;
+        // qkv_dim = 2 * (1 * 2) + 4 = 8 and conv taps = 4 * 8 = 32. The norm
+        // check must key on head_v_dim (2), not d_inner (4): a [4] tensor is
+        // the old wrong expectation and must be refused.
+        let config = || ModelConfig {
+            ssm_d_inner: 4,
+            ssm_d_state: 2,
+            ssm_n_group: 1,
+            ssm_dt_rank: 2,
+            ssm_conv_kernel: 4,
+            ..Default::default()
+        };
+        // (tensor name, valid shape, a short/oversized shape)
+        let checked: [(&str, Vec<usize>, Vec<usize>); 4] = [
+            ("blk.0.ssm_conv1d.weight", vec![4, 8], vec![3, 8]),
+            ("blk.0.ssm_a", vec![2], vec![1]),
+            ("blk.0.ssm_dt.bias", vec![2], vec![1]),
+            ("blk.0.ssm_norm.weight", vec![2], vec![4]),
+        ];
+        for (bad_name, good_shape, bad_shape) in checked {
+            let mut tensors = HashMap::new();
+            for name in [
+                "blk.0.attn_qkv.weight",
+                "blk.0.attn_gate.weight",
+                "blk.0.ssm_ba.weight",
+                "blk.0.ssm_out.weight",
+            ] {
+                tensors.insert(name.to_string(), Tensor::zeros(vec![2, 2], DType::F32));
+            }
+            tensors.insert(
+                "blk.0.ssm_conv1d.weight".into(),
+                Tensor::zeros(vec![4, 8], DType::F32),
+            );
+            tensors.insert("blk.0.ssm_a".into(), Tensor::zeros(vec![2], DType::F32));
+            tensors.insert(
+                "blk.0.ssm_dt.bias".into(),
+                Tensor::zeros(vec![2], DType::F32),
+            );
+            tensors.insert(
+                "blk.0.ssm_norm.weight".into(),
+                Tensor::zeros(vec![2], DType::F32),
+            );
+            // Corrupt only the tensor under test; every earlier check passes.
+            tensors.insert(
+                bad_name.to_string(),
+                Tensor::zeros(bad_shape.clone(), DType::F32),
+            );
+            let mock = MockSource {
+                tensors,
+                config: config(),
+                arch: Architecture::Qwen4Exp,
+            };
+            match load_deltanet_layer(&mock, 0).unwrap_err() {
+                ModelError::TensorShapeMismatch {
+                    name,
+                    expected,
+                    got,
+                } => {
+                    assert_eq!(name, bad_name, "the error must name the short tensor");
+                    assert_eq!(expected, vec![good_shape.iter().product::<usize>()]);
+                    assert_eq!(got, bad_shape, "{bad_name}: got shape");
+                }
+                other => panic!("{bad_name}: expected TensorShapeMismatch, got {other:?}"),
+            }
+        }
+    }
+
     /// `extract_expert_tensor` derives its own expert count from `shape[2]`
     /// rather than trusting a caller-supplied count — restores pre-regression
     /// acceptance of a fused tensor whose encoded expert count (`shape[2]`)
@@ -4358,6 +5177,58 @@ mod tests {
         // Still bounds-checks against the tensor's own encoded count.
         let err = extract_expert_tensor(&batched, 6).unwrap_err();
         assert!(err.to_string().contains("out of bounds"));
+    }
+
+    /// A quantized MoE router -- what `--quantize q8_0` emits by policy --
+    /// must be widened to f32 at load, because `MoeRouter::route` reads the
+    /// weight with `as_f32`. The assertion is at ROUTING, not load: without
+    /// the widening `load_moe_layer` still succeeds and the first route fails
+    /// with `InvalidDType`.
+    #[test]
+    fn test_load_moe_layer_dequantizes_a_quantized_router() {
+        use crate::gguf::GgmlType;
+        use crate::gguf::quantize::quantize_from_f32;
+
+        let hidden = 32usize;
+        let expert_ffn = 4usize;
+        let num_experts = 4usize;
+
+        let vals: Vec<f32> = (0..hidden * num_experts).map(|i| (i % 3) as f32).collect();
+        let bytes = quantize_from_f32(&vals, GgmlType::Q8_0).unwrap();
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::new(bytes, vec![hidden, num_experts], DType::Q8_0).unwrap(),
+        );
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, num_experts], DType::F32),
+            );
+        }
+        let src = MockSource {
+            tensors,
+            config: ModelConfig {
+                hidden_size: hidden,
+                num_experts,
+                num_experts_per_token: 2,
+                expert_intermediate_size: expert_ffn,
+                ..Default::default()
+            },
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let FfnLayer::Moe(moe) = load_moe_layer(&src, 0).unwrap() else {
+            panic!("expected a MoE layer");
+        };
+        let input = Tensor::from_f32(&vec![1.0f32; hidden], vec![hidden]).unwrap();
+        moe.router
+            .route(&input)
+            .expect("a quantized router must be widened to f32 at load");
     }
 
     /// C3: router declares a different expert count than `config.num_experts`
@@ -5786,8 +6657,8 @@ mod tests {
     }
 
     /// Same bare fixture under a caller-chosen arch string and key
-    /// namespace, so the `deepseek41` spelling llama.cpp writes can be
-    /// exercised without duplicating every key.
+    /// namespace, so the `deepseek41` spelling can be exercised without
+    /// duplicating every key.
     fn write_v41_bare_gguf_arch(
         dir: &tempfile::TempDir,
         file_name: &str,
@@ -5956,8 +6827,8 @@ mod tests {
         assert_eq!(attn.kv_source, vec![2]);
     }
 
-    /// llama.cpp's `deepseek41` spelling with a `deepseek41.*` namespace:
-    /// the loader must mirror the keys onto `deepseek4.*`, promote to
+    /// The `deepseek41` spelling with a `deepseek41.*` namespace: the loader
+    /// must mirror the keys onto `deepseek4.*`, promote to
     /// `DeepSeekV41`, and parse the full config (the sidecar supplies the
     /// aux keys, exactly as for the `deepseek4`-spelled fixture).
     #[test]
@@ -7917,6 +8788,31 @@ mod plan_tests {
         assert!(msg.contains("expert_gating_func"), "got: {msg}");
     }
 
+    /// `attention.head_count` is file-controlled; a zero must not divide.
+    #[test]
+    fn test_gguf_zero_head_count_does_not_panic() {
+        use crate::gguf::{GgmlType, GgufBuilder, GgufFile, TensorToWrite};
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .metadata("llama.vocab_size", MetadataValue::Uint32(8))
+            .metadata("llama.embedding_length", MetadataValue::Uint32(8))
+            .metadata("llama.block_count", MetadataValue::Uint32(1))
+            .metadata("llama.attention.head_count", MetadataValue::Uint32(0))
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![8, 8],
+                GgmlType::F32,
+                vec![0u8; 8 * 8 * 4],
+            ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("zero.gguf");
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Llama).unwrap();
+        assert_eq!(cfg.key_length, 8, "hidden_size / nh.max(1)");
+    }
+
     /// Minimal llama GGUF writer for f32-knob validation: base keys plus
     /// any extra metadata, so present-but-unparseable values can be pinned
     /// to the key that carries them.
@@ -7996,7 +8892,7 @@ mod plan_tests {
     /// (`rope.freq_base`, `expert_weights_scale`,
     /// `compress_rope_freq_base`, `hyper_connection.epsilon` all arrive
     /// as strings, which the strict reader skipped). Reference
-    /// material lives in `~/.cache/llama-rs-v4ref/` (upstream
+    /// material lives in `~/.cache/llama-rs-v4ref/` (the checkpoint's
     /// `model.py`, `config.json`, split headers — not in the repo).
     ///
     /// ```sh
@@ -8059,5 +8955,743 @@ mod plan_tests {
         assert_eq!(mhc.mult, 4);
         assert_eq!(mhc.sinkhorn_iters, 20);
         assert!((mhc.eps - 1e-6).abs() < 1e-12);
+    }
+
+    /// A GGUF `Uint32` array for metadata written by the `qwen4exp` fixtures.
+    fn u32_array(vals: &[u32]) -> MetadataValue {
+        MetadataValue::Array(crate::gguf::MetadataArray {
+            values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
+        })
+    }
+
+    /// A GGUF `Uint64` array: the PLE head offsets/sizes are stored at that
+    /// width in the checkpoint.
+    fn u64_array(vals: &[u64]) -> MetadataValue {
+        MetadataValue::Array(crate::gguf::MetadataArray {
+            values: vals.iter().map(|&v| MetadataValue::Uint64(v)).collect(),
+        })
+    }
+
+    /// Minimal `qwen4exp` GGUF for `parse_qwen4exp_config`. The schedule is
+    /// either an explicit `attention.recurrent_layers` array (`Some`) or the
+    /// `full_attention_interval` scalar (`Some`); pass `None` to omit a key.
+    /// The remaining knobs pin the hostile-value variants (zero/over-ceiling
+    /// hyper-connection and indexer geometry) without duplicating every key.
+    /// Returns the temp dir alongside the opened file because `GgufFile` is
+    /// mmap-backed — the dir must outlive the mapping.
+    fn write_tiny_qwen4exp_gguf_raw(
+        block_count: u32,
+        full_attention_interval: Option<u32>,
+        recurrent_layers: Option<&[u32]>,
+        hc_count: u32,
+        indexer: (u32, u32, u32),
+        ple_layers: &[u32],
+    ) -> (tempfile::TempDir, GgufFile) {
+        use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
+        let (index_n_heads, index_head_dim, index_top_k) = indexer;
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("qwen4exp")
+            .metadata("qwen4exp.vocab_size", MetadataValue::Uint32(64))
+            .metadata("qwen4exp.embedding_length", MetadataValue::Uint32(64))
+            .metadata("qwen4exp.block_count", MetadataValue::Uint32(block_count))
+            .metadata("qwen4exp.context_length", MetadataValue::Uint32(4096))
+            .metadata("qwen4exp.attention.head_count", MetadataValue::Uint32(4))
+            .metadata(
+                "qwen4exp.hyper_connection.count",
+                MetadataValue::Uint32(hc_count),
+            )
+            .metadata(
+                "qwen4exp.hyper_connection.low_rank",
+                MetadataValue::Uint32(320),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.head_count",
+                MetadataValue::Uint32(index_n_heads),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.key_length",
+                MetadataValue::Uint32(index_head_dim),
+            )
+            .metadata(
+                "qwen4exp.attention.indexer.top_k",
+                MetadataValue::Uint32(index_top_k),
+            )
+            .metadata("qwen4exp.ple.layers", u32_array(ple_layers));
+        if !ple_layers.is_empty() {
+            // A valid PLE group: ngram 3 x 1 head per n-gram = 2 heads, each
+            // a 4-row slice of the table, and head_dim 32 * 2 heads = n_embd.
+            b = b
+                .metadata("qwen4exp.ple.ngram_size", MetadataValue::Uint32(3))
+                .metadata("qwen4exp.ple.heads_per_ngram", MetadataValue::Uint32(1))
+                .metadata("qwen4exp.ple.conv_kernel", MetadataValue::Uint32(2))
+                .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
+                .metadata(
+                    "qwen4exp.embedding_length_per_layer_input",
+                    MetadataValue::Uint32(32),
+                )
+                .metadata("qwen4exp.ple.layer_multipliers", u32_array(&[1, 2, 3]))
+                .metadata("qwen4exp.ple.head_offsets", u64_array(&[0, 4]))
+                .metadata("qwen4exp.ple.head_vocab_sizes", u64_array(&[4, 4]));
+        }
+        if let Some(interval) = full_attention_interval {
+            // The key is `%s.full_attention_interval` with no `.attention.`
+            // segment.
+            b = b.metadata(
+                "qwen4exp.full_attention_interval",
+                MetadataValue::Uint32(interval),
+            );
+        }
+        if let Some(layers) = recurrent_layers {
+            b = b.metadata("qwen4exp.attention.recurrent_layers", u32_array(layers));
+        }
+        let b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![64, 64],
+            GgmlType::F32,
+            vec![0u8; 64 * 64 * 4],
+        ));
+        // The PLE table, only present with a PLE layer: `[32, 8]` F32 with
+        // `row * 100 + e` at (e, row), so a gather is easy to pin.
+        let b = if ple_layers.is_empty() {
+            b
+        } else {
+            let ple_bytes: Vec<u8> = (0..8u32)
+                .flat_map(|row| (0..32u32).map(move |e| (row * 100 + e) as f32))
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            b.tensor(TensorToWrite::new(
+                "per_layer_token_embd.weight",
+                vec![32, 8],
+                GgmlType::F32,
+                ple_bytes,
+            ))
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("qwen4exp.gguf");
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        (dir, gguf)
+    }
+
+    /// The 4-layer / one-in-four baseline the schedule tests build on:
+    /// `full_attention_interval = 4`, hyper-connection 4 / 320, indexer
+    /// 4 / 128 / 512, PLE on recurrent layer 2.
+    fn write_tiny_qwen4exp_gguf(
+        block_count: u32,
+        full_attention_interval: u32,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_qwen4exp_gguf_raw(
+            block_count,
+            Some(full_attention_interval),
+            None,
+            4,
+            (4, 128, 512),
+            &[2],
+        )
+    }
+
+    /// Baseline with PLE naming `ple_layer` — callers pass an attention
+    /// layer to trigger the recurrent-only check.
+    fn write_tiny_qwen4exp_gguf_ple_layer(
+        block_count: u32,
+        full_attention_interval: u32,
+        ple_layer: u32,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_qwen4exp_gguf_raw(
+            block_count,
+            Some(full_attention_interval),
+            None,
+            4,
+            (4, 128, 512),
+            &[ple_layer],
+        )
+    }
+
+    /// Baseline with a zero indexer top-k.
+    fn write_tiny_qwen4exp_gguf_zero_topk(
+        block_count: u32,
+        full_attention_interval: u32,
+    ) -> (tempfile::TempDir, GgufFile) {
+        write_tiny_qwen4exp_gguf_raw(
+            block_count,
+            Some(full_attention_interval),
+            None,
+            4,
+            (4, 128, 0),
+            &[2],
+        )
+    }
+
+    #[test]
+    fn qwen4exp_schedule_derives_one_in_four_attention_layers() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
+        assert_eq!(q.ple_layers, vec![false, false, true, false]);
+        assert_eq!(q.hc_count, 4);
+        assert_eq!(q.hc_low_rank, 320);
+    }
+
+    /// The scalar schedule key is `{arch}.full_attention_interval` — no
+    /// `.attention.` segment. Interval 2 is deliberately not the default 4,
+    /// so this can only pass by reading the key.
+    #[test]
+    fn qwen4exp_reads_upstream_full_attention_interval_key() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 2);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, false, true, false]);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_full_attention_interval() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(0), None, 4, (4, 128, 512), &[2]);
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("full_attention_interval"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn qwen4exp_indexer_geometry_is_read() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qsa.expect("qsa config");
+        assert_eq!(q.index_n_heads, 4);
+        assert_eq!(q.index_head_dim, 128);
+        assert_eq!(q.index_top_k, 512);
+    }
+
+    /// The dense-QSA schedule (attention layers present, every
+    /// `compress_ratios` entry 0) is accepted -- the indexer weights load and
+    /// are never used -- but must be announced. Capture the warning with a
+    /// scoped subscriber so the guard cannot regress to silence.
+    #[test]
+    fn qwen4exp_warns_when_attention_layers_have_no_qsa_schedule() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Flag(Arc<AtomicBool>);
+        impl tracing::Subscriber for Flag {
+            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+                true
+            }
+            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                tracing::span::Id::from_u64(1)
+            }
+            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+            fn event(&self, event: &tracing::Event<'_>) {
+                struct V<'a>(&'a AtomicBool);
+                impl tracing::field::Visit for V<'_> {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        if field.name() == "message"
+                            && format!("{value:?}").contains("QSA is not engaged")
+                        {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+                let mut v = V(&self.0);
+                event.record(&mut v);
+            }
+            fn enter(&self, _: &tracing::span::Id) {}
+            fn exit(&self, _: &tracing::span::Id) {}
+        }
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
+            ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
+        });
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "a full-attention layer with no QSA block must warn"
+        );
+    }
+
+    /// `compress_ratios` is the per-layer QSA block schedule
+    /// (`{arch}.attention.compress_ratios`): `0` = dense attention for that
+    /// layer, a positive divisor of `attention.indexer.top_k` = QSA with that
+    /// block size (HF `validate_architecture`:
+    /// `indexer_budget % indexer_compress_ratio == 0`). The key is optional,
+    /// so an absent key leaves every layer dense.
+    #[test]
+    fn qwen4exp_reads_compress_ratios() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 0, 0, 4]),
+        );
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.compress_ratios, vec![0, 0, 0, 4]);
+    }
+
+    #[test]
+    fn qwen4exp_absent_compress_ratios_is_all_dense() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.compress_ratios, vec![0, 0, 0, 0]);
+    }
+
+    /// A present schedule must cover every layer; a short one names a block
+    /// size for only some layers, which must not be silently zero-filled.
+    #[test]
+    fn qwen4exp_rejects_short_compress_ratios() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 4]),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// HF's only bound on a block size is divisibility of the token budget
+    /// (`indexer_budget % indexer_compress_ratio == 0`); the fixture's budget
+    /// is 512, so 65 is rejected for not dividing it (not for exceeding a
+    /// fixed ceiling).
+    #[test]
+    fn qwen4exp_rejects_compress_ratio_not_dividing_budget() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 0, 0, 65]),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, message } => {
+                assert!(key.ends_with("compress_ratios"), "got key: {key}");
+                assert!(
+                    message.contains("divide the indexer token budget 512"),
+                    "got message: {message}"
+                );
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// The oracle's `get_key_or_arr` accepts a schedule longer than the layer
+    /// count and reads the first `n_layer` entries, so a trailing spare entry
+    /// is dropped rather than rejected (mirrors the V4 parser's over-long
+    /// handling).
+    #[test]
+    fn qwen4exp_over_long_compress_ratios_is_truncated() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.attention.compress_ratios".to_string(),
+            u32_array(&[0, 0, 4, 0, 99]),
+        );
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.compress_ratios, vec![0, 0, 4, 0]);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_ple_on_attention_layer() {
+        // ple.layers naming a QSA layer is malformed.
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_ple_layer(4, 4, 3);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_indexer_top_k() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_zero_topk(4, 4);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    /// The layer count sizes several vectors in the parser, so a crafted
+    /// `block_count` must be refused before those allocations (CWE-789).
+    #[test]
+    fn qwen4exp_rejects_over_bound_block_count() {
+        use crate::safetensors::qwen4exp::MAX_QWEN4EXP_LAYERS;
+        let over = u32::try_from(MAX_QWEN4EXP_LAYERS).unwrap() + 1;
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(over, Some(4), None, 4, (4, 128, 512), &[]);
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("block_count"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// Each `attention.indexer.*` key reuses the DeepSeek DSA ceiling, so an
+    /// over-bound value is `InvalidMetadata` rather than an over-sized
+    /// selection.
+    #[test]
+    fn qwen4exp_rejects_over_bound_indexer_geometry() {
+        let over_n_heads = MAX_INDEX_N_HEADS as u32 + 1;
+        let over_head_dim = MAX_INDEX_HEAD_DIM as u32 + 1;
+        let over_top_k = MAX_INDEX_TOP_K as u32 + 1;
+        for (indexer, key) in [
+            ((over_n_heads, 128, 512), "attention.indexer.head_count"),
+            ((4, over_head_dim, 512), "attention.indexer.key_length"),
+            ((4, 128, over_top_k), "attention.indexer.top_k"),
+        ] {
+            let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 4, indexer, &[2]);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key: k, .. } => {
+                    assert!(k.ends_with(key), "expected key ending {key}, got {k}");
+                }
+                other => panic!("expected InvalidMetadata for {key}, got: {other:?}"),
+            }
+        }
+    }
+
+    /// An explicit schedule wins over `full_attention_interval` even when
+    /// the interval would derive a different one (interval 2 here).
+    #[test]
+    fn qwen4exp_explicit_recurrent_layers_array_wins_over_interval() {
+        let (_dir, gguf) =
+            write_tiny_qwen4exp_gguf_raw(4, Some(2), Some(&[1, 1, 1, 0]), 4, (4, 128, 512), &[2]);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
+    }
+
+    #[test]
+    fn qwen4exp_rejects_recurrent_layers_wrong_length() {
+        let (_dir, gguf) =
+            write_tiny_qwen4exp_gguf_raw(4, None, Some(&[1, 0, 1]), 4, (4, 128, 512), &[2]);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_hyper_connection_count() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 0, (4, 128, 512), &[2]);
+        let err = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err();
+        assert!(
+            matches!(err, ModelError::InvalidMetadata { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn qwen4exp_rejects_zero_hyper_connection_low_rank() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.hyper_connection.low_rank".to_string(),
+            MetadataValue::Uint32(0),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("hyper_connection.low_rank"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// `hc_count` multiplies every layer's residual width and `hc_low_rank`
+    /// sizes a `[hc * n_embd, low_rank]` bottleneck projection, so both reuse
+    /// an anti-absurdity ceiling: an over-bound value is `InvalidMetadata`
+    /// naming the key rather than an oversized allocation (CWE-789).
+    #[test]
+    fn qwen4exp_rejects_over_bound_hyper_connection_geometry() {
+        for (suffix, value) in [
+            ("hyper_connection.count", MAX_MHC_MULT as u32 + 1),
+            ("hyper_connection.low_rank", MAX_HC_LOW_RANK as u32 + 1),
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data
+                .metadata
+                .insert(format!("qwen4exp.{suffix}"), MetadataValue::Uint32(value));
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key, .. } => {
+                    assert!(
+                        key.ends_with(suffix),
+                        "expected key ending {suffix}, got {key}"
+                    );
+                }
+                other => panic!("expected InvalidMetadata for {suffix}, got: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn qwen4exp_rejects_out_of_range_ple_layer() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data
+            .metadata
+            .insert("qwen4exp.ple.layers".to_string(), u32_array(&[4]));
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("ple.layers"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// The model holds one set of hash constants, so `ple.layers` may name at
+    /// most one layer. Both entries here are recurrent layers, so only the
+    /// cardinality check can reject them.
+    #[test]
+    fn qwen4exp_rejects_multiple_ple_layers() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data
+            .metadata
+            .insert("qwen4exp.ple.layers".to_string(), u32_array(&[1, 2]));
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("ple.layers"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// `full_attention_interval` is optional and defaults to 4, so an absent
+    /// schedule derives one-in-four rather than failing load.
+    #[test]
+    fn qwen4exp_absent_interval_defaults_to_four() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, None, None, 4, (4, 128, 512), &[2]);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.recurrent_layers, vec![true, true, true, false]);
+    }
+
+    /// Required hyper-connection and indexer keys absent from the file are
+    /// `MissingMetadata` naming the key, not a silent default.
+    #[test]
+    fn qwen4exp_missing_required_keys_is_missing_metadata() {
+        for key in [
+            "qwen4exp.hyper_connection.count",
+            "qwen4exp.hyper_connection.low_rank",
+            "qwen4exp.attention.indexer.head_count",
+            "qwen4exp.attention.indexer.key_length",
+            "qwen4exp.attention.indexer.top_k",
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data.metadata.remove(key);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::MissingMetadata(got) => {
+                    assert_eq!(got, key, "case {key}");
+                }
+                other => panic!("case {key}: expected MissingMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // PLE geometry
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn qwen4exp_ple_geometry_is_read() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.ple_ngram_size, 3);
+        assert_eq!(q.ple_heads_per_ngram, 1);
+        assert_eq!(q.ple_conv_kernel, 2);
+        assert_eq!(q.ple_eos_token_id, 2);
+        assert_eq!(q.ple_head_dim, 32);
+        assert_eq!(q.ple_layer_multipliers, vec![1, 2, 3]);
+        // Stored at uint64 width, narrowed to the i32 row index.
+        assert_eq!(q.ple_head_offsets, vec![0, 4]);
+        assert_eq!(q.ple_head_vocab_sizes, vec![4, 4]);
+    }
+
+    /// The PLE table is loaded straight from the retained GGUF mapping and
+    /// gathered by row, with no whole-table copy.
+    #[test]
+    fn qwen4exp_ple_table_loads_mmap_backed() {
+        use crate::model::qwen4exp::PleTable;
+        use std::sync::Arc;
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        let table = PleTable::from_gguf(Arc::new(gguf), "per_layer_token_embd.weight").unwrap();
+
+        assert_eq!(table.rows(), 8);
+        assert_eq!(table.row_width(), 32);
+        let mut out = [0.0f32; 32];
+        // Row 3 is the `row * 100 + e` pattern: 300..332.
+        table.gather(&[3], &mut out).unwrap();
+        assert_eq!(out[0], 300.0);
+        assert_eq!(out[31], 331.0);
+        // A different row, so the range is per-row and not the whole table.
+        table.gather(&[0], &mut out).unwrap();
+        assert_eq!(out[0], 0.0);
+        assert_eq!(out[31], 31.0);
+    }
+
+    /// Without `ple.layers` the whole group is inert: no PLE key is required
+    /// and every geometry field stays zero/empty.
+    #[test]
+    fn qwen4exp_ple_absent_leaves_geometry_inert() {
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(4, Some(4), None, 4, (4, 128, 512), &[]);
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert!(!q.ple_layers.iter().any(|p| *p));
+        assert_eq!(q.ple_ngram_size, 0);
+        assert_eq!(q.ple_heads_per_ngram, 0);
+        assert_eq!(q.ple_conv_kernel, 0);
+        assert_eq!(q.ple_head_dim, 0);
+        assert!(q.ple_layer_multipliers.is_empty());
+        assert!(q.ple_head_offsets.is_empty());
+        assert!(q.ple_head_vocab_sizes.is_empty());
+    }
+
+    /// Every PLE geometry key is required once `ple.layers` names a layer;
+    /// an absent key is `MissingMetadata` naming it.
+    #[test]
+    fn qwen4exp_ple_missing_keys_is_missing_metadata() {
+        for key in [
+            "qwen4exp.ple.ngram_size",
+            "qwen4exp.ple.heads_per_ngram",
+            "qwen4exp.ple.conv_kernel",
+            "qwen4exp.ple.eos_token_id",
+            "qwen4exp.embedding_length_per_layer_input",
+            "qwen4exp.ple.layer_multipliers",
+            "qwen4exp.ple.head_offsets",
+            "qwen4exp.ple.head_vocab_sizes",
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data.metadata.remove(key);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::MissingMetadata(got) => assert_eq!(got, key, "case {key}"),
+                other => panic!("case {key}: expected MissingMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// `layer_multipliers` must span the n-gram, and `head_offsets` /
+    /// `head_vocab_sizes` must have one entry per head. A *short* array is
+    /// refused.
+    #[test]
+    fn qwen4exp_ple_rejects_wrong_array_lengths() {
+        for (key, value) in [
+            ("qwen4exp.ple.layer_multipliers", u32_array(&[1, 2])),
+            ("qwen4exp.ple.head_offsets", u64_array(&[0])),
+            ("qwen4exp.ple.head_vocab_sizes", u64_array(&[4])),
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            gguf.data.metadata.insert(key.to_string(), value);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key: k, .. } => {
+                    assert_eq!(k, key, "wrong key rejected");
+                }
+                other => panic!("case {key}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// Only short arrays are rejected: the hash drops trailing spare entries,
+    /// so an over-long array still loads and is truncated to the values the
+    /// hash reads.
+    #[test]
+    fn qwen4exp_ple_accepts_over_long_arrays() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.layer_multipliers".to_string(),
+            u32_array(&[1, 2, 3, 99]),
+        );
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_offsets".to_string(),
+            u64_array(&[0, 4, 99]),
+        );
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_vocab_sizes".to_string(),
+            u64_array(&[4, 4, 99]),
+        );
+
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = cfg.qwen4exp.expect("qwen4exp config");
+        assert_eq!(q.ple_layer_multipliers, vec![1, 2, 3]);
+        assert_eq!(q.ple_head_offsets, vec![0, 4]);
+        assert_eq!(q.ple_head_vocab_sizes, vec![4, 4]);
+    }
+
+    /// A zero conv kernel or row width cannot size an allocation; a zero
+    /// head vocab cannot take a modulus.
+    #[test]
+    fn qwen4exp_ple_rejects_zero_geometry() {
+        for key in [
+            "qwen4exp.ple.conv_kernel",
+            "qwen4exp.embedding_length_per_layer_input",
+            "qwen4exp.ple.head_vocab_sizes",
+        ] {
+            let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+            let zero = if key == "qwen4exp.ple.head_vocab_sizes" {
+                u64_array(&[4, 0])
+            } else {
+                MetadataValue::Uint32(0)
+            };
+            gguf.data.metadata.insert(key.to_string(), zero);
+            match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+                ModelError::InvalidMetadata { key: k, .. } => assert_eq!(k, key),
+                other => panic!("case {key}: expected InvalidMetadata, got: {other:?}"),
+            }
+        }
+    }
+
+    /// The gather indexes rows as int32, so a head range that cannot fit is
+    /// refused rather than truncated.
+    #[test]
+    fn qwen4exp_ple_rejects_head_range_past_int32() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_offsets".to_string(),
+            u64_array(&[0, i32::MAX as u64 + 1]),
+        );
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.head_vocab_sizes".to_string(),
+            u64_array(&[4, 4]),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert_eq!(key, "qwen4exp.ple.head_offsets");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
+    /// The n-gram length and the derived head count are bounded before either
+    /// sizes a buffer.
+    #[test]
+    fn qwen4exp_ple_rejects_out_of_range_ngram_and_heads() {
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.ngram_size".to_string(),
+            MetadataValue::Uint32(1),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => assert_eq!(key, "qwen4exp.ple.ngram_size"),
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+
+        let (_dir, mut gguf) = write_tiny_qwen4exp_gguf(4, 4);
+        gguf.data.metadata.insert(
+            "qwen4exp.ple.heads_per_ngram".to_string(),
+            MetadataValue::Uint32(MAX_PLE_HEADS as u32),
+        );
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert_eq!(key, "qwen4exp.ple.heads_per_ngram");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
     }
 }

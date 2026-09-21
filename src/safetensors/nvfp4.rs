@@ -386,7 +386,7 @@ impl PartialEq for Nvfp4Error {
 ///
 /// Orientation matters exactly as much as it does for
 /// [`super::fp8::BlockScaleGrid`]: `SafeTensorsLoader::load_tensor` swaps
-/// 2-D shape metadata from `[out, in]` to GGML's `[in, out]`, and building
+/// 2-D shape metadata from `[out, in]` to the internal `[in, out]`, and building
 /// this geometry from the swapped shape would transpose the scale grid and
 /// corrupt every weight without erroring. The NVFP4 branch therefore sits
 /// physically before that swap, and
@@ -468,7 +468,7 @@ impl Nvfp4Grid {
         self.rows * self.packed_cols
     }
 
-    /// GGML `[in_features, out_features]` shape — what the dequantized
+    /// `[in_features, out_features]` shape — what the dequantized
     /// BF16 tensor is stamped with, mirroring `load_tensor`'s 2-D swap.
     pub(crate) const fn ggml_shape(&self) -> [usize; 2] {
         [self.cols, self.rows]

@@ -677,7 +677,7 @@ pub fn sinkhorn_knopp(scores: &[f32], n: usize, iters: usize, eps: f32) -> Vec<f
             tracing::warn!(
                 "mHC: the Sinkhorn input contains non-finite scores; routing \
                  uniformly for this block. The hyper-connection projection \
-                 upstream has diverged or the checkpoint's mHC weights are \
+                 has diverged or the checkpoint's mHC weights are \
                  damaged -- the residual stream is not being mixed as trained. \
                  (Warned once.)"
             );
@@ -948,7 +948,7 @@ mod tests {
         // `-inf` is deliberately NOT in this list: `exp(-inf)` is `0.0`,
         // which is finite and is the ordinary encoding of "never route
         // here". Only NaN and `+inf` survive the exp as non-finite, and only
-        // those two mean the upstream projection is broken.
+        // those two mean the projection is broken.
         for bad in [f32::NAN, f32::INFINITY] {
             // One poisoned entry in an otherwise ordinary 3x3.
             let mut scores: Vec<f32> = (0..9).map(|i| i as f32 * 0.25).collect();

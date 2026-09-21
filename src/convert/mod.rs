@@ -27,4 +27,5 @@ pub mod hub;
 pub(crate) mod manifest;
 pub(crate) mod metadata;
 pub(crate) mod plan;
+pub(crate) mod qwen4exp;
 pub mod run;

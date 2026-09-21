@@ -95,6 +95,25 @@ pub struct ConvertSummary {
     pub unmapped: Vec<String>,
 }
 
+/// Metadata for a checkpoint's architecture. Qwen4Exp's geometry is already
+/// on `ModelConfig` (built from the HF config by `to_model_config`); only
+/// the PLE hash buffers -- not in `config.json` -- are injected here.
+/// Everything then goes through the one canonical emitter.
+fn architecture_metadata(
+    loader: &SafeTensorsLoader,
+    arch: &str,
+) -> Result<Vec<(String, MetadataValue)>, GgufError> {
+    // Qwen4Exp's geometry is already on `ModelConfig` (built from the HF config
+    // by `to_model_config`); the only extra is the PLE hash buffers, which are
+    // not in `config.json` and are injected here. Everything then goes through
+    // the one canonical emitter.
+    let mut config = loader.config().clone();
+    if config.qwen4exp.is_some() {
+        super::qwen4exp::inject_ple(&mut config, loader)?;
+    }
+    Ok(model_config_to_metadata(&config, arch))
+}
+
 /// Convert a local SafeTensors directory to a (possibly split) GGUF.
 ///
 /// `out_path` names the single-file output or, when sharding, the stem the
@@ -125,10 +144,11 @@ pub fn convert_directory(
         .unmapped_tensor_names()
         .into_iter()
         .filter(|n| !crate::safetensors::is_quant_scale_companion(n))
+        .filter(|n| !crate::safetensors::qwen4exp::is_metadata_buffer(n))
         .collect();
 
     // Build the plan from the tensors as they will be WRITTEN (internal
-    // names, GGML shapes), not as the source stores them, so the byte
+    // names, GGUF shapes), not as the source stores them, so the byte
     // budget the partition is computed against is the output's.
     let mut sources = Vec::with_capacity(internal_names.len());
     for name in &internal_names {
@@ -166,7 +186,7 @@ pub fn convert_directory(
     // Architecture + tokenizer metadata. Both go in shard 1 only, which is
     // where `GgufFile::open` reads the canonical copy from.
     let arch = arch_key_prefix(&loader.architecture());
-    let mut metadata = model_config_to_metadata(loader.config(), arch);
+    let mut metadata = architecture_metadata(&loader, arch)?;
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => {
@@ -230,7 +250,7 @@ pub(crate) fn checkpoint_metadata(
     src_dir: &Path,
 ) -> Result<Vec<(String, MetadataValue)>, GgufError> {
     let arch = arch_key_prefix(&loader.architecture());
-    let mut metadata = model_config_to_metadata(loader.config(), arch);
+    let mut metadata = architecture_metadata(loader, arch)?;
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => tracing::warn!(
@@ -324,18 +344,32 @@ fn write_shard(
                 )));
             }
         };
-        // F32 is a legitimate target -- 1-D tensors and anything the
-        // block sizes cannot divide land there -- but it is not a
-        // QUANTIZATION, and `quantize_from_f32` rejects it. Write the
-        // little-endian f32 bytes directly.
-        let bytes = if planned.target == GgmlType::F32 {
-            let mut raw = Vec::with_capacity(f32_data.len() * 4);
-            for v in f32_data.iter() {
-                raw.extend_from_slice(&v.to_le_bytes());
+        // F32, F16 and BF16 are storage dtypes, not quantizations, so they
+        // are written as raw little-endian elements; `quantize_from_f32`
+        // only handles the block-quantized targets.
+        let bytes = match planned.target {
+            GgmlType::F32 => {
+                let mut raw = Vec::with_capacity(f32_data.len() * 4);
+                for v in f32_data.iter() {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+                raw
             }
-            raw
-        } else {
-            crate::gguf::quantize::quantize_from_f32(&f32_data, planned.target)?
+            GgmlType::BF16 => {
+                let mut raw = Vec::with_capacity(f32_data.len() * 2);
+                for v in f32_data.iter() {
+                    raw.extend_from_slice(&half::bf16::from_f32(*v).to_le_bytes());
+                }
+                raw
+            }
+            GgmlType::F16 => {
+                let mut raw = Vec::with_capacity(f32_data.len() * 2);
+                for v in f32_data.iter() {
+                    raw.extend_from_slice(&half::f16::from_f32(*v).to_le_bytes());
+                }
+                raw
+            }
+            _ => crate::gguf::quantize::quantize_from_f32(&f32_data, planned.target)?,
         };
         // A hard check, not a debug_assert. The planner's byte figure is what
         // `split.tensors.count` and the shard partition were computed from,
@@ -358,7 +392,7 @@ fn write_shard(
 
         // The LOADED tensor's shape, not the plan's. The plan may have been
         // built from SafeTensors headers, which store `[out, in]`, while the
-        // loader swaps 2-D weights to GGML's `[in, out]`. Writing the header
+        // loader swaps 2-D weights to `[in, out]`. Writing the header
         // order would transpose every matrix -- and a transposed tensor loads
         // without complaint and produces garbage.
         writer.add_tensor(crate::gguf::TensorToWrite::new(

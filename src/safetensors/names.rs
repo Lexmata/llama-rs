@@ -1,4 +1,4 @@
-//! Bidirectional mapper between HuggingFace and llama.cpp-style tensor names.
+//! Bidirectional mapper between HuggingFace and GGUF-style tensor names.
 
 use crate::model::Architecture;
 use std::collections::HashMap;
@@ -76,8 +76,8 @@ impl TensorNameMapper {
                     // names (`token_embd`, `blk.2.attn_q_a`) while the mapping
                     // produces the `.weight`-suffixed form, exactly the
                     // mismatch GGUF absorbs in `get_tensor_resolved`
-                    // ("llama.cpp writes blk.0.attn_q.weight, the reader asks
-                    // for blk.0.attn_q"). Without the bare alias every single
+                    // (the files store blk.0.attn_q.weight, the reader asks
+                    // for blk.0.attn_q). Without the bare alias every single
                     // lookup misses with "no HuggingFace mapping found".
                     if let Some(bare) = internal.strip_suffix(".weight") {
                         internal_to_hf.insert(bare.to_string(), hf_name.clone());
@@ -88,6 +88,26 @@ impl TensorNameMapper {
                 // companions, batched experts) are intentionally skipped
                 // rather than falling through to the generic matcher, which
                 // could map them onto an unrelated internal slot.
+                continue;
+            }
+
+            // Qwen4Exp (`qwen4_exp`) has its own flat naming; map it here
+            // rather than letting the generic patterns below near-miss. The
+            // two fused sources register their split companion against the
+            // same HF name, so `to_hf` resolves either half back to the
+            // fused source the loader slices.
+            if architecture == Architecture::Qwen4Exp {
+                if let Some(internal) = crate::safetensors::qwen4exp::map_hf_to_internal(hf_name) {
+                    if let Some(extra) = crate::safetensors::qwen4exp::companion(&internal) {
+                        internal_to_hf.insert(extra, hf_name.clone());
+                    }
+                    hf_to_internal.insert(hf_name.clone(), internal.clone());
+                    internal_to_hf.insert(internal, hf_name.clone());
+                }
+                // Unmapped names (the PLE hash buffers, any vision tower) are
+                // deliberately skipped rather than falling through to the
+                // generic matcher, which could map them onto an unrelated
+                // internal slot.
                 continue;
             }
 

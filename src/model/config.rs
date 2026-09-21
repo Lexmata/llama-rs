@@ -226,6 +226,12 @@ pub struct ModelConfig {
     /// every other family.
     #[serde(default)]
     pub v41_attn: Option<V41AttnConfig>,
+    /// QSA (Qwen Sparse Attention) geometry, qwen4exp only.
+    #[serde(default)]
+    pub qsa: Option<QsaConfig>,
+    /// qwen4exp per-layer schedule and hyper-connection geometry.
+    #[serde(default)]
+    pub qwen4exp: Option<Qwen4ExpConfig>,
 }
 
 /// Per-layer clamped-SwiGLU limits, DeepSeek V4 (`Expert` in the
@@ -266,8 +272,8 @@ impl SwigluClampConfig {
 /// Hybrid compressed-attention parameters (DeepSeek V4): the per-layer
 /// compress schedule plus the indexer geometry shared by all ratio-4
 /// (CSA) layers. Mirrors the loader's strictness: ratios validated to
-/// `{0, 4, 128}` at parse (upstream `deepseek4.cpp` accepts nothing
-/// else), indexer keys required iff any layer needs one.
+/// `{0, 4, 128}` at parse (nothing else is accepted), indexer keys required
+/// iff any layer needs one.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct V4AttnConfig {
     /// Per-layer compression ratio (`{arch}.attention.compress_ratios`),
@@ -367,6 +373,116 @@ pub struct V41AttnConfig {
     pub dspark_target_layers: Vec<u32>,
 }
 
+/// QSA (Qwen Sparse Attention) geometry, shared by every attention layer of a
+/// `qwen4exp` model. The keys live in the same `{arch}.attention.indexer.*`
+/// namespace DeepSeek's DSA indexer uses, hence the `index_` field names
+/// already used by [`V4AttnConfig`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QsaConfig {
+    /// Indexer query heads (`{arch}.attention.indexer.head_count`).
+    pub index_n_heads: usize,
+    /// Indexer head dim; one shared key head
+    /// (`{arch}.attention.indexer.key_length`).
+    pub index_head_dim: usize,
+    /// Token budget (`{arch}.attention.indexer.top_k`, HF `indexer_budget`).
+    /// The indexer selects `index_top_k / compress_ratio` whole blocks.
+    pub index_top_k: usize,
+}
+
+/// `qwen4exp`'s per-layer schedule and residual geometry. The hyper-connection
+/// fields are the *low-rank* formulation: a silu-gated `down`/`up` bottleneck
+/// around a grouped RMS norm, collapsing the streams by their mean. That is
+/// **not** DeepSeek-V4's Sinkhorn-normalized [`MhcConfig`], which projects the
+/// mixer onto the doubly stochastic manifold.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4ExpConfig {
+    /// Per-layer QSA block size (`{arch}.attention.compress_ratios`), length
+    /// `num_layers`. `0` = that layer attends densely; `1..=64` = QSA with
+    /// blocks of that many tokens. The key is optional, so an absent key
+    /// leaves every layer dense.
+    pub compress_ratios: Vec<u32>,
+    /// `true` = Gated DeltaNet layer, `false` = QSA layer. Same length as
+    /// `num_layers`. From `{arch}.attention.recurrent_layers`, else derived
+    /// from `{arch}.full_attention_interval` (optional, default 4).
+    pub recurrent_layers: Vec<bool>,
+    /// `true` = the PLE n-gram table feeds this layer. Always a subset of
+    /// `recurrent_layers`: PLE on an attention layer is rejected.
+    pub ple_layers: Vec<bool>,
+    /// Hyper-connection residual streams
+    /// (`{arch}.hyper_connection.count`).
+    pub hc_count: usize,
+    /// Hyper-connection bottleneck rank
+    /// (`{arch}.hyper_connection.low_rank`). Recorded and range-checked by
+    /// the loader; the rank actually used comes from each block's `down`
+    /// projection shape, which [`crate::model::qwen4exp::build_qwen4exp_model`]
+    /// cross-checks against this value.
+    pub hc_low_rank: usize,
+
+    /// PLE n-gram length (`{arch}.ple.ngram_size`). Zero when the file has
+    /// no PLE layer, in which case every other `ple_*` field is inert.
+    pub ple_ngram_size: usize,
+    /// Heads hashed per n-gram (`{arch}.ple.heads_per_ngram`). The hash
+    /// emits `(ple_ngram_size - 1) * ple_heads_per_ngram` rows.
+    pub ple_heads_per_ngram: usize,
+    /// Depthwise causal conv kernel over the fused PLE signal
+    /// (`{arch}.ple.conv_kernel`), dilated by `ple_ngram_size`.
+    pub ple_conv_kernel: usize,
+    /// Hash multiplier per context position
+    /// (`{arch}.ple.layer_multipliers`, length `ple_ngram_size`).
+    pub ple_layer_multipliers: Vec<u64>,
+    /// Per-head row offset into the PLE table
+    /// (`{arch}.ple.head_offsets`), narrowed from the file's uint64 once it
+    /// is known to fit an int32 row index.
+    pub ple_head_offsets: Vec<u32>,
+    /// Per-head row count; the hash lands on
+    /// `mixed % ple_head_vocab_sizes[h] + ple_head_offsets[h]`
+    /// (`{arch}.ple.head_vocab_sizes`).
+    pub ple_head_vocab_sizes: Vec<u32>,
+    /// Token id that resets the n-gram window
+    /// (`{arch}.ple.eos_token_id`).
+    pub ple_eos_token_id: u32,
+    /// PLE table row width (`{arch}.embedding_length_per_layer_input`); the
+    /// product with the derived head count is `n_embd`, and
+    /// [`crate::model::qwen4exp::build_qwen4exp_model`] cross-checks that
+    /// against the PLE table's own row width and `hidden_size`.
+    pub ple_head_dim: usize,
+    /// Shared-expert FFN width (`{arch}.expert_shared_feed_forward_length`).
+    pub shared_expert_ff: usize,
+    /// Full-attention stride (`{arch}.full_attention_interval`), recorded
+    /// for the emitter; the schedule itself is `recurrent_layers`.
+    pub full_attention_interval: usize,
+    /// Routed-expert scale (`{arch}.expert_weights_scale`). Qwen4Exp has no
+    /// such scale — HF's `Qwen4ExpTextTopKRouter` only softmaxes, top-k's and
+    /// renormalizes, and the released GGUF carries no key — so this is always
+    /// `1.0` in practice. A parseable non-unit value is refused at build
+    /// rather than silently ignored.
+    pub expert_weights_scale: f32,
+}
+
+impl Default for Qwen4ExpConfig {
+    fn default() -> Self {
+        Self {
+            compress_ratios: Vec::new(),
+            recurrent_layers: Vec::new(),
+            ple_layers: Vec::new(),
+            hc_count: 0,
+            hc_low_rank: 0,
+            ple_ngram_size: 0,
+            ple_heads_per_ngram: 0,
+            ple_conv_kernel: 0,
+            ple_layer_multipliers: Vec::new(),
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_eos_token_id: 0,
+            ple_head_dim: 0,
+            shared_expert_ff: 0,
+            full_attention_interval: 4,
+            // The default: an absent key means an unscaled MoE.
+            expert_weights_scale: 1.0,
+        }
+    }
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {
@@ -415,6 +531,8 @@ impl Default for ModelConfig {
             mhc: None,
             v4_attn: None,
             v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: SwigluClampConfig::default(),
         }
     }
@@ -515,6 +633,8 @@ impl ModelConfig {
             mhc: None,
             v4_attn: None,
             v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -594,6 +714,8 @@ impl ModelConfig {
             mhc: None,
             v4_attn: None,
             v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -1221,6 +1343,16 @@ mod tests {
         assert_eq!(config.vocab_size, 32000);
         assert_eq!(config.hidden_size, 4096);
         assert_eq!(config.num_layers, 32);
+    }
+
+    #[test]
+    fn qwen4exp_config_defaults_are_inert() {
+        let cfg = ModelConfig::default();
+        assert!(cfg.qsa.is_none(), "no QSA config unless the arch sets one");
+        assert!(
+            cfg.qwen4exp.is_none(),
+            "no qwen4exp schedule unless the arch sets one"
+        );
     }
 
     #[test]

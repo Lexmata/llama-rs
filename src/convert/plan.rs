@@ -91,19 +91,44 @@ impl ConversionPlan {
 /// forced to Q8_0". Three further cases are forced by the format rather than
 /// by preference:
 ///
-/// * **Anything not 2-D stays F32.** Norms, biases and scalars are 1-D; they
-///   are a rounding error of the file's size and quantizing them costs
-///   accuracy for nothing.
+/// * **1-D norms/biases, scalars, and rank > 3 stay F32.** 1-D tensors are a
+///   rounding error of the file's size and are consumed as raw f32 slices; the
+///   block quantizers have no rank-4 layout.
+/// * **The contiguous axis (`ne0`) must be a whole number of blocks.** GGML
+///   writes quantized blocks along `ne0`, so a tensor whose weight rows are not
+///   block-aligned (a `[640, 2560]` down projection under Q4_K's 256) steps down
+///   to Q8_0 or F32 rather than producing a file no reader loads. Rank-3 routed
+///   expert stacks are quantized like any other weight when `ne0` aligns.
 /// * **A tensor whose element count is not a multiple of the target's block
 ///   size falls back** to Q8_0, then F32. K-quants need 256-element blocks
 ///   and the encoder refuses a partial one; aborting a multi-hour conversion
 ///   over a single odd-shaped tensor is the wrong trade.
-/// * **Routers and the MTP head are forced to Q8_0** because they are tiny
+/// * **Routers and the MTP head are forced to Q8_0** (except in a BF16/F16
+///   matching-precision run, where the source dtype wins) because they are tiny
 ///   and disproportionately sensitive -- the streaming spec records that an
 ///   int4 MTP head measured ~0% draft acceptance, which makes speculative
 ///   decoding worse than useless.
 pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType) -> GgmlType {
-    if shape.len() != 2 {
+    // 1-D tensors are norms and biases: a rounding error of the file's size,
+    // consumed as raw f32 slices, so they always stay F32.
+    if shape.len() == 1 {
+        return GgmlType::F32;
+    }
+    // A scalar (rank 0) has no contiguous axis to align a block to.
+    if shape.is_empty() {
+        return GgmlType::F32;
+    }
+    // Block quantizers write blocks along the contiguous axis (ne0), whose
+    // length a block must not straddle. Rank above 3 is not a weight layout
+    // they handle at all. A 3-D routed-expert stack IS quantizable -- the
+    // released MoE GGUFs are -- but only when ne0 is a whole number of
+    // blocks, so the fit test below additionally requires `ne0 % bs == 0`
+    // for rank 3. (The former blanket "higher rank stays F32" left the
+    // experts -- the bulk of a MoE checkpoint -- unquantized, so no
+    // CPU-runnable export of such a model could be produced.) An unquantized
+    // run (F32, F16, BF16) may carry any rank up to 3, so a bf16 export
+    // covers its experts instead of doubling them to F32.
+    if shape.len() > 3 {
         return GgmlType::F32;
     }
 
@@ -114,14 +139,21 @@ pub(crate) fn resolve_target_type(name: &str, shape: &[usize], default: GgmlType
         || name.ends_with(".gate.weight")
         || name.contains("e_score_correction");
 
-    let wanted = if forced_high_precision {
+    // A bf16/f16 run is a matching-precision export: every 2-D weight should
+    // carry the source dtype, so the Q8_0 router/MTP override is suppressed.
+    let wanted = if forced_high_precision && !matches!(default, GgmlType::BF16 | GgmlType::F16) {
         GgmlType::Q8_0
     } else {
         default
     };
 
     for candidate in [wanted, GgmlType::Q8_0, GgmlType::F32] {
-        if numel.is_multiple_of(candidate.block_size()) {
+        let bs = candidate.block_size();
+        // `numel` alone is not the constraint: a [640, 2560] down projection
+        // has an element count divisible by Q4_K's 256 while its rows
+        // (ne0 = 640) are not, and the resulting file is unloadable. Require
+        // the row alignment at every rank.
+        if numel.is_multiple_of(bs) && shape[0].is_multiple_of(bs) {
             return candidate;
         }
     }
@@ -228,7 +260,13 @@ pub(crate) fn plan_by_input_shard(
     let mut planned = Vec::with_capacity(tensors.len());
     for source in tensors {
         let out_shard = index_of(&source.shard)?;
-        let target = resolve_target_type(&source.name, &source.shape, default);
+        // This path's `SourceTensor.shape` is source order (PyTorch `[out, in]`
+        // for a 2-D weight, from the SafeTensors header), while
+        // `resolve_target_type` keys on the GGUF contiguous axis. Reverse into
+        // GGUF order so both planners pick the same quantizer for a tensor.
+        let mut gguf_shape = source.shape.clone();
+        gguf_shape.reverse();
+        let target = resolve_target_type(&source.name, &gguf_shape, default);
         let bytes = quantized_bytes(source.numel(), target)?;
         planned.push(PlannedTensor {
             source,
@@ -377,6 +415,94 @@ mod tests {
         }
     }
 
+    /// A bf16 export is a matching-precision file, so the 3-D routed-expert
+    /// tensors (the bulk of a MoE checkpoint) must carry bf16 rather than
+    /// falling back to F32, while 1-D norms stay F32 and the Q8_0 router
+    /// override is suppressed.
+    #[test]
+    fn bf16_export_covers_3d_experts_and_suppresses_the_router_override() {
+        // 3-D expert: [hidden, ffn, experts].
+        assert_eq!(
+            resolve_target_type("blk.0.ffn_down_exps.weight", &[16, 6, 3], GgmlType::BF16),
+            GgmlType::BF16
+        );
+        // Under the quantized default the same tensor stays F32 -- not
+        // because rank 3 is barred, but because ne0 = 16 is not a whole
+        // number of blocks, so a block would straddle a row. A block-aligned
+        // expert stack IS quantized; see `quantized_exports_cover_block_aligned_3d_experts`.
+        assert_eq!(
+            resolve_target_type("blk.0.ffn_down_exps.weight", &[16, 6, 3], GgmlType::Q4K),
+            GgmlType::F32
+        );
+        // Router is no longer forced to Q8_0 under a bf16 export.
+        assert_eq!(
+            resolve_target_type("blk.0.mlp.gate.weight", &[256, 16], GgmlType::BF16),
+            GgmlType::BF16
+        );
+        // 1-D norm stays F32.
+        assert_eq!(
+            resolve_target_type("blk.0.hc_attn_norm.weight", &[48], GgmlType::BF16),
+            GgmlType::F32
+        );
+    }
+
+    #[test]
+    fn quantized_exports_cover_block_aligned_3d_experts() {
+        // ne0 = 2560 is a multiple of every block size in use, so the stack
+        // takes the default.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.ffn_gate_exps.weight",
+                &[2560, 640, 160],
+                GgmlType::Q4K
+            ),
+            GgmlType::Q4K
+        );
+        // ne0 = 640 is a multiple of Q8_0's 32 but not Q4_K's 256, so it
+        // steps down one tier rather than to F32.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.ffn_down_exps.weight",
+                &[640, 2560, 160],
+                GgmlType::Q4K
+            ),
+            GgmlType::Q8_0
+        );
+        // ne0 = 16 cannot be block-aligned, so the stack stays F32.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.ffn_down_exps.weight",
+                &[16, 2560, 160],
+                GgmlType::Q4K
+            ),
+            GgmlType::F32
+        );
+        // A 2-D tensor is bound by the same rule: ne0 = 640 is not a
+        // multiple of Q4_K's 256 even though the element count is, so it
+        // steps down to Q8_0 rather than writing a block across two rows.
+        assert_eq!(
+            resolve_target_type(
+                "blk.0.shared_expert.down_proj.weight",
+                &[640, 2560],
+                GgmlType::Q4K
+            ),
+            GgmlType::Q8_0
+        );
+        // Rank 4 is never quantized.
+        assert_eq!(
+            resolve_target_type("w", &[256, 256, 4, 2], GgmlType::Q8_0),
+            GgmlType::F32
+        );
+    }
+
+    /// A rank-0 tensor has no contiguous axis to align a block to, so it must
+    /// fall back to F32 rather than index `shape[0]` out of bounds.
+    #[test]
+    fn a_scalar_shape_stays_f32() {
+        assert_eq!(resolve_target_type("w", &[], GgmlType::Q4K), GgmlType::F32);
+        assert_eq!(resolve_target_type("w", &[], GgmlType::Q8_0), GgmlType::F32);
+    }
+
     /// A tensor whose element count is not a multiple of the target's block
     /// size must degrade, not abort. K-quants need 256-element blocks, and
     /// failing a multi-hour conversion over one odd-shaped tensor is the
@@ -517,6 +643,30 @@ mod tests {
         assert_eq!(got[0].shape, vec![2, 3]);
         assert_eq!(got[1].name, "model.b.weight");
         assert_eq!(got[1].shard, "shard-1");
+    }
+
+    /// Both planners must choose the same quantizer for the same tensor. The
+    /// streaming planner gets source-order shapes (`[out, in]` from the
+    /// SafeTensors header) and reverses them into GGUF order; without that
+    /// reversal a `[2560, 640]` down projection checks `out` instead of `ne0`
+    /// and picks a quantizer whose blocks straddle its rows.
+    #[test]
+    fn both_planners_agree_on_a_rectangular_weight() {
+        let src = |shape: Vec<usize>| SourceTensor {
+            name: "blk.0.ffn_down_exps.weight".into(),
+            dtype: "F32".into(),
+            shape,
+            shard: "s0".into(),
+        };
+        let streamed = plan_by_input_shard(
+            vec![src(vec![2560, 640])],
+            &["s0".to_string()],
+            GgmlType::Q4K,
+        )
+        .unwrap();
+        let local = plan_output_shards(vec![src(vec![640, 2560])], GgmlType::Q4K, None).unwrap();
+        assert_eq!(streamed.tensors[0].target, GgmlType::Q8_0);
+        assert_eq!(local.tensors[0].target, streamed.tensors[0].target);
     }
 
     #[test]

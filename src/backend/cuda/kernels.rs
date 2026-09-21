@@ -3,10 +3,16 @@
 //! This module contains PTX kernels for GPU-accelerated operations.
 //! Kernels are compiled at runtime using cudarc's nvrtc support.
 
-use cudarc::driver::{CudaContext, CudaFunction};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, CudaView, CudaViewMut, LaunchConfig,
+};
 use std::sync::Arc;
 
 use crate::backend::{BackendError, BackendResult};
+use crate::model::deltanet::DeltaNetGateActivation;
+use crate::tensor::DType;
+
+use super::launch_config_1d;
 
 /// CUDA kernel source code
 pub const KERNEL_SOURCE: &str = r#"
@@ -521,8 +527,8 @@ __global__ void vec_mat_q4_0(const unsigned char* weight,  // [num_blocks, n, 18
 // MXFP4 block layout (17 bytes for 32 values):
 // - e: u8 E8M0 shared scale (value multiplier 2^(e-127))
 // - qs: [16] u8 - 32 E2M1 values packed (low nibble = elements 0..16,
-//   high nibble = elements 16..32). Matches `BlockMxfp4` and ggml's
-//   `block_mxfp4` exactly.
+//   high nibble = elements 16..32). Matches `BlockMxfp4` and the GGUF
+//   `block_mxfp4` layout exactly.
 
 __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 17]
                                const float* vec,             // [k]
@@ -532,7 +538,7 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
     if (col >= n) return;
 
     // Doubled E2M1 codebook in nibble order, matching the host
-    // `KVALUES_FP4_DOUBLED` and ggml's `kvalues_fp4`: the halved scale
+    // `KVALUES_FP4_DOUBLED` and the OCP `kvalues_fp4`: the halved scale
     // below cancels the doubling, yielding the OCP value
     // `E2M1(nibble) * 2^(e-127)` (same convention as `dequantize_mxfp4`).
     static const float E2M1[16] = {
@@ -547,9 +553,9 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
         const unsigned char* block = weight + (block_idx * n + col) * 17;
 
         unsigned char e = block[0];
-        // Bit-exact with ggml's `ggml_e8m0_to_fp32_half` (which folds the
+        // Bit-exact with the reference `e8m0_to_fp32_half` (which folds the
         // codebook doubling into the scale): subnormals via denormal bit
-        // patterns, and 0xFF falls through to 2^127 like ggml.
+        // patterns, and 0xFF falls through to 2^127.
         float scale;
         if (e < 2) {
             scale = __uint_as_float(0x00200000u << e);
@@ -1092,7 +1098,7 @@ __global__ void scaled_add_f32(float* out, const float* x, float scale, int n) {
 //
 // conv_state: [(kernel_size-1), channels] ring buffer
 // qkv_in: [channels] current input
-// conv_w: [channels * kernel_size] (GGML: weight[ch * ks + ki])
+// conv_w: [channels * kernel_size] (weight[ch * ks + ki])
 // conv_out: [channels] = silu(conv(state, qkv))
 // Updates conv_state in-place.
 
@@ -1144,7 +1150,12 @@ __global__ void deltanet_conv1d_silu(
 // output: [d_inner] - final output before output projection
 
 // config_buf: [num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio, d_inner, qkv_dim]
-// norm_eps passed as separate float parameter
+// norm_eps: epsilon for the output gated RMS norm (host `ssm_norm.eps`).
+// l2_eps: epsilon for the per-head Q/K L2 normalization. Qwen3Next/Qwen3.5
+//   pass 1e-6 (the hardcoded historical value); Qwen4Exp passes the model's
+//   `layer_norm_rms_epsilon`.
+// gate_activation: output-gate activation, 0 = silu (Qwen3Next/Qwen3.5, the
+//   historical value), 1 = sigmoid (Qwen4Exp).
 __global__ void deltanet_recurrent(
     float* ssm_state,
     const float* conv_out,
@@ -1155,7 +1166,9 @@ __global__ void deltanet_recurrent(
     const float* norm_w,
     float* output,
     const int* config_buf,
-    float norm_eps
+    float norm_eps,
+    float l2_eps,
+    int gate_activation
 ) {
     int num_v_heads = config_buf[0];
     int num_k_heads = config_buf[1];
@@ -1187,9 +1200,11 @@ __global__ void deltanet_recurrent(
 
     // Q, K, V offsets into conv_out
     // Layout: [Q: num_k_heads*head_k_dim | K: num_k_heads*head_k_dim | V: d_inner]
-    // Q and K are tiled (ggml_repeat pattern): v-head maps to k-head via modulo
+    // Q and K repeat each key head `kv_ratio` times in place (the reference's
+    // `repeat_interleave(kv_ratio, dim=head)`), so v-head `vh` reads k-head
+    // `vh / kv_ratio` — the same grouping as the packed beta/alpha layout.
     int q_dim = num_k_heads * head_k_dim;
-    int qk_head = vh % num_k_heads;
+    int qk_head = vh / kv_ratio;
     int q_offset = qk_head * head_k_dim;
     int k_offset = q_dim + qk_head * head_k_dim;
     int v_offset = q_dim + q_dim + vh * head_v_dim;
@@ -1200,7 +1215,7 @@ __global__ void deltanet_recurrent(
         float val = conv_out[q_offset + i];
         q_norm_sq += val * val;
     }
-    float q_inv_norm = rsqrtf(q_norm_sq + 1e-6f);
+    float q_inv_norm = rsqrtf(q_norm_sq + l2_eps);
     float q_scale = rsqrtf((float)head_k_dim);
 
     // L2 normalize K (per k-head)
@@ -1209,7 +1224,7 @@ __global__ void deltanet_recurrent(
         float val = conv_out[k_offset + i];
         k_norm_sq += val * val;
     }
-    float k_inv_norm = rsqrtf(k_norm_sq + 1e-6f);
+    float k_inv_norm = rsqrtf(k_norm_sq + l2_eps);
 
     // State pointer for this head
     int s_offset = vh * head_v_dim * head_k_dim;
@@ -1267,8 +1282,36 @@ __global__ void deltanet_recurrent(
     for (int d = 0; d < head_v_dim; d++) {
         float normed = output[o_offset + d] * rms_inv * norm_w[d % norm_w_len];
         float z = gate_z[o_offset + d];
-        float silu_z = z / (1.0f + expf(-z));
-        output[o_offset + d] = normed * silu_z;
+        // 0 = silu (default, Qwen3Next/Qwen3.5), 1 = sigmoid (Qwen4Exp).
+        float act_z = (gate_activation == 1) ? (1.0f / (1.0f + expf(-z)))
+                                             : (z / (1.0f + expf(-z)));
+        output[o_offset + d] = normed * act_z;
+    }
+}
+
+// ============================================================================
+// DeltaNet: pack beta/alpha into the group-interleaved recurrent layout
+// ============================================================================
+//
+// beta/alpha: [num_v_heads] each, in value-head order.
+// ba: [num_k_heads * 2 * kv_ratio], grouped as [kh][beta_r..][alpha_r..].
+// One block per k-head group; `kv_ratio` lanes (looped if wider than a block).
+__global__ void deltanet_ba_pack(
+    const float* beta,
+    const float* alpha,
+    float* ba,
+    int num_k_heads,
+    int num_v_heads,
+    int kv_ratio
+) {
+    int kh = blockIdx.x;
+    if (kh >= num_k_heads) return;
+    int group = kh * 2 * kv_ratio;
+    for (int r = threadIdx.x; r < kv_ratio; r += blockDim.x) {
+        int vh = kh * kv_ratio + r;
+        if (vh >= num_v_heads) continue;
+        ba[group + r] = beta[vh];
+        ba[group + kv_ratio + r] = alpha[vh];
     }
 }
 
@@ -1635,6 +1678,44 @@ __global__ void partial_rope(float* q, float* k,
         float x1 = head_ptr[2 * tid + 1];
         head_ptr[2 * tid]     = x0 * cos_val - x1 * sin_val;
         head_ptr[2 * tid + 1] = x1 * cos_val + x0 * sin_val;
+    }
+}
+
+// Leading-section NeoX RoPE: rotate the first `rope_dims` dimensions of each
+// of the `num_q_heads + num_kv_heads` heads in place. Unlike `partial_rope`
+// (which rotates the trailing `rope_dims`), this rotates the leading section,
+// matching the host `rope_leading_neox` for Qwen3.8-Flash-Next. Head stride is
+// `head_dim`; `inv_freq` holds `rope_dims/2` frequencies with `freq_scale`
+// already folded by the caller. Pair layout is fixed NeoX:
+// (i, i + rope_dims/2).
+// Dispatch: (num_q_heads + num_kv_heads) blocks, blockDim.x threads; the
+// kernel grid-strides the `rope_dims/2` pairs so a 256-thread block still
+// rotates a leading section wider than 512 dims.
+__global__ void rope_leading(const float* inv_freq,
+                              float* q, float* k,
+                              int num_q_heads, int num_kv_heads,
+                              int head_dim, int rope_dims, int pos) {
+    int block = blockIdx.x;
+    int half = rope_dims / 2;
+
+    float* head_ptr;
+    if (block < num_q_heads) {
+        head_ptr = q + block * head_dim;
+    } else {
+        int kv_head = block - num_q_heads;
+        if (kv_head >= num_kv_heads) return;
+        head_ptr = k + kv_head * head_dim;
+    }
+
+    for (int i = threadIdx.x; i < half; i += blockDim.x) {
+        float theta = (float)pos * inv_freq[i];
+        float cos_val = cosf(theta);
+        float sin_val = sinf(theta);
+
+        float x0 = head_ptr[i];
+        float x1 = head_ptr[i + half];
+        head_ptr[i]           = x0 * cos_val - x1 * sin_val;
+        head_ptr[i + half]    = x0 * sin_val + x1 * cos_val;
     }
 }
 
@@ -3086,6 +3167,116 @@ __global__ void mla_attn_sparse_rows(
     }
 }
 
+// ============================================================================
+// Qwen3.8-Flash-Next hyper-connection blocks.
+//
+// `hc_mix` is the device twin of `HcBlock::mix_inner`: a grouped RMSNorm over
+// the `[n_embd, hc, T]` residual, the low-rank `down -> silu(lo/hc) -> up`
+// gate, the per-(e,c) sigmoid mean collapse and the `inject` projection. The
+// down/up/inject matmuls reuse the existing `vec_mat_*_rows` kernels; these
+// four kernels cover everything the matmuls do not. `hc_combine` is the twin
+// of `hc_combine`.
+//
+// Residual layout is row-major `[n_embd, hc, T]` (token axis last; only the gamma is GGUF column-major): element (e, c,
+// token) is at `(e * hc + c) * T + token`. The grouped gamma is the loader's
+// GGUF column-major weight, gamma(e, c) at `c * n_embd + e` (NOT `e * hc + c`).
+// ============================================================================
+
+// Grouped RMSNorm + gamma. One block per (stream, token): reduce the
+// sum-of-squares over `n_embd`, then write the normalized, gamma-scaled
+// vector token-major so each token's flat `[hc * n_embd]` row is contiguous
+// for the matmuls: xn[token * hc * n_embd + c * n_embd + e].
+//
+// grid: (hc, T); block: power-of-two >= n_embd (<= 1024), dynamic shared.
+__global__ void hc_mix_norm(const float* res, const float* gamma, float* xn,
+                            int n_embd, int hc, int T, float eps) {
+    extern __shared__ float sdata[];
+    int c = blockIdx.x;
+    int token = blockIdx.y;
+    int tid = threadIdx.x;
+    int stride = blockDim.x;
+
+    float local_sum = 0.0f;
+    for (int e = tid; e < n_embd; e += stride) {
+        float v = res[(e * hc + c) * T + token];
+        local_sum += v * v;
+    }
+    sdata[tid] = local_sum;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float rms = sqrtf(sdata[0] / (float)n_embd + eps);
+        sdata[0] = 1.0f / rms;
+    }
+    __syncthreads();
+    float rms_inv = sdata[0];
+    int out_base = token * hc * n_embd + c * n_embd;
+    for (int e = tid; e < n_embd; e += stride) {
+        float v = res[(e * hc + c) * T + token];
+        xn[out_base + e] = v * rms_inv * gamma[c * n_embd + e];
+    }
+}
+
+// Host gate `silu(lo / hc)` = (lo/hc) * sigmoid(lo/hc), elementwise over the
+// low-rank `[T * rank]` activation. `inv_hc` is `1/hc`.
+__global__ void hc_mix_gate(const float* lo, float* out, float inv_hc, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        float s = lo[i] * inv_hc;
+        out[i] = s / (1.0f + expf(-s));
+    }
+}
+
+// Sigmoid mean collapse plus the inject scatter. grid.x covers n_embd + hc
+// lanes: the first n_embd lanes write the collapsed mix
+//   mixed[e * T + token] = (1/hc) * sum_c xn[tok, c, e] * sigmoid(gate[tok, c, e])
+// and the remaining hc lanes write the injection (or zeros) into the
+// `[hc, T]` column-major buffer
+//   inject_out[c * T + token] = has_inject ? inj[token * hc + c] : 0.
+//
+// grid: (ceil((n_embd + hc)/256), T); block: 256.
+__global__ void hc_mix_collapse(const float* xn, const float* gate,
+                                const float* inj, float* mixed,
+                                float* inject_out, int n_embd, int hc, int T,
+                                int has_inject) {
+    int token = blockIdx.y;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int hc_dim = n_embd * hc;
+    if (i < n_embd) {
+        int base = token * hc_dim + i;
+        float acc = 0.0f;
+        for (int c = 0; c < hc; c++) {
+            float g = gate[base + c * n_embd];
+            acc += xn[base + c * n_embd] * (1.0f / (1.0f + expf(-g)));
+        }
+        mixed[i * T + token] = acc / (float)hc;
+    } else if (i < n_embd + hc) {
+        int c = i - n_embd;
+        inject_out[c * T + token] = has_inject ? inj[token * hc + c] : 0.0f;
+    }
+}
+
+// Write a sub-block output back into the `[n_embd, hc, T]` residual:
+//   out[(e*hc + c)*T + token] = res[..] + block_out[e*T + token] * w
+//   w = 2 * sigmoid(inject[c*T + token] / hc)
+// broadcast over the streams; one thread per residual element.
+__global__ void hc_combine(const float* res, const float* block_out,
+                           const float* inject, float* out,
+                           int n_embd, int hc, int T) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = n_embd * hc * T;
+    if (idx >= total) return;
+    int token = idx % T;
+    int rest = idx / T;
+    int c = rest % hc;
+    int e = rest / hc;
+    float w = 2.0f / (1.0f + expf(-inject[c * T + token] / (float)hc));
+    out[idx] = res[idx] + block_out[e * T + token] * w;
+}
+
 } // extern "C"
 "#;
 
@@ -3146,6 +3337,7 @@ pub struct CudaKernels {
     // GPU attention support
     pub qk_norm_per_head: CudaFunction,
     pub partial_rope: CudaFunction,
+    pub rope_leading: CudaFunction,
     pub attention_gate_sigmoid: CudaFunction,
     pub split_q_gate: CudaFunction,
 
@@ -3172,6 +3364,7 @@ pub struct CudaKernels {
     // DeltaNet
     pub deltanet_conv1d_silu: CudaFunction,
     pub deltanet_recurrent: CudaFunction,
+    pub deltanet_ba_pack: CudaFunction,
     // DeepSeek MLA
     pub mla_rope_write: CudaFunction,
     pub mla_attn: CudaFunction,
@@ -3207,6 +3400,12 @@ pub struct CudaKernels {
     pub vec_mat_q4_0_rows: CudaFunction,
     pub vec_mat_q6k_rows: CudaFunction,
     pub vec_mat_q5k_rows: CudaFunction,
+
+    // Qwen3.8-Flash-Next hyper-connection blocks.
+    pub hc_mix_norm: CudaFunction,
+    pub hc_mix_gate: CudaFunction,
+    pub hc_mix_collapse: CudaFunction,
+    pub hc_combine: CudaFunction,
 }
 
 impl CudaKernels {
@@ -3277,6 +3476,7 @@ impl CudaKernels {
             attention_full: load("attention_full")?,
             qk_norm_per_head: load("qk_norm_per_head")?,
             partial_rope: load("partial_rope")?,
+            rope_leading: load("rope_leading")?,
             attention_gate_sigmoid: load("attention_gate_sigmoid")?,
             split_q_gate: load("split_q_gate")?,
             f32_to_f16: load("f32_to_f16")?,
@@ -3296,6 +3496,7 @@ impl CudaKernels {
             scaled_add_f32: load("scaled_add_f32")?,
             deltanet_conv1d_silu: load("deltanet_conv1d_silu")?,
             deltanet_recurrent: load("deltanet_recurrent")?,
+            deltanet_ba_pack: load("deltanet_ba_pack")?,
             mla_rope_write: load("mla_rope_write")?,
             mla_attn: load("mla_attn")?,
             dsa_rope: load("dsa_rope")?,
@@ -3322,6 +3523,1843 @@ impl CudaKernels {
             vec_mat_q4_0_rows: load("vec_mat_q4_0_rows")?,
             vec_mat_q6k_rows: load("vec_mat_q6k_rows")?,
             vec_mat_q5k_rows: load("vec_mat_q5k_rows")?,
+            hc_mix_norm: load("hc_mix_norm")?,
+            hc_mix_gate: load("hc_mix_gate")?,
+            hc_mix_collapse: load("hc_mix_collapse")?,
+            hc_combine: load("hc_combine")?,
         })
+    }
+}
+
+/// Whether `hc_matmul` has a row-batched GPU kernel for `dtype`.
+///
+/// Single source for the supported set the dispatch match below enumerates
+/// (Q4K/Q6K/Q5K/Q4_0/Q8_0). The fused Qwen4Exp residency probe consults this
+/// too, so a weight uploaded in a dtype `hc_matmul` cannot run is rejected at
+/// init (engaging the degrade) rather than erroring on every forward token.
+pub(crate) fn hc_matmul_supports_quant(dtype: DType) -> bool {
+    matches!(
+        dtype,
+        DType::Q4K | DType::Q6K | DType::Q5K | DType::Q4_0 | DType::Q8_0
+    )
+}
+
+/// Validate a quantized hyper-connection projection weight before its
+/// `vec_mat_q*_rows` launch.
+///
+/// `vec_mat_q4k_rows`/`q5k`/`q6k` compute `num_blocks = k / 256` and
+/// `vec_mat_q4_0_rows`/`q8_0_rows` `k / 32`, so a `k` that is not a multiple of
+/// the dtype's block size silently truncates: the kernel reads fewer blocks
+/// than the weight holds and produces a short dot product with no error. The
+/// transposed byte length is checked too, which also catches an upload that
+/// laid the tensor out for a different `k`/`n`.
+///
+/// `hc_matmul` is the only acceptor of [`HcWeight::Quant`]; rejecting the
+/// malformed case at dispatch is cheaper to reason about than teaching every
+/// kernel to clamp, and it cannot affect any other architecture because no
+/// other caller passes a quantized `HcWeight`.
+pub(crate) fn validate_hc_quant_weight(
+    dtype: DType,
+    k: usize,
+    n: usize,
+    byte_len: usize,
+) -> BackendResult<()> {
+    if !hc_matmul_supports_quant(dtype) {
+        return Err(BackendError::OperationFailed(format!(
+            "hc matmul: no GPU kernel for {dtype:?}"
+        )));
+    }
+    let block_size = dtype.block_size();
+    if block_size == 0 || !k.is_multiple_of(block_size) {
+        return Err(BackendError::OperationFailed(format!(
+            "hc matmul: quantized {dtype:?} weight needs k % block_size == 0 \
+             (block_size {block_size}), got k={k}"
+        )));
+    }
+    let expected = (k / block_size)
+        .checked_mul(n)
+        .and_then(|v| v.checked_mul(dtype.block_bytes()))
+        .ok_or_else(|| {
+            BackendError::OperationFailed("hc matmul: quantized weight size overflow".into())
+        })?;
+    if byte_len != expected {
+        return Err(BackendError::OperationFailed(format!(
+            "hc matmul: quantized {dtype:?} weight is {byte_len} bytes but \
+             (k/block_size)*n*block_bytes = {expected} (k={k}, n={n}); the \
+             weight was uploaded for a different geometry or truncated"
+        )));
+    }
+    Ok(())
+}
+
+/// A projection weight on the device, resolved through the `hc_matmul` path.
+///
+/// Despite the name (historical: the hyper-connection mixer was the first
+/// consumer) this is the weight type for **every** GDN, dense-attention and MoE
+/// projection the fused Qwen4Exp engine runs — the shared `vec_mat_*_rows`
+/// kernels are dtype-agnostic, so one type serves them all.
+///
+/// `F32` carries the GGUF column-major `[in, out]` layout `vec_mat_f32` reads.
+/// `Quant` carries a quantized weight already in the transposed block layout
+/// the `vec_mat_q*` kernels read, plus its dtype.
+pub enum HcWeight<'a> {
+    /// Dense F32 weight, GGUF column-major `[in_features, out_features]`.
+    F32(CudaView<'a, f32>),
+    /// Quantized weight (device bytes) and its block dtype.
+    Quant(CudaView<'a, u8>, DType),
+}
+
+/// Zeroed device buffer (a 1-element placeholder for empty requests, which
+/// cudarc refuses to allocate).
+fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<CudaSlice<f32>> {
+    stream
+        .alloc_zeros::<f32>(n.max(1))
+        .map_err(|e| BackendError::AllocationFailed(format!("{what}: {e}")))
+}
+
+/// Persistent device scratch for the five intermediates [`CudaKernels::hc_mix`]
+/// needs. The caller owns one and reuses it across calls — the fused engine
+/// keeps a single arena for the whole forward — so the hyper-connection read
+/// path performs no `cudaMalloc`/memset per call. Sized once for the largest
+/// geometry that will be fed to it; a call whose buffers exceed the arena is
+/// rejected instead of being allowed to overrun.
+pub struct HcMixScratch {
+    /// Token-major `[max_t, n_embd*hc]` grouped-norm output (the down
+    /// projection's input).
+    xn: CudaSlice<f32>,
+    /// Token-major `[max_t, max_rank]` down projection.
+    lo: CudaSlice<f32>,
+    /// Token-major `[max_t, max_rank]` `silu(lo/hc)`.
+    act: CudaSlice<f32>,
+    /// Token-major `[max_t, n_embd*hc]` up projection.
+    gate: CudaSlice<f32>,
+    /// Token-major `[max_t, hc]` inject projection. Distinct from the
+    /// column-major `inject_out` the collapse kernel writes.
+    inj: CudaSlice<f32>,
+}
+
+impl HcMixScratch {
+    /// Allocate the arena for `max_rank`-wide projections over `max_t` tokens,
+    /// with `n_embd`/`hc` matching the model's residual geometry.
+    pub fn new(
+        stream: &Arc<CudaStream>,
+        n_embd: usize,
+        hc: usize,
+        max_rank: usize,
+        max_t: usize,
+    ) -> BackendResult<Self> {
+        let res_cap = n_embd
+            .checked_mul(hc)
+            .and_then(|v| v.checked_mul(max_t))
+            .ok_or_else(|| BackendError::AllocationFailed("hc_mix scratch res overflow".into()))?;
+        let rank_cap = max_rank
+            .checked_mul(max_t)
+            .ok_or_else(|| BackendError::AllocationFailed("hc_mix scratch rank overflow".into()))?;
+        let inj_cap = hc
+            .checked_mul(max_t)
+            .ok_or_else(|| BackendError::AllocationFailed("hc_mix scratch inj overflow".into()))?;
+        Ok(Self {
+            xn: alloc_f32(stream, res_cap, "hc_mix scratch xn")?,
+            lo: alloc_f32(stream, rank_cap, "hc_mix scratch lo")?,
+            act: alloc_f32(stream, rank_cap, "hc_mix scratch act")?,
+            gate: alloc_f32(stream, res_cap, "hc_mix scratch gate")?,
+            inj: alloc_f32(stream, inj_cap, "hc_mix scratch inj")?,
+        })
+    }
+}
+
+impl CudaKernels {
+    /// Run one projection `out = x @ W` on device, using the row-batched
+    /// `vec_mat_*_rows` kernels so all `rows` tokens share one launch. `k`/`n`
+    /// are the GGUF `[in, out]` dimensions. Used for every GDN,
+    /// dense-attention and MoE projection the fused Qwen4Exp engine runs, not
+    /// only the hyper-connection mixer.
+    //
+    // 8 args: kernels/stream/weight/x/out plus the three geometry scalars.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hc_matmul(
+        kernels: &CudaKernels,
+        stream: &Arc<CudaStream>,
+        weight: &HcWeight<'_>,
+        x: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        k: usize,
+        n: usize,
+        rows: usize,
+    ) -> BackendResult<()> {
+        if rows == 0 || n == 0 {
+            return Ok(());
+        }
+        if k == 0 {
+            return Err(BackendError::OperationFailed(
+                "hc matmul: k must be nonzero".into(),
+            ));
+        }
+        let config = LaunchConfig {
+            grid_dim: (n.div_ceil(256) as u32, rows as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        if let HcWeight::Quant(w, dtype) = weight {
+            validate_hc_quant_weight(*dtype, k, n, w.len())?;
+        }
+        let result = match weight {
+            HcWeight::F32(w) => {
+                if w.len() != k * n {
+                    return Err(BackendError::OperationFailed(format!(
+                        "hc matmul: F32 weight len {} != k*n {}",
+                        w.len(),
+                        k * n
+                    )));
+                }
+                crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_f32_rows,
+                    config,
+                    x,
+                    w,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                )
+            }
+            HcWeight::Quant(w, dtype) => match dtype {
+                DType::Q4K => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q4k_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q6K => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q6k_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q5K => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q5k_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q4_0 => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q4_0_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                DType::Q8_0 => crate::launch_kernel!(
+                    stream,
+                    kernels.vec_mat_q8_0_rows,
+                    config,
+                    w,
+                    x,
+                    out,
+                    &(k as i32),
+                    &(n as i32),
+                    &(0i32),
+                    &(0i32),
+                    &(rows as i32)
+                ),
+                other => {
+                    return Err(BackendError::OperationFailed(format!(
+                        "hc matmul: no GPU kernel for {other:?}"
+                    )));
+                }
+            },
+        };
+        result.map_err(|e| BackendError::OperationFailed(format!("hc matmul: {e}")))
+    }
+
+    /// Device twin of `HcBlock::mix_inner` (`crate::model::qwen4exp`).
+    ///
+    /// * `residual` — `[n_embd, hc, T]` row-major (token axis last): `(e*hc+c)*T+token`.
+    /// * `gamma` — `[n_embd*hc]` at `c*n_embd + e` (GGUF column-major, NOT
+    ///   `e*hc + c`).
+    /// * `down`/`up`/`inject` — projections `[hc_dim, rank]`, `[rank, hc_dim]`,
+    ///   `[hc_dim, hc]`; F32 layout is GGUF column-major.
+    /// * `mixed` — out `[n_embd, T]` (`e*T+token`).
+    /// * `inject_out` — out `[hc, T]` (`c*T+token`); all zeros when `inject`
+    ///   is `None`, which makes [`Self::hc_combine`] a plain residual add.
+    //
+    // 15 parameters including `&self`: every device buffer is an independent
+    // slice of the fused engine's arena, so grouping them into a struct would
+    // only add a lifetime parameter without removing any coupling. The five
+    // intermediate tensors are grouped in `HcMixScratch` so the hot path
+    // allocates nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_mix(
+        &self,
+        stream: &Arc<CudaStream>,
+        residual: &CudaView<'_, f32>,
+        gamma: &CudaView<'_, f32>,
+        down: &HcWeight<'_>,
+        up: &HcWeight<'_>,
+        inject: Option<&HcWeight<'_>>,
+        mixed: &mut CudaViewMut<'_, f32>,
+        inject_out: &mut CudaViewMut<'_, f32>,
+        scratch: &mut HcMixScratch,
+        n_embd: usize,
+        hc: usize,
+        rank: usize,
+        t: usize,
+        eps: f32,
+    ) -> BackendResult<()> {
+        if n_embd == 0 || hc == 0 || rank == 0 || t == 0 {
+            return Err(BackendError::OperationFailed(
+                "hc_mix: n_embd, hc, rank and t must all be nonzero".into(),
+            ));
+        }
+        let hc_dim = n_embd.checked_mul(hc).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: n_embd * hc overflows usize".into())
+        })?;
+        let res_len = hc_dim.checked_mul(t).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: n_embd * hc * t overflows usize".into())
+        })?;
+        let rank_len = t.checked_mul(rank).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: t * rank overflows usize".into())
+        })?;
+        let inj_len = t.checked_mul(hc).ok_or_else(|| {
+            BackendError::OperationFailed("hc_mix: t * hc overflows usize".into())
+        })?;
+        if residual.len() != res_len {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: residual len {} != n_embd*hc*t {res_len}",
+                residual.len()
+            )));
+        }
+        if gamma.len() != hc_dim {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: gamma len {} != n_embd*hc {hc_dim}",
+                gamma.len()
+            )));
+        }
+        if mixed.len() != n_embd * t {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: mixed len {} != n_embd*t {}",
+                mixed.len(),
+                n_embd * t
+            )));
+        }
+        if inject_out.len() != inj_len {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: inject_out len {} != hc*t {inj_len}",
+                inject_out.len()
+            )));
+        }
+
+        if scratch.xn.len() < res_len
+            || scratch.gate.len() < res_len
+            || scratch.lo.len() < rank_len
+            || scratch.act.len() < rank_len
+            || scratch.inj.len() < inj_len
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_mix: arena too small for n_embd*hc*t={res_len}, t*rank={rank_len}, t*hc={inj_len}"
+            )));
+        }
+
+        // 1. grouped RMSNorm + gamma -> xn [t, hc_dim].
+        let block = 1024usize.min(n_embd.next_power_of_two().max(1));
+        let norm_cfg = LaunchConfig {
+            grid_dim: (hc as u32, t as u32, 1),
+            block_dim: (block as u32, 1, 1),
+            shared_mem_bytes: (block * 4) as u32,
+        };
+        crate::launch_kernel!(
+            stream,
+            self.hc_mix_norm,
+            norm_cfg,
+            residual,
+            gamma,
+            &mut scratch.xn.slice_mut(..res_len),
+            &(n_embd as i32),
+            &(hc as i32),
+            &(t as i32),
+            &eps
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_mix norm: {e}")))?;
+
+        // 2. down -> lo [t, rank].
+        Self::hc_matmul(
+            self,
+            stream,
+            down,
+            &scratch.xn.slice(..),
+            &mut scratch.lo.slice_mut(..rank_len),
+            hc_dim,
+            rank,
+            t,
+        )?;
+
+        // 3. silu(lo / hc) -> act [t, rank].
+        let inv_hc = 1.0f32 / hc as f32;
+        crate::launch_kernel!(
+            stream,
+            self.hc_mix_gate,
+            launch_config_1d(rank_len, 256),
+            &scratch.lo.slice(..rank_len),
+            &mut scratch.act.slice_mut(..rank_len),
+            &inv_hc,
+            &(rank_len as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_mix gate: {e}")))?;
+
+        // 4. up -> gate [t, hc_dim].
+        Self::hc_matmul(
+            self,
+            stream,
+            up,
+            &scratch.act.slice(..),
+            &mut scratch.gate.slice_mut(..res_len),
+            rank,
+            hc_dim,
+            t,
+        )?;
+
+        // 5. inject -> inj [t, hc] (skipped when the block has no projection).
+        if let Some(w) = inject {
+            Self::hc_matmul(
+                self,
+                stream,
+                w,
+                &scratch.xn.slice(..),
+                &mut scratch.inj.slice_mut(..inj_len),
+                hc_dim,
+                hc,
+                t,
+            )?;
+        }
+
+        // 6. sigmoid mean collapse + inject scatter.
+        let collapse_cfg = LaunchConfig {
+            grid_dim: ((n_embd + hc).div_ceil(256) as u32, t as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            self.hc_mix_collapse,
+            collapse_cfg,
+            &scratch.xn.slice(..),
+            &scratch.gate.slice(..),
+            &scratch.inj.slice(..),
+            mixed,
+            inject_out,
+            &(n_embd as i32),
+            &(hc as i32),
+            &(t as i32),
+            &(if inject.is_some() { 1i32 } else { 0i32 })
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_mix collapse: {e}")))?;
+
+        Ok(())
+    }
+
+    /// Device twin of [`crate::model::qwen4exp::hc_combine`]:
+    /// `out[(e*hc+c)*T+token] = residual[..] + block_out[e*T+token] *
+    /// 2*sigmoid(inject[c*T+token] / hc)`.
+    //
+    // 9 parameters including `&self`: residual/block/inject/out are disjoint
+    // slices, plus stream and the geometry scalars.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_combine(
+        &self,
+        stream: &Arc<CudaStream>,
+        residual: &CudaView<'_, f32>,
+        block_out: &CudaView<'_, f32>,
+        inject: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        n_embd: usize,
+        hc: usize,
+        t: usize,
+    ) -> BackendResult<()> {
+        if n_embd == 0 || hc == 0 || t == 0 {
+            return Err(BackendError::OperationFailed(
+                "hc_combine: n_embd, hc and t must all be nonzero".into(),
+            ));
+        }
+        let total = n_embd
+            .checked_mul(hc)
+            .and_then(|v| v.checked_mul(t))
+            .ok_or_else(|| {
+                BackendError::OperationFailed("hc_combine: n_embd*hc*t overflows usize".into())
+            })?;
+        if residual.len() != total || out.len() != total {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_combine: residual/out len {}/{} != n_embd*hc*t {total}",
+                residual.len(),
+                out.len()
+            )));
+        }
+        if block_out.len() != n_embd * t {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_combine: block_out len {} != n_embd*t {}",
+                block_out.len(),
+                n_embd * t
+            )));
+        }
+        if inject.len() != hc * t {
+            return Err(BackendError::OperationFailed(format!(
+                "hc_combine: inject len {} != hc*t {}",
+                inject.len(),
+                hc * t
+            )));
+        }
+        crate::launch_kernel!(
+            stream,
+            self.hc_combine,
+            launch_config_1d(total, 256),
+            residual,
+            block_out,
+            inject,
+            out,
+            &(n_embd as i32),
+            &(hc as i32),
+            &(t as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("hc_combine: {e}")))?;
+        Ok(())
+    }
+
+    /// Device twin of the convolution step of `DeltaNetLayer::forward`
+    /// (`crate::model::deltanet`): depthwise causal 1-D conv + SiLU over the
+    /// QKV block, updating the ring-buffer state in place.
+    ///
+    /// * `conv_state` — `[(kernel_size-1), channels]` ring buffer (modified).
+    /// * `qkv_in` — `[channels]` current input.
+    /// * `conv_w` — `[channels * kernel_size]`, `w[ch*ks + ki]` layout.
+    /// * `conv_out` — `[channels]` = `silu(conv(state, qkv))`.
+    // 8 args: each is a distinct device slice of the caller's arena; grouping
+    // them into a struct would only add a lifetime without removing coupling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_conv1d_silu(
+        &self,
+        stream: &Arc<CudaStream>,
+        conv_state: &mut CudaViewMut<'_, f32>,
+        qkv_in: &CudaView<'_, f32>,
+        conv_w: &CudaView<'_, f32>,
+        conv_out: &mut CudaViewMut<'_, f32>,
+        channels: usize,
+        kernel_size: usize,
+    ) -> BackendResult<()> {
+        // `kernel_size < 2` makes the ring buffer empty and the kernel's
+        // `(buf_len - 1) * channels` state index negative; reject it here.
+        if channels == 0 || kernel_size < 2 {
+            return Err(BackendError::OperationFailed(
+                "deltanet_conv1d_silu: channels must be nonzero and kernel_size >= 2".into(),
+            ));
+        }
+        let state_len = (kernel_size - 1) * channels;
+        if conv_state.len() < state_len
+            || qkv_in.len() < channels
+            || conv_out.len() < channels
+            || conv_w.len() < channels * kernel_size
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "deltanet_conv1d_silu: short buffer (state {}, in {}, out {}, w {}; need {} / {} / {} / {})",
+                conv_state.len(),
+                qkv_in.len(),
+                conv_out.len(),
+                conv_w.len(),
+                state_len,
+                channels,
+                channels,
+                channels * kernel_size
+            )));
+        }
+        crate::launch_kernel!(
+            stream,
+            self.deltanet_conv1d_silu,
+            launch_config_1d(channels, 256),
+            conv_state,
+            qkv_in,
+            conv_w,
+            conv_out,
+            &(channels as i32),
+            &(kernel_size as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("deltanet_conv1d_silu: {e}")))?;
+        Ok(())
+    }
+
+    /// Device twin of the delta-rule recurrence + gated RMS norm
+    /// (`DeltaNetLayer::forward` steps 6-9).
+    ///
+    /// `norm_eps` is the output gated RMS epsilon (`ssm_norm.eps`); `l2_eps` is
+    /// the per-head Q/K L2 epsilon. `gate_activation` selects the output gate:
+    /// `Silu` is the Qwen3Next/Qwen3.5 behaviour, `Sigmoid` is Qwen4Exp. The
+    /// `ba_raw` buffer must use the group-interleaved beta/alpha layout the
+    /// kernel expects (`[kh][beta_r..][alpha_r..]`), as `gpu_only.rs` builds.
+    /// `config` is `[num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio,
+    /// d_inner, qkv_dim]` on the device; `num_v_heads` is passed separately
+    /// only to size the launch grid (one thread per value head).
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_recurrent(
+        &self,
+        stream: &Arc<CudaStream>,
+        ssm_state: &mut CudaViewMut<'_, f32>,
+        conv_out: &CudaView<'_, f32>,
+        gate_z: &CudaView<'_, f32>,
+        ba_raw: &CudaView<'_, f32>,
+        ssm_a: &CudaView<'_, f32>,
+        dt_bias: &CudaView<'_, f32>,
+        norm_w: &CudaView<'_, f32>,
+        output: &mut CudaViewMut<'_, f32>,
+        config: &CudaView<'_, i32>,
+        num_v_heads: usize,
+        norm_eps: f32,
+        l2_eps: f32,
+        gate_activation: DeltaNetGateActivation,
+    ) -> BackendResult<()> {
+        if num_v_heads == 0 {
+            return Err(BackendError::OperationFailed(
+                "deltanet_recurrent: num_v_heads must be nonzero".into(),
+            ));
+        }
+        if config.len() < 7 {
+            return Err(BackendError::OperationFailed(format!(
+                "deltanet_recurrent: config len {} < 7",
+                config.len()
+            )));
+        }
+        if ssm_state.is_empty() || output.is_empty() {
+            return Err(BackendError::OperationFailed(
+                "deltanet_recurrent: ssm_state/output must be non-empty".into(),
+            ));
+        }
+        let gate = match gate_activation {
+            DeltaNetGateActivation::Silu => 0i32,
+            DeltaNetGateActivation::Sigmoid => 1i32,
+        };
+        crate::launch_kernel!(
+            stream,
+            self.deltanet_recurrent,
+            LaunchConfig {
+                grid_dim: (num_v_heads as u32, 1, 1),
+                block_dim: (1, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            ssm_state,
+            conv_out,
+            gate_z,
+            ba_raw,
+            ssm_a,
+            dt_bias,
+            norm_w,
+            output,
+            config,
+            &norm_eps,
+            &l2_eps,
+            &gate
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("deltanet_recurrent: {e}")))?;
+        Ok(())
+    }
+
+    /// Pack beta/alpha into the group-interleaved layout
+    /// [`Self::deltanet_recurrent`] reads (`[kh][beta_r..][alpha_r..]`) on
+    /// device. `beta`/`alpha` are `[num_v_heads]`; `ba` is
+    /// `[num_k_heads * 2 * kv_ratio]`. This replaces the host re-interleave
+    /// (and its two synchronous transfers per GDN layer per token) for the
+    /// separate- and combined-projection cases alike.
+    // 8 args: kernels/stream plus the two in-views, the out-view and the three
+    // geometry scalars; a struct would only move the argument list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_ba_pack(
+        &self,
+        stream: &Arc<CudaStream>,
+        beta: &CudaView<'_, f32>,
+        alpha: &CudaView<'_, f32>,
+        ba: &mut CudaViewMut<'_, f32>,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        kv_ratio: usize,
+    ) -> BackendResult<()> {
+        if num_k_heads == 0 || num_v_heads == 0 || kv_ratio == 0 {
+            return Err(BackendError::OperationFailed(
+                "deltanet_ba_pack: num_k_heads, num_v_heads and kv_ratio must be nonzero".into(),
+            ));
+        }
+        let ba_len = num_k_heads * 2 * kv_ratio;
+        if beta.len() < num_v_heads || alpha.len() < num_v_heads || ba.len() < ba_len {
+            return Err(BackendError::OperationFailed(format!(
+                "deltanet_ba_pack: short buffer (beta {}, alpha {}, ba {}; need {} / {} / {})",
+                beta.len(),
+                alpha.len(),
+                ba.len(),
+                num_v_heads,
+                num_v_heads,
+                ba_len
+            )));
+        }
+        let block = kv_ratio.clamp(1, 256) as u32;
+        crate::launch_kernel!(
+            stream,
+            self.deltanet_ba_pack,
+            LaunchConfig {
+                grid_dim: (num_k_heads as u32, 1, 1),
+                block_dim: (block, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            beta,
+            alpha,
+            ba,
+            &(num_k_heads as i32),
+            &(num_v_heads as i32),
+            &(kv_ratio as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("deltanet_ba_pack: {e}")))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::Tensor;
+
+    /// Open the default CUDA device, or skip (returning `None`) when none is
+    /// present. `LLAMA_RS_REQUIRE_CUDA=1` turns the skip into a hard failure
+    /// so a host that is supposed to have a GPU cannot go vacuously green.
+    fn cuda_or_skip(what: &str) -> Option<(Arc<CudaContext>, Arc<CudaStream>, CudaKernels)> {
+        match CudaContext::new(0) {
+            Ok(ctx) => {
+                let stream = ctx.new_stream().expect("cuda stream");
+                let kernels = CudaKernels::new(Arc::clone(&ctx)).expect("cuda kernels");
+                Some((ctx, stream, kernels))
+            }
+            Err(e) => {
+                if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                    panic!("LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}: {e}");
+                }
+                eprintln!("skipping {what} (no CUDA device): {e}");
+                None
+            }
+        }
+    }
+
+    fn htod(stream: &Arc<CudaStream>, v: &[f32]) -> CudaSlice<f32> {
+        stream.clone_htod(v).expect("htod")
+    }
+
+    fn dtoh(stream: &Arc<CudaStream>, v: &CudaView<'_, f32>) -> Vec<f32> {
+        stream.clone_dtoh(v).expect("dtoh")
+    }
+
+    fn alloc(stream: &Arc<CudaStream>, n: usize) -> CudaSlice<f32> {
+        stream.alloc_zeros::<f32>(n.max(1)).expect("alloc")
+    }
+
+    /// Deterministic pseudo-random fill in [-1, 1].
+    fn rnd(n: usize, seed: u64) -> Vec<f32> {
+        let mut x = seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xD1B5_4A32_D192_ED03);
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                ((x % 2001) as f32) / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    fn max_diff(a: &[f32], b: &[f32]) -> f32 {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Host reference transcribing `deltanet_recurrent` element-for-element,
+    /// including the group-interleaved `ba_raw` layout and both output-gate
+    /// activations. Returns the output; `ssm_state` is mutated in place.
+    #[allow(clippy::too_many_arguments)]
+    fn host_deltanet_recurrent(
+        ssm_state: &mut [f32],
+        conv_out: &[f32],
+        gate_z: &[f32],
+        ba_raw: &[f32],
+        ssm_a: &[f32],
+        dt_bias: &[f32],
+        norm_w: &[f32],
+        num_v_heads: usize,
+        num_k_heads: usize,
+        head_v_dim: usize,
+        head_k_dim: usize,
+        kv_ratio: usize,
+        norm_eps: f32,
+        l2_eps: f32,
+        sigmoid_gate: bool,
+    ) -> Vec<f32> {
+        let mut output = vec![0.0f32; num_v_heads * head_v_dim];
+        let q_dim = num_k_heads * head_k_dim;
+        for vh in 0..num_v_heads {
+            let ba_kh = vh / kv_ratio;
+            let ba_r = vh % kv_ratio;
+            let group_offset = ba_kh * 2 * kv_ratio;
+            let beta_raw = ba_raw[group_offset + ba_r];
+            let alpha_raw = ba_raw[group_offset + kv_ratio + ba_r];
+            let beta = 1.0 / (1.0 + (-beta_raw).exp());
+            let gate_val = alpha_raw + dt_bias[vh];
+            let mut gate = if gate_val > 20.0 {
+                gate_val
+            } else {
+                (1.0 + gate_val.exp()).ln()
+            };
+            gate *= ssm_a[vh];
+
+            // Reference `repeat_interleave`: v-head `vh` reads k-head
+            // `vh / kv_ratio` (not a modulo tiling).
+            let qk_head = vh / kv_ratio;
+            let q_offset = qk_head * head_k_dim;
+            let k_offset = q_dim + qk_head * head_k_dim;
+            let v_offset = q_dim + q_dim + vh * head_v_dim;
+
+            let q_norm_sq: f32 = (0..head_k_dim)
+                .map(|i| conv_out[q_offset + i] * conv_out[q_offset + i])
+                .sum();
+            let q_inv_norm = 1.0 / (q_norm_sq + l2_eps).sqrt();
+            let q_scale = 1.0 / (head_k_dim as f32).sqrt();
+            let k_norm_sq: f32 = (0..head_k_dim)
+                .map(|i| conv_out[k_offset + i] * conv_out[k_offset + i])
+                .sum();
+            let k_inv_norm = 1.0 / (k_norm_sq + l2_eps).sqrt();
+
+            let s_off = vh * head_v_dim * head_k_dim;
+            let s = &mut ssm_state[s_off..s_off + head_v_dim * head_k_dim];
+            let decay = gate.exp().min(1e10);
+            for x in s.iter_mut() {
+                *x *= decay;
+            }
+            for vi in 0..head_v_dim {
+                let mut dot = 0.0f32;
+                for ki in 0..head_k_dim {
+                    dot += s[vi * head_k_dim + ki] * conv_out[k_offset + ki] * k_inv_norm;
+                }
+                let delta = (conv_out[v_offset + vi] - dot) * beta;
+                for ki in 0..head_k_dim {
+                    s[vi * head_k_dim + ki] += delta * conv_out[k_offset + ki] * k_inv_norm;
+                }
+            }
+            let o_offset = vh * head_v_dim;
+            for vi in 0..head_v_dim {
+                let mut dot = 0.0f32;
+                for ki in 0..head_k_dim {
+                    dot += s[vi * head_k_dim + ki] * conv_out[q_offset + ki] * q_inv_norm * q_scale;
+                }
+                output[o_offset + vi] = dot;
+            }
+            let ss: f32 = output[o_offset..o_offset + head_v_dim]
+                .iter()
+                .map(|x| x * x)
+                .sum();
+            let rms_inv = 1.0 / (ss / head_v_dim as f32 + norm_eps).sqrt();
+            for d in 0..head_v_dim {
+                let normed = output[o_offset + d] * rms_inv * norm_w[d % head_v_dim];
+                let z = gate_z[o_offset + d];
+                let act = if sigmoid_gate {
+                    1.0 / (1.0 + (-z).exp())
+                } else {
+                    z / (1.0 + (-z).exp())
+                };
+                output[o_offset + d] = normed * act;
+            }
+        }
+        output
+    }
+
+    /// Device `deltanet_recurrent` against the host reference for both gate
+    /// activations (silu and sigmoid) and a non-default eps pair, with a
+    /// non-trivial head geometry (4 v-heads : 2 k-heads, so `kv_ratio != 1`
+    /// exercises the `repeat_interleave` head grouping and the grouped ba
+    /// layout).
+    ///
+    /// The same test doubles as the regression proof for the pre-existing
+    /// callers: their `(Silu, l2_eps = 1e-6)` arm is compared to a host
+    /// reference that hardcodes the historical silu/1e-6 algorithm, and the
+    /// sigmoid / non-default-eps arms are asserted to *differ*, so a kernel
+    /// that ignored the new arguments could not pass vacuously.
+    #[test]
+    fn device_deltanet_recurrent_matches_host_for_both_gates() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_recurrent parity") else {
+            return;
+        };
+        use crate::model::deltanet::DeltaNetGateActivation;
+
+        let (num_v_heads, num_k_heads) = (4usize, 2usize);
+        let (head_v_dim, head_k_dim) = (3usize, 5usize);
+        let kv_ratio = num_v_heads / num_k_heads;
+        let qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+        let d_inner = num_v_heads * head_v_dim;
+        let ba_len = num_k_heads * 2 * kv_ratio;
+        let state_len = num_v_heads * head_v_dim * head_k_dim;
+
+        let conv_out = rnd(qkv_dim, 21);
+        let gate_z = rnd(d_inner, 22);
+        let ba_raw = rnd(ba_len, 23);
+        // Negative ssm_a makes the decay gate strictly decaying, so the state
+        // scale drifts instead of staying at 1.
+        let ssm_a: Vec<f32> = rnd(num_v_heads, 24)
+            .iter()
+            .map(|x| -0.5 - x.abs())
+            .collect();
+        let dt_bias = rnd(num_v_heads, 25);
+        let norm_w = rnd(head_k_dim.max(head_v_dim), 26);
+        let ssm0 = rnd(state_len, 27);
+
+        let config = vec![
+            num_v_heads as i32,
+            num_k_heads as i32,
+            head_v_dim as i32,
+            head_k_dim as i32,
+            kv_ratio as i32,
+            d_inner as i32,
+            qkv_dim as i32,
+        ];
+        let d_config = stream.clone_htod(&config).expect("config htod");
+        let d_conv = htod(&stream, &conv_out);
+        let d_gate = htod(&stream, &gate_z);
+        let d_ba = htod(&stream, &ba_raw);
+        let d_a = htod(&stream, &ssm_a);
+        let d_dt = htod(&stream, &dt_bias);
+        let d_norm = htod(&stream, &norm_w);
+
+        let combos = [
+            (DeltaNetGateActivation::Silu, false, 1e-6f32, 1e-6f32),
+            (DeltaNetGateActivation::Sigmoid, true, 1e-6f32, 1e-6f32),
+            (DeltaNetGateActivation::Silu, false, 1e-5f32, 1e-4f32),
+            (DeltaNetGateActivation::Sigmoid, true, 1e-5f32, 1e-4f32),
+        ];
+        // (label, output) for the sensitivity checks at the end.
+        let mut seen: Vec<(&str, Vec<f32>)> = Vec::new();
+
+        for (idx, &(act, sig, norm_eps, l2_eps)) in combos.iter().enumerate() {
+            let mut host_state = ssm0.clone();
+            let expected = host_deltanet_recurrent(
+                &mut host_state,
+                &conv_out,
+                &gate_z,
+                &ba_raw,
+                &ssm_a,
+                &dt_bias,
+                &norm_w,
+                num_v_heads,
+                num_k_heads,
+                head_v_dim,
+                head_k_dim,
+                kv_ratio,
+                norm_eps,
+                l2_eps,
+                sig,
+            );
+
+            let mut d_state = htod(&stream, &ssm0);
+            let mut d_out = alloc(&stream, d_inner);
+            kernels
+                .deltanet_recurrent(
+                    &stream,
+                    &mut d_state.slice_mut(..),
+                    &d_conv.slice(..),
+                    &d_gate.slice(..),
+                    &d_ba.slice(..),
+                    &d_a.slice(..),
+                    &d_dt.slice(..),
+                    &d_norm.slice(..),
+                    &mut d_out.slice_mut(..),
+                    &d_config.slice(..),
+                    num_v_heads,
+                    norm_eps,
+                    l2_eps,
+                    act,
+                )
+                .expect("device deltanet_recurrent");
+
+            let got_out = dtoh(&stream, &d_out.slice(..));
+            let got_state = dtoh(&stream, &d_state.slice(..));
+            assert!(
+                got_out.iter().all(|v| v.is_finite()),
+                "device output must be finite ({act:?}, l2_eps={l2_eps})"
+            );
+            let d_out_max = max_diff(&got_out, &expected);
+            let d_state_max = max_diff(&got_state, &host_state);
+            assert!(
+                d_out_max < 1e-5,
+                "deltanet_recurrent output mismatch for {act:?} norm_eps={norm_eps}                  l2_eps={l2_eps}: max diff {d_out_max}"
+            );
+            assert!(
+                d_state_max < 1e-5,
+                "deltanet_recurrent state mismatch for {act:?} norm_eps={norm_eps}                  l2_eps={l2_eps}: max diff {d_state_max}"
+            );
+            let label = match (idx, act) {
+                (0, _) => "silu/1e-6",
+                (1, _) => "sigmoid/1e-6",
+                (2, _) => "silu/1e-4",
+                _ => "sigmoid/1e-4",
+            };
+            seen.push((label, got_out));
+        }
+
+        // Sensitivity: the kernel must actually honour both new arguments, or
+        // the "existing callers unchanged" claim above would be vacuous.
+        let by = |want: &str| {
+            seen.iter()
+                .find(|(l, _)| *l == want)
+                .map(|(_, v)| v.clone())
+                .expect("combo present")
+        };
+        assert!(
+            max_diff(&by("silu/1e-6"), &by("sigmoid/1e-6")) > 1e-4,
+            "gate activation has no effect: silu and sigmoid agree"
+        );
+        assert!(
+            max_diff(&by("silu/1e-6"), &by("silu/1e-4")) > 1e-4,
+            "l2_eps has no effect: 1e-6 and 1e-4 agree"
+        );
+    }
+
+    /// Device `deltanet_ba_pack` against a host permute at the real
+    /// checkpoint's `kv_ratio = 3`, plus its malformed-config guard.
+    #[test]
+    fn device_deltanet_ba_pack_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_ba_pack parity") else {
+            return;
+        };
+        let (num_k_heads, num_v_heads) = (5usize, 15usize);
+        let kv_ratio = num_v_heads / num_k_heads;
+        let beta = rnd(num_v_heads, 31);
+        let alpha = rnd(num_v_heads, 32);
+        let ba_len = num_k_heads * 2 * kv_ratio;
+
+        let mut expected = vec![0.0f32; ba_len];
+        for kh in 0..num_k_heads {
+            for r in 0..kv_ratio {
+                let vh = kh * kv_ratio + r;
+                let group = kh * 2 * kv_ratio;
+                expected[group + r] = beta[vh];
+                expected[group + kv_ratio + r] = alpha[vh];
+            }
+        }
+
+        let d_beta = htod(&stream, &beta);
+        let d_alpha = htod(&stream, &alpha);
+        let mut d_ba = alloc(&stream, ba_len);
+        kernels
+            .deltanet_ba_pack(
+                &stream,
+                &d_beta.slice(..),
+                &d_alpha.slice(..),
+                &mut d_ba.slice_mut(..),
+                num_k_heads,
+                num_v_heads,
+                kv_ratio,
+            )
+            .expect("device deltanet_ba_pack");
+        let got = dtoh(&stream, &d_ba.slice(..));
+        assert_eq!(
+            max_diff(&got, &expected),
+            0.0,
+            "ba pack must be an exact permute"
+        );
+
+        // kv_ratio == 0 would divide by zero / size a zero grid.
+        assert!(
+            kernels
+                .deltanet_ba_pack(
+                    &stream,
+                    &d_beta.slice(..),
+                    &d_alpha.slice(..),
+                    &mut d_ba.slice_mut(..),
+                    num_k_heads,
+                    num_v_heads,
+                    0,
+                )
+                .is_err(),
+            "kv_ratio == 0 must be rejected"
+        );
+    }
+
+    /// Host reference transcribing `HcBlock::mix_inner`. `down`/`up`/`inject`
+    /// are GGUF column-major `[in, out]` arrays, the gamma is at
+    /// `c*n_embd + e` and the residual at `(e*hc + c)*t + token`.
+    #[allow(clippy::too_many_arguments)]
+    fn host_mix(
+        res: &[f32],
+        gamma: &[f32],
+        down: &[f32],
+        up: &[f32],
+        inject_w: Option<&[f32]>,
+        n_embd: usize,
+        hc: usize,
+        t: usize,
+        rank: usize,
+        eps: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let hc_dim = n_embd * hc;
+        let inv_hc = 1.0f32 / hc as f32;
+        let mut mixed = vec![0.0f32; n_embd * t];
+        let mut inject_out = vec![0.0f32; hc * t];
+        let mut xn = vec![0.0f32; hc_dim];
+        for token in 0..t {
+            for c in 0..hc {
+                let mut sum_sq = 0.0f32;
+                for e in 0..n_embd {
+                    let v = res[(e * hc + c) * t + token];
+                    sum_sq += v * v;
+                }
+                let inv_rms = 1.0 / (sum_sq / n_embd as f32 + eps).sqrt();
+                for e in 0..n_embd {
+                    let v = res[(e * hc + c) * t + token];
+                    xn[c * n_embd + e] = v * inv_rms * gamma[c * n_embd + e];
+                }
+            }
+            let mut lo = vec![0.0f32; rank];
+            for o in 0..rank {
+                let mut s = 0.0f32;
+                for i in 0..hc_dim {
+                    s += xn[i] * down[i + o * hc_dim];
+                }
+                lo[o] = s;
+            }
+            for v in lo.iter_mut() {
+                let s = *v * inv_hc;
+                *v = s / (1.0 + (-s).exp());
+            }
+            let mut gate = vec![0.0f32; hc_dim];
+            for j in 0..hc_dim {
+                let mut s = 0.0f32;
+                for o in 0..rank {
+                    s += lo[o] * up[o + j * rank];
+                }
+                gate[j] = s;
+            }
+            for e in 0..n_embd {
+                let mut acc = 0.0f32;
+                for c in 0..hc {
+                    let g = gate[c * n_embd + e];
+                    acc += xn[c * n_embd + e] * (1.0 / (1.0 + (-g).exp()));
+                }
+                mixed[e * t + token] = acc * inv_hc;
+            }
+            match inject_w {
+                Some(w) => {
+                    for c in 0..hc {
+                        let mut s = 0.0f32;
+                        for i in 0..hc_dim {
+                            s += xn[i] * w[i + c * hc_dim];
+                        }
+                        inject_out[c * t + token] = s;
+                    }
+                }
+                None => {
+                    for c in 0..hc {
+                        inject_out[c * t + token] = 0.0;
+                    }
+                }
+            }
+        }
+        (mixed, inject_out)
+    }
+
+    /// Host reference transcribing `hc_combine`.
+    fn host_combine(
+        res: &[f32],
+        block: &[f32],
+        inject: &[f32],
+        n_embd: usize,
+        hc: usize,
+        t: usize,
+    ) -> Vec<f32> {
+        let inv_hc = 1.0f32 / hc as f32;
+        let mut out = vec![0.0f32; n_embd * hc * t];
+        for c in 0..hc {
+            for token in 0..t {
+                let w = 2.0 / (1.0 + (-inject[c * t + token] * inv_hc).exp());
+                for e in 0..n_embd {
+                    let idx = (e * hc + c) * t + token;
+                    out[idx] = res[idx] + block[e * t + token] * w;
+                }
+            }
+        }
+        out
+    }
+
+    /// The quantized HC path's alignment/length guard, exercised without a
+    /// device: `hc_matmul` refuses a misaligned `k` or a truncated weight
+    /// before launching a kernel.
+    #[test]
+    fn hc_quant_validation_rejects_misaligned_and_truncated_weights() {
+        // Q4K: block 256, 144 bytes. k=512, n=4 => 2*4*144 = 1152 bytes.
+        assert!(validate_hc_quant_weight(DType::Q4K, 512, 4, 1152).is_ok());
+        // k=384 is not a multiple of 256: the kernel's k/256 would drop a block.
+        assert!(validate_hc_quant_weight(DType::Q4K, 384, 4, 576).is_err());
+        // Correct alignment but a byte length that does not match the geometry.
+        assert!(validate_hc_quant_weight(DType::Q4K, 512, 4, 1008).is_err());
+        // Q8_0 uses 32-element blocks: k=64 is aligned for Q8_0, not for Q4K.
+        assert!(validate_hc_quant_weight(DType::Q8_0, 64, 2, 136).is_ok());
+        assert!(validate_hc_quant_weight(DType::Q8_0, 64, 2, 68).is_err());
+    }
+
+    /// Build a quantized GGUF-layout `[k, n]` weight and dequantize it back to
+    /// F32, returning `(quantized, f32 column-major [k, n])`. Blocks run along
+    /// `k` (ne0), so the raw layout is `[n, blocks_per_col, block_bytes]` —
+    /// exactly what `transpose_quantized_bytes` expects.
+    fn quantize_weight(dtype: DType, k: usize, n: usize, seed: usize) -> (Tensor, Tensor) {
+        use crate::tensor::quant::{
+            quantize_q4_0, quantize_q4_k, quantize_q5_k, quantize_q6_k, quantize_q8_0,
+        };
+        let bs = dtype.block_size();
+        let mut raw = Vec::with_capacity(n * (k / bs) * dtype.block_bytes());
+        for col in 0..n {
+            for b in 0..k / bs {
+                let vals: Vec<f32> = (0..bs)
+                    .map(|e| {
+                        let i = b * bs + e;
+                        ((((i * 7 + col * 13 + seed) % 199) as f32) / 100.0) - 1.0
+                    })
+                    .collect();
+                match dtype {
+                    DType::Q4K => {
+                        let a: &[f32; 256] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q4_k(a)));
+                    }
+                    DType::Q6K => {
+                        let a: &[f32; 256] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q6_k(a)));
+                    }
+                    DType::Q5K => {
+                        let a: &[f32; 256] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q5_k(a)));
+                    }
+                    DType::Q4_0 => {
+                        let a: &[f32; 32] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q4_0(a)));
+                    }
+                    DType::Q8_0 => {
+                        let a: &[f32; 32] = vals.as_slice().try_into().unwrap();
+                        raw.extend_from_slice(bytemuck::bytes_of(&quantize_q8_0(a)));
+                    }
+                    other => panic!("no quantizer for {other:?}"),
+                }
+            }
+        }
+        let q = Tensor::new(raw, vec![k, n], dtype).unwrap();
+        let mut deq = Tensor::zeros(vec![k, n], DType::F32);
+        {
+            use crate::backend::Backend as _;
+            crate::backend::cpu::CpuBackend::new()
+                .dequantize(&q, &mut deq)
+                .unwrap();
+        }
+        (q, deq)
+    }
+
+    /// The production fused HC path for a quantized weight: `hc_matmul` with
+    /// `HcWeight::Quant` must dequantize the transposed bytes and match an F32
+    /// matmul against the same dequantized weight, for **every supported
+    /// dtype**. The default fused parity tests use an all-F32 fixture, so this
+    /// is the only coverage of the real Q4_K_M path. Also pins that an
+    /// unsupported dtype is refused rather than launched.
+    #[test]
+    fn device_hc_matmul_quantized_matches_dequantized_reference() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_matmul quantized parity") else {
+            return;
+        };
+        let (k, n, rows) = (512usize, 4usize, 2usize);
+        // Neither the predicate nor this array alone is the source of truth:
+        // the filtered set must equal the predicate's supported set, so a
+        // predicate change the array does not mirror fails here instead of
+        // silently shrinking the parity loop to nothing.
+        let candidates = [
+            DType::Q4K,
+            DType::Q6K,
+            DType::Q5K,
+            DType::Q4_0,
+            DType::Q8_0,
+            DType::Q2K, // unsupported: must be filtered out below
+        ];
+        let supported: Vec<DType> = candidates
+            .into_iter()
+            .filter(|d| hc_matmul_supports_quant(*d))
+            .collect();
+        assert_eq!(
+            supported,
+            [DType::Q4K, DType::Q6K, DType::Q5K, DType::Q4_0, DType::Q8_0],
+            "hc_matmul_supports_quant must support exactly these dtypes; a drift \
+             here would silently empty the parity loop"
+        );
+        for dtype in supported {
+            let (q, deq) = quantize_weight(dtype, k, n, 1);
+            let (transposed, _, _, _) =
+                crate::backend::cuda::dequant_weights::transpose_quantized_bytes("hc_quant", &q)
+                    .expect("transpose");
+            let d_w = stream.clone_htod(&transposed).expect("quant weight htod");
+            let x = rnd(k * rows, 7);
+            let d_x = htod(&stream, &x);
+            let mut d_out = alloc(&stream, n * rows);
+            CudaKernels::hc_matmul(
+                &kernels,
+                &stream,
+                &HcWeight::Quant(d_w.slice(..), dtype),
+                &d_x.slice(..),
+                &mut d_out.slice_mut(..),
+                k,
+                n,
+                rows,
+            )
+            .unwrap_or_else(|e| panic!("hc_matmul {dtype:?}: {e}"));
+
+            let got = dtoh(&stream, &d_out.slice(..n * rows));
+            let wd = deq.as_f32().unwrap();
+            for r in 0..rows {
+                for col in 0..n {
+                    let mut want = 0.0f32;
+                    for i in 0..k {
+                        want += x[r * k + i] * wd[i + col * k];
+                    }
+                    let diff = (got[r * n + col] - want).abs();
+                    assert!(
+                        diff < 1e-3,
+                        "{dtype:?} row {r} col {col}: {diff} (got {}, want {want})",
+                        got[r * n + col]
+                    );
+                }
+            }
+        }
+
+        // An unsupported dtype passes the length guard but has no kernel.
+        let dummy = Tensor::new(
+            vec![0u8; (k / 256) * n * DType::Q2K.block_bytes()],
+            vec![k, n],
+            DType::Q2K,
+        )
+        .unwrap();
+        let (transposed, _, _, _) =
+            crate::backend::cuda::dequant_weights::transpose_quantized_bytes(
+                "hc_quant_bad",
+                &dummy,
+            )
+            .unwrap();
+        let d_w = stream.clone_htod(&transposed).unwrap();
+        let d_x = htod(&stream, &rnd(k, 1));
+        let mut d_out = alloc(&stream, n);
+        let err = CudaKernels::hc_matmul(
+            &kernels,
+            &stream,
+            &HcWeight::Quant(d_w.slice(..), DType::Q2K),
+            &d_x.slice(..),
+            &mut d_out.slice_mut(..),
+            k,
+            n,
+            1,
+        )
+        .expect_err("Q2K must have no HC kernel");
+        assert!(
+            err.to_string().contains("no GPU kernel"),
+            "unexpected error: {err}"
+        );
+        // The predicate the parity loop above derives its cases from must
+        // agree with the dispatch: Q2K has no kernel, so it is not "supported".
+        assert!(!hc_matmul_supports_quant(DType::Q2K));
+    }
+
+    /// Host reference transcribing `deltanet_conv1d_silu` element-for-element,
+    /// so a kernel change cannot pass on a self-consistent mistake.
+    fn host_deltanet_conv1d_silu(
+        conv_state: &mut [f32],
+        qkv_in: &[f32],
+        conv_w: &[f32],
+        channels: usize,
+        kernel_size: usize,
+    ) -> Vec<f32> {
+        let buf_len = kernel_size - 1;
+        let mut out = vec![0.0f32; channels];
+        for ch in 0..channels {
+            let mut sum = 0.0f32;
+            for ki in 0..buf_len {
+                sum += conv_state[ki * channels + ch] * conv_w[ch * kernel_size + ki];
+            }
+            sum += qkv_in[ch] * conv_w[ch * kernel_size + (kernel_size - 1)];
+            out[ch] = sum / (1.0 + (-sum).exp());
+            // Shift left, append current input.
+            for ki in 0..buf_len.saturating_sub(1) {
+                conv_state[ki * channels + ch] = conv_state[(ki + 1) * channels + ch];
+            }
+            conv_state[(buf_len - 1) * channels + ch] = qkv_in[ch];
+        }
+        out
+    }
+
+    /// Device `deltanet_conv1d_silu` against the host reference, plus its
+    /// validation arms: the fused GDN conv had no device-vs-host parity test,
+    /// so a ring-buffer or SiLU slip could hide behind the recurrent parity
+    /// test (which consumes the conv output but never checks it). A
+    /// non-symmetric geometry (`kernel_size != channels`) makes a
+    /// transpose/stride slip visible.
+    #[test]
+    fn device_deltanet_conv1d_silu_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_conv1d_silu parity") else {
+            return;
+        };
+        let (channels, kernel_size) = (5usize, 3usize);
+        let state_len = (kernel_size - 1) * channels;
+
+        let state0 = rnd(state_len, 41);
+        let qkv = rnd(channels, 42);
+        let conv_w = rnd(channels * kernel_size, 43);
+
+        let mut host_state = state0.clone();
+        let expected =
+            host_deltanet_conv1d_silu(&mut host_state, &qkv, &conv_w, channels, kernel_size);
+
+        let mut d_state = htod(&stream, &state0);
+        let d_qkv = htod(&stream, &qkv);
+        let d_w = htod(&stream, &conv_w);
+        let mut d_out = alloc(&stream, channels);
+        kernels
+            .deltanet_conv1d_silu(
+                &stream,
+                &mut d_state.slice_mut(..),
+                &d_qkv.slice(..),
+                &d_w.slice(..),
+                &mut d_out.slice_mut(..),
+                channels,
+                kernel_size,
+            )
+            .expect("device deltanet_conv1d_silu");
+
+        let got = dtoh(&stream, &d_out.slice(..));
+        let got_state = dtoh(&stream, &d_state.slice(..));
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "device conv output must be finite"
+        );
+        let out_diff = max_diff(&got, &expected);
+        let state_diff = max_diff(&got_state, &host_state);
+        assert!(
+            out_diff < 1e-5,
+            "deltanet_conv1d_silu output mismatch: max diff {out_diff}"
+        );
+        assert!(
+            state_diff < 1e-5,
+            "deltanet_conv1d_silu state mismatch: max diff {state_diff}"
+        );
+
+        // Validation arms, mirroring the host twin's guard: `kernel_size < 2`
+        // would underflow the ring index, and zero channels has nothing to do.
+        for (channels, kernel_size) in [(0usize, 3usize), (5usize, 1usize), (5usize, 0usize)] {
+            let mut d_state = htod(&stream, &state0);
+            let mut d_out = alloc(&stream, 5);
+            let err = kernels
+                .deltanet_conv1d_silu(
+                    &stream,
+                    &mut d_state.slice_mut(..),
+                    &d_qkv.slice(..),
+                    &d_w.slice(..),
+                    &mut d_out.slice_mut(..),
+                    channels,
+                    kernel_size,
+                )
+                .expect_err("channels=0 / kernel_size<2 must be refused");
+            assert!(
+                err.to_string().contains("kernel_size >= 2"),
+                "unexpected error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn device_hc_mix_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_mix parity") else {
+            return;
+        };
+        // n_embd != hc != T, and a rank colliding with none of them, so a
+        // transpose or gamma-order slip cannot hide behind a symmetric shape.
+        let (n_embd, hc, t, rank) = (6usize, 3usize, 4usize, 5usize);
+        let eps = 1e-6f32;
+        let hc_dim = n_embd * hc;
+
+        let res = rnd(hc_dim * t, 1);
+        // Non-symmetric gamma: gamma(e, c) differs across the group.
+        let gamma: Vec<f32> = (0..hc_dim).map(|i| 0.25 + i as f32 * 0.5).collect();
+        let down = rnd(hc_dim * rank, 2);
+        let up = rnd(rank * hc_dim, 3);
+        let inject_w = rnd(hc_dim * hc, 4);
+
+        let (exp_mixed, exp_inject) = host_mix(
+            &res,
+            &gamma,
+            &down,
+            &up,
+            Some(&inject_w),
+            n_embd,
+            hc,
+            t,
+            rank,
+            eps,
+        );
+
+        let d_res = htod(&stream, &res);
+        let d_gamma = htod(&stream, &gamma);
+        let d_down = htod(&stream, &down);
+        let d_up = htod(&stream, &up);
+        let d_inject = htod(&stream, &inject_w);
+        let mut d_mixed = alloc(&stream, n_embd * t);
+        let mut d_inject_out = alloc(&stream, hc * t);
+        let mut scratch = HcMixScratch::new(&stream, n_embd, hc, rank, t).unwrap();
+
+        kernels
+            .hc_mix(
+                &stream,
+                &d_res.slice(..),
+                &d_gamma.slice(..),
+                &HcWeight::F32(d_down.slice(..)),
+                &HcWeight::F32(d_up.slice(..)),
+                Some(&HcWeight::F32(d_inject.slice(..))),
+                &mut d_mixed.slice_mut(..),
+                &mut d_inject_out.slice_mut(..),
+                &mut scratch,
+                n_embd,
+                hc,
+                rank,
+                t,
+                eps,
+            )
+            .expect("device hc_mix");
+
+        let got_mixed = dtoh(&stream, &d_mixed.slice(..n_embd * t));
+        let got_inject = dtoh(&stream, &d_inject_out.slice(..hc * t));
+
+        assert!(
+            got_mixed.iter().all(|v| v.is_finite()) && got_inject.iter().all(|v| v.is_finite()),
+            "device hc_mix output must be finite"
+        );
+        let dm = max_diff(&got_mixed, &exp_mixed);
+        let di = max_diff(&got_inject, &exp_inject);
+        assert!(
+            dm < 1e-5,
+            "hc_mix mixed must match host within 1e-5, max diff {dm}"
+        );
+        assert!(
+            di < 1e-5,
+            "hc_mix inject must match host within 1e-5, max diff {di}"
+        );
+
+        // Sensitivity: if the gamma were read row-major (`e*hc+c`) instead of
+        // GGUF column-major (`c*n_embd+e`), the norm would differ. Build the
+        // array that emulates that bug and prove the device result does NOT
+        // reproduce it -- otherwise this parity test could pass vacuously.
+        let mut gamma_wrong = vec![0.0f32; hc_dim];
+        for e in 0..n_embd {
+            for c in 0..hc {
+                gamma_wrong[c * n_embd + e] = gamma[e * hc + c];
+            }
+        }
+        let (wrong_mixed, _) = host_mix(
+            &res,
+            &gamma_wrong,
+            &down,
+            &up,
+            Some(&inject_w),
+            n_embd,
+            hc,
+            t,
+            rank,
+            eps,
+        );
+        let wrong_diff = max_diff(&got_mixed, &wrong_mixed);
+        assert!(
+            wrong_diff > 1e-4,
+            "gamma-order check is not sensitive: row-major gamma differs by only {wrong_diff}; \
+             pick a more asymmetric gamma"
+        );
+    }
+
+    #[test]
+    fn device_hc_mix_without_inject_zeroes_injection() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_mix no-inject parity") else {
+            return;
+        };
+        let (n_embd, hc, t, rank) = (5usize, 2usize, 3usize, 4usize);
+        let eps = 1e-6f32;
+        let hc_dim = n_embd * hc;
+        let res = rnd(hc_dim * t, 11);
+        let gamma: Vec<f32> = (0..hc_dim).map(|i| 0.3 + i as f32 * 0.7).collect();
+        let down = rnd(hc_dim * rank, 12);
+        let up = rnd(rank * hc_dim, 13);
+        let (exp_mixed, exp_inject) =
+            host_mix(&res, &gamma, &down, &up, None, n_embd, hc, t, rank, eps);
+
+        let d_res = htod(&stream, &res);
+        let d_gamma = htod(&stream, &gamma);
+        let d_down = htod(&stream, &down);
+        let d_up = htod(&stream, &up);
+        let mut d_mixed = alloc(&stream, n_embd * t);
+        let mut d_inject_out = alloc(&stream, hc * t);
+        let mut scratch = HcMixScratch::new(&stream, n_embd, hc, rank, t).unwrap();
+        kernels
+            .hc_mix(
+                &stream,
+                &d_res.slice(..),
+                &d_gamma.slice(..),
+                &HcWeight::F32(d_down.slice(..)),
+                &HcWeight::F32(d_up.slice(..)),
+                None,
+                &mut d_mixed.slice_mut(..),
+                &mut d_inject_out.slice_mut(..),
+                &mut scratch,
+                n_embd,
+                hc,
+                rank,
+                t,
+                eps,
+            )
+            .expect("device hc_mix (no inject)");
+        let got_mixed = dtoh(&stream, &d_mixed.slice(..n_embd * t));
+        let got_inject = dtoh(&stream, &d_inject_out.slice(..hc * t));
+        assert_eq!(exp_inject, vec![0.0f32; hc * t]);
+        assert!(
+            max_diff(&got_inject, &exp_inject) < 1e-6,
+            "inject_out must be zeroed when the block has no inject projection"
+        );
+        assert!(
+            max_diff(&got_mixed, &exp_mixed) < 1e-5,
+            "mixed (no inject) must match host"
+        );
+    }
+
+    #[test]
+    fn device_hc_combine_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("hc_combine parity") else {
+            return;
+        };
+        let (n_embd, hc, t) = (6usize, 3usize, 5usize);
+        let res = rnd(n_embd * hc * t, 21);
+        let block = rnd(n_embd * t, 22);
+        let inject = rnd(hc * t, 23);
+        let expected = host_combine(&res, &block, &inject, n_embd, hc, t);
+
+        let d_res = htod(&stream, &res);
+        let d_block = htod(&stream, &block);
+        let d_inject = htod(&stream, &inject);
+        let mut d_out = alloc(&stream, n_embd * hc * t);
+        kernels
+            .hc_combine(
+                &stream,
+                &d_res.slice(..),
+                &d_block.slice(..),
+                &d_inject.slice(..),
+                &mut d_out.slice_mut(..),
+                n_embd,
+                hc,
+                t,
+            )
+            .expect("device hc_combine");
+        let got = dtoh(&stream, &d_out.slice(..n_embd * hc * t));
+        assert!(
+            got.iter().all(|v| v.is_finite()),
+            "hc_combine output must be finite"
+        );
+        let diff = max_diff(&got, &expected);
+        assert!(
+            diff < 1e-5,
+            "hc_combine must match host within 1e-5, max diff {diff}"
+        );
+    }
+
+    /// Host reference transcribing `rope_leading_neox`: rotate the **leading**
+    /// `rope_dims` of each `row_len`-wide row, NeoX pairing `(i, i+half)`.
+    fn host_rope_leading(
+        data: &mut [f32],
+        rows: usize,
+        row_len: usize,
+        rope_dims: usize,
+        pos: usize,
+        inv_freq: &[f32],
+    ) {
+        let half = rope_dims / 2;
+        for r in 0..rows {
+            let base = r * row_len;
+            for (i, &freq) in inv_freq.iter().enumerate().take(half) {
+                let theta = pos as f32 * freq;
+                let (cos_t, sin_t) = (theta.cos(), theta.sin());
+                let x0 = data[base + i];
+                let x1 = data[base + i + half];
+                data[base + i] = x0 * cos_t - x1 * sin_t;
+                data[base + i + half] = x0 * sin_t + x1 * cos_t;
+            }
+        }
+    }
+
+    /// The new leading-section RoPE must match the host `rope_leading_neox`
+    /// exactly, including when `rope_dims < head_dim` (the real checkpoint's
+    /// 64-of-256 geometry). A trailing-section rotation (the existing
+    /// `partial_rope`) must NOT reproduce it, so the test is sensitive to the
+    /// leading-vs-trailing distinction.
+    #[test]
+    fn device_rope_leading_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("rope_leading parity") else {
+            return;
+        };
+        // n_q != n_kv and rope_dims < head_dim, so neither a swapped pair
+        // layout nor a trailing offset can hide.
+        let (nh, nkv, head_dim, rope_dims) = (3usize, 2usize, 10usize, 4usize);
+        let rows = nh + nkv;
+        let pos = 7usize;
+        let half = rope_dims / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0f32 / 10_000.0f32.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+
+        let q0 = rnd(nh * head_dim, 31);
+        let k0 = rnd(nkv * head_dim, 32);
+        let mut expect_q = q0.clone();
+        let mut expect_k = k0.clone();
+        host_rope_leading(&mut expect_q, nh, head_dim, rope_dims, pos, &inv_freq);
+        host_rope_leading(&mut expect_k, nkv, head_dim, rope_dims, pos, &inv_freq);
+
+        let d_inv = htod(&stream, &inv_freq);
+        let mut d_q = htod(&stream, &q0);
+        let mut d_k = htod(&stream, &k0);
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (half as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            kernels.rope_leading,
+            cfg,
+            &d_inv,
+            &mut d_q,
+            &mut d_k,
+            &(nh as i32),
+            &(nkv as i32),
+            &(head_dim as i32),
+            &(rope_dims as i32),
+            &(pos as i32)
+        )
+        .expect("device rope_leading");
+
+        let got_q = dtoh(&stream, &d_q.slice(..nh * head_dim));
+        let got_k = dtoh(&stream, &d_k.slice(..nkv * head_dim));
+        let dq = max_diff(&got_q, &expect_q);
+        let dk = max_diff(&got_k, &expect_k);
+        assert!(dq < 1e-5, "rope_leading Q must match host, max diff {dq}");
+        assert!(dk < 1e-5, "rope_leading K must match host, max diff {dk}");
+
+        // Sensitivity: rotating the trailing rope_dims instead must differ.
+        let mut trailing_q = q0.clone();
+        let mut trailing_k = k0.clone();
+        // Emulate the trailing offset by a manual transcription.
+        let trailing = |data: &mut [f32], nrows: usize| {
+            let off = head_dim - rope_dims;
+            for r in 0..nrows {
+                let base = r * head_dim + off;
+                for (i, &freq) in inv_freq.iter().enumerate().take(half) {
+                    let theta = pos as f32 * freq;
+                    let (c, s) = (theta.cos(), theta.sin());
+                    let x0 = data[base + i];
+                    let x1 = data[base + i + half];
+                    data[base + i] = x0 * c - x1 * s;
+                    data[base + i + half] = x0 * s + x1 * c;
+                }
+            }
+        };
+        trailing(&mut trailing_q, nh);
+        trailing(&mut trailing_k, nkv);
+        let sens = max_diff(&got_q, &trailing_q).max(max_diff(&got_k, &trailing_k));
+        assert!(
+            sens > 1e-3,
+            "leading-vs-trailing check is not sensitive: diff only {sens}"
+        );
+    }
+
+    /// The block only has 256 threads, so `rope_dims/2 > 256` must grid-stride.
+    /// Without the stride the pairs past thread 255 would stay un-rotated, so
+    /// this pins the loop directly rather than only its small-`rope_dims` path.
+    #[test]
+    fn device_rope_leading_grid_strides_beyond_block_dim() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("rope_leading grid-stride") else {
+            return;
+        };
+        let (nh, nkv, head_dim, rope_dims) = (2usize, 1usize, 1032usize, 1024usize);
+        let rows = nh + nkv;
+        let pos = 11usize;
+        let half = rope_dims / 2; // 512 pairs > the 256-thread block.
+        assert!(half > 256, "the test must exceed one block of threads");
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0f32 / 10_000.0f32.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+
+        let q0 = rnd(nh * head_dim, 41);
+        let k0 = rnd(nkv * head_dim, 42);
+        let mut expect_q = q0.clone();
+        let mut expect_k = k0.clone();
+        host_rope_leading(&mut expect_q, nh, head_dim, rope_dims, pos, &inv_freq);
+        host_rope_leading(&mut expect_k, nkv, head_dim, rope_dims, pos, &inv_freq);
+
+        let d_inv = htod(&stream, &inv_freq);
+        let mut d_q = htod(&stream, &q0);
+        let mut d_k = htod(&stream, &k0);
+        let cfg = LaunchConfig {
+            grid_dim: (rows as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            kernels.rope_leading,
+            cfg,
+            &d_inv,
+            &mut d_q,
+            &mut d_k,
+            &(nh as i32),
+            &(nkv as i32),
+            &(head_dim as i32),
+            &(rope_dims as i32),
+            &(pos as i32)
+        )
+        .expect("device rope_leading grid-stride");
+
+        let got_q = dtoh(&stream, &d_q.slice(..nh * head_dim));
+        let got_k = dtoh(&stream, &d_k.slice(..nkv * head_dim));
+        let dq = max_diff(&got_q, &expect_q);
+        let dk = max_diff(&got_k, &expect_k);
+        assert!(dq < 1e-5, "grid-stride Q must match host, max diff {dq}");
+        assert!(dk < 1e-5, "grid-stride K must match host, max diff {dk}");
     }
 }

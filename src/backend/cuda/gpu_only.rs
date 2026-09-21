@@ -2213,29 +2213,24 @@ impl GpuOnlyInference {
             .as_ref()
             .ok_or_else(|| BackendError::OperationFailed("No DeltaNet config buffer".into()))?;
 
-        {
-            let config = LaunchConfig {
-                grid_dim: (dn_cfg.num_v_heads as u32, 1, 1),
-                block_dim: (1, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            crate::launch_kernel!(
-                self.stream,
-                self.kernels.deltanet_recurrent,
-                config,
-                &mut *ssm_state,
-                &*dn_conv_out,
-                &*dn_gate_z,
-                &*dn_ba,
-                &ssm_a.data,
-                &dt_bias.data,
-                &norm_w.data,
-                &mut *dn_recurrent_out,
-                dn_config_gpu,
-                &self.config.norm_eps
+        self.kernels
+            .deltanet_recurrent(
+                &self.stream,
+                &mut ssm_state.slice_mut(..),
+                &dn_conv_out.slice(..),
+                &dn_gate_z.slice(..),
+                &dn_ba.slice(..),
+                &ssm_a.data.slice(..),
+                &dt_bias.data.slice(..),
+                &norm_w.data.slice(..),
+                &mut dn_recurrent_out.slice_mut(..),
+                &dn_config_gpu.slice(..),
+                dn_cfg.num_v_heads,
+                self.config.norm_eps,
+                dn_cfg.norm_eps,
+                dn_cfg.gate_activation,
             )
             .map_err(|e| BackendError::OperationFailed(format!("deltanet_recurrent: {}", e)))?;
-        }
 
         // 6. Output projection on GPU → result goes into hidden_norm (reused as scratch)
         linear_gpu(

@@ -10,7 +10,7 @@
 
 ## Global Constraints
 
-- **Clean-room.** Design only from the GLM-5.2 `config.json`, the published DSA description, and our own GGUF inspection. Never read llama.cpp or any engine source.
+- **Clean-room.** Design only from the GLM-5.2 `config.json`, the published DSA description, and our own GGUF inspection. Never read any external inference-engine source.
 - **Do not regress DeepSeek.** MLA/MoE are shared; every DeepSeek/Kimi/Hunyuan test stays green. DSA is GLM-only, opt-out via `--dsa off`.
 - `Result<T>` over panics; `thiserror`/`tracing`; validate untrusted model input.
 - **Verified real values** (from `llama-rs-inspect` on the Q8_0, namespace `glm-dsa.*`): `block_count 79` (**78 transformer + 1 MTP `nextn` block**), `embedding_length 6144`, `attention.head_count 64`, `attention.head_count_kv 1`, `attention.q_lora_rank 2048`, `attention.kv_lora_rank 512`, `attention.key_length 576`, `attention.key_length_mla 256`, `attention.value_length 512`, `attention.value_length_mla 256`, `attention.indexer.head_count 32`, `attention.indexer.key_length 128`, `attention.indexer.top_k 2048`, `leading_dense_block_count 3`, `expert_count 256`, `expert_used_count 8`, `expert_shared_count 1`, `expert_gating_func 2` (sigmoid), `expert_weights_norm true`, `expert_weights_scale 2.5`, `expert_group_count 1`, `rope.dimension_count 64`, `rope.freq_base 8000000`, `nextn_predict_layers 1`, `vocab_size 154880`, `attention.layer_norm_rms_epsilon 1e-5`.

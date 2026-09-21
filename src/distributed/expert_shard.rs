@@ -207,8 +207,8 @@ pub fn load_expert_range(
             )
         })?
         .to_string();
-    // Accept both V4.1 arch spellings; llama.cpp writes `deepseek41` with
-    // a `deepseek41.*` key namespace, so mirror it onto `deepseek4.*`
+    // Accept both V4.1 arch spellings; the `deepseek41` spelling uses a
+    // `deepseek41.*` key namespace, so mirror it onto `deepseek4.*`
     // before the geometry reads below (identical to `ModelLoader::load`,
     // which shares this helper).
     let was_v41_arch = crate::model::normalize_v41_arch_keys(&mut gguf.data, &arch);
@@ -506,7 +506,7 @@ mod tests {
     }
 
     /// Same fixture under a caller-chosen arch string and key namespace
-    /// (`deepseek41` mirrors the spelling llama.cpp writes), so acceptance
+    /// (`deepseek41` is the alternate spelling), so acceptance
     /// and the foreign-arch refusal can share one builder.
     fn write_expert_fixture_arch(
         path: &std::path::Path,
@@ -864,8 +864,8 @@ mod tests {
 
     #[test]
     fn worker_accepts_deepseek41_arch() {
-        // llama.cpp's `deepseek41` spelling with a `deepseek41.*`
-        // namespace: the worker must mirror the keys, accept the arch,
+        // The `deepseek41` spelling with a `deepseek41.*` namespace: the
+        // worker must mirror the keys, accept the arch,
         // and own exactly the requested range.
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("experts41.gguf");

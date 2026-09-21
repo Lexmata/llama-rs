@@ -589,6 +589,14 @@ fn map_to_internal_names(
     })?;
     let hf = crate::model::HfConfig::from_json(&config_text)
         .map_err(|e| GgufError::InvalidData(format!("cannot parse config.json: {e}")))?;
+    if hf.architecture() == crate::model::Architecture::Qwen4Exp {
+        return Err(GgufError::InvalidData(
+            "qwen4exp: the streaming (hub) converter does not expand the two fused \
+             sources into their companion tensors; convert a local checkpoint with \
+             `llama-rs convert <dir>` instead"
+                .into(),
+        ));
+    }
 
     let hf_names: Vec<String> = raw.iter().map(|t| t.name.clone()).collect();
     let mapper =

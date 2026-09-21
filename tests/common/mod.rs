@@ -2497,3 +2497,481 @@ pub fn write_tiny_glm_dsa_gguf_full_scheduled(
         .expect("write runnable tiny glm-dsa gguf");
     (dir, path)
 }
+
+// ---------------------------------------------------------------------
+// qwen4exp tiny GGUF fixture.
+//
+// Port of `src/model/qwen4exp.rs`'s `write_qwen4exp_model_gguf` fixture
+// (`ple_rows = 8`, `table_seed = 1`, `ratio = 2`, 2D `[n_embd, hc]` grouped
+// gammas, no expert scale). It lives
+// here because integration tests cannot reach the crate's `#[cfg(test)]`
+// fixture module; the tensor set, shapes, order and seeds mirror that writer.
+// ---------------------------------------------------------------------
+
+const QE_N_EMBD: usize = 16;
+const QE_VOCAB: usize = 32;
+const QE_HC: usize = 3;
+const QE_HC_LR: usize = 4;
+const QE_N_HEAD: usize = 4;
+const QE_N_KV: usize = 2;
+const QE_HEAD_DIM: usize = 4;
+const QE_IDX_HEAD: usize = 4;
+const QE_IDX_N_HEAD: usize = 2;
+const QE_IDX_TOP_K: usize = 4;
+const QE_SSM_STATE: usize = 4;
+const QE_SSM_INNER: usize = 8;
+const QE_SSM_DT: usize = 2;
+const QE_SSM_GROUP: usize = 1;
+const QE_CONV: usize = 2;
+const QE_N_EXPERTS: usize = 3;
+const QE_FF_EXP: usize = 6;
+const QE_FF_SHEXP: usize = 5;
+const QE_PLE_HEADS: usize = 2;
+const QE_PLE_ROWDIM: usize = QE_N_EMBD / QE_PLE_HEADS;
+
+fn qe_fill(n: usize, seed: u32) -> Vec<f32> {
+    (0..n)
+        .map(|i| {
+            let x = (i as u32)
+                .wrapping_mul(2_654_435_761)
+                .wrapping_add(seed.wrapping_mul(97));
+            0.1 + 0.9 * (x as f32 / u32::MAX as f32)
+        })
+        .collect()
+}
+
+fn qe_tensor_scaled(
+    b: GgufBuilder,
+    name: &str,
+    dims: &[u64],
+    seed: u32,
+    scale: f32,
+) -> GgufBuilder {
+    let n: usize = dims.iter().map(|&d| d as usize).product();
+    let bytes: Vec<u8> = qe_fill(n, seed)
+        .iter()
+        .flat_map(|v| (v * scale).to_le_bytes())
+        .collect();
+    b.tensor(TensorToWrite::new(
+        name,
+        dims.to_vec(),
+        GgmlType::F32,
+        bytes,
+    ))
+}
+
+fn qe_tensor(b: GgufBuilder, name: &str, dims: &[u64], seed: u32) -> GgufBuilder {
+    qe_tensor_scaled(b, name, dims, seed, 1.0)
+}
+
+/// Writes the tiny synthetic `qwen4exp` fixture (4 layers, asymmetries
+/// deliberate: `n_embd != hc`, `n_head != n_kv`; layers 0-2 gated DeltaNet +
+/// PLE on layer 2, layer 3 QSA compressed attention (compress ratio 2)).
+///
+/// Returns the owning `TempDir` (keep it alive) and the GGUF path.
+pub fn write_tiny_qwen4exp_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("tiny_qwen4exp.gguf");
+
+    let u32_arr = |v: &[u32]| {
+        MetadataValue::Array(MetadataArray {
+            values: v.iter().map(|&x| MetadataValue::Uint32(x)).collect(),
+        })
+    };
+    let u64_arr = |v: &[u64]| {
+        MetadataValue::Array(MetadataArray {
+            values: v.iter().map(|&x| MetadataValue::Uint64(x)).collect(),
+        })
+    };
+    // `rope.dimension_sections` is read as an Int32 array.
+    let i32_arr = |v: &[i32]| {
+        MetadataValue::Array(MetadataArray {
+            values: v.iter().map(|&x| MetadataValue::Int32(x)).collect(),
+        })
+    };
+
+    let mut b = GgufBuilder::new()
+        .version(3)
+        .architecture("qwen4exp")
+        .metadata(
+            "qwen4exp.vocab_size",
+            MetadataValue::Uint32(QE_VOCAB as u32),
+        )
+        .metadata(
+            "qwen4exp.embedding_length",
+            MetadataValue::Uint32(QE_N_EMBD as u32),
+        )
+        .metadata("qwen4exp.block_count", MetadataValue::Uint32(4))
+        .metadata("qwen4exp.context_length", MetadataValue::Uint32(64))
+        .metadata(
+            "qwen4exp.attention.head_count",
+            MetadataValue::Uint32(QE_N_HEAD as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.head_count_kv",
+            MetadataValue::Uint32(QE_N_KV as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.key_length",
+            MetadataValue::Uint32(QE_HEAD_DIM as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.value_length",
+            MetadataValue::Uint32(QE_HEAD_DIM as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.layer_norm_rms_epsilon",
+            MetadataValue::Float32(1e-5),
+        )
+        .metadata("qwen4exp.rope.freq_base", MetadataValue::Float32(10_000.0))
+        .metadata(
+            "qwen4exp.rope.dimension_count",
+            MetadataValue::Uint32(QE_HEAD_DIM as u32),
+        )
+        .metadata("qwen4exp.rope.dimension_sections", i32_arr(&[1, 1, 1, 1]))
+        .metadata(
+            "qwen4exp.hyper_connection.count",
+            MetadataValue::Uint32(QE_HC as u32),
+        )
+        .metadata(
+            "qwen4exp.hyper_connection.low_rank",
+            MetadataValue::Uint32(QE_HC_LR as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.indexer.head_count",
+            MetadataValue::Uint32(QE_IDX_N_HEAD as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.indexer.key_length",
+            MetadataValue::Uint32(QE_IDX_HEAD as u32),
+        )
+        .metadata(
+            "qwen4exp.attention.indexer.top_k",
+            MetadataValue::Uint32(QE_IDX_TOP_K as u32),
+        )
+        .metadata("qwen4exp.attention.compress_ratios", u32_arr(&[0, 0, 0, 2]))
+        .metadata("qwen4exp.full_attention_interval", MetadataValue::Uint32(4))
+        .metadata(
+            "qwen4exp.expert_count",
+            MetadataValue::Uint32(QE_N_EXPERTS as u32),
+        )
+        .metadata("qwen4exp.expert_used_count", MetadataValue::Uint32(1))
+        .metadata(
+            "qwen4exp.expert_feed_forward_length",
+            MetadataValue::Uint32(QE_FF_EXP as u32),
+        )
+        .metadata(
+            "qwen4exp.expert_shared_feed_forward_length",
+            MetadataValue::Uint32(QE_FF_SHEXP as u32),
+        )
+        .metadata(
+            "qwen4exp.ssm.conv_kernel",
+            MetadataValue::Uint32(QE_CONV as u32),
+        )
+        .metadata(
+            "qwen4exp.ssm.inner_size",
+            MetadataValue::Uint32(QE_SSM_INNER as u32),
+        )
+        .metadata(
+            "qwen4exp.ssm.state_size",
+            MetadataValue::Uint32(QE_SSM_STATE as u32),
+        )
+        .metadata(
+            "qwen4exp.ssm.time_step_rank",
+            MetadataValue::Uint32(QE_SSM_DT as u32),
+        )
+        .metadata(
+            "qwen4exp.ssm.group_count",
+            MetadataValue::Uint32(QE_SSM_GROUP as u32),
+        )
+        .metadata("qwen4exp.ple.layers", u32_arr(&[2]))
+        .metadata("qwen4exp.ple.ngram_size", MetadataValue::Uint32(3))
+        .metadata("qwen4exp.ple.heads_per_ngram", MetadataValue::Uint32(1))
+        .metadata(
+            "qwen4exp.ple.conv_kernel",
+            MetadataValue::Uint32(QE_CONV as u32),
+        )
+        .metadata("qwen4exp.ple.eos_token_id", MetadataValue::Uint32(2))
+        .metadata("qwen4exp.ple.layer_multipliers", u64_arr(&[1, 2, 3]))
+        .metadata("qwen4exp.ple.head_offsets", u64_arr(&[0, 4]))
+        .metadata("qwen4exp.ple.head_vocab_sizes", u64_arr(&[4, 4]))
+        .metadata(
+            "qwen4exp.embedding_length_per_layer_input",
+            MetadataValue::Uint32(QE_PLE_ROWDIM as u32),
+        )
+        .metadata(
+            "tokenizer.ggml.model",
+            MetadataValue::String("llama".into()),
+        )
+        .metadata(
+            "tokenizer.ggml.tokens",
+            MetadataValue::Array(MetadataArray {
+                values: (0..QE_VOCAB)
+                    .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                    .collect(),
+            }),
+        );
+
+    let hc_dim = (QE_HC * QE_N_EMBD) as u64;
+    b = qe_tensor(
+        b,
+        "token_embd.weight",
+        &[QE_N_EMBD as u64, QE_VOCAB as u64],
+        1,
+    );
+    b = qe_tensor(
+        b,
+        "output_hc_norm.weight",
+        &[QE_N_EMBD as u64, QE_HC as u64],
+        2,
+    );
+    b = qe_tensor(b, "output_hc_down.weight", &[hc_dim, QE_HC_LR as u64], 3);
+    b = qe_tensor(b, "output_hc_up.weight", &[QE_HC_LR as u64, hc_dim], 4);
+
+    for il in 0..4u32 {
+        let s = 10 + il * 100;
+        let p = format!("blk.{il}");
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_attn_norm.weight"),
+            &[QE_N_EMBD as u64, QE_HC as u64],
+            s + 1,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_attn_down.weight"),
+            &[hc_dim, QE_HC_LR as u64],
+            s + 2,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_attn_up.weight"),
+            &[QE_HC_LR as u64, hc_dim],
+            s + 3,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_attn_inject.weight"),
+            &[hc_dim, QE_HC as u64],
+            s + 4,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_ffn_norm.weight"),
+            &[QE_N_EMBD as u64, QE_HC as u64],
+            s + 5,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_ffn_down.weight"),
+            &[hc_dim, QE_HC_LR as u64],
+            s + 6,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_ffn_up.weight"),
+            &[QE_HC_LR as u64, hc_dim],
+            s + 7,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.hc_ffn_inject.weight"),
+            &[hc_dim, QE_HC as u64],
+            s + 8,
+        );
+
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_gate_inp.weight"),
+            &[QE_N_EMBD as u64, QE_N_EXPERTS as u64],
+            s + 10,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_gate_exps.weight"),
+            &[QE_N_EMBD as u64, QE_FF_EXP as u64, QE_N_EXPERTS as u64],
+            s + 11,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_up_exps.weight"),
+            &[QE_N_EMBD as u64, QE_FF_EXP as u64, QE_N_EXPERTS as u64],
+            s + 12,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_down_exps.weight"),
+            &[QE_FF_EXP as u64, QE_N_EMBD as u64, QE_N_EXPERTS as u64],
+            s + 13,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_gate_inp_shexp.weight"),
+            &[QE_N_EMBD as u64],
+            s + 14,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_gate_shexp.weight"),
+            &[QE_N_EMBD as u64, QE_FF_SHEXP as u64],
+            s + 15,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_up_shexp.weight"),
+            &[QE_N_EMBD as u64, QE_FF_SHEXP as u64],
+            s + 16,
+        );
+        b = qe_tensor(
+            b,
+            &format!("{p}.ffn_down_shexp.weight"),
+            &[QE_FF_SHEXP as u64, QE_N_EMBD as u64],
+            s + 17,
+        );
+
+        if il < 3 {
+            let qkv_dim = (2 * QE_SSM_GROUP * QE_SSM_STATE + QE_SSM_INNER) as u64;
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_qkv.weight"),
+                &[QE_N_EMBD as u64, qkv_dim],
+                s + 20,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_gate.weight"),
+                &[QE_N_EMBD as u64, QE_SSM_INNER as u64],
+                s + 21,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.ssm_conv1d.weight"),
+                &[QE_CONV as u64, qkv_dim],
+                s + 22,
+            );
+            b = qe_tensor(b, &format!("{p}.ssm_dt.bias"), &[QE_SSM_DT as u64], s + 23);
+            b = qe_tensor_scaled(b, &format!("{p}.ssm_a"), &[QE_SSM_DT as u64], s + 24, -1.0);
+            b = qe_tensor(
+                b,
+                &format!("{p}.ssm_beta.weight"),
+                &[QE_N_EMBD as u64, QE_SSM_DT as u64],
+                s + 25,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.ssm_alpha.weight"),
+                &[QE_N_EMBD as u64, QE_SSM_DT as u64],
+                s + 26,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.ssm_norm.weight"),
+                &[QE_SSM_STATE as u64],
+                s + 27,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.ssm_out.weight"),
+                &[QE_SSM_INNER as u64, QE_N_EMBD as u64],
+                s + 28,
+            );
+        } else {
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_q.weight"),
+                &[QE_N_EMBD as u64, (2 * QE_N_HEAD * QE_HEAD_DIM) as u64],
+                s + 30,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_k.weight"),
+                &[QE_N_EMBD as u64, (QE_N_KV * QE_HEAD_DIM) as u64],
+                s + 31,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_v.weight"),
+                &[QE_N_EMBD as u64, (QE_N_KV * QE_HEAD_DIM) as u64],
+                s + 32,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_output.weight"),
+                &[(QE_N_HEAD * QE_HEAD_DIM) as u64, QE_N_EMBD as u64],
+                s + 33,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_q_norm.weight"),
+                &[QE_HEAD_DIM as u64],
+                s + 34,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.attn_k_norm.weight"),
+                &[QE_HEAD_DIM as u64],
+                s + 35,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.indexer.q_proj.weight"),
+                &[QE_N_EMBD as u64, (QE_IDX_N_HEAD * QE_IDX_HEAD) as u64],
+                s + 36,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.indexer.k_proj.weight"),
+                &[QE_N_EMBD as u64, QE_IDX_HEAD as u64],
+                s + 37,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.indexer.q_norm.weight"),
+                &[QE_IDX_HEAD as u64],
+                s + 38,
+            );
+            b = qe_tensor(
+                b,
+                &format!("{p}.indexer.k_norm.weight"),
+                &[QE_IDX_HEAD as u64],
+                s + 39,
+            );
+        }
+    }
+
+    b = qe_tensor(b, "blk.2.ple_key.weight", &[QE_N_EMBD as u64, hc_dim], 500);
+    b = qe_tensor(
+        b,
+        "blk.2.ple_value.weight",
+        &[QE_N_EMBD as u64, QE_N_EMBD as u64],
+        501,
+    );
+    b = qe_tensor(
+        b,
+        "blk.2.ple_norm_key.weight",
+        &[QE_N_EMBD as u64, QE_HC as u64],
+        502,
+    );
+    b = qe_tensor(
+        b,
+        "blk.2.ple_norm_query.weight",
+        &[QE_N_EMBD as u64, QE_HC as u64],
+        503,
+    );
+    b = qe_tensor(
+        b,
+        "blk.2.ple_norm_conv.weight",
+        &[QE_N_EMBD as u64, QE_HC as u64],
+        504,
+    );
+    b = qe_tensor(b, "blk.2.ple_conv1d.weight", &[QE_CONV as u64, hc_dim], 505);
+    b = qe_tensor(
+        b,
+        "per_layer_token_embd.weight",
+        &[QE_PLE_ROWDIM as u64, 8],
+        1,
+    );
+
+    b.write_to_file(&path).expect("write tiny qwen4exp gguf");
+    (dir, path)
+}

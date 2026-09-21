@@ -208,6 +208,93 @@ pub(crate) fn model_config_to_metadata(
         );
     }
 
+    if let Some(qe) = &config.qwen4exp {
+        use super::qwen4exp::{i32_array, u32_array, u64_array};
+        // Text-only M-RoPE is standard RoPE; the four-section form is pinned
+        // regardless of the multimodal `mrope_section`.
+        kv.push((
+            format!("{arch}.rope.dimension_sections"),
+            i32_array(&[1, 1, 1, 1]),
+        ));
+        push_u32(&mut kv, arch, "hyper_connection.count", qe.hc_count);
+        push_u32(&mut kv, arch, "hyper_connection.low_rank", qe.hc_low_rank);
+        if let Some(q) = &config.qsa {
+            push_u32(
+                &mut kv,
+                arch,
+                "attention.indexer.head_count",
+                q.index_n_heads,
+            );
+            push_u32(
+                &mut kv,
+                arch,
+                "attention.indexer.key_length",
+                q.index_head_dim,
+            );
+            push_u32(&mut kv, arch, "attention.indexer.top_k", q.index_top_k);
+        }
+        kv.push((
+            format!("{arch}.attention.compress_ratios"),
+            u32_array(&qe.compress_ratios),
+        ));
+        let recurrent: Vec<u32> = qe.recurrent_layers.iter().map(|&b| u32::from(b)).collect();
+        kv.push((
+            format!("{arch}.attention.recurrent_layers"),
+            u32_array(&recurrent),
+        ));
+        push_u32(
+            &mut kv,
+            arch,
+            "full_attention_interval",
+            qe.full_attention_interval,
+        );
+        push_u32(
+            &mut kv,
+            arch,
+            "expert_shared_feed_forward_length",
+            qe.shared_expert_ff,
+        );
+        push_u32(&mut kv, arch, "ssm.conv_kernel", config.ssm_conv_kernel);
+        push_u32(&mut kv, arch, "ssm.inner_size", config.ssm_d_inner);
+        push_u32(&mut kv, arch, "ssm.state_size", config.ssm_d_state);
+        push_u32(&mut kv, arch, "ssm.time_step_rank", config.ssm_dt_rank);
+        push_u32(&mut kv, arch, "ssm.group_count", config.ssm_n_group);
+
+        let ple_layers: Vec<u32> = qe
+            .ple_layers
+            .iter()
+            .enumerate()
+            .filter(|&(_, &b)| b)
+            .map(|(i, _)| i as u32)
+            .collect();
+        kv.push((format!("{arch}.ple.layers"), u32_array(&ple_layers)));
+        if !ple_layers.is_empty() {
+            push_u32(&mut kv, arch, "ple.ngram_size", qe.ple_ngram_size);
+            push_u32(&mut kv, arch, "ple.heads_per_ngram", qe.ple_heads_per_ngram);
+            push_u32(&mut kv, arch, "ple.conv_kernel", qe.ple_conv_kernel);
+            push_u32(
+                &mut kv,
+                arch,
+                "ple.eos_token_id",
+                qe.ple_eos_token_id as usize,
+            );
+            push_u32(
+                &mut kv,
+                arch,
+                "embedding_length_per_layer_input",
+                qe.ple_head_dim,
+            );
+            kv.push((
+                format!("{arch}.ple.layer_multipliers"),
+                u64_array(&qe.ple_layer_multipliers),
+            ));
+            let offsets: Vec<u64> = qe.ple_head_offsets.iter().map(|&v| v as u64).collect();
+            kv.push((format!("{arch}.ple.head_offsets"), u64_array(&offsets)));
+            let sizes: Vec<u64> = qe.ple_head_vocab_sizes.iter().map(|&v| v as u64).collect();
+            kv.push((format!("{arch}.ple.head_vocab_sizes"), u64_array(&sizes)));
+        }
+    }
+
     kv
 }
 

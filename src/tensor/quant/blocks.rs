@@ -1,4 +1,4 @@
-//! Quantization block structures matching llama.cpp exactly
+//! Quantization block structures matching the GGUF layout exactly
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
@@ -296,8 +296,8 @@ impl BlockIQ4NL {
 /// One shared E8M0 scale byte (`e`, biased exponent, value 2^(e-127))
 /// followed by 16 bytes of packed E2M1 nibbles: byte `j` holds element
 /// `j` in its low nibble and element `j + 16` in its high nibble.
-/// Matches `block_mxfp4` in llama.cpp's ggml-common.h exactly (GGML type
-/// 39). Shipped by DeepSeek-V4 checkpoints for routed-expert weights
+/// Matches the GGUF `block_mxfp4` layout exactly (GGUF type 39). Shipped by
+/// DeepSeek-V4 checkpoints for routed-expert weights
 /// (`expert_dtype: fp4`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]

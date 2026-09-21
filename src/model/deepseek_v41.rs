@@ -810,7 +810,7 @@ pub(crate) const DSPARK_SHARED_STEM: &str = "ffn.shared_experts";
 pub(crate) const DSPARK_GROUP_STEMS: &[&str] =
     &[DSPARK_EXPERTS_STEM, DSPARK_GATE_STEM, DSPARK_SHARED_STEM];
 
-/// All 64 real-checkpoint MTP stems, transcribed verbatim from the ST
+/// All 64 real-checkpoint MTP stems, taken verbatim from the ST
 /// weight-map inventory (every `mtp.*` key collapsed to its stem; counts
 /// stripped). No file I/O, no network: the transcription is the ground
 /// truth `attach_key_vocabulary_matches_inventory` checks the constructed
@@ -3982,7 +3982,7 @@ impl DeepSeekV41Model {
 // namespace sharing the main embedding and LM head, with its own MoE
 // (128 routed top-3 on the released checkpoint), a markov bias head, and
 // a confidence head. The speculative-decoding LOOP is out of scope
-// upstream ("nothing calls forward_spec"); the loop here is ours, under
+// in the reference ("nothing calls forward_spec"); the loop here is ours, under
 // the same greedy token-identical contract as the V3 MTP path.
 // ---------------------------------------------------------------------------
 
@@ -5190,7 +5190,7 @@ fn load_v41_weight(
     // store (see `upload_deepseek_v41_weights`) and the runtime
     // `Linear::forward` -> `vec_mat_q` lookup agree: an unnamed weight can
     // never be found resident and always falls back to CPU. The `.weight`
-    // suffix matches the GGUF/llama.cpp convention the store expects.
+    // suffix matches the GGUF convention the store expects.
     if t.name().is_none() {
         t.set_name(format!("{prefix}.{name}.weight"));
     }
@@ -5215,7 +5215,7 @@ fn try_load_v41_weight(
 }
 
 /// Storage-name variants for one canonical V4.1 tensor. The bare name and
-/// the `.weight` suffix (llama.cpp) are handled by the source's name
+/// the `.weight` suffix are handled by the source's name
 /// resolution; this lists the genuine renames the official `deepseek41`
 /// GGUFs use:
 /// - the router bias is `exp_probs_b.bias` (not `.weight`),

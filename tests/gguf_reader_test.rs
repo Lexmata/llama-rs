@@ -161,3 +161,74 @@ fn test_data_offset_alignment() {
     // Data offset should be aligned to 32 bytes (default alignment)
     assert_eq!(data.data_offset % 32, 0);
 }
+
+/// A file-controlled string length larger than the bytes remaining must be
+/// refused rather than driving a multi-gigabyte allocation (CWE-789).
+#[test]
+fn test_oversized_string_length_is_rejected() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    data.extend_from_slice(&3u32.to_le_bytes());
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.extend_from_slice(&1u64.to_le_bytes());
+    let key = b"k";
+    data.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    data.extend_from_slice(key);
+    data.extend_from_slice(&8u32.to_le_bytes()); // String
+    data.extend_from_slice(&u64::MAX.to_le_bytes()); // absurd length
+    let err = GgufReader::new(Cursor::new(data))
+        .unwrap()
+        .read()
+        .unwrap_err();
+    assert!(
+        matches!(err, GgufError::InvalidData(ref m) if m.contains("exceeds")),
+        "{err:?}"
+    );
+}
+
+/// A file-controlled metadata-array length is bounded the same way.
+#[test]
+fn test_oversized_metadata_array_length_is_rejected() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    data.extend_from_slice(&3u32.to_le_bytes());
+    data.extend_from_slice(&0u64.to_le_bytes());
+    data.extend_from_slice(&1u64.to_le_bytes());
+    let key = b"k";
+    data.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    data.extend_from_slice(key);
+    data.extend_from_slice(&9u32.to_le_bytes()); // Array
+    data.extend_from_slice(&4u32.to_le_bytes()); // element Uint32
+    data.extend_from_slice(&u64::MAX.to_le_bytes()); // absurd count
+    let err = GgufReader::new(Cursor::new(data))
+        .unwrap()
+        .read()
+        .unwrap_err();
+    assert!(
+        matches!(err, GgufError::InvalidData(ref m) if m.contains("metadata array")),
+        "{err:?}"
+    );
+}
+
+/// GGML tensors have at most four dimensions; a larger claim is refused
+/// before it can size a vector.
+#[test]
+fn test_tensor_n_dims_over_four_is_rejected() {
+    let mut data = Vec::new();
+    data.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+    data.extend_from_slice(&3u32.to_le_bytes());
+    data.extend_from_slice(&1u64.to_le_bytes()); // one tensor
+    data.extend_from_slice(&0u64.to_le_bytes()); // no metadata
+    let name = b"w";
+    data.extend_from_slice(&(name.len() as u64).to_le_bytes());
+    data.extend_from_slice(name);
+    data.extend_from_slice(&5u32.to_le_bytes()); // n_dims > 4
+    let err = GgufReader::new(Cursor::new(data))
+        .unwrap()
+        .read()
+        .unwrap_err();
+    assert!(
+        matches!(err, GgufError::InvalidData(ref m) if m.contains("n_dims")),
+        "{err:?}"
+    );
+}

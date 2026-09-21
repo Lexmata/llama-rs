@@ -51,7 +51,7 @@ pub enum DType {
     // Ternary quant types
     TQ1_0,
     TQ2_0,
-    /// OCP microscaling MXFP4 (GGML type 39): 32 E2M1 values sharing one
+    /// OCP microscaling MXFP4 (GGUF type 39): 32 E2M1 values sharing one
     /// E8M0 scale byte, 17 bytes per block. Shipped by DeepSeek-V4
     /// checkpoints for routed-expert weights (`expert_dtype: fp4`).
     MXFP4,
@@ -60,7 +60,7 @@ pub enum DType {
     /// for engram memory tables. Unlike [`Self::FP8E4M3`], the scale
     /// rides inline in every block, so this variant is self-contained.
     ///
-    /// There is no GGML type for MXFP8, so `From<GgmlType>` never yields
+    /// There is no GGUF type for MXFP8, so `From<GgmlType>` never yields
     /// this variant, exactly like `FP8E4M3`.
     MXFP8,
     /// 8-bit float, OCP E4M3FN (1 sign / 4 exponent / 3 mantissa, no
@@ -74,7 +74,7 @@ pub enum DType {
     /// wants real values needs the companion too. See
     /// `crate::safetensors::fp8`.
     ///
-    /// There is no GGML type for FP8, so `From<GgmlType>` never yields this
+    /// There is no GGUF type for FP8, so `From<GgmlType>` never yields this
     /// variant; it only arrives from a SafeTensors header.
     FP8E4M3,
 }

@@ -1,0 +1,58 @@
+# Pipeline-parallel cluster for Qwen3.8-Flash-Next (`qwen4exp`), Q4_K_M,
+# with per-op CUDA shards.
+#
+# Same layer tiling as `cluster-qwen4exp-pipeline.toml` (0..24 on spark2,
+# 24..48 on spark3), but each shard uploads its own range's matmul weights to
+# the CUDA backend and runs the CPU-orchestrated forward through it. A
+# `local_load` shard has no fused engine — the single-node fused
+# `qwen4exp_gpu.rs` is not used for a ranged forward — so this is a
+# correctness/parity path and is SLOWER than the CPU shards: every projection
+# is a host<->device hop with no kernel fusion. The coordinator's own head
+# stays on CPU (do not pass `--gpu` to `run`); `use_gpu = true` here is the flag
+# the coordinator forwards to each shard in `Configure`, and the shard must ALSO
+# be started with `--gpu`.
+#
+# Each shard uploads only its own layer range (24 layers, ~half the checkpoint)
+# plus nothing else — the coordinator holds the embedding, `hc_head` and LM
+# head. Any GPU init/upload failure degrades that shard to CPU rather than
+# failing the load.
+#
+# `wire_dtype = "bf16"` halves the per-hop residual bytes at a bounded accuracy
+# cost; it is the only stage boundary that crosses the wire.
+#
+# Addresses are the 10.99.0.x interconnect IPs: short hostnames do not resolve
+# between the sparks. `streaming` is off because a `local_load` qwen4exp shard
+# owns its whole range resident.
+#
+# Shards (run one per remote host BEFORE the coordinator, with `--gpu`):
+#   llama-rs shard --port 50052 --name spark2 --gpu
+#   llama-rs shard --port 50054 --name spark3 --gpu
+#
+# Coordinator (CPU head — no `--gpu` here):
+#   llama-rs run \
+#     ~/models/qwen3.8-flash-coder/qwen3.8-flash-coder-85gb-bf16.Q4_K_M.gguf \
+#     --distributed examples/cluster-qwen4exp-pipeline-gpu.toml \
+#     -p "The quick brown fox jumps over the lazy dog." -n 16 -t 0.0 --ctx-len 512
+
+model_path = "/home/joseph/models/qwen4-q4/qwen3.8-flash-coder-q4-00001-of-00002.gguf"
+
+# Every shard opens `model_path` on its own disk instead of receiving tensors
+# from the coordinator. This is the only mode the qwen4exp shard supports.
+local_load = true
+streaming = false
+wire_dtype = "bf16"
+# Forwarded to each shard; each shard must also be started with `--gpu`.
+use_gpu = true
+max_seq_len = 512
+
+[[shards]]
+name = "spark2"
+address = "10.99.0.2:50052"
+layer_start = 0
+layer_end = 24
+
+[[shards]]
+name = "spark3"
+address = "10.99.0.6:50054"
+layer_start = 24
+layer_end = 48

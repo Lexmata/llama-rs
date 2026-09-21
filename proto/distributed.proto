@@ -147,6 +147,13 @@ message ForwardRequest {
     // (stage i on sequence j while stage i+1 finishes j-1). `position == 0`
     // starts the sequence: whatever the shard held for this id is dropped.
     uint64 sequence_id = 7;
+    // The tokens of THIS chunk, one per hidden row, for architectures whose
+    // forward needs the token ids. `qwen4exp` is the only one today: its PLE
+    // n-gram hash is keyed by the preceding token window. The shard appends
+    // them to its per-sequence PLE history, so the wire carries only the
+    // current chunk, never the accumulated history. Empty (and ignored) for
+    // every other architecture.
+    repeated uint32 tokens = 8;
 }
 
 // One row's DSA selection in force. `present = false` means none.
@@ -261,6 +268,16 @@ message ConfigureRequest {
     // guards a peer that would otherwise ignore these fields.
     uint32 kv_cache_type = 18;
     uint32 kv_cache_bits = 19;
+    // The planned model's architecture as a small code, for the identities the
+    // streamed `LoadLayers` path must distinguish from the generic dense
+    // builder it uses. `Configure` carries only flat dimensions, which
+    // `qwen4exp` and a Llama plan can share, so the shard needs this to refuse
+    // a range it cannot build as `TransformerLayer`s. Kept numeric (not the
+    // `as_str()` string) so `ConfigureRequest` stays `Copy`. See
+    // `distributed::ARCH_CODE_*`: 0 = unspecified (an older coordinator or an
+    // architecture the generic path handles), 1 = qwen4exp. The
+    // `protocol_version` bump guards the field.
+    uint32 architecture_code = 20;
 }
 
 message ConfigureResponse {

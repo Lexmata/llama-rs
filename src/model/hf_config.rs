@@ -44,6 +44,7 @@ where
 
 /// Parsed HuggingFace config.json
 #[derive(Debug, Clone, serde::Deserialize)]
+#[non_exhaustive]
 pub struct HfConfig {
     /// Model type identifier (e.g., "llama", "mistral", "qwen2")
     pub model_type: Option<String>,
@@ -394,6 +395,65 @@ pub struct HfConfig {
     // field that is parsed but never read is indistinguishable from one
     // that is parsed and silently ignored. They arrive with the code that
     // consumes them, together with their validation and tests.
+
+    // ---------------------------------------------------------------------
+    // Qwen4Exp (`qwen4_exp` / `qwen4_exp_text`). These feed the SafeTensors
+    // -> GGUF converter; the GGUF loader reads its own `qwen4exp.*` keys.
+    // ---------------------------------------------------------------------
+    /// Hyper-connection residual streams.
+    #[serde(default)]
+    pub hc_count: Option<usize>,
+    /// Hyper-connection bottleneck rank.
+    #[serde(default)]
+    pub hc_lowrank: Option<usize>,
+    /// PLE heads hashed per n-gram.
+    #[serde(default)]
+    pub heads_per_ngram: Option<usize>,
+    /// PLE n-gram length.
+    #[serde(default)]
+    pub ngram_size: Option<usize>,
+    /// QSA indexer token budget (`indexer.top_k`).
+    #[serde(default)]
+    pub indexer_budget: Option<usize>,
+    /// QSA block size in tokens for sparse layers (`compress_ratios`).
+    #[serde(default)]
+    pub indexer_compress_ratio: Option<usize>,
+    /// QSA indexer per-head dimension.
+    #[serde(default)]
+    pub indexer_head_dim: Option<usize>,
+    /// QSA indexer query heads.
+    #[serde(default)]
+    pub indexer_n_heads: Option<usize>,
+    /// Gated DeltaNet depthwise conv kernel.
+    #[serde(default)]
+    pub linear_conv_kernel_dim: Option<usize>,
+    /// Gated DeltaNet per-key-head state dimension.
+    #[serde(default)]
+    pub linear_key_head_dim: Option<usize>,
+    /// Gated DeltaNet key heads.
+    #[serde(default)]
+    pub linear_num_key_heads: Option<usize>,
+    /// Gated DeltaNet value heads.
+    #[serde(default)]
+    pub linear_num_value_heads: Option<usize>,
+    /// Gated DeltaNet per-value-head dimension.
+    #[serde(default)]
+    pub linear_value_head_dim: Option<usize>,
+    /// PLE depthwise conv kernel over the fused signal.
+    #[serde(default)]
+    pub ple_conv_kernel_size: Option<usize>,
+    /// PLE projection width; falls back to `hidden_size`.
+    #[serde(default)]
+    pub ple_embed_dim: Option<usize>,
+    /// One-indexed PLE layer ids.
+    #[serde(default)]
+    pub ple_layer_ids: Option<Vec<usize>>,
+    /// Always-on shared-expert FFN width.
+    #[serde(default)]
+    pub shared_expert_intermediate_size: Option<usize>,
+    /// Full-attention stride when `layer_types` is absent.
+    #[serde(default)]
+    pub full_attention_interval: Option<usize>,
 }
 
 /// The `linear_attn_config` block of a Glm5Next `config.json`.
@@ -831,6 +891,20 @@ impl HfConfig {
             {
                 config.rope_theta = Some(theta as f32);
             }
+
+            // Qwen4Exp: `rope_parameters` is likewise flat, but carries
+            // `partial_rotary_factor` (the Gemma 4 nested arm above never
+            // sees it, so read it here). `rope.dimension_count` is
+            // `head_dim * partial_rotary_factor`.
+            if config.partial_rotary_factor.is_none()
+                && let Some(prf) = obj
+                    .get("rope_parameters")
+                    .and_then(|v| v.as_object())
+                    .and_then(|rp| rp.get("partial_rotary_factor"))
+                    .and_then(|v| v.as_f64())
+            {
+                config.partial_rotary_factor = Some(prf as f32);
+            }
         }
 
         Ok(config)
@@ -882,6 +956,10 @@ impl HfConfig {
             // Qwen2/Qwen3 MoE family (non-MLA, per-layer softmax router).
             Some("qwen3_moe") => Architecture::Qwen3Moe,
             Some("qwen2_moe") => Architecture::Qwen2Moe,
+            // Qwen4Exp (Qwen3.8-Flash-Next). The text config reports
+            // `qwen4_exp_text`; a multimodal wrapper reports `qwen4_exp`, so
+            // accept both.
+            Some("qwen4_exp") | Some("qwen4_exp_text") => Architecture::Qwen4Exp,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
@@ -931,6 +1009,11 @@ impl HfConfig {
         // the two `ModelConfig`s differ on this one field; the divergence is
         // harmless precisely because the value is unused for MLA.
         let num_kv_heads = self.num_key_value_heads.unwrap_or(num_heads);
+        if num_heads == 0 {
+            return Err(ModelError::ConfigError(
+                "num_attention_heads must be nonzero".into(),
+            ));
+        }
         let head_dim = self.head_dim.unwrap_or(hidden_size / num_heads);
         let intermediate_size = self.intermediate_size.unwrap_or(hidden_size * 4 * 2 / 3);
         let max_seq_len = self.max_position_embeddings.unwrap_or(2048);
@@ -1065,6 +1148,15 @@ impl HfConfig {
 
         let sliding_window = self.sliding_window.unwrap_or(0);
 
+        // Qwen4Exp keeps its schedule/PLE/SSM geometry in dedicated config
+        // types so the canonical `model_config_to_metadata` can emit it.
+        let (qsa, qwen4exp) = if matches!(self.architecture(), Architecture::Qwen4Exp) {
+            let (qe, qsa) = crate::model::qwen4exp::qwen4exp_from_hf(self, num_layers)?;
+            (Some(qsa), Some(qe))
+        } else {
+            (None, None)
+        };
+
         let mut config = ModelConfig {
             vocab_size,
             hidden_size,
@@ -1117,9 +1209,29 @@ impl HfConfig {
             } else {
                 None
             },
+            qsa,
+            qwen4exp,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
+
+        if self.architecture() == Architecture::Qwen4Exp {
+            // The canonical ssm.* keys come from these generic fields.
+            let v_heads = self.linear_num_value_heads.unwrap_or(0);
+            config.ssm_conv_kernel = self.linear_conv_kernel_dim.unwrap_or(0);
+            config.ssm_d_inner = v_heads.saturating_mul(self.linear_value_head_dim.unwrap_or(0));
+            config.ssm_d_state = self.linear_key_head_dim.unwrap_or(0);
+            config.ssm_n_group = self.linear_num_key_heads.unwrap_or(0);
+            config.ssm_dt_rank = v_heads;
+            // The generic MoE emitter sources `expert_weights_norm` from
+            // `deepseek_moe.norm_topk_prob`; Qwen4Exp renormalizes top-k
+            // (HF's router does), so carry the flag there.
+            config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+            // Partial RoPE: the runtime reads `rope.dimension_count` into
+            // `n_dims`, so it must carry the rotated dims, not the head dim.
+            config.rope_config.n_dims =
+                (config.head_dim as f32 * self.partial_rotary_factor.unwrap_or(1.0)) as usize;
+        }
 
         // After building the base ModelConfig, add Gemma 4 heterogeneous attention
         if let Some(ref pattern) = self.sliding_window_pattern {

@@ -38,6 +38,7 @@ pub mod mla;
 pub mod mla_v4;
 pub mod moe;
 pub mod paged;
+pub mod qwen4exp;
 pub mod rope_yarn;
 pub mod speculative;
 pub mod streaming;
@@ -98,6 +99,11 @@ pub use mamba2::{Mamba2Config, Mamba2Layer, Mamba2State};
 pub use moe::{ExpertExecutor, MoeConfig, MoeExpert, MoeLayer, MoeRouter, MoeStats};
 pub use paged::{
     BlockId, BlockTable, DEFAULT_BLOCK_SIZE, PageAllocator, PagedKVPool, PagedSequence,
+};
+pub use qwen4exp::{
+    HcBlock, PleHashGeometry, PleHistory, PleLayer, PleTable, QsaScratch, Qwen4ExpAttention,
+    Qwen4ExpAttn, Qwen4ExpCache, Qwen4ExpLayer, Qwen4ExpMixer, Qwen4ExpModel, Qwen4ExpState,
+    attend, build_qwen4exp_model, hc_combine,
 };
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use speculative::FORWARD_BATCH_PASS_COUNT;
@@ -434,6 +440,10 @@ pub struct InferenceContext {
     /// cannot be guessed by counting -- a shard has no other notion of who
     /// owns a sequence.
     pub sequence_id: u64,
+    /// Qwen4Exp per-sequence QSA caches and PLE conv history. `None` for
+    /// every other architecture, and lazily built on the first forward for
+    /// Qwen4Exp.
+    pub qwen4exp_state: Option<qwen4exp::Qwen4ExpState>,
 }
 
 fn next_sequence_id() -> u64 {
@@ -462,6 +472,20 @@ fn build_kv_cache(config: &ModelConfig) -> KVCache {
     }
 }
 
+/// Build the generic KV cache, or an empty one when `allocate` is false.
+///
+/// `allocate == false` is the Qwen4Exp case: the model owns its attention
+/// state (`qwen4exp_state`) and never reads `ctx.kv_cache`, so nothing is
+/// allocated (the real geometry would otherwise reserve ~100 GB). When true,
+/// the cache is sized from `config` exactly as [`build_kv_cache`] does.
+fn build_kv_cache_with_layers(config: &ModelConfig, allocate: bool) -> KVCache {
+    if allocate {
+        build_kv_cache(config)
+    } else {
+        KVCache::new(0, config.num_kv_heads, 0, config.key_length)
+    }
+}
+
 impl InferenceContext {
     /// Create a new inference context
     pub fn new(config: &ModelConfig, backend: Arc<dyn Backend>) -> Self {
@@ -475,6 +499,7 @@ impl InferenceContext {
             mla_v4_cache: None,
             v41_cache: None,
             sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
         }
     }
 
@@ -504,6 +529,30 @@ impl InferenceContext {
             mla_v4_cache: None,
             v41_cache: None,
             sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
+        }
+    }
+
+    /// Create an inference context with **no** generic KV cache and no
+    /// recurrent state, for a model that owns all of its attention state
+    /// (Qwen4Exp's `Qwen4ExpState`) even when it has no recurrent layers. An
+    /// all-attention Qwen4Exp schedule still never reads `ctx.kv_cache`, so
+    /// the generic allocation would reserve the full
+    /// `num_layers x num_kv_heads x max_seq_len x (k+v)` block as dead weight.
+    /// A model that also has recurrent layers uses
+    /// [`new_with_recurrent_no_kv`](Self::new_with_recurrent_no_kv) instead.
+    pub fn new_no_kv(config: &ModelConfig, backend: Arc<dyn Backend>) -> Self {
+        Self {
+            kv_cache: build_kv_cache_with_layers(config, false),
+            backend,
+            position: 0,
+            recurrent_state: None,
+            tq_cache: None,
+            mla_cache: None,
+            mla_v4_cache: None,
+            v41_cache: None,
+            sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
         }
     }
 
@@ -515,8 +564,33 @@ impl InferenceContext {
         is_recurrent: &[bool],
         rc: &RecurrentConfig,
     ) -> Self {
+        Self::new_with_recurrent_impl(config, backend, is_recurrent, rc, true)
+    }
+
+    /// Create an inference context for a model that owns its attention state
+    /// and never reads `ctx.kv_cache` (Qwen4Exp's `Qwen4ExpState`): the
+    /// generic KV cache is built with **zero** layers, so the full
+    /// `num_layers x num_kv_heads x max_seq_len x (k+v)` allocation is
+    /// skipped. `is_recurrent`/`rc` behave exactly as in
+    /// [`new_with_recurrent`](Self::new_with_recurrent).
+    pub fn new_with_recurrent_no_kv(
+        config: &ModelConfig,
+        backend: Arc<dyn Backend>,
+        is_recurrent: &[bool],
+        rc: &RecurrentConfig,
+    ) -> Self {
+        Self::new_with_recurrent_impl(config, backend, is_recurrent, rc, false)
+    }
+
+    fn new_with_recurrent_impl(
+        config: &ModelConfig,
+        backend: Arc<dyn Backend>,
+        is_recurrent: &[bool],
+        rc: &RecurrentConfig,
+        allocate_kv: bool,
+    ) -> Self {
         Self {
-            kv_cache: build_kv_cache(config),
+            kv_cache: build_kv_cache_with_layers(config, allocate_kv),
             backend,
             position: 0,
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
@@ -525,6 +599,7 @@ impl InferenceContext {
             mla_v4_cache: None,
             v41_cache: None,
             sequence_id: next_sequence_id(),
+            qwen4exp_state: None,
         }
     }
 
@@ -547,6 +622,7 @@ impl InferenceContext {
         if let Some(ref mut v41) = self.v41_cache {
             v41.reset();
         }
+        self.qwen4exp_state = None;
     }
 
     /// Whether TurboQuant KV cache is active.
@@ -715,6 +791,94 @@ pub trait Model: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tiny_deltanet_recurrent_config() -> RecurrentConfig {
+        RecurrentConfig::DeltaNet(DeltaNetConfig {
+            d_inner: 2,
+            d_state: 2,
+            num_v_heads: 1,
+            num_k_heads: 1,
+            head_v_dim: 2,
+            head_k_dim: 2,
+            conv_kernel: 1,
+            qkv_dim: 6,
+            gate_activation: deltanet::DeltaNetGateActivation::Silu,
+            norm_eps: DeltaNetConfig::DEFAULT_NORM_EPS,
+        })
+    }
+
+    /// Every pre-existing architecture keeps the generic KV cache: the
+    /// Qwen4Exp no-KV constructor must not have changed `new_with_recurrent`.
+    #[test]
+    fn test_new_with_recurrent_allocates_generic_kv_cache() {
+        let config = ModelConfig {
+            num_layers: 3,
+            num_kv_heads: 2,
+            max_seq_len: 8,
+            key_length: 4,
+            ..Default::default()
+        };
+        let ctx = InferenceContext::new_with_recurrent(
+            &config,
+            std::sync::Arc::from(crate::backend::default_backend()),
+            &[true, false, true],
+            &tiny_deltanet_recurrent_config(),
+        );
+        assert_eq!(ctx.kv_cache.num_layers, 3);
+        assert_eq!(ctx.kv_cache.k_cache.len(), 3);
+        assert!(ctx.recurrent_state.is_some());
+    }
+
+    /// Qwen4Exp owns its attention state (`qwen4exp_state`); the generic KV
+    /// cache must stay empty so a 48-layer / 262144-context model does not
+    /// reserve ~100 GB that `run` never reads.
+    #[test]
+    fn test_new_with_recurrent_no_kv_allocates_nothing() {
+        let config = ModelConfig {
+            num_layers: 48,
+            num_kv_heads: 8,
+            max_seq_len: 262_144,
+            key_length: 128,
+            ..Default::default()
+        };
+        let ctx = InferenceContext::new_with_recurrent_no_kv(
+            &config,
+            std::sync::Arc::from(crate::backend::default_backend()),
+            &[true; 48],
+            &tiny_deltanet_recurrent_config(),
+        );
+        assert_eq!(ctx.kv_cache.num_layers, 0);
+        assert!(
+            ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty(),
+            "no per-layer tensor may be allocated"
+        );
+        assert_eq!(ctx.kv_cache.max_seq_len, 0);
+        assert!(ctx.recurrent_state.is_some());
+    }
+
+    /// The no-recurrent no-KV variant (an all-attention Qwen4Exp schedule)
+    /// allocates no KV and leaves `recurrent_state` `None`.
+    #[test]
+    fn test_new_no_kv_allocates_nothing() {
+        let config = ModelConfig {
+            num_layers: 48,
+            num_kv_heads: 8,
+            max_seq_len: 262_144,
+            key_length: 128,
+            ..Default::default()
+        };
+        let ctx = InferenceContext::new_no_kv(
+            &config,
+            std::sync::Arc::from(crate::backend::default_backend()),
+        );
+        assert_eq!(ctx.kv_cache.num_layers, 0);
+        assert!(
+            ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty(),
+            "no per-layer tensor may be allocated"
+        );
+        assert_eq!(ctx.kv_cache.max_seq_len, 0);
+        assert!(ctx.recurrent_state.is_none());
+    }
 
     #[test]
     fn test_kv_cache_type_default() {

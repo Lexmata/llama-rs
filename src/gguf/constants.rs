@@ -52,7 +52,7 @@ impl TryFrom<u32> for GgufMetadataValueType {
     }
 }
 
-/// GGML tensor types (used in GGUF tensor info)
+/// GGUF tensor types (used in GGUF tensor info)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum GgmlType {

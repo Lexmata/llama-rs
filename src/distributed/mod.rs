@@ -80,7 +80,57 @@ pub use tensor_parallel_distributed::{
 ///    cache may be TurboQuant-quantized (F32 default is byte-identical to 3).
 ///    A version-3 peer ignores the fields and would keep an F32 cache while
 ///    the coordinator believed it quantized, so the bump forces refusal.
-pub const PROTOCOL_VERSION: u32 = 4;
+/// 5: the widened `qwen4exp` stage-boundary element. A `qwen4exp` pipeline's
+///    inter-layer state is the hyper-connection residual (`hc * hidden_size`
+///    f32/token), not `hidden_size`, and `ForwardRequest.tokens` carries the
+///    current chunk so a shard's PLE n-gram hash has its input. A version-4
+///    peer reads the widened tensor as `[T, hidden_size]` and its PLE layer
+///    hashes a token window it never received — both are wrong output rather
+///    than an error, so the bump forces a loud refusal.
+///
+/// # `qwen4exp` token/PLE contract (v5)
+///
+/// `ForwardRequest.tokens` carries the token ids of the **current chunk only**,
+/// one per hidden row. A shard owning a PLE layer appends them to its
+/// per-sequence `Qwen4ExpState::ple_tokens`, so the accumulated n-gram window
+/// stays shard-side and is never re-sent. Consequences that are deliberate and
+/// NOT covered by this protocol:
+///
+/// * A shard that starts at a position other than 0 for a PLE layer has no
+///   history to hash with — its sequence state is admitted at position 0 or
+///   the shard answers `NotFound` (see `SequenceTable::admit`), never a
+///   plausible-but-wrong window.
+/// * The QSA indexer is not transported: QSA selection does not cross layers,
+///   so it never needed to. A layer sharded away from its attention head would
+///   be a separate design.
+pub const PROTOCOL_VERSION: u32 = 5;
+
+/// `ConfigureRequest.architecture_code` values.
+///
+/// The streamed `LoadLayers` path builds generic `TransformerLayer`s, which
+/// only some architectures have. `Configure` carries flat dimensions, so a
+/// `qwen4exp` plan and a plain dense plan can look identical; this code is the
+/// identity the shard gates that path on. Only the architectures the generic
+/// builder cannot run need a code — everything else (including a peer too old
+/// to send one, value 0) takes the permissive default, exactly as before.
+pub mod arch_code {
+    /// Unspecified: an older coordinator, or an architecture the generic
+    /// streamed builder handles. Permissive.
+    pub const UNSPECIFIED: u32 = 0;
+    /// Qwen3.8-Flash-Next: has its own layer type and refuses the streamed
+    /// path (use `local_load`).
+    pub const QWEN4EXP: u32 = 1;
+
+    /// The code for `arch`, or [`UNSPECIFIED`] when the generic streamed path
+    /// handles it.
+    pub fn of(arch: crate::model::Architecture) -> u32 {
+        if arch == crate::model::Architecture::Qwen4Exp {
+            QWEN4EXP
+        } else {
+            UNSPECIFIED
+        }
+    }
+}
 
 /// Wire protocol version for `ExpertService` (V41 expert-parallel, Plan 3).
 ///
@@ -94,6 +144,22 @@ pub const EXPERT_PROTOCOL_VERSION: u32 = 1;
 /// and the wire-transfer load path carries whole layers; tonic's 4 MB
 /// default rejects both. One constant so client and server never disagree.
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024 * 1024;
+
+/// The number of f32 values one token contributes at a pipeline stage
+/// boundary.
+///
+/// Every architecture but `qwen4exp` moves its `hidden_size`-wide hidden
+/// state. `qwen4exp`'s inter-layer state is the *widened* hyper-connection
+/// residual: `hyper_connection.count * hidden_size` values per token. The
+/// proto carries a 2-D `[T, width]` shape, so the width itself needs no new
+/// field -- but every shape check that assumed `hidden_size` must ask here
+/// instead.
+pub(crate) fn wire_element_width(config: &crate::model::ModelConfig) -> usize {
+    match &config.qwen4exp {
+        Some(qe) => qe.hc_count.saturating_mul(config.hidden_size),
+        None => config.hidden_size,
+    }
+}
 
 /// The current tokio runtime handle, only if it is the multi-thread flavor.
 ///

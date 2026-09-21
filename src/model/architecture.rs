@@ -34,6 +34,23 @@ pub enum Architecture {
     Qwen3Next,
     Qwen3VL,
     Qwen3VLMoe,
+    /// Qwen3.8-Flash-Next — the public preview of the Qwen4 architecture.
+    /// A hybrid stack: most layers are Gated DeltaNet, every fourth is Qwen
+    /// Sparse Attention (QSA) with a block-level learned indexer and its own
+    /// cache; every residual is a `hyper_connection.count`-stream gated
+    /// residual (low-rank silu gate, mean collapse — *not* DeepSeek-V4's
+    /// Sinkhorn variant); an n-gram PLE table is looked up by row on the
+    /// host at the `ple.layers` layers; MoE is 512-expert top-10 plus a
+    /// shared expert.
+    ///
+    /// `uses_mla()` is deliberately false: QSA is sparse full attention, not
+    /// MLA, and returning true would route this into the `uses_mla()` config
+    /// branch in `loader.rs`. `is_hybrid_linear_attention()` is true (the layer
+    /// schedule interleaves GDN and QSA), but it is *not* what gates the load:
+    /// the CPU forward path exists, so
+    /// `unimplemented_forward_path_reason()` returns `None` and the engine
+    /// dispatches to `select_qwen4exp_model`.
+    Qwen4Exp,
 
     // Phi family
     Phi,
@@ -105,7 +122,7 @@ pub enum Architecture {
     Mamba,
     Mamba2,
 
-    // Additional architectures from llama.cpp
+    // Additional architectures supported by the loader
     Deci,
     Grok,
     Refact,
@@ -236,6 +253,7 @@ impl Architecture {
             "qwen3next" => Self::Qwen3Next,
             "qwen3vl" => Self::Qwen3VL,
             "qwen3vlmoe" => Self::Qwen3VLMoe,
+            "qwen4exp" => Self::Qwen4Exp,
             "phi" => Self::Phi,
             "phi2" => Self::Phi2,
             "phi3" => Self::Phi3,
@@ -263,9 +281,9 @@ impl Architecture {
             "deepseek" => Self::DeepSeek,
             "deepseek2" | "deepseekv2" | "deepseek_v2" => Self::DeepSeekV2,
             "deepseek3" | "deepseekv3" | "deepseek_v3" => Self::DeepSeekV3,
-            // `deepseek41` is the arch string llama.cpp's V4.1 GGUFs use;
-            // it maps to the same base as V4 here and is promoted to
-            // `DeepSeekV41` by `resolve_deepseek4_arch`'s schedule check.
+            // `deepseek41` is the arch string V4.1 GGUFs use; it maps to the
+            // same base as V4 here and is promoted to `DeepSeekV41` by
+            // `resolve_deepseek4_arch`'s schedule check.
             "deepseek4" | "deepseek41" | "deepseekv4" | "deepseek_v4" | "deepseekv4forcausallm" => {
                 Self::DeepSeekV4
             }
@@ -393,6 +411,7 @@ impl Architecture {
             Self::Qwen3Next => "qwen3next",
             Self::Qwen3VL => "qwen3vl",
             Self::Qwen3VLMoe => "qwen3vlmoe",
+            Self::Qwen4Exp => "qwen4exp",
             Self::Phi => "phi",
             Self::Phi2 => "phi2",
             Self::Phi3 => "phi3",
@@ -552,10 +571,12 @@ impl Architecture {
 
     /// Whether this architecture interleaves linear-attention layers with
     /// full-attention ones, so a per-layer schedule decides which operator
-    /// runs. `uses_mla` stays true for these: the full-attention layers
-    /// really are MLA, they are just not every layer.
+    /// runs. [`Self::Glm5Next`]'s full-attention layers really are MLA, so
+    /// `uses_mla()` stays true for it. [`Self::Qwen4Exp`]'s full-attention
+    /// (QSA) layers are deliberately *not* MLA, so `uses_mla()` is false for
+    /// it.
     pub fn is_hybrid_linear_attention(&self) -> bool {
-        matches!(self, Self::Glm5Next)
+        matches!(self, Self::Glm5Next | Self::Qwen4Exp)
     }
 
     /// Why this architecture's forward path cannot be run yet, or `None`
@@ -567,8 +588,17 @@ impl Architecture {
     /// runs in a different process and cannot rely on the coordinator
     /// having checked. Every one of them must refuse for the same reason
     /// and say so in the same words.
+    ///
+    /// Deliberately keyed on [`Self::Glm5Next`] alone, not on
+    /// `is_hybrid_linear_attention()`: `Qwen4Exp` shares the hybrid schedule
+    /// but has a CPU forward, so it must load. Its QSA
+    /// layers are sparse *full* attention, not MLA, so `uses_mla()` is false
+    /// for it. Lifting the refusal for `Qwen4Exp` follows from its forward
+    /// existing;
+    /// `Glm5Next` still interleaves KDA linear-attention with MLA full
+    /// attention and has no forward path.
     pub fn unimplemented_forward_path_reason(&self) -> Option<String> {
-        if self.is_hybrid_linear_attention() {
+        if matches!(self, Self::Glm5Next) {
             return Some(format!(
                 "{} interleaves linear-attention and full-attention layers; \
                  llama-rs can read its configuration but has no forward path \
@@ -612,6 +642,7 @@ impl Architecture {
                 | Self::LFM2Moe
                 | Self::LLaDAMoe
                 | Self::GroveMoe
+                | Self::Qwen4Exp
         )
     }
 
@@ -671,6 +702,7 @@ impl Architecture {
                 | Self::HunyuanDense
                 | Self::HunyuanMoe
                 | Self::Hy3
+                | Self::Qwen4Exp
         )
     }
 
@@ -908,6 +940,55 @@ mod tests {
     }
 
     #[test]
+    fn qwen4exp_parses_from_gguf_string() {
+        assert_eq!(
+            Architecture::from_gguf_str("qwen4exp"),
+            Architecture::Qwen4Exp
+        );
+    }
+
+    #[test]
+    fn qwen4exp_arch_string_namespaces_metadata_keys() {
+        assert_eq!(Architecture::Qwen4Exp.as_str(), "qwen4exp");
+    }
+
+    /// QSA is sparse full attention, not MLA: `uses_mla()` must stay false or
+    /// the loader routes qwen4exp into the MLA config builders. It is still a
+    /// hybrid-linear-attention model (GDN layers interleaved with QSA), which
+    /// is what gives it a DeltaNet recurrent state.
+    #[test]
+    fn qwen4exp_is_moe_hybrid_and_not_mla() {
+        assert!(Architecture::Qwen4Exp.is_moe());
+        assert!(Architecture::Qwen4Exp.is_hybrid_linear_attention());
+        assert!(!Architecture::Qwen4Exp.uses_mla());
+        assert!(Architecture::Qwen4Exp.uses_qk_norm());
+    }
+
+    /// The refusal is per-arch: `Qwen4Exp` has a CPU forward, so
+    /// its reason is `None`, while `Glm5Next` still interleaves KDA
+    /// linear-attention with MLA full attention and keeps refusing.
+    #[test]
+    fn qwen4exp_forward_path_is_available_and_glm5next_still_refused() {
+        assert!(
+            Architecture::Qwen4Exp
+                .unimplemented_forward_path_reason()
+                .is_none(),
+            "qwen4exp has a CPU forward and must load"
+        );
+        let reason = Architecture::Glm5Next
+            .unimplemented_forward_path_reason()
+            .expect("Glm5Next still has no forward path and must be refused");
+        assert!(
+            reason.contains("glm5_next"),
+            "the refusal must name the arch: {reason}"
+        );
+        assert!(
+            reason.contains("linear-attention"),
+            "the refusal must say why: {reason}"
+        );
+    }
+
+    #[test]
     fn deepseek_v4_detected_and_joins_mla_moe_family() {
         assert_eq!(
             Architecture::from_gguf_str("deepseek4"),
@@ -932,10 +1013,10 @@ mod tests {
         );
     }
 
-    /// llama.cpp writes V4.1 GGUFs under the `deepseek41` spelling: it
-    /// maps to the V4 base here (the loader's schedule discriminator then
-    /// promotes it to `DeepSeekV41`), and matching is case-insensitive
-    /// like every other `from_gguf_str` entry.
+    /// V4.1 GGUFs use the `deepseek41` spelling: it maps to the V4 base here
+    /// (the loader's schedule discriminator then promotes it to
+    /// `DeepSeekV41`), and matching is case-insensitive like every other
+    /// `from_gguf_str` entry.
     #[test]
     fn deepseek41_arch_string_maps_to_v4_base() {
         assert_eq!(

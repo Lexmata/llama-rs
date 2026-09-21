@@ -13,7 +13,7 @@ use crate::model::{
 };
 
 use super::config::ClusterConfig;
-use super::model::DistributedModel;
+use super::model::{CoordinatorHead, DistributedModel};
 use super::pipeline::{PipelineExecutor, ShardConnection};
 use super::proto::shard_service_client::ShardServiceClient;
 use super::proto::{ConfigureRequest, HealthRequest, LayerData, LoadLocalRequest, NamedTensor};
@@ -61,7 +61,7 @@ impl Coordinator {
         for (i, shard_spec) in self.config.shards.iter().enumerate() {
             let range = &assignments[i];
             let mut client = self
-                .connect_and_configure(shard_spec, range, &model_config, num_layers)
+                .connect_and_configure(shard_spec, range, &model_config, num_layers, architecture)
                 .await?;
 
             // Stream layer weights to this shard
@@ -81,23 +81,55 @@ impl Coordinator {
             self.config.request_timeout(),
             self.config.max_forward_timeout(),
             self.config.wire_dtype()?,
-        )?;
+        )?
+        .with_selection_bytes_per_row(self.config.dsa_top_k as usize * std::mem::size_of::<u32>());
 
         // Coordinator-local components from the loader itself, so a LayerNorm
         // final norm keeps its bias and mean-centering instead of being
         // flattened to an RMSNorm via `.weight()`.
+        let distributed_model = self.build_model(loader, model_config, pipeline, architecture)?;
+
+        tracing::info!("Distributed cluster setup complete");
+        Ok(distributed_model)
+    }
+
+    /// Build the coordinator's `DistributedModel` with the head its
+    /// architecture needs.
+    ///
+    /// Every architecture but `qwen4exp` keeps the historical
+    /// `token_embd -> output_norm -> output` head. `qwen4exp` has no
+    /// `output_norm`; its final norm is the `hc_head` hyper-connection mixer,
+    /// which reads the widened residual its shard returns, so the coordinator
+    /// builds a `Qwen4ExpHead` instead.
+    fn build_model(
+        &self,
+        loader: ModelLoader,
+        model_config: crate::model::ModelConfig,
+        pipeline: PipelineExecutor,
+        architecture: Architecture,
+    ) -> DistributedResult<DistributedModel> {
+        if architecture == Architecture::Qwen4Exp {
+            let head = crate::model::qwen4exp::build_qwen4exp_head(&loader, &model_config)?;
+            let token_embedding = head.token_embedding.clone();
+            return Ok(DistributedModel::with_head(
+                token_embedding,
+                CoordinatorHead::Qwen4Exp {
+                    head: Box::new(head),
+                },
+                pipeline,
+                model_config,
+                architecture,
+            ));
+        }
         let head = loader.build_head_and_tail()?;
-        let distributed_model = DistributedModel::new(
+        Ok(DistributedModel::new(
             head.token_embedding,
             head.norm,
             head.output,
             pipeline,
             model_config,
             architecture,
-        );
-
-        tracing::info!("Distributed cluster setup complete");
-        Ok(distributed_model)
+        ))
     }
 
     /// Validate the cluster, partition the model, and settle the config the
@@ -161,7 +193,7 @@ impl Coordinator {
     /// Set up a cluster whose shards load their own layers from disk.
     ///
     /// This is the path for models that do not fit on the coordinator. It
-    /// never calls `build_model`: the partition comes from `plan_only` (a
+    /// never builds the full model: the partition comes from `plan_only` (a
     /// header walk, no tensor reads), each shard receives a path and its
     /// range, and the coordinator loads only the embedding, final norm and
     /// output projection for itself. On a 744 GB checkpoint the coordinator's
@@ -203,7 +235,7 @@ impl Coordinator {
         // Bring every shard up CONCURRENTLY. Each load is minutes of I/O on a
         // different machine; done one after another, setup time is the
         // per-node load time times the shard count.
-        let request = self.load_request(&plan);
+        let request = self.load_request(&plan)?;
         let futures =
             self.config
                 .shards
@@ -214,7 +246,13 @@ impl Coordinator {
                     let model_config = model_config.clone();
                     async move {
                         let client = self
-                            .connect_and_configure(shard_spec, range, &model_config, num_layers)
+                            .connect_and_configure(
+                                shard_spec,
+                                range,
+                                &model_config,
+                                num_layers,
+                                architecture,
+                            )
                             .await?;
                         tracing::info!(
                             "loading {}..{} on '{}'",
@@ -262,21 +300,14 @@ impl Coordinator {
             self.config.request_timeout(),
             self.config.max_forward_timeout(),
             self.config.wire_dtype()?,
-        )?;
-        let head = loader.build_head_and_tail()?;
+        )?
+        .with_selection_bytes_per_row(self.config.dsa_top_k as usize * std::mem::size_of::<u32>());
 
-        Ok(DistributedModel::new(
-            head.token_embedding,
-            head.norm,
-            head.output,
-            pipeline,
-            model_config,
-            architecture,
-        ))
+        self.build_model(loader, model_config, pipeline, architecture)
     }
 
     /// The `LoadLocal` request every shard receives.
-    fn load_request(&self, plan: &ModelPlan) -> LoadLocalRequest {
+    fn load_request(&self, plan: &ModelPlan) -> DistributedResult<LoadLocalRequest> {
         use crate::model::streaming::{CacheMode, PrefetchMode, RequantMode};
         let st = self.config.streaming_config.clone();
         let cache = match st.as_ref().map(|c| c.cache) {
@@ -295,11 +326,13 @@ impl Coordinator {
         // The shards' checkpoint path: the TOML's `model_path` if given, else
         // the coordinator's own (same path on every node).
         let shard_path = if self.config.model_path.is_empty() {
-            unreachable!("setup_local is only reached with a model_path")
+            return Err(DistributedError::Config(
+                "local load requires a non-empty model_path".into(),
+            ));
         } else {
             self.config.model_path.clone()
         };
-        LoadLocalRequest {
+        Ok(LoadLocalRequest {
             model_path: shard_path,
             streaming: self.config.streaming,
             streaming_budget_bytes: self.config.streaming_budget_bytes,
@@ -319,7 +352,7 @@ impl Coordinator {
             // from a V4.1 plan (R1).
             expected_is_v41: plan.architecture == Architecture::DeepSeekV41,
             expected_vocab_size: plan.config.vocab_size as u32,
-        }
+        })
     }
 
     /// A second channel to `shard_spec` without the channel-wide request
@@ -361,6 +394,7 @@ impl Coordinator {
         range: &Range<usize>,
         model_config: &crate::model::ModelConfig,
         num_layers: usize,
+        architecture: Architecture,
     ) -> DistributedResult<ShardServiceClient<tonic::transport::Channel>> {
         tracing::info!(
             "Connecting to shard '{}' at {}",
@@ -448,6 +482,7 @@ impl Coordinator {
             wire_dtype: self.config.wire_dtype()?.to_u32(),
             kv_cache_type: self.config.kv_cache_type()?.to_wire().0,
             kv_cache_bits: self.config.kv_cache_type()?.to_wire().1,
+            architecture_code: super::arch_code::of(architecture),
         });
         configure.set_timeout(self.config.request_timeout());
         let configured = client
@@ -652,6 +687,10 @@ fn refuse_unsupported_for_local_load(plan: &ModelPlan) -> DistributedResult<()> 
     {
         return refuse("layers share KV caches (cross-layer attention)");
     }
+    // `qwen4exp` is the one architecture whose layers are NOT reached through
+    // the generic builder: it has its own layer type, its own range forward,
+    // and its own head (`HcBlock`, not `output_norm`). Its coordinator path
+    // is handled by kind, so it is deliberately not refused here.
     Ok(())
 }
 
@@ -945,16 +984,18 @@ mod sendable_tests {
                 model_path: "x.gguf".into(),
                 ..Default::default()
             });
-            coord.load_request(&ModelPlan {
-                architecture: arch,
-                config: ModelConfig {
-                    num_layers: 2,
-                    ..Default::default()
-                },
-                layers: Vec::new(),
-                shared_bytes: 0,
-                shared_tensors: 0,
-            })
+            coord
+                .load_request(&ModelPlan {
+                    architecture: arch,
+                    config: ModelConfig {
+                        num_layers: 2,
+                        ..Default::default()
+                    },
+                    layers: Vec::new(),
+                    shared_bytes: 0,
+                    shared_tensors: 0,
+                })
+                .expect("a model_path is set")
         };
 
         let v4 = request_for(Architecture::DeepSeekV4);
