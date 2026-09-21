@@ -184,6 +184,14 @@ impl Router {
             presence_penalty: req.presence_penalty,
             max_tokens: req.max_tokens,
             stop_token_ids: self.eog_ids.clone(),
+            // A tools request samples under the same structural-JSON grammar the
+            // direct handler applies, by construction: both select the engine's
+            // built-in JSON sampler through this marker. The gateway owns the
+            // translation; the worker owns applying it during sampling.
+            grammar: req
+                .tools
+                .is_some()
+                .then(|| crate::engine::JSON_GRAMMAR_SENTINEL.to_string()),
             ..Default::default()
         };
 
@@ -266,11 +274,14 @@ impl Router {
                         return;
                     }
                 };
+                // Count every generated token before the stop check, matching
+                // the direct streaming handler: the token that *completes* a
+                // stop sequence is counted too, so the two usage blocks agree.
+                // (A byte-fallback token can also decode to nothing until its
+                // continuation arrives; the direct handler counts it, so count
+                // it here too.)
+                completion_tokens += 1;
                 if piece.is_empty() {
-                    // A byte-fallback token can legitimately decode to nothing
-                    // until its continuation arrives; the direct handler still
-                    // counts it, so count it here too.
-                    completion_tokens += 1;
                     continue;
                 }
 
@@ -288,13 +299,10 @@ impl Router {
                     }
                 }
                 if full_stop.is_some() {
-                    // The direct handler returns before counting the token that
-                    // completed a stop sequence, so the counts line up.
                     finish_reason = "stop".to_string();
                     leftover.clear();
                     break;
                 }
-                completion_tokens += 1;
                 leftover = buf[emit_end..].to_string();
             }
 
@@ -405,7 +413,7 @@ mod tests {
     /// Spawn a real in-process worker on a loopback tonic server and return
     /// its address, so the router exercises the actual gRPC transport.
     async fn spawn_in_process_worker(path: &Path) -> String {
-        let svc = WorkerService::load(path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(path, Some(64), "tiny-qwen4exp", false).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback bind for the worker must succeed");
@@ -617,6 +625,82 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got, direct);
+    }
+
+    /// The direct server's streaming path: POST through the real handler with
+    /// `stream: true` and drain the SSE into the concatenated content plus the
+    /// terminal usage. This is the reference the gateway's SSE must match.
+    async fn direct_sse_completion(path: &Path, req: OpenAiChatRequest) -> (String, usize) {
+        let state = crate::server::build_app_state(&ServerConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("the fixture must load into a direct server state");
+        let response =
+            crate::server::handlers_chat_completions(State(state), axum::Json(req)).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the SSE body must read");
+        let body = String::from_utf8_lossy(&bytes);
+        let mut text = String::new();
+        let mut completion_tokens = None;
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let chunk: serde_json::Value =
+                serde_json::from_str(data).expect("SSE data must be JSON");
+            if let Some(delta) = chunk["choices"][0]["delta"]["content"].as_str() {
+                text.push_str(delta);
+            }
+            if let Some(n) = chunk["usage"]["completion_tokens"].as_u64() {
+                completion_tokens = Some(n as usize);
+            }
+        }
+        (
+            text.trim().to_string(),
+            completion_tokens.expect("the finish chunk must carry usage"),
+        )
+    }
+
+    /// A stop sequence must truncate the routed stream where the direct server's
+    /// does AND count the token that completes the stop: the standalone
+    /// streaming handler increments before its stop check, so the gateway's
+    /// `completion_tokens` must match the standalone SSE, not the non-streaming
+    /// count (which stops one short).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_stop_sequence_usage_matches_the_standalone_sse() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let router = router_for(&path, &addr).await;
+
+        let (base, _) = direct_server_completion(&path, chat_req("count", 8)).await;
+        let stop = base
+            .split_inclusive('>')
+            .next_back()
+            .expect("the fixture emits at least one token")
+            .to_string();
+        assert!(
+            base.len() > stop.len(),
+            "need at least two tokens to stop mid-stream, got {base:?}"
+        );
+
+        let mut req = chat_req("count", 8);
+        req.stop = Some(vec![stop]);
+        req.stream = true;
+        let (gateway_text, _, gateway_completion) = routed_completion(&router, req.clone()).await;
+        let (direct_text, direct_completion) = direct_sse_completion(&path, req).await;
+        assert_eq!(
+            gateway_text, direct_text,
+            "the routed text must match the standalone SSE"
+        );
+        assert_eq!(
+            gateway_completion, direct_completion,
+            "the gateway's completion_tokens must count the stop-completing token, like standalone SSE"
+        );
     }
 
     /// Two requests issued before the first completes must be serialized, not

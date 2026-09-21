@@ -112,20 +112,22 @@ fn new_instance_uuid() -> String {
 impl WorkerService {
     /// Load a replica worker from an explicit checkpoint.
     ///
-    /// `context_window` is an upper bound on the engine's KV; `0` is refused
-    /// rather than silently meaning "unbounded" (a gateway that omits a window
-    /// should hear back, not get an engine sized from host memory). `model_id`
-    /// is the identity the gateway sees (config wiring lives in the server's
-    /// role entry point, not here). `use_gpu` is the replica's own tier: a
-    /// worker runs the whole fused model, so the gateway's `--gpu` must reach
-    /// the worker's engine here (the spec's fused GPU replicas on the Sparks).
+    /// `context_window` is an upper bound on the engine's KV. `None` means
+    /// "unset" and inherits `Engine::load`'s memory-derived auto-sizing, exactly
+    /// as the standalone server does; `Some(0)` is refused rather than silently
+    /// meaning "unbounded" (a caller that asks for a window of nothing should
+    /// hear back). `model_id` is the identity the gateway sees (config wiring
+    /// lives in the server's role entry point, not here). `use_gpu` is the
+    /// replica's own tier: a worker runs the whole fused model, so the gateway's
+    /// `--gpu` must reach the worker's engine here (the spec's fused GPU
+    /// replicas on the Sparks).
     pub fn load(
         model_path: &Path,
-        context_window: usize,
+        context_window: Option<usize>,
         model_id: &str,
         use_gpu: bool,
     ) -> Result<Self, super::ClusterError> {
-        if context_window == 0 {
+        if context_window == Some(0) {
             return Err(super::ClusterError::Status(Status::invalid_argument(
                 "context_window must be a positive token count",
             )));
@@ -133,7 +135,7 @@ impl WorkerService {
         record_load_use_gpu(use_gpu);
         let engine = Engine::load(EngineConfig {
             model_path: model_path.to_string_lossy().into_owned(),
-            max_context_len: Some(context_window),
+            max_context_len: context_window,
             use_gpu,
             ..Default::default()
         })?;
@@ -204,7 +206,9 @@ fn validate_sampling_params(s: &proto::SamplingParams) -> Result<(), Status> {
 /// Translate the wire sampling shape into the engine's. The gateway normalizes
 /// values, so this maps field-for-field once [`validate_sampling_params`] has
 /// rejected anything the sampler cannot use.
-fn request_sampling_params(req: &proto::GenerateRequest) -> Result<SamplingParams, Status> {
+pub(crate) fn request_sampling_params(
+    req: &proto::GenerateRequest,
+) -> Result<SamplingParams, Status> {
     let s = req
         .sampling
         .as_ref()
@@ -450,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn worker_generate_matches_a_direct_engine_run() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
         let direct = direct_greedy_ids(&path, &[1, 2, 3], 8);
         let streamed = collect_generate(&svc, &[1, 2, 3], 8).await;
         assert_eq!(streamed, direct);
@@ -463,7 +467,7 @@ mod tests {
     #[tokio::test]
     async fn worker_reports_a_single_sequence_identity_and_status() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
 
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
@@ -492,7 +496,7 @@ mod tests {
     #[tokio::test]
     async fn worker_reports_a_uuid_shaped_instance_id() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
         let first = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -535,7 +539,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_a_nonzero_sequence_id_or_position() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
 
         type Mutate = fn(&mut proto::GenerateRequest);
         let cases: [(&str, Mutate); 2] = [
@@ -560,7 +564,12 @@ mod tests {
     /// path proves the guard runs first.
     #[test]
     fn worker_rejects_a_zero_context_window() {
-        match WorkerService::load(Path::new("no-such-model.gguf"), 0, "tiny-qwen4exp", false) {
+        match WorkerService::load(
+            Path::new("no-such-model.gguf"),
+            Some(0),
+            "tiny-qwen4exp",
+            false,
+        ) {
             Err(crate::cluster::ClusterError::Status(status)) => {
                 assert_eq!(status.code(), tonic::Code::InvalidArgument)
             }
@@ -581,14 +590,14 @@ mod tests {
     #[test]
     fn worker_passes_use_gpu_through_to_the_engine() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let _ = WorkerService::load(&path, 64, "tiny-qwen4exp", true);
+        let _ = WorkerService::load(&path, Some(64), "tiny-qwen4exp", true);
         assert_eq!(
             super::last_load_use_gpu(),
             Some(true),
             "WorkerService::load must hand use_gpu = true to Engine::load"
         );
 
-        let _ = WorkerService::load(&path, 64, "tiny-qwen4exp", false);
+        let _ = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false);
         assert_eq!(
             super::last_load_use_gpu(),
             Some(false),
@@ -601,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn worker_advertises_the_engine_effective_context_window() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 4096, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(4096), "tiny-qwen4exp", false).unwrap();
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -616,10 +625,31 @@ mod tests {
         );
     }
 
+    /// An unset window (`None`) must be accepted and inherit the engine's
+    /// auto-sizing, instead of the old `usize::MAX` sentinel that took the
+    /// model's full advertised context with no memory bound.
+    #[tokio::test]
+    async fn worker_auto_sizes_when_no_window_is_requested() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, None, "tiny-qwen4exp", false).unwrap();
+        let hello = svc
+            .hello(tonic::Request::new(proto::HelloRequest {
+                peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
+                client_nonce: vec![0u8; 32],
+            }))
+            .await
+            .expect("hello must answer")
+            .into_inner();
+        assert_eq!(
+            hello.context_window, 64,
+            "an unset window must advertise the engine's own effective window"
+        );
+    }
+
     #[tokio::test]
     async fn worker_rejects_out_of_range_sampling_params() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
 
         type Mutate = fn(&mut proto::SamplingParams);
         let cases: [(&str, Mutate); 4] = [
@@ -648,7 +678,7 @@ mod tests {
     #[tokio::test]
     async fn worker_refuses_a_second_concurrent_generate() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
         let held = svc
             .generate(tonic::Request::new(generate_request(&[1, 2, 3], 100_000)))
             .await
@@ -667,7 +697,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_a_request_without_sampling_params() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
         let req = proto::GenerateRequest {
             token_ids: vec![1, 2, 3],
             sampling: None,
@@ -683,7 +713,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_an_empty_prompt() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
         match svc
             .generate(tonic::Request::new(generate_request(&[], 8)))
             .await

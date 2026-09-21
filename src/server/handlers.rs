@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use crate::engine::ChatTemplate;
 use crate::model::ModelConfig;
 use crate::model::embeddings::{EmbeddingConfig, EmbeddingExtractor};
-use crate::sampling::grammar::{Grammar, GrammarSampler};
+use crate::sampling::grammar::GrammarSampler;
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 use crate::{Backend, Model};
@@ -609,10 +609,7 @@ pub async fn chat_completions(
     };
 
     let has_tools = request.tools.is_some();
-    let forced_function = match &request.tool_choice {
-        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
-        _ => None,
-    };
+    let forced_function = forced_function(&request.tool_choice);
 
     match generate_response(
         &state,
@@ -964,9 +961,20 @@ pub(crate) fn format_chat_messages(
     crate::chat::legacy::render(template, &hf)
 }
 
+/// The function name a request's `tool_choice` forces, if it names one.
+///
+/// Shared with the cluster gateway so a routed tools request resolves the same
+/// forced name the direct handler would.
+pub(crate) fn forced_function(tool_choice: &Option<ToolChoice>) -> Option<String> {
+    match tool_choice {
+        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
+        _ => None,
+    }
+}
+
 /// Try to parse tool calls from the model's output.
 /// Looks for JSON with a "tool_calls" array, or a single function call object.
-fn parse_tool_calls(text: &str, forced_name: Option<&str>) -> Option<Vec<ToolCall>> {
+pub(crate) fn parse_tool_calls(text: &str, forced_name: Option<&str>) -> Option<Vec<ToolCall>> {
     let trimmed = text.trim();
 
     // Try to find JSON in the response
@@ -1085,13 +1093,7 @@ async fn generate_response(
         let vocab: Vec<String> = (0..config.vocab_size as u32)
             .map(|id| tokenizer.get_token(id).unwrap_or("").to_string())
             .collect();
-        Some(GrammarSampler::new(
-            Grammar::Json(crate::sampling::grammar::JsonGrammar {
-                allow_any: true,
-                ..Default::default()
-            }),
-            vocab,
-        ))
+        Some(GrammarSampler::json(vocab))
     } else {
         None
     };
@@ -1366,10 +1368,7 @@ async fn stream_chat_completion(
     };
 
     let has_tools = request.tools.is_some();
-    let forced_function = match &request.tool_choice {
-        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
-        _ => None,
-    };
+    let forced_function = forced_function(&request.tool_choice);
     let max_tokens = request.max_tokens;
     let include_usage = request
         .stream_options
@@ -1394,13 +1393,7 @@ async fn stream_chat_completion(
             let vocab: Vec<String> = (0..vocab_size as u32)
                 .map(|id| tokenizer.get_token(id).unwrap_or("").to_string())
                 .collect();
-            Some(GrammarSampler::new(
-                Grammar::Json(crate::sampling::grammar::JsonGrammar {
-                    allow_any: true,
-                    ..Default::default()
-                }),
-                vocab,
-            ))
+            Some(GrammarSampler::json(vocab))
         } else {
             None
         };

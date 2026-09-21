@@ -656,6 +656,15 @@ impl ChatTemplate {
 // Token-id generation
 // ============================================================================
 
+/// Reserved [`SamplingParams::grammar`] value selecting the engine's built-in
+/// structural-JSON grammar instead of parsing the string as GBNF.
+///
+/// The OpenAI tools path needs a JSON constraint, but the GBNF implementation
+/// cannot express JSON (no quantifiers, negation, or `.`), so the gateway and
+/// the direct server both select `GrammarSampler::json` through this marker.
+/// It is not valid GBNF, so a real grammar can never collide with it.
+pub const JSON_GRAMMAR_SENTINEL: &str = "@json";
+
 /// Per-request sampling and stopping parameters for [`Engine::generate_ids`].
 ///
 /// The caller has already dressed the prompt (chat template, BOS) and encoded
@@ -683,7 +692,8 @@ pub struct SamplingParams {
     pub max_tokens: usize,
     /// Token ids that end generation without being emitted.
     pub stop_token_ids: Vec<u32>,
-    /// Optional GBNF grammar constraining the sampled tokens.
+    /// Optional grammar constraining the sampled tokens: either a GBNF source,
+    /// or [`JSON_GRAMMAR_SENTINEL`] for the built-in structural-JSON grammar.
     pub grammar: Option<String>,
 }
 
@@ -749,6 +759,10 @@ pub enum StopReason {
     MaxTokens,
     /// The per-token callback returned `false`.
     Callback,
+    /// A JSON/choice grammar reported the output complete. The direct OpenAI
+    /// handler stops on the same condition, so a routed tools request ends
+    /// where the direct one does.
+    GrammarComplete,
 }
 
 impl StopReason {
@@ -759,6 +773,7 @@ impl StopReason {
             StopReason::EndOfSequence | StopReason::StopToken(_) => "stop",
             StopReason::MaxTokens => "length",
             StopReason::Callback => "cancelled",
+            StopReason::GrammarComplete => "stop",
         }
     }
 }
@@ -3039,6 +3054,12 @@ impl Engine {
             return Ok(Some(StopReason::Callback));
         }
         tokens.push(next_token);
+        // The completing token is emitted first, then generation ends, exactly
+        // as the direct handler's loop does. GBNF never reports complete, so
+        // this only affects the JSON/choice grammars.
+        if grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
+            return Ok(Some(StopReason::GrammarComplete));
+        }
         Ok(None)
     }
 
@@ -3219,6 +3240,12 @@ impl Engine {
         let mut ctx = self.create_inference_context();
         let mut sampler = Sampler::new(sampling.sampler_config(), self.config.vocab_size);
         let mut grammar = match sampling.grammar.as_deref() {
+            // The reserved marker selects the same `Grammar::Json` sampler the
+            // direct OpenAI handler builds for a tools request, so a routed
+            // tools request samples under exactly the direct path's grammar.
+            Some(JSON_GRAMMAR_SENTINEL) => Some(crate::sampling::grammar::GrammarSampler::json(
+                self.grammar_vocab(),
+            )),
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
                     .map_err(|e| EngineError::Other(format!("invalid GBNF grammar: {e}")))?;
@@ -5175,6 +5202,50 @@ mod tests {
             .unwrap();
         assert_eq!(got, vec![5, 5, 5]);
         assert_eq!(reason, StopReason::MaxTokens);
+    }
+
+    /// The reserved JSON marker selects the structural-JSON grammar rather
+    /// than failing to parse as GBNF. The fixture's vocabulary is all
+    /// `<tokN>` strings, none of which can begin a JSON document, so under the
+    /// grammar every token is masked and the run cannot equal the unconstrained
+    /// greedy run. This is the grammar the direct OpenAI tools path and the
+    /// cluster gateway both use.
+    #[test]
+    fn generate_ids_honors_the_json_grammar_sentinel() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let mut plain = Vec::new();
+        engine
+            .generate_ids(&[1, 2, 3], SamplingParams::greedy(4), |id| {
+                plain.push(id);
+                true
+            })
+            .unwrap();
+
+        let mut constrained = Vec::new();
+        let reason = engine
+            .generate_ids(
+                &[1, 2, 3],
+                SamplingParams {
+                    grammar: Some(JSON_GRAMMAR_SENTINEL.to_string()),
+                    ..SamplingParams::greedy(4)
+                },
+                |id| {
+                    constrained.push(id);
+                    true
+                },
+            )
+            .expect("the JSON marker must be recognized, not parsed as GBNF");
+        assert_ne!(
+            constrained, plain,
+            "the JSON grammar must change the sampled ids"
+        );
+        assert!(
+            matches!(
+                reason,
+                StopReason::GrammarComplete | StopReason::MaxTokens | StopReason::EndOfSequence
+            ),
+            "the JSON path must not report an unrelated stop reason: {reason:?}"
+        );
     }
 
     /// `stop_token_ids` ends generation without emitting the stop id, the

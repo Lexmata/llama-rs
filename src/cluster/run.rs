@@ -9,6 +9,7 @@
 //! Both entry points are async and leave the runtime to the binary, matching
 //! [`crate::server::run_server`].
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,13 +33,16 @@ use crate::tokenizer::Tokenizer;
 use super::config::ClusterSection;
 use super::{ChatEvent, ChatStream, ClusterError, Router, WorkerService, proto};
 
-/// `--ctx-len` left unset means "the model's own context", exactly as it does
-/// for the standalone server. [`WorkerService::load`] takes a plain token count
-/// and refuses `0` (a zero window must be a loud error, not a silent meaning),
-/// so the binary passes this sentinel; `Engine::load` clamps any explicit
-/// request to the model's native `max_seq_len`, which turns the sentinel into
-/// that native size.
-pub const MODEL_NATIVE_CONTEXT: usize = usize::MAX;
+/// Map the `--ctx-len` value onto the worker's `Option`.
+///
+/// `0` is the flag/config default and means "unset": the worker must inherit the
+/// engine's memory-derived auto-sizing exactly as the standalone server does
+/// (`EngineConfig::max_context_len` is `None`), so a bare `--role worker` cannot
+/// OOM by taking the model's full advertised context with no memory bound. Any
+/// other value is an explicit upper bound.
+fn worker_context_window(requested: usize) -> Option<usize> {
+    (requested > 0).then_some(requested)
+}
 
 /// Everything a role entry point needs beyond its loaded model. One struct so
 /// two adjacent `u16` ports and a `usize` window cannot be transposed at a
@@ -55,8 +59,9 @@ pub struct RoleOptions<'a> {
     /// HTTP port for a gateway. Ignored by a worker, which uses
     /// [`ClusterSection::peer_port`].
     pub http_port: u16,
-    /// Context window requested for a worker's KV. `0` means the model's own
-    /// context (see [`MODEL_NATIVE_CONTEXT`]).
+    /// Context window requested for a worker's KV. `0` means "unset": the
+    /// worker auto-sizes from available memory exactly as the standalone
+    /// server does (see [`worker_context_window`]).
     pub context_window: usize,
     /// Whether this role's own tensor work runs on the GPU. A worker runs the
     /// whole fused model, so this is the replica's tier (the spec's fused GPU
@@ -97,11 +102,7 @@ pub async fn run_gateway(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error
 /// Run the worker role: load the checkpoint and serve `Peer.Generate`.
 pub async fn run_worker(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let model_id = model_id_of(opts.model_path);
-    let context_window = if opts.context_window == 0 {
-        MODEL_NATIVE_CONTEXT
-    } else {
-        opts.context_window
-    };
+    let context_window = worker_context_window(opts.context_window);
     let service = WorkerService::load(opts.model_path, context_window, &model_id, opts.use_gpu)?;
 
     let listener = tokio::net::TcpListener::bind((opts.host, opts.cfg.peer_port)).await?;
@@ -151,58 +152,123 @@ impl Gateway {
 /// cannot drift. `stream: false` drains the peer stream and returns one JSON
 /// body. A mid-stream peer failure ends the SSE stream (the client already has a
 /// 200); a failure before any peer work maps to 502.
+///
+/// The tool half of the OpenAI surface lives here too: a `tools` request is
+/// shaped into `tool_calls` with `finish_reason: "tool_calls"` exactly as the
+/// direct handler does, and (through the router) samples under the same JSON
+/// grammar the direct handler applies.
 async fn chat_completions(
     State(gateway): State<Arc<Gateway>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Response {
     let created = unix_secs();
+    let has_tools = request.tools.is_some();
+    let forced = crate::server::forced_function(&request.tool_choice);
+    // OpenAI semantics: only when the client asks does usage ride a separate
+    // terminal chunk; otherwise it rides the finish chunk.
+    let include_usage = request
+        .stream_options
+        .as_ref()
+        .map(|o| o.include_usage)
+        .unwrap_or(false);
+
     if request.stream {
         let stream = match gateway.router.chat(request).await {
             Ok(stream) => stream,
             Err(e) => return gateway_error(e),
         };
-        return sse_response(gateway.model_id.clone(), created, stream);
+        return sse_response(
+            gateway.model_id.clone(),
+            created,
+            stream,
+            has_tools,
+            forced,
+            include_usage,
+        );
     }
 
     match gateway.router.chat(request).await {
         Ok(stream) => match collect(stream).await {
-            Ok(done) => Json(ChatCompletionResponse {
-                id: format!("chatcmpl-{created}"),
-                object: "chat.completion".to_string(),
-                created,
-                model: gateway.model_id.clone(),
-                choices: vec![ChatCompletionChoice {
-                    index: 0,
-                    message: ChatMessage {
-                        role: ApiRole::Assistant,
-                        content: done.text,
-                        tool_calls: None,
-                        tool_call_id: None,
+            Ok(done) => {
+                let (message, finish_reason) =
+                    resolve_message(done.text, done.finish_reason, has_tools, forced.as_deref());
+                Json(ChatCompletionResponse {
+                    id: format!("chatcmpl-{created}"),
+                    object: "chat.completion".to_string(),
+                    created,
+                    model: gateway.model_id.clone(),
+                    choices: vec![ChatCompletionChoice {
+                        index: 0,
+                        message,
+                        finish_reason,
+                    }],
+                    usage: Usage {
+                        prompt_tokens: done.prompt_tokens,
+                        completion_tokens: done.completion_tokens,
+                        total_tokens: done.prompt_tokens + done.completion_tokens,
                     },
-                    finish_reason: done.finish_reason,
-                }],
-                usage: Usage {
-                    prompt_tokens: done.prompt_tokens,
-                    completion_tokens: done.completion_tokens,
-                    total_tokens: done.prompt_tokens + done.completion_tokens,
-                },
-            })
-            .into_response(),
+                })
+                .into_response()
+            }
             Err(e) => gateway_error(e),
         },
         Err(e) => gateway_error(e),
     }
 }
 
+/// Shape the terminal assistant message, mirroring the direct OpenAI handler: a
+/// tools request whose output parses becomes `tool_calls` with empty content and
+/// `finish_reason: "tool_calls"`; otherwise the text is the content and the
+/// peer's finish reason stands.
+fn resolve_message(
+    text: String,
+    finish_reason: String,
+    has_tools: bool,
+    forced: Option<&str>,
+) -> (ChatMessage, String) {
+    if has_tools && let Some(tool_calls) = crate::server::parse_tool_calls(&text, forced) {
+        return (
+            ChatMessage {
+                role: ApiRole::Assistant,
+                content: String::new(),
+                tool_calls: Some(tool_calls),
+                tool_call_id: None,
+            },
+            "tool_calls".to_string(),
+        );
+    }
+    (
+        ChatMessage {
+            role: ApiRole::Assistant,
+            content: text,
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        finish_reason,
+    )
+}
+
 /// Wrap a routed [`ChatStream`] as OpenAI SSE.
 ///
 /// The stream opens with the `role: assistant` delta, then one content chunk per
-/// [`ChatEvent::Delta`], a terminal finish chunk carrying usage (the standalone
-/// server rides usage on the finish chunk when `stream_options.include_usage` is
-/// unset), and the `[DONE]` sentinel. A mid-stream error ends the stream with
-/// the sentinel and no finish chunk: the response is already committed as 200,
-/// so there is no status left to fail on.
-fn sse_response(model_id: String, created: u64, stream: ChatStream) -> Response {
+/// [`ChatEvent::Delta`], a terminal finish chunk, the optional usage-only chunk
+/// when `stream_options.include_usage` is set, and the `[DONE]` sentinel. A
+/// mid-stream error cannot change the status (the response is already committed
+/// as 200), so it is delivered as the spec's structured error event — a code and
+/// the request id, never the peer's raw text — before the sentinel.
+///
+/// A `tools` request buffers its deltas and resolves them at the end exactly as
+/// the direct streaming handler does: either a `tool_calls` finish chunk or the
+/// whole text as one content delta.
+#[allow(clippy::too_many_arguments)]
+fn sse_response(
+    model_id: String,
+    created: u64,
+    stream: ChatStream,
+    has_tools: bool,
+    forced: Option<String>,
+    include_usage: bool,
+) -> Response {
     let id = format!("chatcmpl-{created}");
     let state = SseState {
         id,
@@ -210,6 +276,11 @@ fn sse_response(model_id: String, created: u64, stream: ChatStream) -> Response 
         created,
         stage: SseStage::Role,
         stream,
+        has_tools,
+        forced,
+        include_usage,
+        full_text: String::new(),
+        queue: VecDeque::new(),
     };
     let sse = futures::stream::unfold(state, |mut state| async move {
         match state.stage {
@@ -231,60 +302,136 @@ fn sse_response(model_id: String, created: u64, stream: ChatStream) -> Response 
                     state,
                 ))
             }
-            SseStage::Body => match state.stream.next().await {
-                Some(Ok(ChatEvent::Delta(text))) => Some((
-                    Ok(crate::server::chunk_event(
-                        &state.id,
-                        &state.model,
-                        state.created,
-                        crate::server::ChatCompletionDelta {
-                            role: None,
-                            content: Some(text),
-                            tool_calls: None,
-                        },
-                        None,
-                        None,
-                    )),
-                    state,
-                )),
-                Some(Ok(ChatEvent::Done {
-                    finish_reason,
-                    prompt_tokens,
-                    completion_tokens,
-                })) => {
-                    state.stage = SseStage::Sentinel;
-                    Some((
-                        Ok(crate::server::chunk_event(
+            // Poll the peer until there is an event to emit. A tools delta is
+            // buffered (not emitted) and the loop continues, so it cannot leak
+            // as content ahead of the parsed `tool_calls`.
+            SseStage::Body => loop {
+                if let Some(event) = state.queue.pop_front() {
+                    return Some((Ok(event), state));
+                }
+                match state.stream.next().await {
+                    Some(Ok(ChatEvent::Delta(text))) => {
+                        if state.has_tools {
+                            state.full_text.push_str(&text);
+                            continue;
+                        }
+                        let event = crate::server::chunk_event(
+                            &state.id,
+                            &state.model,
+                            state.created,
+                            crate::server::ChatCompletionDelta {
+                                role: None,
+                                content: Some(text),
+                                tool_calls: None,
+                            },
+                            None,
+                            None,
+                        );
+                        return Some((Ok(event), state));
+                    }
+                    Some(Ok(ChatEvent::Done {
+                        finish_reason,
+                        prompt_tokens,
+                        completion_tokens,
+                    })) => {
+                        let usage = Usage {
+                            prompt_tokens,
+                            completion_tokens,
+                            total_tokens: prompt_tokens + completion_tokens,
+                        };
+                        let (message, final_reason) = resolve_message(
+                            std::mem::take(&mut state.full_text),
+                            finish_reason,
+                            state.has_tools,
+                            state.forced.as_deref(),
+                        );
+                        let ChatMessage {
+                            content,
+                            tool_calls,
+                            ..
+                        } = message;
+                        // A tools turn with no parsed call still shows its text;
+                        // a parsed call carries no content, as in the direct
+                        // handler.
+                        if state.has_tools && !content.is_empty() {
+                            state.queue.push_back(crate::server::chunk_event(
+                                &state.id,
+                                &state.model,
+                                state.created,
+                                crate::server::ChatCompletionDelta {
+                                    role: None,
+                                    content: Some(content),
+                                    tool_calls: None,
+                                },
+                                None,
+                                None,
+                            ));
+                        }
+                        // With `include_usage` the finish chunk carries no usage
+                        // and a separate usage-only chunk follows it; otherwise
+                        // usage rides the finish chunk, matching the server.
+                        let finish_usage = if state.include_usage {
+                            None
+                        } else {
+                            Some(usage.clone())
+                        };
+                        state.queue.push_back(crate::server::chunk_event(
                             &state.id,
                             &state.model,
                             state.created,
                             crate::server::ChatCompletionDelta {
                                 role: None,
                                 content: None,
-                                tool_calls: None,
+                                tool_calls,
                             },
-                            Some(finish_reason),
-                            Some(Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                total_tokens: prompt_tokens + completion_tokens,
-                            }),
-                        )),
-                        state,
-                    ))
+                            Some(final_reason),
+                            finish_usage,
+                        ));
+                        if state.include_usage {
+                            state.queue.push_back(crate::server::chunk_event(
+                                &state.id,
+                                &state.model,
+                                state.created,
+                                crate::server::ChatCompletionDelta {
+                                    role: None,
+                                    content: None,
+                                    tool_calls: None,
+                                },
+                                None,
+                                Some(usage),
+                            ));
+                        }
+                        state.stage = SseStage::Draining;
+                        return Some((
+                            Ok(state.queue.pop_front().expect("queued a finish chunk")),
+                            state,
+                        ));
+                    }
+                    // A mid-stream error or a stream without a Done event: the
+                    // response is already committed as 200, so emit the
+                    // structured error event (code + request id, no peer text)
+                    // and then the sentinel.
+                    Some(Err(_)) | None => {
+                        state.queue.push_back(sse_error_event(
+                            &state.id,
+                            "upstream_unavailable",
+                            "the upstream peer failed before completing the request",
+                        ));
+                        state.stage = SseStage::Draining;
+                        return Some((
+                            Ok(state.queue.pop_front().expect("queued an error event")),
+                            state,
+                        ));
+                    }
                 }
-                // A mid-stream error or a stream without a Done event ends the
-                // SSE stream: the response is already committed as 200. The
-                // sentinel is emitted here and the stage goes straight to
-                // `Ended`, not `Sentinel`, so it cannot be emitted twice.
-                Some(Err(_)) | None => {
+            },
+            SseStage::Draining => {
+                if let Some(event) = state.queue.pop_front() {
+                    Some((Ok(event), state))
+                } else {
                     state.stage = SseStage::Ended;
                     Some((Ok(Event::default().data("[DONE]")), state))
                 }
-            },
-            SseStage::Sentinel => {
-                state.stage = SseStage::Ended;
-                Some((Ok(Event::default().data("[DONE]")), state))
             }
             SseStage::Ended => None,
         }
@@ -294,14 +441,28 @@ fn sse_response(model_id: String, created: u64, stream: ChatStream) -> Response 
         .into_response()
 }
 
+/// A structured SSE error event: a stable code and the request id, never the
+/// peer's raw status text (which could carry another request's output).
+fn sse_error_event(id: &str, code: &str, message: &str) -> Event {
+    let payload = serde_json::json!({
+        "id": id,
+        "error": {
+            "message": message,
+            "type": "server_error",
+            "code": code,
+        },
+    });
+    Event::default().data(payload.to_string())
+}
+
 /// SSE emission phases, mirroring the standalone server's framing.
 enum SseStage {
     /// Leading `role: assistant` delta.
     Role,
-    /// Content deltas and the terminal finish chunk.
+    /// Content deltas and the terminal chunk(s).
     Body,
-    /// Emit the closing `[DONE]` sentinel.
-    Sentinel,
+    /// Emit any queued terminal events (usage chunk, error event) one by one.
+    Draining,
     /// Stream exhausted.
     Ended,
 }
@@ -313,6 +474,16 @@ struct SseState {
     created: u64,
     stage: SseStage,
     stream: ChatStream,
+    /// Whether the request is a tools request (buffer, then resolve).
+    has_tools: bool,
+    /// The function name `tool_choice` forces, if any.
+    forced: Option<String>,
+    /// `stream_options.include_usage`: split usage into its own terminal chunk.
+    include_usage: bool,
+    /// Buffered content for a tools turn.
+    full_text: String,
+    /// Terminal events queued for the `Draining` stage.
+    queue: VecDeque<Event>,
 }
 
 /// A drained routed completion.
@@ -357,18 +528,27 @@ async fn collect(mut stream: ChatStream) -> Result<Completion, ClusterError> {
 /// Map a routed failure onto an HTTP status.
 ///
 /// A fault decided before any peer work — the router reports an invalid
-/// argument for an empty prompt, say — is the client's, so it is a 400. Every
-/// other failure is downstream (an unreachable seed, a peer status, a transport
-/// error) and is a bad gateway: the client's request was well-formed and the
-/// failure is on the peer side.
+/// argument for an empty prompt, say — is the client's, so it is a 400 and its
+/// locally-built message is safe to return. Every other failure is downstream
+/// (an unreachable seed, a peer status, a transport error) and is a bad
+/// gateway; its body carries a stable code, never the peer's raw status text,
+/// which could carry another request's output.
 fn gateway_error(e: ClusterError) -> Response {
-    let (status, kind) = match &e {
-        ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => {
-            (axum::http::StatusCode::BAD_REQUEST, "invalid_request_error")
+    match &e {
+        ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(ErrorResponse::new(e.to_string(), "invalid_request_error")),
+        )
+            .into_response(),
+        _ => {
+            let mut body = ErrorResponse::new(
+                "the upstream peer failed to serve the request",
+                "server_error",
+            );
+            body.error.code = Some("upstream_unavailable".to_string());
+            (axum::http::StatusCode::BAD_GATEWAY, Json(body)).into_response()
         }
-        _ => (axum::http::StatusCode::BAD_GATEWAY, "server_error"),
-    };
-    (status, Json(ErrorResponse::new(e.to_string(), kind))).into_response()
+    }
 }
 
 fn unix_secs() -> u64 {
@@ -403,7 +583,7 @@ mod tests {
     }
 
     async fn spawn_in_process_worker(path: &Path) -> String {
-        let svc = WorkerService::load(path, 64, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(path, Some(64), "tiny-qwen4exp", false).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -512,7 +692,14 @@ mod tests {
         .unwrap();
         drop(tx);
 
-        let response = super::sse_response("tiny".to_string(), 0, ChatStream::from_receiver(rx));
+        let response = super::sse_response(
+            "tiny".to_string(),
+            0,
+            ChatStream::from_receiver(rx),
+            false,
+            None,
+            false,
+        );
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body = String::from_utf8_lossy(&body);
         assert_eq!(
@@ -545,5 +732,165 @@ mod tests {
             }),
             StatusCode::BAD_GATEWAY,
         );
+    }
+
+    /// The 502 body must not echo the peer's raw status text (it can carry
+    /// another request's output); a stable code is the client-facing detail.
+    #[tokio::test]
+    async fn a_bad_gateway_body_carries_a_code_and_no_peer_text() {
+        let response = super::gateway_error(ClusterError::Status(tonic::Status::internal(
+            "SECRET peer output",
+        )));
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "upstream_unavailable");
+        assert!(
+            !body.to_string().contains("SECRET"),
+            "the peer's raw text must not cross into a 502 body:\n{body}"
+        );
+    }
+
+    /// The `--ctx-len` flag/config default is `0`, which must mean "unset" so
+    /// the worker inherits the engine's memory-derived auto-sizing instead of
+    /// taking the model's full advertised context with no memory bound.
+    #[test]
+    fn an_unset_context_window_maps_to_auto_sizing() {
+        assert_eq!(
+            super::worker_context_window(0),
+            None,
+            "0 (unset) must become `None` so the engine auto-sizes"
+        );
+        assert_eq!(super::worker_context_window(4096), Some(4096));
+    }
+
+    /// A pre-first-token peer failure leaves the SSE as a 200, so it must be
+    /// delivered as the spec's structured error event (code + request id) and
+    /// never the peer's raw text.
+    #[tokio::test]
+    async fn a_pre_first_token_error_emits_a_structured_error_event() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Err(ClusterError::Status(tonic::Status::internal(
+            "SECRET peer output",
+        ))))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let response = super::sse_response(
+            "tiny".to_string(),
+            7,
+            ChatStream::from_receiver(rx),
+            false,
+            None,
+            false,
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("\"code\":\"upstream_unavailable\""),
+            "the error event must carry a code:\n{body}"
+        );
+        assert!(
+            body.contains("\"id\":\"chatcmpl-7\""),
+            "the error event must carry the request id:\n{body}"
+        );
+        assert!(
+            !body.contains("SECRET peer output"),
+            "the peer's raw text must not cross into the SSE error event:\n{body}"
+        );
+        assert!(
+            body.trim_end().ends_with("data: [DONE]"),
+            "the error event must come before the sentinel:\n{body}"
+        );
+    }
+
+    /// `stream_options.include_usage` must split usage into its own terminal
+    /// chunk with empty `choices`, exactly as the direct server does, instead of
+    /// always riding it on the finish chunk.
+    #[tokio::test]
+    async fn include_usage_emits_a_terminal_usage_only_chunk() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(ChatEvent::Delta("hi".to_string())))
+            .await
+            .unwrap();
+        tx.send(Ok(ChatEvent::Done {
+            finish_reason: "stop".to_string(),
+            prompt_tokens: 5,
+            completion_tokens: 2,
+        }))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let response = super::sse_response(
+            "tiny".to_string(),
+            0,
+            ChatStream::from_receiver(rx),
+            false,
+            None,
+            true,
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            body.contains("\"choices\":[]"),
+            "include_usage must emit a usage-only chunk with empty choices:\n{body}"
+        );
+        assert!(
+            body.contains("\"completion_tokens\":2"),
+            "the usage-only chunk must carry the usage:\n{body}"
+        );
+        assert_eq!(
+            body.matches("\"usage\":{").count(),
+            1,
+            "usage must appear on exactly one chunk:\n{body}"
+        );
+    }
+
+    /// Build the direct server's JSON response for a request, so a routed
+    /// request can be compared against the shipped handler rather than a
+    /// re-creation of it.
+    async fn direct_chat_json(
+        path: &Path,
+        req: crate::server::ChatCompletionRequest,
+    ) -> serde_json::Value {
+        let state = crate::server::build_app_state(&crate::server::ServerConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("the fixture must load into a direct server state");
+        let response =
+            crate::server::handlers_chat_completions(State(state), axum::Json(req)).await;
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice(&bytes).expect("the direct handler must return JSON")
+    }
+
+    /// The gateway owns the tool half of the OpenAI surface: a `tools` request
+    /// must constrain sampling (same JSON grammar as the direct handler), parse
+    /// the output, and set `tool_calls` + `finish_reason` identically.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_tools_request_matches_the_direct_server() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let gateway = gateway_for(&path, &addr).await;
+
+        let body = r#"{"model":"tiny","messages":[{"role":"user","content":"What is the weather in Paris?"}],"max_tokens":16,"temperature":0.0,"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
+        let (status, got) = post_chat(gateway, body).await;
+        assert_eq!(status, StatusCode::OK);
+        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+
+        let req: crate::server::ChatCompletionRequest = serde_json::from_str(body).unwrap();
+        let direct = direct_chat_json(&path, req).await;
+
+        assert_eq!(
+            got["choices"][0]["message"], direct["choices"][0]["message"],
+            "the routed tools message must match the direct handler"
+        );
+        assert_eq!(
+            got["choices"][0]["finish_reason"],
+            direct["choices"][0]["finish_reason"]
+        );
+        assert_eq!(got["usage"], direct["usage"]);
     }
 }

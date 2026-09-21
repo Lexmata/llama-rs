@@ -273,10 +273,7 @@ fn main() {
         };
         // The flag wins; absent it, the config file's role decides; absent both
         // the process is `standalone` and never enters the cluster code.
-        let role = cli
-            .role
-            .and_then(RoleArg::cluster_role)
-            .or_else(|| file_section.as_ref().map(|s| s.role));
+        let role = resolve_role(cli.role, file_section.as_ref());
         if let Some(role) = role {
             let section = match build_cluster_section(
                 role,
@@ -546,6 +543,19 @@ fn read_cluster_section(
     )?))
 }
 
+/// Resolve the effective cluster role: the flag wins when present — including
+/// an explicit `--role standalone`, which must suppress a config file's
+/// `[cluster].role` rather than fall through to it — else the config file's
+/// role, else `None` (standalone).
+#[cfg(feature = "cluster")]
+fn resolve_role(flag: Option<RoleArg>, file: Option<&ClusterSection>) -> Option<Role> {
+    match flag {
+        Some(RoleArg::Standalone) => None,
+        Some(g) => g.cluster_role(),
+        None => file.map(|s| s.role),
+    }
+}
+
 /// Assemble the effective `[cluster]` section: the config-file section (when
 /// present) with the flags layered on top, flags winning.
 ///
@@ -631,7 +641,9 @@ fn ephemeral_secret() -> Vec<u8> {
 
 #[cfg(all(test, feature = "cluster"))]
 mod cluster_role_tests {
-    use super::{DEFAULT_PEER_PORT, build_cluster_section, read_cluster_section};
+    use super::{
+        DEFAULT_PEER_PORT, RoleArg, build_cluster_section, read_cluster_section, resolve_role,
+    };
     use llama_rs::cluster::{ClusterSection, Mode, Role, Secret};
 
     /// The flags map onto the section with the M1 defaults: replica mode and,
@@ -651,6 +663,37 @@ mod cluster_role_tests {
         let section = build_cluster_section(Role::Gateway, &seeds, Some(6000), None, None).unwrap();
         assert_eq!(section.seeds, seeds);
         assert_eq!(section.peer_port, 6000);
+    }
+
+    /// An explicit `--role standalone` must beat a config file's
+    /// `[cluster].role`: the flag is the user's most recent word. Collapsing
+    /// `Standalone` to `None` before consulting the file inverted that
+    /// precedence, so a file asking for `gateway` would silently win.
+    #[test]
+    fn an_explicit_standalone_flag_suppresses_a_config_file_role() {
+        let file = ClusterSection {
+            role: Role::Gateway,
+            mode: Mode::Replica,
+            secret: Secret::from_bytes(b"file-secret-from-config"),
+            seeds: vec!["10.9.9.9:50060".to_string()],
+            peer_port: 5555,
+        };
+        assert_eq!(
+            resolve_role(Some(RoleArg::Standalone), Some(&file)),
+            None,
+            "an explicit standalone flag must suppress the file's role"
+        );
+        assert_eq!(
+            resolve_role(Some(RoleArg::Worker), Some(&file)),
+            Some(Role::Worker),
+            "a role flag must beat the file"
+        );
+        assert_eq!(
+            resolve_role(None, Some(&file)),
+            Some(Role::Gateway),
+            "absent a flag the file's role decides"
+        );
+        assert_eq!(resolve_role(None, None), None, "absent both, standalone");
     }
 
     /// A config-file `[cluster]` section is the base layer: role, mode, seeds

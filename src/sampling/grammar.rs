@@ -1424,6 +1424,22 @@ impl GrammarSampler {
         }
     }
 
+    /// A sampler restricting generation to structurally valid JSON.
+    ///
+    /// The one constructor for the OpenAI tools path: the direct server handler
+    /// and the cluster gateway's JSON-constrained generation both build the
+    /// same `Grammar::Json(allow_any)` sampler here, so a routed tools request
+    /// samples under exactly the grammar the direct path uses.
+    pub fn json(vocab: impl Into<Arc<[String]>>) -> Self {
+        Self::new(
+            Grammar::Json(JsonGrammar {
+                allow_any: true,
+                ..Default::default()
+            }),
+            vocab,
+        )
+    }
+
     /// Net bracket delta of a string: `{`/`[` count minus `}`/`]` count.
     fn bracket_delta(s: &str) -> i32 {
         let mut d = 0;
@@ -1619,6 +1635,17 @@ mod tests {
 
         let mask = sampler.get_token_mask();
         assert!(mask[0]); // { should be allowed at start
+    }
+
+    /// The shared tools-path constructor builds the structural-JSON sampler the
+    /// direct handler and the cluster gateway both use: a leading `{` is
+    /// allowed, a letter is not.
+    #[test]
+    fn json_sampler_constructor_masks_like_the_json_grammar() {
+        let sampler = GrammarSampler::json(vec!["{".to_string(), "x".to_string()]);
+        let mask = sampler.get_token_mask();
+        assert!(mask[0], "`{{` must be allowed at the start");
+        assert!(!mask[1], "a letter cannot start a JSON document");
     }
 
     #[test]

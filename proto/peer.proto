@@ -37,7 +37,9 @@ message SamplingParams {
   optional uint64 seed = 7;
   uint32 max_tokens = 8;
   repeated uint32 stop_token_ids = 9;
-  optional string grammar = 10;  // GBNF; sampling-time, so it lives on the worker
+  // GBNF, or the reserved marker "@json" selecting the built-in structural-JSON
+  // grammar (the OpenAI tools path). Sampling-time, so it lives on the worker.
+  optional string grammar = 10;
 }
 
 message GenerateRequest {
