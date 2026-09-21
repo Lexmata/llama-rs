@@ -446,6 +446,11 @@ pub struct Qwen4ExpConfig {
     /// [`crate::model::qwen4exp::build_qwen4exp_model`] cross-checks that
     /// against the PLE table's own row width and `hidden_size`.
     pub ple_head_dim: usize,
+    /// Shared-expert FFN width (`{arch}.expert_shared_feed_forward_length`).
+    pub shared_expert_ff: usize,
+    /// Full-attention stride (`{arch}.full_attention_interval`), recorded
+    /// for the emitter; the schedule itself is `recurrent_layers`.
+    pub full_attention_interval: usize,
     /// Routed-expert scale (`{arch}.expert_weights_scale`). Qwen4Exp has no
     /// such scale — HF's `Qwen4ExpTextTopKRouter` only softmaxes, top-k's and
     /// renormalizes, and the released GGUF carries no key — so this is always
@@ -470,6 +475,8 @@ impl Default for Qwen4ExpConfig {
             ple_head_vocab_sizes: Vec::new(),
             ple_eos_token_id: 0,
             ple_head_dim: 0,
+            shared_expert_ff: 0,
+            full_attention_interval: 4,
             // The default: an absent key means an unscaled MoE.
             expert_weights_scale: 1.0,
         }

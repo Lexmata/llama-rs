@@ -1143,6 +1143,15 @@ impl HfConfig {
 
         let sliding_window = self.sliding_window.unwrap_or(0);
 
+        // Qwen4Exp keeps its schedule/PLE/SSM geometry in dedicated config
+        // types so the canonical `model_config_to_metadata` can emit it.
+        let (qsa, qwen4exp) = if matches!(self.architecture(), Architecture::Qwen4Exp) {
+            let (qe, qsa) = crate::model::qwen4exp::qwen4exp_from_hf(self, num_layers)?;
+            (Some(qsa), Some(qe))
+        } else {
+            (None, None)
+        };
+
         let mut config = ModelConfig {
             vocab_size,
             hidden_size,
@@ -1195,11 +1204,25 @@ impl HfConfig {
             } else {
                 None
             },
-            qsa: None,
-            qwen4exp: None,
+            qsa,
+            qwen4exp,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
+
+        if self.architecture() == Architecture::Qwen4Exp {
+            // The canonical ssm.* keys come from these generic fields.
+            let v_heads = self.linear_num_value_heads.unwrap_or(0);
+            config.ssm_conv_kernel = self.linear_conv_kernel_dim.unwrap_or(0);
+            config.ssm_d_inner = v_heads.saturating_mul(self.linear_value_head_dim.unwrap_or(0));
+            config.ssm_d_state = self.linear_key_head_dim.unwrap_or(0);
+            config.ssm_n_group = self.linear_num_key_heads.unwrap_or(0);
+            config.ssm_dt_rank = v_heads;
+            // The generic MoE emitter sources `expert_weights_norm` from
+            // `deepseek_moe.norm_topk_prob`; Qwen4Exp renormalizes top-k
+            // (HF's router does), so carry the flag there.
+            config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+        }
 
         // After building the base ModelConfig, add Gemma 4 heterogeneous attention
         if let Some(ref pattern) = self.sliding_window_pattern {

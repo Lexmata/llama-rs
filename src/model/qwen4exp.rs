@@ -61,6 +61,7 @@ use crate::gguf::GgufFile;
 use crate::model::config::{ModelConfig, QsaConfig, Qwen4ExpConfig, RopeType};
 use crate::model::deltanet::DeltaNetLayer;
 use crate::model::error::{ModelError, ModelResult};
+use crate::model::hf_config::HfConfig;
 use crate::model::layers::{FfnLayer, Linear, RMSNorm};
 use crate::model::loader::{ModelSource, load_deltanet_layer, load_moe_layer};
 use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
@@ -3806,6 +3807,154 @@ where
 /// (`output_hc_*`) *is* the final norm, and every layer runs
 /// `PLE? -> hc_mix -> (GDN|QSA) -> hc_combine -> hc_mix -> MoE ->
 /// hc_combine`.
+/// Build the runtime `Qwen4ExpConfig`/`QsaConfig` from a HuggingFace config,
+/// so the converter emits the qwen4exp geometry through the canonical
+/// `model_config_to_metadata` (driven from `ModelConfig`) instead of a second,
+/// parallel emitter. The three PLE hash buffers are not in `config.json`; the
+/// converter fills them in afterwards.
+pub(crate) fn qwen4exp_from_hf(
+    cfg: &HfConfig,
+    num_layers: usize,
+) -> ModelResult<(Qwen4ExpConfig, QsaConfig)> {
+    let missing =
+        |k: &str| ModelError::ConfigError(format!("qwen4exp: missing {k} in config.json"));
+
+    let hc_count = cfg.hc_count.ok_or_else(|| missing("hc_count"))?;
+    let hc_low_rank = cfg.hc_lowrank.ok_or_else(|| missing("hc_lowrank"))?;
+    let idx_n_heads = cfg
+        .indexer_n_heads
+        .ok_or_else(|| missing("indexer_n_heads"))?;
+    let idx_head_dim = cfg
+        .indexer_head_dim
+        .ok_or_else(|| missing("indexer_head_dim"))?;
+    let idx_top_k = cfg
+        .indexer_budget
+        .ok_or_else(|| missing("indexer_budget"))?;
+    let idx_ratio = cfg.indexer_compress_ratio.unwrap_or(0);
+
+    let layer_types: Vec<String> = match &cfg.layer_types {
+        Some(t) if t.len() == num_layers => t.clone(),
+        Some(t) => {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp: layer_types has {} entries, expected {num_layers}",
+                t.len()
+            )));
+        }
+        None => {
+            let interval = cfg.full_attention_interval.unwrap_or(4);
+            if interval == 0 {
+                return Err(ModelError::ConfigError(
+                    "qwen4exp: full_attention_interval must be nonzero".into(),
+                ));
+            }
+            (0..num_layers)
+                .map(|i| {
+                    if (i + 1) % interval == 0 {
+                        "qwen_sparse_attention"
+                    } else {
+                        "linear_attention"
+                    }
+                    .to_string()
+                })
+                .collect()
+        }
+    };
+    if layer_types.iter().any(|t| t == "qwen_sparse_attention")
+        && cfg.indexer_compress_ratio.is_none()
+    {
+        return Err(ModelError::ConfigError(
+            "qwen4exp: missing indexer_compress_ratio for a qwen_sparse_attention layer".into(),
+        ));
+    }
+    for (i, t) in layer_types.iter().enumerate() {
+        if t != "linear_attention" && t != "qwen_sparse_attention" {
+            return Err(ModelError::ConfigError(format!(
+                "qwen4exp: layer_types[{i}] = {t:?} is neither linear_attention nor \
+                 qwen_sparse_attention"
+            )));
+        }
+    }
+    let recurrent_layers: Vec<bool> = layer_types
+        .iter()
+        .map(|t| t == "linear_attention")
+        .collect();
+    let compress_ratios: Vec<u32> = layer_types
+        .iter()
+        .map(|t| {
+            if t == "qwen_sparse_attention" {
+                idx_ratio as u32
+            } else {
+                0
+            }
+        })
+        .collect();
+
+    let ple_ids = cfg
+        .ple_layer_ids
+        .clone()
+        .ok_or_else(|| missing("ple_layer_ids"))?;
+    let ple_layers: Vec<bool> = (0..num_layers)
+        .map(|i| ple_ids.contains(&(i + 1)))
+        .collect();
+
+    let ple_ngram_size = cfg.ngram_size.unwrap_or(0);
+    let ple_heads_per_ngram = cfg.heads_per_ngram.unwrap_or(0);
+    let ple_conv_kernel = cfg.ple_conv_kernel_size.unwrap_or(0);
+    let ple_head_dim = if ple_layers.iter().any(|&p| p) {
+        let total = ple_ngram_size
+            .checked_sub(1)
+            .and_then(|n| n.checked_mul(ple_heads_per_ngram))
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "qwen4exp: ngram_size {ple_ngram_size} * heads_per_ngram \
+                     {ple_heads_per_ngram} is invalid"
+                ))
+            })?;
+        if total == 0 {
+            return Err(ModelError::ConfigError(
+                "qwen4exp: (ngram_size - 1) * heads_per_ngram is zero".into(),
+            ));
+        }
+        cfg.ple_embed_dim.unwrap_or(cfg.hidden_size.unwrap_or(0)) / total
+    } else {
+        0
+    };
+
+    let ple_eos_token_id = match cfg.eos_token_id.as_ref() {
+        Some(serde_json::Value::Number(n)) => n.as_u64(),
+        Some(serde_json::Value::Array(a)) => a.first().and_then(|x| x.as_u64()),
+        _ => None,
+    }
+    .map(|n| n as u32)
+    .ok_or_else(|| ModelError::ConfigError("qwen4exp: eos_token_id is not an integer".into()))?;
+
+    Ok((
+        Qwen4ExpConfig {
+            compress_ratios,
+            recurrent_layers,
+            ple_layers,
+            hc_count,
+            hc_low_rank,
+            ple_ngram_size,
+            ple_heads_per_ngram,
+            ple_conv_kernel,
+            ple_layer_multipliers: Vec::new(),
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_eos_token_id,
+            ple_head_dim,
+            shared_expert_ff: cfg.shared_expert_intermediate_size.unwrap_or(0),
+            full_attention_interval: cfg.full_attention_interval.unwrap_or(4),
+            expert_weights_scale: 1.0,
+        },
+        QsaConfig {
+            index_n_heads: idx_n_heads,
+            index_head_dim: idx_head_dim,
+            index_top_k: idx_top_k,
+        },
+    ))
+}
+
 pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpModel> {
     let arch = source.architecture();
     if !matches!(arch, Architecture::Qwen4Exp) {
@@ -7122,6 +7271,66 @@ pub(crate) mod tests {
              greedy {gours:?}",
             probes.len()
         );
+    }
+
+    /// The qwen4exp geometry must survive the canonical round trip
+    /// `HfConfig -> ModelConfig -> GGUF -> ModelConfig`. This is the oracle the
+    /// retired second emitter bypassed: the converter now emits through
+    /// `model_config_to_metadata`, so `parse_config` must rebuild the same
+    /// `Qwen4ExpConfig`/`QsaConfig` from the file.
+    #[test]
+    fn qwen4exp_metadata_round_trips_through_model_config() {
+        use crate::gguf::{GgmlType, GgufBuilder, GgufFile, TensorToWrite};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen4exp/hf_reference/config.json");
+        let hf = HfConfig::from_json(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let mut config = hf.to_model_config().unwrap();
+        // The PLE hash buffers are not in `config.json`; the converter
+        // injects them from the SafeTensors tensors, so the round-trip
+        // oracle must too.
+        if let Some(qe) = config.qwen4exp.as_mut() {
+            let heads = qe.ple_ngram_size.saturating_sub(1) * qe.ple_heads_per_ngram;
+            qe.ple_layer_multipliers = vec![0u64; qe.ple_ngram_size];
+            qe.ple_head_offsets = vec![0u32; heads];
+            qe.ple_head_vocab_sizes = vec![1u32; heads];
+        }
+        assert!(
+            config.qwen4exp.is_some(),
+            "the fixture is a qwen4exp config"
+        );
+
+        let mut b = GgufBuilder::new().version(3).architecture("qwen4exp");
+        for (k, v) in crate::convert::metadata::model_config_to_metadata(&config, "qwen4exp") {
+            b = b.metadata(k, v);
+        }
+        b = b.tensor(TensorToWrite::new(
+            "token_embd.weight",
+            vec![4, 4],
+            GgmlType::F32,
+            vec![0u8; 4 * 4 * 4],
+        ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let gguf_path = dir.path().join("rt.gguf");
+        b.write_to_file(&gguf_path).unwrap();
+
+        let gguf = GgufFile::open(&gguf_path).unwrap();
+        let parsed =
+            crate::model::loader::ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp)
+                .unwrap();
+        let qe = parsed.qwen4exp.expect("parsed qwen4exp");
+        let want = config.qwen4exp.as_ref().unwrap();
+        assert_eq!(qe.compress_ratios, want.compress_ratios);
+        assert_eq!(qe.recurrent_layers, want.recurrent_layers);
+        assert_eq!(qe.ple_layers, want.ple_layers);
+        assert_eq!(qe.hc_count, want.hc_count);
+        assert_eq!(qe.hc_low_rank, want.hc_low_rank);
+        assert_eq!(
+            parsed.qsa.as_ref().unwrap().index_top_k,
+            config.qsa.as_ref().unwrap().index_top_k
+        );
+        assert_eq!(parsed.ssm_d_inner, config.ssm_d_inner);
+        assert_eq!(parsed.ssm_conv_kernel, config.ssm_conv_kernel);
     }
 
     fn load_qwen4exp_model(

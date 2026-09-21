@@ -104,12 +104,15 @@ fn architecture_metadata(
     loader: &SafeTensorsLoader,
     arch: &str,
 ) -> Result<Vec<(String, MetadataValue)>, GgufError> {
-    if loader.architecture() == crate::model::Architecture::Qwen4Exp {
-        let ple = super::qwen4exp::ple_consts(loader)?;
-        super::qwen4exp::metadata(loader.hf_config(), arch, ple.as_ref())
-    } else {
-        Ok(model_config_to_metadata(loader.config(), arch))
+    // Qwen4Exp's geometry is already on `ModelConfig` (built from the HF config
+    // by `to_model_config`); the only extra is the PLE hash buffers, which are
+    // not in `config.json` and are injected here. Everything then goes through
+    // the one canonical emitter.
+    let mut config = loader.config().clone();
+    if config.qwen4exp.is_some() {
+        super::qwen4exp::inject_ple(&mut config, loader)?;
     }
+    Ok(model_config_to_metadata(&config, arch))
 }
 
 /// Convert a local SafeTensors directory to a (possibly split) GGUF.

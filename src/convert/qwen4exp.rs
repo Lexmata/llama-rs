@@ -83,23 +83,19 @@ fn read_u64_buffer(loader: &SafeTensorsLoader, hf_name: &str) -> Result<Vec<u64>
         .collect())
 }
 
-fn u32_kv(kv: &mut Vec<(String, MetadataValue)>, arch: &str, key: &str, v: usize) {
-    kv.push((format!("{arch}.{key}"), MetadataValue::Uint32(v as u32)));
-}
-
-fn u32_array(vals: &[u32]) -> MetadataValue {
+pub(crate) fn u32_array(vals: &[u32]) -> MetadataValue {
     MetadataValue::Array(MetadataArray {
         values: vals.iter().map(|&v| MetadataValue::Uint32(v)).collect(),
     })
 }
 
-fn i32_array(vals: &[i32]) -> MetadataValue {
+pub(crate) fn i32_array(vals: &[i32]) -> MetadataValue {
     MetadataValue::Array(MetadataArray {
         values: vals.iter().map(|&v| MetadataValue::Int32(v)).collect(),
     })
 }
 
-fn u64_array(vals: &[u64]) -> MetadataValue {
+pub(crate) fn u64_array(vals: &[u64]) -> MetadataValue {
     MetadataValue::Array(MetadataArray {
         values: vals.iter().map(|&v| MetadataValue::Uint64(v)).collect(),
     })
@@ -120,273 +116,33 @@ fn eos_token_id(hf: &HfConfig) -> Result<u32, GgufError> {
         .ok_or_else(|| GgufError::InvalidData("qwen4exp: eos_token_id is not an integer".into()))
 }
 
-/// Emit the `qwen4exp.*` metadata `parse_qwen4exp_config` and the shared
-/// `parse_config` reads require, plus `general.architecture`.
-pub(crate) fn metadata(
-    hf: &HfConfig,
-    arch: &str,
-    ple: Option<&PleConsts>,
-) -> Result<Vec<(String, MetadataValue)>, GgufError> {
-    let missing = |k: &str| GgufError::InvalidData(format!("qwen4exp: missing {k} in config.json"));
-
-    let hidden = hf.hidden_size.ok_or_else(|| missing("hidden_size"))?;
-    let vocab = hf.vocab_size.ok_or_else(|| missing("vocab_size"))?;
-    let n_layers = hf
-        .num_hidden_layers
-        .ok_or_else(|| missing("num_hidden_layers"))?;
-    let n_heads = hf
-        .num_attention_heads
-        .ok_or_else(|| missing("num_attention_heads"))?;
-    let n_kv = hf.num_key_value_heads.unwrap_or(n_heads);
-    let head_dim = hf.head_dim.ok_or_else(|| missing("head_dim"))?;
-    let ctx = hf.max_position_embeddings.unwrap_or(0);
-    let eps = hf.rms_norm_eps.unwrap_or(1e-5);
-
-    let hc_count = hf.hc_count.ok_or_else(|| missing("hc_count"))?;
-    let hc_low_rank = hf.hc_lowrank.ok_or_else(|| missing("hc_lowrank"))?;
-    let idx_n_heads = hf
-        .indexer_n_heads
-        .ok_or_else(|| missing("indexer_n_heads"))?;
-    let idx_head_dim = hf
-        .indexer_head_dim
-        .ok_or_else(|| missing("indexer_head_dim"))?;
-    let idx_top_k = hf.indexer_budget.ok_or_else(|| missing("indexer_budget"))?;
-    let idx_ratio = hf.indexer_compress_ratio.unwrap_or(0);
-
-    let n_experts = hf.num_experts.ok_or_else(|| missing("num_experts"))?;
-    let used_experts = hf
-        .num_experts_per_tok
-        .ok_or_else(|| missing("num_experts_per_tok"))?;
-    let expert_ff = hf
-        .moe_intermediate_size
-        .ok_or_else(|| missing("moe_intermediate_size"))?;
-    let shared_ff = hf.shared_expert_intermediate_size.unwrap_or(0);
-
-    let conv = hf
-        .linear_conv_kernel_dim
-        .ok_or_else(|| missing("linear_conv_kernel_dim"))?;
-    let v_heads = hf
-        .linear_num_value_heads
-        .ok_or_else(|| missing("linear_num_value_heads"))?;
-    let v_head_dim = hf
-        .linear_value_head_dim
-        .ok_or_else(|| missing("linear_value_head_dim"))?;
-    let k_head_dim = hf
-        .linear_key_head_dim
-        .ok_or_else(|| missing("linear_key_head_dim"))?;
-    let k_heads = hf
-        .linear_num_key_heads
-        .ok_or_else(|| missing("linear_num_key_heads"))?;
-
-    let rope_base = hf.rope_theta.unwrap_or(10000.0);
-    let prf = hf.partial_rotary_factor.unwrap_or(1.0);
-    let rope_dims = (head_dim as f32 * prf) as usize;
-
-    // ---- layer schedule ----
-    // HF `layer_types` when present, else derived from the attention stride.
-    // `attention.compress_ratios` MUST carry the per-layer QSA block size
-    // (`indexer_compress_ratio` on sparse layers, 0 elsewhere); emitting all
-    // zeros silently skips QSA.
-    let layer_types: Vec<String> = match &hf.layer_types {
-        Some(t) if t.len() == n_layers => t.clone(),
-        Some(t) => {
-            return Err(GgufError::InvalidData(format!(
-                "qwen4exp: layer_types has {} entries, expected {n_layers}",
-                t.len()
-            )));
-        }
-        None => {
-            let interval = hf.full_attention_interval.unwrap_or(4);
-            if interval == 0 {
-                return Err(GgufError::InvalidData(
-                    "qwen4exp: full_attention_interval must be nonzero".into(),
-                ));
-            }
-            (0..n_layers)
-                .map(|i| {
-                    if (i + 1) % interval == 0 {
-                        "qwen_sparse_attention"
-                    } else {
-                        "linear_attention"
-                    }
-                    .to_string()
-                })
-                .collect()
-        }
+/// Fill the PLE hash buffers into an already-built `ModelConfig.qwen4exp`.
+/// The buffers are the only qwen4exp values not in `config.json`, so the
+/// converter injects them before the canonical emitter runs; every other key
+/// comes from `ModelConfig` (built by `HfConfig::to_model_config`).
+pub(crate) fn inject_ple(
+    config: &mut crate::model::ModelConfig,
+    loader: &SafeTensorsLoader,
+) -> Result<(), GgufError> {
+    let Some(consts) = ple_consts(loader)? else {
+        return Ok(());
     };
-    // A sparse layer needs its block size. Refusing a missing ratio keeps the
-    // converter from emitting the all-zero schedule the loader now warns about.
-    if layer_types.iter().any(|t| t == "qwen_sparse_attention")
-        && hf.indexer_compress_ratio.is_none()
-    {
-        return Err(GgufError::InvalidData(
-            "qwen4exp: missing indexer_compress_ratio for a qwen_sparse_attention layer".into(),
-        ));
-    }
-    // A type this build does not know is refused rather than silently treated
-    // as dense: an unrecognized sparse-layer spelling would otherwise emit a
-    // zero block schedule and disable QSA without a word.
-    for (i, t) in layer_types.iter().enumerate() {
-        if t != "linear_attention" && t != "qwen_sparse_attention" {
-            return Err(GgufError::InvalidData(format!(
-                "qwen4exp: layer_types[{i}] = {t:?} is neither linear_attention nor qwen_sparse_attention"
-            )));
-        }
-    }
-    let recurrent: Vec<u32> = layer_types
-        .iter()
-        .map(|t| u32::from(t == "linear_attention"))
-        .collect();
-    let compress: Vec<u32> = layer_types
-        .iter()
-        .map(|t| {
-            if t == "qwen_sparse_attention" {
-                idx_ratio as u32
-            } else {
-                0
-            }
-        })
-        .collect();
-
-    let mut kv: Vec<(String, MetadataValue)> = Vec::new();
-    kv.push((
-        "general.architecture".to_string(),
-        MetadataValue::String(arch.to_string()),
-    ));
-
-    u32_kv(&mut kv, arch, "vocab_size", vocab);
-    u32_kv(&mut kv, arch, "embedding_length", hidden);
-    u32_kv(&mut kv, arch, "block_count", n_layers);
-    u32_kv(&mut kv, arch, "context_length", ctx);
-    u32_kv(&mut kv, arch, "attention.head_count", n_heads);
-    u32_kv(&mut kv, arch, "attention.head_count_kv", n_kv);
-    u32_kv(&mut kv, arch, "attention.key_length", head_dim);
-    u32_kv(&mut kv, arch, "attention.value_length", head_dim);
-    kv.push((
-        format!("{arch}.attention.layer_norm_rms_epsilon"),
-        MetadataValue::Float32(eps),
-    ));
-    kv.push((
-        format!("{arch}.rope.freq_base"),
-        MetadataValue::Float32(rope_base),
-    ));
-    u32_kv(&mut kv, arch, "rope.dimension_count", rope_dims);
-    // Text-only M-RoPE is standard RoPE; the oracle pins the four-section
-    // form regardless of the multimodal `mrope_section`.
-    kv.push((
-        format!("{arch}.rope.dimension_sections"),
-        i32_array(&[1, 1, 1, 1]),
-    ));
-
-    u32_kv(&mut kv, arch, "hyper_connection.count", hc_count);
-    u32_kv(&mut kv, arch, "hyper_connection.low_rank", hc_low_rank);
-    u32_kv(&mut kv, arch, "attention.indexer.head_count", idx_n_heads);
-    u32_kv(&mut kv, arch, "attention.indexer.key_length", idx_head_dim);
-    u32_kv(&mut kv, arch, "attention.indexer.top_k", idx_top_k);
-    kv.push((
-        format!("{arch}.attention.compress_ratios"),
-        u32_array(&compress),
-    ));
-    kv.push((
-        format!("{arch}.attention.recurrent_layers"),
-        u32_array(&recurrent),
-    ));
-    u32_kv(
-        &mut kv,
-        arch,
-        "full_attention_interval",
-        hf.full_attention_interval.unwrap_or(4),
-    );
-
-    u32_kv(&mut kv, arch, "expert_count", n_experts);
-    u32_kv(&mut kv, arch, "expert_used_count", used_experts);
-    u32_kv(&mut kv, arch, "expert_feed_forward_length", expert_ff);
-    u32_kv(
-        &mut kv,
-        arch,
-        "expert_shared_feed_forward_length",
-        shared_ff,
-    );
-    if hf.norm_topk_prob == Some(true) {
-        kv.push((
-            format!("{arch}.expert_weights_norm"),
-            MetadataValue::Bool(true),
-        ));
-    }
-
-    u32_kv(&mut kv, arch, "ssm.conv_kernel", conv);
-    let inner = v_heads
-        .checked_mul(v_head_dim)
-        .ok_or_else(|| GgufError::InvalidData("qwen4exp: ssm.inner_size overflows".into()))?;
-    u32_kv(&mut kv, arch, "ssm.inner_size", inner);
-    u32_kv(&mut kv, arch, "ssm.state_size", k_head_dim);
-    u32_kv(&mut kv, arch, "ssm.time_step_rank", v_heads);
-    u32_kv(&mut kv, arch, "ssm.group_count", k_heads);
-
-    // ---- PLE ----
-    // Required, not defaulted: absent and empty are indistinguishable under
-    // `unwrap_or_default()`, and treating a missing key as "no PLE" silently
-    // drops the per-layer embedding path from a checkpoint that has the
-    // tensors. The HuggingFace oracle reads this key directly and fails loudly.
-    let ple_ids = hf
-        .ple_layer_ids
-        .clone()
-        .ok_or_else(|| missing("ple_layer_ids"))?;
-    let ple_layers: Vec<u32> = (0..n_layers)
-        .filter(|i| ple_ids.contains(&(i + 1)))
-        .map(|i| i as u32)
-        .collect();
-    kv.push((format!("{arch}.ple.layers"), u32_array(&ple_layers)));
-    if !ple_layers.is_empty() {
-        let ngram = hf.ngram_size.ok_or_else(|| missing("ngram_size"))?;
-        let per_ngram = hf
-            .heads_per_ngram
-            .ok_or_else(|| missing("heads_per_ngram"))?;
-        let ple_conv = hf
-            .ple_conv_kernel_size
-            .ok_or_else(|| missing("ple_conv_kernel_size"))?;
-        let total_ngram_heads = ngram
-            .checked_sub(1)
-            .and_then(|n| n.checked_mul(per_ngram))
-            .ok_or_else(|| {
-                GgufError::InvalidData(format!(
-                    "qwen4exp: ngram_size {ngram} * heads_per_ngram {per_ngram} is invalid"
-                ))
-            })?;
-        if total_ngram_heads == 0 {
-            return Err(GgufError::InvalidData(
-                "qwen4exp: (ngram_size - 1) * heads_per_ngram is zero".into(),
-            ));
-        }
-        let row_width = hf.ple_embed_dim.unwrap_or(hidden) / total_ngram_heads;
-        u32_kv(&mut kv, arch, "ple.ngram_size", ngram);
-        u32_kv(&mut kv, arch, "ple.heads_per_ngram", per_ngram);
-        u32_kv(&mut kv, arch, "ple.conv_kernel", ple_conv);
-        u32_kv(
-            &mut kv,
-            arch,
-            "ple.eos_token_id",
-            eos_token_id(hf)? as usize,
-        );
-        u32_kv(&mut kv, arch, "embedding_length_per_layer_input", row_width);
-        let consts = ple.ok_or_else(|| {
-            GgufError::InvalidData("qwen4exp: PLE layer declared but constants missing".into())
-        })?;
-        kv.push((
-            format!("{arch}.ple.layer_multipliers"),
-            u64_array(&consts.layer_multipliers),
-        ));
-        kv.push((
-            format!("{arch}.ple.head_offsets"),
-            u64_array(&consts.head_offsets),
-        ));
-        kv.push((
-            format!("{arch}.ple.head_vocab_sizes"),
-            u64_array(&consts.head_vocab_sizes),
-        ));
-    }
-
-    Ok(kv)
+    let Some(qe) = config.qwen4exp.as_mut() else {
+        return Ok(());
+    };
+    let narrow = |vals: &[u64], what: &str| -> Result<Vec<u32>, GgufError> {
+        vals.iter()
+            .map(|&v| {
+                u32::try_from(v).map_err(|_| {
+                    GgufError::InvalidData(format!("qwen4exp: PLE {what} {v} exceeds u32"))
+                })
+            })
+            .collect()
+    };
+    qe.ple_layer_multipliers = consts.layer_multipliers;
+    qe.ple_head_offsets = narrow(&consts.head_offsets, "head offset")?;
+    qe.ple_head_vocab_sizes = narrow(&consts.head_vocab_sizes, "head vocab size")?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -409,9 +165,9 @@ mod tests {
     }
 
     fn err(hf: &HfConfig) -> String {
-        match metadata(hf, "qwen4exp", None) {
-            Err(GgufError::InvalidData(m)) => m,
-            other => panic!("expected InvalidData, got {other:?}"),
+        match crate::model::qwen4exp::qwen4exp_from_hf(hf, 4) {
+            Err(crate::model::ModelError::ConfigError(m)) => m,
+            other => panic!("expected ConfigError, got {other:?}"),
         }
     }
 

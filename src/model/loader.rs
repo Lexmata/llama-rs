@@ -2015,6 +2015,12 @@ impl ModelLoader {
                 ple_head_vocab_sizes: ple.head_vocab_sizes,
                 ple_eos_token_id: ple.eos_token_id,
                 ple_head_dim: ple.head_dim,
+                shared_expert_ff: data
+                    .get_u32(&format!("{arch}.expert_shared_feed_forward_length"))
+                    .unwrap_or(0) as usize,
+                full_attention_interval: data
+                    .get_u32(&format!("{arch}.full_attention_interval"))
+                    .unwrap_or(4) as usize,
                 expert_weights_scale,
             },
             QsaConfig {
@@ -2192,7 +2198,8 @@ impl ModelLoader {
                     as usize;
                 let hd = get_u32(&format!("{}.attention.key_length", arch))
                     .map(|v| v as usize)
-                    .unwrap_or(hidden_size / nh);
+                    // `nh` is file-controlled; a zero would divide by zero.
+                    .unwrap_or(hidden_size / nh.max(1));
                 (nh, nkv, hd)
             };
 
