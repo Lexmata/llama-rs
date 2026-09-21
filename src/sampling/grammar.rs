@@ -253,6 +253,20 @@ impl JsonPrefixState {
         matches!(c, ' ' | '\t' | '\n' | '\r')
     }
 
+    /// True once a single well-formed JSON value has been fully consumed.
+    ///
+    /// All containers must be closed, no lexeme may be in progress (an
+    /// unterminated string or a `12` that could still become `123` is
+    /// incomplete), and a top-level value must have landed. The grammar only
+    /// accepts an object or array at the top level, so scalars are never
+    /// reported complete. A prose check on the first/last character is not
+    /// enough: a nested payload such as
+    /// `{"tool_calls":[{"name":"x","arguments":{}}}` starts with `{` and ends
+    /// with `}` while its array and root object are still open.
+    fn is_complete(&self) -> bool {
+        self.stack.is_empty() && matches!(self.lex, Lex::None) && self.expect == Expect::AfterValue
+    }
+
     fn feed(&mut self, c: char) -> bool {
         loop {
             match self.lex {
@@ -1397,13 +1411,14 @@ pub struct GrammarSampler {
     generated: String,
     /// Token vocabulary for filtering
     vocab: Vec<String>,
-    /// Incremental bracket depth of `generated` (`{`/`[` minus `}`/`]`).
-    ///
-    /// Maintained across `record_token`/`reset` for cheap balance inspection.
-    /// Invariant: always equals the bracket delta of `generated`.
-    json_depth: i32,
     /// Structural-JSON validator state advanced across `record_token`/`reset`.
     json_state: JsonPrefixState,
+    /// Set once a recorded character is rejected by the JSON grammar.
+    ///
+    /// A rejected character proves `generated` is not valid JSON, so it must
+    /// never be reported complete — even if a later closer happens to leave
+    /// `json_state` balanced.
+    json_tainted: bool,
 }
 
 impl GrammarSampler {
@@ -1413,22 +1428,9 @@ impl GrammarSampler {
             grammar,
             generated: String::new(),
             vocab,
-            json_depth: 0,
             json_state: JsonPrefixState::new(),
+            json_tainted: false,
         }
-    }
-
-    /// Net bracket delta of a string: `{`/`[` count minus `}`/`]` count.
-    fn bracket_delta(s: &str) -> i32 {
-        let mut d = 0;
-        for c in s.chars() {
-            match c {
-                '{' | '[' => d += 1,
-                '}' | ']' => d -= 1,
-                _ => {}
-            }
-        }
-        d
     }
 
     /// Get mask of allowed tokens (true = allowed, false = blocked)
@@ -1509,13 +1511,22 @@ impl GrammarSampler {
     /// Record a generated token
     pub fn record_token(&mut self, token: &str) {
         self.generated.push_str(token);
-        // Keep the cached JSON bracket depth in sync with `generated`.
-        self.json_depth += Self::bracket_delta(token);
 
         // Advance the structural-JSON validator only when JSON-constrained.
+        // Any rejected character taints the document: it can never be a valid
+        // complete JSON value, so `is_complete` must not report success.
         if matches!(self.grammar, Grammar::Json(_)) {
             for c in token.chars() {
-                let _ = self.json_state.feed(c);
+                if !self.json_state.feed(c) {
+                    if !self.json_tainted {
+                        tracing::debug!(
+                            rejected = ?c,
+                            "json grammar rejected input; document can no longer complete"
+                        );
+                    }
+                    self.json_tainted = true;
+                    break;
+                }
             }
         }
 
@@ -1538,8 +1549,8 @@ impl GrammarSampler {
     /// Reset the sampler state
     pub fn reset(&mut self) {
         self.generated.clear();
-        self.json_depth = 0;
         self.json_state = JsonPrefixState::new();
+        self.json_tainted = false;
         match &mut self.grammar {
             Grammar::Regex(r) => r.reset(),
             Grammar::Gbnf(g) => g.reset(),
@@ -1547,20 +1558,30 @@ impl GrammarSampler {
         }
     }
 
-    /// Check if generation is complete according to grammar
+    /// Check if generation is complete according to grammar.
+    ///
+    /// For `Grammar::Json` completeness is structural: every container closed,
+    /// no string/number lexeme mid-flight, and a top-level object or array
+    /// consumed — and the document must not have been tainted by rejected
+    /// input. Always `false` for `Grammar::None`, `Grammar::Regex`, and
+    /// `Grammar::Gbnf`; for `Grammar::Choice`, exact equality with a choice.
     pub fn is_complete(&self) -> bool {
         match &self.grammar {
             Grammar::None => false,
-            Grammar::Json(_) => {
-                let trimmed = self.generated.trim();
-                (trimmed.starts_with('{') && trimmed.ends_with('}'))
-                    || (trimmed.starts_with('[') && trimmed.ends_with(']'))
-            }
+            Grammar::Json(_) => !self.json_tainted && self.json_state.is_complete(),
             Grammar::Choice(choices) => choices.iter().any(|c| c == &self.generated),
             _ => false,
         }
     }
 }
+
+/// A nested tool-call payload split at the truncation point the JSON grammar
+/// used to stop at. Shared by the grammar and server-handler tests.
+#[cfg(test)]
+pub(crate) const NESTED_TOOL_CALL_TOKENS: [&str; 2] = [
+    r#"{"tool_calls":[{"name":"bash","arguments":{"command":"ls /tmp"}}"#,
+    "]}",
+];
 
 #[cfg(test)]
 mod tests {
@@ -1570,6 +1591,189 @@ mod tests {
     fn test_json_grammar() {
         let grammar = JsonGrammar::any();
         assert!(grammar.allow_any);
+    }
+
+    fn json_sampler() -> GrammarSampler {
+        GrammarSampler::new(Grammar::Json(JsonGrammar::any()), Vec::new())
+    }
+
+    /// Record each piece in order and report whether the grammar considers the
+    /// accumulated text a finished document.
+    fn complete_after_tokens(tokens: &[&str]) -> bool {
+        let mut gs = json_sampler();
+        for token in tokens {
+            gs.record_token(token);
+        }
+        gs.is_complete()
+    }
+
+    #[test]
+    fn test_json_complete_only_when_balanced() {
+        // Inner object and arguments object have closed, so the text starts
+        // with `{` and ends with `}` — but the array and root object are still
+        // open. This is the shape of every OpenAI tool call.
+        let mut gs = json_sampler();
+        gs.record_token(NESTED_TOOL_CALL_TOKENS[0]);
+        assert!(
+            !gs.is_complete(),
+            "truncated nested JSON must not be complete"
+        );
+
+        gs.record_token("]");
+        assert!(!gs.is_complete(), "array closed but root object still open");
+
+        gs.record_token("}");
+        assert!(gs.is_complete(), "balanced document is complete");
+    }
+
+    #[test]
+    fn test_json_object_complete() {
+        let mut gs = json_sampler();
+        gs.record_token(r#"{"a": 1}"#);
+        assert!(gs.is_complete());
+    }
+
+    #[test]
+    fn test_json_brace_inside_string_is_not_complete() {
+        let mut gs = json_sampler();
+        gs.record_token(r#"{"key": "}"#);
+        assert!(
+            !gs.is_complete(),
+            "brace inside a string is not a closing brace"
+        );
+        // The same brace, with the string closed, is a balanced document.
+        gs.record_token(r#""}"#);
+        assert!(gs.is_complete());
+    }
+
+    #[test]
+    fn test_json_truncated_shapes_are_not_complete() {
+        for (label, text) in [
+            ("empty", ""),
+            ("whitespace", "  \n"),
+            ("open object", "{"),
+            ("open array", "["),
+            ("missing closer", r#"[{"a":1}"#),
+            ("key with no value", r#"{"a":"#),
+            ("int mid-number", r#"{"a": 1"#),
+            ("negative mid-number", r#"{"a": -"#),
+            ("fraction mid-number", r#"{"a": 1."#),
+            ("exponent mid-number", r#"{"a": 1e"#),
+            ("unterminated string", r#"{"a":"x"#),
+        ] {
+            assert!(
+                !complete_after_tokens(&[text]),
+                "{label} must not be complete: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_json_rejected_input_never_completes() {
+        // Each of these is invalid JSON; the mismatched closer is the dangerous
+        // one because it leaves the opening brace closed again.
+        for (label, text) in [
+            ("mismatched closer", r#"{]}"#),
+            ("closer inside object", r#"{"a":1]}"#),
+            ("leading zero", r#"{"a": 01}"#),
+            ("double comma", r#"{"a":1,,"b":2}"#),
+            ("trailing comma", r#"{"a":1,}"#),
+            ("bare word", r#"{"a":tru}"#),
+            ("two decimal points", r#"{"a":1.2.3}"#),
+            ("dangling exponent", r#"{"a":1e}"#),
+            ("exponent sign without digit", r#"{"a":1e+}"#),
+            ("lone minus", r#"{"a":-}"#),
+            ("trailing decimal point", r#"{"a":1.}"#),
+            ("literal newline in string", "{\"a\":\"x\ny\"}"),
+            ("trailing junk after object", "{}{}"),
+        ] {
+            assert!(
+                !complete_after_tokens(&[text]),
+                "{label} must not be complete: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_json_taint_persists_across_tokens() {
+        // The rejected `]` and the closing `}` arrive as separate tokens; the
+        // document must stay incomplete after both, not just within one token.
+        let mut gs = json_sampler();
+        gs.record_token("{");
+        assert!(!gs.is_complete());
+        gs.record_token("]"); // mismatched closer, rejected
+        gs.record_token("}"); // would balance the object if the taint were lost
+        assert!(
+            !gs.is_complete(),
+            "a rejection in an earlier token must still poison the document"
+        );
+    }
+
+    #[test]
+    fn test_json_reset_clears_taint() {
+        let mut gs = json_sampler();
+        gs.record_token(r#"{]}"#);
+        assert!(!gs.is_complete());
+        gs.reset();
+        gs.record_token(r#"{"a":1}"#);
+        assert!(gs.is_complete(), "reset must clear the rejection flag");
+    }
+
+    #[test]
+    fn test_json_escaped_brace_in_string_is_complete() {
+        // An escaped quote then a brace is string content, and the object is
+        // balanced; this must complete even though it ends with `}`.
+        assert!(complete_after_tokens(&[r#"{"a":"\"}"}"#]));
+        assert!(complete_after_tokens(&[r#"{"a":"\\"}"#]));
+    }
+
+    #[test]
+    fn test_json_closed_forms_are_complete() {
+        for (label, text) in [
+            ("empty object", "{}"),
+            ("empty array", "[]"),
+            ("array of object", r#"[{"a":1}]"#),
+            ("bool", r#"{"a":true}"#),
+            ("null", r#"{"a":null}"#),
+            ("string with brace", r#"{"a":"}"}"#),
+            ("trailing whitespace", "{\"a\":1}\n"),
+        ] {
+            assert!(
+                complete_after_tokens(&[text]),
+                "{label} must be complete: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_choice_grammar_completes_only_on_exact_match() {
+        let mut gs = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "no".to_string()]),
+            Vec::new(),
+        );
+        gs.record_token("ye");
+        assert!(!gs.is_complete());
+        gs.record_token("s");
+        assert!(gs.is_complete());
+        // A longer generation is no longer an exact choice.
+        gs.record_token("!");
+        assert!(!gs.is_complete());
+    }
+
+    #[test]
+    fn test_non_json_grammars_never_report_complete() {
+        let mut regex = GrammarSampler::new(Grammar::Regex(RegexGrammar::new(r"\d+")), Vec::new());
+        regex.record_token("42");
+        assert!(!regex.is_complete());
+
+        let gbnf = GbnfGrammar::parse(r#"root ::= "ok""#).unwrap();
+        let mut gbnf = GrammarSampler::new(Grammar::Gbnf(gbnf), Vec::new());
+        gbnf.record_token("ok");
+        assert!(!gbnf.is_complete());
+
+        let mut none = GrammarSampler::new(Grammar::None, Vec::new());
+        none.record_token("anything");
+        assert!(!none.is_complete());
     }
 
     #[test]
@@ -1775,11 +1979,10 @@ mod tests {
         assert!(!mask[1]); // another ':' invalid
     }
 
-    /// F4: the incrementally-maintained `json_depth` must stay in sync with a
-    /// from-scratch bracket count of `generated`, and structural JSON masking
-    /// must reject invalid continuations.
+    /// Structural JSON masking must reject invalid continuations, and `reset`
+    /// must clear the recorded text and validator state.
     #[test]
-    fn test_json_incremental_depth_matches_rescan() {
+    fn test_json_structural_masking_and_reset() {
         let vocab = vec![
             "{".to_string(),
             "}".to_string(),
@@ -1789,23 +1992,15 @@ mod tests {
         let grammar = Grammar::Json(JsonGrammar::any());
         let mut sampler = GrammarSampler::new(grammar, vocab);
 
-        // Helper: recompute depth the old (rescan) way for the invariant check.
-        let rescan = |s: &str| -> i32 {
-            s.chars().filter(|&c| c == '{' || c == '[').count() as i32
-                - s.chars().filter(|&c| c == '}' || c == ']').count() as i32
-        };
-
         // Empty: only an opener (or blank) may start a JSON document.
         let mask = sampler.get_token_mask();
         assert!(mask[0]); // "{"
         assert!(!mask[1]); // "}" cannot start
         assert!(!mask[2]); // a bare string is not allowed as the top-level start here
-        assert_eq!(sampler.json_depth, 0);
 
         // After "{": a key or the closing "}" is allowed, but NOT another "{"
         // (structural JSON requires a string key before a value).
         sampler.record_token("{");
-        assert_eq!(sampler.json_depth, rescan(&sampler.generated));
         let mask = sampler.get_token_mask();
         assert!(!mask[0]); // nested "{" is invalid where a key is required
         assert!(mask[1]); // "}" -> closes the object
@@ -1813,29 +2008,28 @@ mod tests {
 
         // Close it: "{}" -> top-level document complete -> further content blocked.
         sampler.record_token("}");
-        assert_eq!(sampler.json_depth, 0);
-        assert_eq!(sampler.json_depth, rescan(&sampler.generated));
+        assert!(sampler.is_complete());
         let mask = sampler.get_token_mask();
         assert!(!mask[0]); // no more openers after closure
         assert!(!mask[2]); // no more content
         assert!(mask[3]); // trailing whitespace still allowed
 
-        // reset() clears generated text, cached depth, and structural state.
+        // reset() clears generated text and structural state.
         sampler.reset();
-        assert_eq!(sampler.json_depth, 0);
+        assert!(!sampler.is_complete());
         assert!(sampler.generated.is_empty());
     }
 
-    /// F4: a token that would push bracket depth negative (an unmatched closer
-    /// after the document is already complete) is masked out.
+    /// A token that would close a container twice (an unmatched closer after
+    /// the document is already complete) is masked out.
     #[test]
     fn test_json_unbalanced_closer_blocked() {
         let vocab = vec!["}".to_string()];
         let grammar = Grammar::Json(JsonGrammar::any());
         let mut sampler = GrammarSampler::new(grammar, vocab);
 
-        sampler.record_token("{"); // depth 1
-        sampler.record_token("}"); // depth 0, generated = "{}"
+        sampler.record_token("{"); // opens the root object
+        sampler.record_token("}"); // closes it; generated = "{}", document complete
         let mask = sampler.get_token_mask();
         // Document already complete => an extra "}" is disallowed.
         assert!(!mask[0]);
