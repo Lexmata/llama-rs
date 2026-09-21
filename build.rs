@@ -18,6 +18,11 @@ fn main() {
         compile_council_proto();
     }
 
+    // Compile peer gRPC proto when the cluster feature is enabled
+    if env::var("CARGO_FEATURE_CLUSTER").is_ok() {
+        compile_peer_proto();
+    }
+
     // Compile Metal shaders when the metal feature is enabled (macOS only)
     #[cfg(target_os = "macos")]
     if env::var("CARGO_FEATURE_METAL").is_ok() {
@@ -448,6 +453,28 @@ fn compile_distributed_proto() {
         .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
         .compile_protos(&[proto_path], &[Path::new("proto")])
         .expect("Failed to compile distributed protobuf");
+}
+
+// =============================================================================
+// Peer gRPC protobuf compilation
+// =============================================================================
+
+fn compile_peer_proto() {
+    let proto_path = Path::new("proto/peer.proto");
+    if !proto_path.exists() {
+        panic!("Peer proto file not found at proto/peer.proto");
+    }
+
+    println!("cargo:rerun-if-changed=proto/peer.proto");
+    // peer.proto imports distributed.proto, so its changes must retrigger too.
+    println!("cargo:rerun-if-changed=proto/distributed.proto");
+
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
+        .compile_protos(&[proto_path], &[Path::new("proto")])
+        .expect("Failed to compile peer protobuf");
 }
 
 // =============================================================================

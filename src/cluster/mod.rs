@@ -6,6 +6,21 @@
 /// wire evolve separately, and coupling them would bump both on either change.
 pub const PEER_PROTOCOL_VERSION: u32 = 1;
 
+/// Generated tonic types for the router↔worker `peer.proto` contract.
+///
+/// `Forward`/`Configure` RPCs reuse the [`crate::distributed`] messages via a
+/// proto import, so there is a single definition of each on the wire.
+pub mod proto {
+    tonic::include_proto!("peer");
+}
+
+// `peer.proto` imports `distributed.proto`, so prost emits its references as
+// `super::super::distributed::*` (relative to the generated `peer_client` /
+// `peer_server` modules nested under `proto`). Bridge that path to the proto
+// types already generated in `crate::distributed` rather than regenerating
+// them here.
+pub(crate) use crate::distributed::proto as distributed;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -16,5 +31,28 @@ mod tests {
         // to one must not bump the other.
         assert_eq!(PEER_PROTOCOL_VERSION, 1);
         assert_ne!(PEER_PROTOCOL_VERSION, crate::distributed::PROTOCOL_VERSION);
+    }
+
+    #[test]
+    fn generate_request_carries_ids_and_a_normalized_sampling_shape() {
+        let req = proto::GenerateRequest {
+            token_ids: vec![1, 2, 3],
+            sampling: Some(proto::SamplingParams {
+                temperature: 0.0,
+                top_p: 1.0,
+                top_k: 0,
+                frequency_penalty: 0.0,
+                presence_penalty: 0.0,
+                repetition_penalty: 1.0,
+                seed: Some(7),
+                max_tokens: 16,
+                stop_token_ids: vec![],
+                grammar: None,
+            }),
+            sequence_id: 0,
+            position: 0,
+        };
+        assert_eq!(req.token_ids, vec![1, 2, 3]);
+        assert_eq!(req.sampling.unwrap().max_tokens, 16);
     }
 }
