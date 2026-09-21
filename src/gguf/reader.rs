@@ -307,6 +307,13 @@ impl<R: Read + Seek> GgufReader<R> {
         let element_type_id = self.read_u32()?;
         let element_type = GgufMetadataValueType::try_from(element_type_id)
             .map_err(GgufError::InvalidMetadataType)?;
+        // Refused, like the writer: recursion here is unbounded (CWE-674),
+        // and no legitimate file nests arrays.
+        if element_type == GgufMetadataValueType::Array {
+            return Err(GgufError::InvalidData(
+                "nested metadata arrays are not supported".into(),
+            ));
+        }
 
         let len = self.read_bounded_count("metadata array")?;
 

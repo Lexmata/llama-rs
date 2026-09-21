@@ -1009,6 +1009,11 @@ impl HfConfig {
         // the two `ModelConfig`s differ on this one field; the divergence is
         // harmless precisely because the value is unused for MLA.
         let num_kv_heads = self.num_key_value_heads.unwrap_or(num_heads);
+        if num_heads == 0 {
+            return Err(ModelError::ConfigError(
+                "num_attention_heads must be nonzero".into(),
+            ));
+        }
         let head_dim = self.head_dim.unwrap_or(hidden_size / num_heads);
         let intermediate_size = self.intermediate_size.unwrap_or(hidden_size * 4 * 2 / 3);
         let max_seq_len = self.max_position_embeddings.unwrap_or(2048);
@@ -1222,6 +1227,10 @@ impl HfConfig {
             // `deepseek_moe.norm_topk_prob`; Qwen4Exp renormalizes top-k
             // (HF's router does), so carry the flag there.
             config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+            // Partial RoPE: the runtime reads `rope.dimension_count` into
+            // `n_dims`, so it must carry the rotated dims, not the head dim.
+            config.rope_config.n_dims =
+                (config.head_dim as f32 * self.partial_rotary_factor.unwrap_or(1.0)) as usize;
         }
 
         // After building the base ModelConfig, add Gemma 4 heterogeneous attention

@@ -1,20 +1,19 @@
-//! Qwen4Exp SafeTensors -> GGUF metadata, emitted from the HF config.
+//! Qwen4Exp SafeTensors -> GGUF support for the converter.
 //!
-//! `model_config_to_metadata` is driven from `ModelConfig` so the two sides
-//! can round-trip. Qwen4Exp breaks that: its schedule (per-layer QSA block
-//! sizes and recurrent flags), hyper-connection and indexer geometry, PLE
-//! hash constants and GatedDeltaNet dimensions are not all representable in
-//! `ModelConfig`, and three of them live in the SafeTensors buffers rather
-//! than `config.json`. So this module emits the keys
-//! `ModelLoader::parse_qwen4exp_config` (and the surrounding `qwen4exp`
-//! reads) actually consume, straight from the HF config.
+//! Every `qwen4exp.*` key is emitted by the canonical
+//! `model_config_to_metadata`, driven from `ModelConfig` (built by
+//! `HfConfig::to_model_config`, which fills the qwen4exp schedule, PLE,
+//! hyper-connection, indexer and GatedDeltaNet geometry through
+//! `qwen4exp_from_hf`). The only qwen4exp values not in `config.json` are the
+//! three PLE hash buffers, which live in the SafeTensors tensors: this module
+//! reads them and injects them into `ModelConfig.qwen4exp` before the emitter
+//! runs.
 //!
 //! Every rule here is the Python oracle's
 //! (`tests/fixtures/qwen4exp/hf_reference/make_hf_gguf.py`), which is the
 //! validated HF -> GGUF mapping.
 
 use crate::gguf::{GgufError, MetadataArray, MetadataValue};
-use crate::model::hf_config::HfConfig;
 use crate::safetensors::{SafeTensorsDtype, SafeTensorsLoader};
 
 /// The three PLE hash constants, read from the SafeTensors buffers.
@@ -101,21 +100,6 @@ pub(crate) fn u64_array(vals: &[u64]) -> MetadataValue {
     })
 }
 
-fn eos_token_id(hf: &HfConfig) -> Result<u32, GgufError> {
-    let v = hf
-        .eos_token_id
-        .as_ref()
-        .ok_or_else(|| GgufError::InvalidData("qwen4exp: missing eos_token_id".into()))?;
-    // HF accepts a scalar or a list; the PLE reset token is the first.
-    let n = match v {
-        serde_json::Value::Number(n) => n.as_u64(),
-        serde_json::Value::Array(a) => a.first().and_then(|x| x.as_u64()),
-        _ => None,
-    };
-    n.map(|n| n as u32)
-        .ok_or_else(|| GgufError::InvalidData("qwen4exp: eos_token_id is not an integer".into()))
-}
-
 /// Fill the PLE hash buffers into an already-built `ModelConfig.qwen4exp`.
 /// The buffers are the only qwen4exp values not in `config.json`, so the
 /// converter injects them before the canonical emitter runs; every other key
@@ -147,7 +131,7 @@ pub(crate) fn inject_ple(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::model::hf_config::HfConfig;
 
     /// A minimal but complete qwen4exp config, with `extra` spliced in.
     fn config(extra: &str) -> HfConfig {

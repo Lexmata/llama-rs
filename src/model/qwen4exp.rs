@@ -3801,12 +3801,6 @@ where
     Ok(res)
 }
 
-/// Build a [`Qwen4ExpModel`] from any [`ModelSource`].
-///
-/// Mirrors the oracle's `load_arch_tensors` + layer loop: the head mixer
-/// (`output_hc_*`) *is* the final norm, and every layer runs
-/// `PLE? -> hc_mix -> (GDN|QSA) -> hc_combine -> hc_mix -> MoE ->
-/// hc_combine`.
 /// Build the runtime `Qwen4ExpConfig`/`QsaConfig` from a HuggingFace config,
 /// so the converter emits the qwen4exp geometry through the canonical
 /// `model_config_to_metadata` (driven from `ModelConfig`) instead of a second,
@@ -3889,6 +3883,26 @@ pub(crate) fn qwen4exp_from_hf(
         })
         .collect();
 
+    // The deleted emitter refused a missing geometry key by name; keep that
+    // guarantee rather than letting zeros flow into the emitted GGUF.
+    if recurrent_layers.iter().any(|&r| r) {
+        cfg.linear_conv_kernel_dim
+            .ok_or_else(|| missing("linear_conv_kernel_dim"))?;
+        cfg.linear_num_value_heads
+            .ok_or_else(|| missing("linear_num_value_heads"))?;
+        cfg.linear_value_head_dim
+            .ok_or_else(|| missing("linear_value_head_dim"))?;
+        cfg.linear_key_head_dim
+            .ok_or_else(|| missing("linear_key_head_dim"))?;
+        cfg.linear_num_key_heads
+            .ok_or_else(|| missing("linear_num_key_heads"))?;
+    }
+    cfg.num_experts
+        .filter(|&n| n > 0)
+        .ok_or_else(|| missing("num_experts"))?;
+    cfg.moe_intermediate_size
+        .ok_or_else(|| missing("moe_intermediate_size"))?;
+
     let ple_ids = cfg
         .ple_layer_ids
         .clone()
@@ -3897,10 +3911,16 @@ pub(crate) fn qwen4exp_from_hf(
         .map(|i| ple_ids.contains(&(i + 1)))
         .collect();
 
+    let ple_present = ple_layers.iter().any(|&p| p);
     let ple_ngram_size = cfg.ngram_size.unwrap_or(0);
     let ple_heads_per_ngram = cfg.heads_per_ngram.unwrap_or(0);
-    let ple_conv_kernel = cfg.ple_conv_kernel_size.unwrap_or(0);
-    let ple_head_dim = if ple_layers.iter().any(|&p| p) {
+    let ple_conv_kernel = if ple_present {
+        cfg.ple_conv_kernel_size
+            .ok_or_else(|| missing("ple_conv_kernel_size"))?
+    } else {
+        0
+    };
+    let ple_head_dim = if ple_present {
         let total = ple_ngram_size
             .checked_sub(1)
             .and_then(|n| n.checked_mul(ple_heads_per_ngram))
@@ -3920,13 +3940,17 @@ pub(crate) fn qwen4exp_from_hf(
         0
     };
 
-    let ple_eos_token_id = match cfg.eos_token_id.as_ref() {
-        Some(serde_json::Value::Number(n)) => n.as_u64(),
-        Some(serde_json::Value::Array(a)) => a.first().and_then(|x| x.as_u64()),
-        _ => None,
-    }
-    .map(|n| n as u32)
-    .ok_or_else(|| ModelError::ConfigError("qwen4exp: eos_token_id is not an integer".into()))?;
+    let ple_eos_token_id = if ple_present {
+        match cfg.eos_token_id.as_ref() {
+            Some(serde_json::Value::Number(n)) => n.as_u64(),
+            Some(serde_json::Value::Array(a)) => a.first().and_then(|x| x.as_u64()),
+            _ => None,
+        }
+        .map(|n| n as u32)
+        .ok_or_else(|| ModelError::ConfigError("qwen4exp: eos_token_id is not an integer".into()))?
+    } else {
+        0
+    };
 
     Ok((
         Qwen4ExpConfig {
@@ -3955,6 +3979,12 @@ pub(crate) fn qwen4exp_from_hf(
     ))
 }
 
+/// Build a [`Qwen4ExpModel`] from any [`ModelSource`].
+///
+/// Mirrors the oracle's `load_arch_tensors` + layer loop: the head mixer
+/// (`output_hc_*`) *is* the final norm, and every layer runs
+/// `PLE? -> hc_mix -> (GDN|QSA) -> hc_combine -> hc_mix -> MoE ->
+/// hc_combine`.
 pub fn build_qwen4exp_model(source: &dyn ModelSource) -> ModelResult<Qwen4ExpModel> {
     let arch = source.architecture();
     if !matches!(arch, Architecture::Qwen4Exp) {

@@ -8791,6 +8791,31 @@ mod plan_tests {
     /// Minimal llama GGUF writer for f32-knob validation: base keys plus
     /// any extra metadata, so present-but-unparseable values can be pinned
     /// to the key that carries them.
+    /// `attention.head_count` is file-controlled; a zero must not divide.
+    #[test]
+    fn test_gguf_zero_head_count_does_not_panic() {
+        use crate::gguf::{GgmlType, GgufBuilder, GgufFile, TensorToWrite};
+        let b = GgufBuilder::new()
+            .version(3)
+            .architecture("llama")
+            .metadata("llama.vocab_size", MetadataValue::Uint32(8))
+            .metadata("llama.embedding_length", MetadataValue::Uint32(8))
+            .metadata("llama.block_count", MetadataValue::Uint32(1))
+            .metadata("llama.attention.head_count", MetadataValue::Uint32(0))
+            .tensor(TensorToWrite::new(
+                "token_embd.weight",
+                vec![8, 8],
+                GgmlType::F32,
+                vec![0u8; 8 * 8 * 4],
+            ));
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("zero.gguf");
+        b.write_to_file(&path).unwrap();
+        let gguf = GgufFile::open(&path).unwrap();
+        let cfg = ModelLoader::parse_config(&gguf, &Architecture::Llama).unwrap();
+        assert_eq!(cfg.key_length, 8, "hidden_size / nh.max(1)");
+    }
+
     fn write_llama_f32_case(
         extra: Vec<(&str, MetadataValue)>,
     ) -> (tempfile::TempDir, std::path::PathBuf) {
