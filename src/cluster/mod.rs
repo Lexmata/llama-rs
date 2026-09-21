@@ -24,12 +24,16 @@ pub(crate) use crate::distributed::proto as distributed;
 mod config;
 mod grpc;
 mod router;
+mod run;
 mod transport;
 mod worker;
 
-pub use config::{ClusterSection, ConfigError, Mode, Role, Secret};
+pub use config::{
+    ALLOW_LITERAL_SECRET_ENV, ClusterSection, ConfigError, DEFAULT_PEER_PORT, Mode, Role, Secret,
+};
 pub use grpc::GrpcTransport;
 pub use router::{ChatEvent, ChatStream, OpenAiChatRequest, Router};
+pub use run::{MODEL_NATIVE_CONTEXT, RoleOptions, run_gateway, run_worker};
 pub use transport::{ClusterError, PeerTransport, TokenStream};
 pub use worker::WorkerService;
 

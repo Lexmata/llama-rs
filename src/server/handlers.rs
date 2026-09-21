@@ -1216,7 +1216,7 @@ enum StreamMsg {
 }
 
 /// Build one `chat.completion.chunk` SSE event.
-fn chunk_event(
+pub(crate) fn chunk_event(
     id: &str,
     model: &str,
     created: u64,

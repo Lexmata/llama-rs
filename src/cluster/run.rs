@@ -1,0 +1,549 @@
+//! The `--role gateway|worker` entry points.
+//!
+//! `standalone` never reaches this module: the binary keeps its existing
+//! local-model path untouched. A gateway holds the checkpoint's tokenizer and
+//! chat metadata but **no weights**, serves the OpenAI HTTP surface, and routes
+//! each request to a seed worker over `Peer.Generate`. A worker loads the
+//! checkpoint, serves `Peer.Generate` over gRPC, and serves no HTTP at all.
+//!
+//! Both entry points are async and leave the runtime to the binary, matching
+//! [`crate::server::run_server`].
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::extract::State;
+use axum::response::IntoResponse;
+use axum::response::Response;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::routing::{get, post};
+use tonic::Status;
+
+use crate::engine::ChatTemplate;
+use crate::gguf::GgufFile;
+use crate::server::{
+    ChatCompletionChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
+    ErrorResponse, Role as ApiRole, Usage,
+};
+use crate::tokenizer::Tokenizer;
+
+use super::config::ClusterSection;
+use super::{ChatEvent, ChatStream, ClusterError, Router, WorkerService, proto};
+
+/// `--ctx-len` left unset means "the model's own context", exactly as it does
+/// for the standalone server. [`WorkerService::load`] takes a plain token count
+/// and refuses `0` (a zero window must be a loud error, not a silent meaning),
+/// so the binary passes this sentinel; `Engine::load` clamps any explicit
+/// request to the model's native `max_seq_len`, which turns the sentinel into
+/// that native size.
+pub const MODEL_NATIVE_CONTEXT: usize = usize::MAX;
+
+/// Everything a role entry point needs beyond its loaded model. One struct so
+/// two adjacent `u16` ports and a `usize` window cannot be transposed at a
+/// call site.
+pub struct RoleOptions<'a> {
+    /// The resolved `[cluster]` section. The binary reads the `[cluster]`
+    /// table from the config file and layers the role flags on top; the entry
+    /// points only consume it.
+    pub cfg: ClusterSection,
+    pub model_path: &'a Path,
+    /// Interface to bind. A gateway binds its HTTP listener here; a worker
+    /// binds its peer gRPC listener here.
+    pub host: &'a str,
+    /// HTTP port for a gateway. Ignored by a worker, which uses
+    /// [`ClusterSection::peer_port`].
+    pub http_port: u16,
+    /// Context window requested for a worker's KV. `0` means the model's own
+    /// context (see [`MODEL_NATIVE_CONTEXT`]).
+    pub context_window: usize,
+    /// Whether this role's own tensor work runs on the GPU. A worker runs the
+    /// whole fused model, so this is the replica's tier (the spec's fused GPU
+    /// replicas); a gateway holds no weights and ignores it.
+    pub use_gpu: bool,
+}
+
+/// The OpenAI `model` name and the identity a worker reports in `Hello`,
+/// derived from the checkpoint's file stem exactly as the standalone server
+/// names the model it serves.
+fn model_id_of(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("llama")
+        .to_string()
+}
+
+/// Run the gateway role: bind the OpenAI HTTP surface and route to seeds.
+pub async fn run_gateway(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let gateway = Arc::new(Gateway::load(opts.cfg, opts.model_path)?);
+
+    let app = axum::Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(gateway);
+
+    let listener = tokio::net::TcpListener::bind((opts.host, opts.http_port)).await?;
+    let bound = listener.local_addr()?;
+    // `tracing::warn!`, not a print macro (library code logs through
+    // `tracing`): the binary's default filter is `warn`, so this still reaches
+    // stderr, which is how a supervisor — and the e2e test — learns the port
+    // when `--port 0` was requested.
+    tracing::warn!("llama-rs-server: gateway listening on http://{}", bound);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+/// Run the worker role: load the checkpoint and serve `Peer.Generate`.
+pub async fn run_worker(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    let model_id = model_id_of(opts.model_path);
+    let context_window = if opts.context_window == 0 {
+        MODEL_NATIVE_CONTEXT
+    } else {
+        opts.context_window
+    };
+    let service = WorkerService::load(opts.model_path, context_window, &model_id, opts.use_gpu)?;
+
+    let listener = tokio::net::TcpListener::bind((opts.host, opts.cfg.peer_port)).await?;
+    let bound = listener.local_addr()?;
+    // The worker serves no HTTP; this is its only startup line. `warn!` for the
+    // same reason as the gateway's: visible past the default `warn` filter.
+    tracing::warn!("llama-rs-server: worker peer listening on {}", bound);
+    tonic::transport::Server::builder()
+        .add_service(proto::peer_server::PeerServer::new(service))
+        .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+        .await?;
+    Ok(())
+}
+
+/// The gateway's loaded state: the router plus the served model's name. No
+/// model weights live here — the router owns the tokenizer and chat metadata
+/// and forwards token ids.
+struct Gateway {
+    router: Router,
+    model_id: String,
+}
+
+impl Gateway {
+    fn load(cfg: ClusterSection, model_path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        // Only the GGUF's metadata is read: the tokenizer, chat template and
+        // end-of-turn ids. Loading weights would defeat the gateway role.
+        let gguf = GgufFile::open(model_path)?;
+        let tokenizer = Tokenizer::from_gguf(&gguf)?;
+        let template = ChatTemplate::detect(&gguf);
+        let chat = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
+        // `Router::new` refuses a non-gateway role, pipeline mode, and an empty
+        // seed list, so the role's preconditions are enforced at the library
+        // edge rather than duplicated here.
+        let router = Router::new(cfg, tokenizer, template, chat)?;
+        Ok(Self {
+            router,
+            model_id: model_id_of(model_path),
+        })
+    }
+}
+
+/// `POST /v1/chat/completions` for a gateway.
+///
+/// `stream: true` returns the OpenAI SSE framing the standalone server emits —
+/// `data: {chunk}\n\n` for each `chat.completion.chunk`, then
+/// `data: [DONE]\n\n` — reusing the server's own `chunk_event` framer so the two
+/// cannot drift. `stream: false` drains the peer stream and returns one JSON
+/// body. A mid-stream peer failure ends the SSE stream (the client already has a
+/// 200); a failure before any peer work maps to 502.
+async fn chat_completions(
+    State(gateway): State<Arc<Gateway>>,
+    Json(request): Json<ChatCompletionRequest>,
+) -> Response {
+    let created = unix_secs();
+    if request.stream {
+        let stream = match gateway.router.chat(request).await {
+            Ok(stream) => stream,
+            Err(e) => return gateway_error(e),
+        };
+        return sse_response(gateway.model_id.clone(), created, stream);
+    }
+
+    match gateway.router.chat(request).await {
+        Ok(stream) => match collect(stream).await {
+            Ok(done) => Json(ChatCompletionResponse {
+                id: format!("chatcmpl-{created}"),
+                object: "chat.completion".to_string(),
+                created,
+                model: gateway.model_id.clone(),
+                choices: vec![ChatCompletionChoice {
+                    index: 0,
+                    message: ChatMessage {
+                        role: ApiRole::Assistant,
+                        content: done.text,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    },
+                    finish_reason: done.finish_reason,
+                }],
+                usage: Usage {
+                    prompt_tokens: done.prompt_tokens,
+                    completion_tokens: done.completion_tokens,
+                    total_tokens: done.prompt_tokens + done.completion_tokens,
+                },
+            })
+            .into_response(),
+            Err(e) => gateway_error(e),
+        },
+        Err(e) => gateway_error(e),
+    }
+}
+
+/// Wrap a routed [`ChatStream`] as OpenAI SSE.
+///
+/// The stream opens with the `role: assistant` delta, then one content chunk per
+/// [`ChatEvent::Delta`], a terminal finish chunk carrying usage (the standalone
+/// server rides usage on the finish chunk when `stream_options.include_usage` is
+/// unset), and the `[DONE]` sentinel. A mid-stream error ends the stream with
+/// the sentinel and no finish chunk: the response is already committed as 200,
+/// so there is no status left to fail on.
+fn sse_response(model_id: String, created: u64, stream: ChatStream) -> Response {
+    let id = format!("chatcmpl-{created}");
+    let state = SseState {
+        id,
+        model: model_id,
+        created,
+        stage: SseStage::Role,
+        stream,
+    };
+    let sse = futures::stream::unfold(state, |mut state| async move {
+        match state.stage {
+            SseStage::Role => {
+                state.stage = SseStage::Body;
+                Some((
+                    Ok::<Event, std::convert::Infallible>(crate::server::chunk_event(
+                        &state.id,
+                        &state.model,
+                        state.created,
+                        crate::server::ChatCompletionDelta {
+                            role: Some(ApiRole::Assistant),
+                            content: None,
+                            tool_calls: None,
+                        },
+                        None,
+                        None,
+                    )),
+                    state,
+                ))
+            }
+            SseStage::Body => match state.stream.next().await {
+                Some(Ok(ChatEvent::Delta(text))) => Some((
+                    Ok(crate::server::chunk_event(
+                        &state.id,
+                        &state.model,
+                        state.created,
+                        crate::server::ChatCompletionDelta {
+                            role: None,
+                            content: Some(text),
+                            tool_calls: None,
+                        },
+                        None,
+                        None,
+                    )),
+                    state,
+                )),
+                Some(Ok(ChatEvent::Done {
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                })) => {
+                    state.stage = SseStage::Sentinel;
+                    Some((
+                        Ok(crate::server::chunk_event(
+                            &state.id,
+                            &state.model,
+                            state.created,
+                            crate::server::ChatCompletionDelta {
+                                role: None,
+                                content: None,
+                                tool_calls: None,
+                            },
+                            Some(finish_reason),
+                            Some(Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                total_tokens: prompt_tokens + completion_tokens,
+                            }),
+                        )),
+                        state,
+                    ))
+                }
+                // A mid-stream error or a stream without a Done event ends the
+                // SSE stream: the response is already committed as 200. The
+                // sentinel is emitted here and the stage goes straight to
+                // `Ended`, not `Sentinel`, so it cannot be emitted twice.
+                Some(Err(_)) | None => {
+                    state.stage = SseStage::Ended;
+                    Some((Ok(Event::default().data("[DONE]")), state))
+                }
+            },
+            SseStage::Sentinel => {
+                state.stage = SseStage::Ended;
+                Some((Ok(Event::default().data("[DONE]")), state))
+            }
+            SseStage::Ended => None,
+        }
+    });
+    Sse::new(sse)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+/// SSE emission phases, mirroring the standalone server's framing.
+enum SseStage {
+    /// Leading `role: assistant` delta.
+    Role,
+    /// Content deltas and the terminal finish chunk.
+    Body,
+    /// Emit the closing `[DONE]` sentinel.
+    Sentinel,
+    /// Stream exhausted.
+    Ended,
+}
+
+/// State threaded through the SSE `unfold`.
+struct SseState {
+    id: String,
+    model: String,
+    created: u64,
+    stage: SseStage,
+    stream: ChatStream,
+}
+
+/// A drained routed completion.
+struct Completion {
+    text: String,
+    finish_reason: String,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+}
+
+/// Drain a routed token stream into the text and usage the OpenAI body needs.
+///
+/// A stream that ends without a `Done` event is an error rather than an empty
+/// success: the peer failed silently, and returning 200 with no completion
+/// would hide it.
+async fn collect(mut stream: ChatStream) -> Result<Completion, ClusterError> {
+    let mut text = String::new();
+    while let Some(event) = stream.next().await {
+        match event? {
+            ChatEvent::Delta(delta) => text.push_str(&delta),
+            ChatEvent::Done {
+                finish_reason,
+                prompt_tokens,
+                completion_tokens,
+            } => {
+                return Ok(Completion {
+                    // The router already trims each delta at the boundaries;
+                    // this trims the assembled text, matching `collect_text`.
+                    text: text.trim().to_string(),
+                    finish_reason,
+                    prompt_tokens,
+                    completion_tokens,
+                });
+            }
+        }
+    }
+    Err(ClusterError::Status(Status::internal(
+        "the peer ended the stream without a completion event",
+    )))
+}
+
+/// Map a routed failure onto an HTTP status.
+///
+/// A fault decided before any peer work — the router reports an invalid
+/// argument for an empty prompt, say — is the client's, so it is a 400. Every
+/// other failure is downstream (an unreachable seed, a peer status, a transport
+/// error) and is a bad gateway: the client's request was well-formed and the
+/// failure is on the peer side.
+fn gateway_error(e: ClusterError) -> Response {
+    let (status, kind) = match &e {
+        ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => {
+            (axum::http::StatusCode::BAD_REQUEST, "invalid_request_error")
+        }
+        _ => (axum::http::StatusCode::BAD_GATEWAY, "server_error"),
+    };
+    (status, Json(ErrorResponse::new(e.to_string(), kind))).into_response()
+}
+
+fn unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use axum::body::to_bytes;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use tokio::net::TcpListener;
+
+    use crate::cluster::config::{ClusterSection, Mode, Role, Secret};
+    use crate::cluster::proto::peer_server::PeerServer;
+    use crate::cluster::{ChatEvent, ChatStream, ClusterError, Router, WorkerService};
+
+    use super::{Gateway, chat_completions};
+
+    fn tiny_qwen4exp_model() -> (tempfile::TempDir, PathBuf) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        (dir, path)
+    }
+
+    async fn spawn_in_process_worker(path: &Path) -> String {
+        let svc = WorkerService::load(path, 64, "tiny-qwen4exp", false).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(PeerServer::new(svc))
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .await
+                .unwrap();
+        });
+        addr.to_string()
+    }
+
+    /// A gateway whose peer is an in-process worker, built through the real
+    /// `Gateway::load` path (metadata-only GGUF read + `Router::new`).
+    async fn gateway_for(path: &Path, addr: &str) -> Arc<Gateway> {
+        let section = ClusterSection {
+            role: Role::Gateway,
+            mode: Mode::Replica,
+            secret: Secret::from_bytes(b"in-process-test-secret"),
+            seeds: vec![addr.to_string()],
+            peer_port: 0,
+        };
+        let gguf = crate::gguf::GgufFile::open(path).expect("fixture must open");
+        let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&gguf).expect("must tokenize");
+        let template = crate::engine::ChatTemplate::detect(&gguf);
+        let chat = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
+        let router = Router::new(section, tokenizer, template, chat).unwrap();
+        Arc::new(Gateway {
+            router,
+            model_id: "tiny-qwen4exp".to_string(),
+        })
+    }
+
+    async fn post_chat(gateway: Arc<Gateway>, body: &str) -> (StatusCode, String) {
+        let req: crate::server::ChatCompletionRequest = serde_json::from_str(body).unwrap();
+        let response = chat_completions(State(gateway), axum::Json(req)).await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `stream: true` yields the server's SSE framing: `data: ` events ending
+    /// with `data: [DONE]`, and the events are `chat.completion.chunk` objects.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_chat_returns_openai_sse_framing() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let gateway = gateway_for(&path, &addr).await;
+
+        let (status, body) = post_chat(
+            gateway,
+            r#"{"model":"tiny","messages":[{"role":"user","content":"hello"}],"max_tokens":8,"temperature":0.0,"stream":true}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("data: "),
+            "SSE events must be `data: ` framed, got:\n{body}"
+        );
+        assert!(
+            body.contains("chat.completion.chunk"),
+            "chunks must be OpenAI chat.completion.chunk objects, got:\n{body}"
+        );
+        assert!(
+            body.trim_end().ends_with("data: [DONE]"),
+            "the stream must end with the [DONE] sentinel, got:\n{body}"
+        );
+    }
+
+    /// `stream: false` (the default) still returns one JSON body, unchanged.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn non_streaming_chat_still_returns_json() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let gateway = gateway_for(&path, &addr).await;
+
+        let (status, body) = post_chat(
+            gateway,
+            r#"{"model":"tiny","messages":[{"role":"user","content":"hello"}],"max_tokens":8,"temperature":0.0}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            body.contains("\"chat.completion\""),
+            "the non-streaming body must stay a chat.completion JSON object, got:\n{body}"
+        );
+        assert!(
+            !body.contains("data: "),
+            "a non-streaming response must not be SSE-framed, got:\n{body}"
+        );
+    }
+
+    /// A peer failure that arrives mid-stream must close the SSE exactly once.
+    /// The error arm used to advance to `Sentinel`, whose own arm then emitted
+    /// a second `data: [DONE]` on the next poll.
+    #[tokio::test]
+    async fn a_mid_stream_error_emits_the_done_sentinel_exactly_once() {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        tx.send(Ok(ChatEvent::Delta("hi".to_string())))
+            .await
+            .unwrap();
+        tx.send(Err(ClusterError::Status(tonic::Status::internal(
+            "peer died",
+        ))))
+        .await
+        .unwrap();
+        drop(tx);
+
+        let response = super::sse_response("tiny".to_string(), 0, ChatStream::from_receiver(rx));
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert_eq!(
+            body.matches("data: [DONE]").count(),
+            1,
+            "a mid-stream error must close the SSE with exactly one sentinel, got:\n{body}"
+        );
+    }
+
+    /// A fault the gateway decides before any peer work (an invalid request)
+    /// is the client's and maps to 400; a downstream peer or transport failure
+    /// stays a 502.
+    #[test]
+    fn gateway_error_maps_client_faults_to_400_and_peer_faults_to_502() {
+        let status = |e: ClusterError| super::gateway_error(e).status();
+        assert_eq!(
+            status(ClusterError::Status(tonic::Status::invalid_argument(
+                "the request rendered to an empty prompt",
+            ))),
+            StatusCode::BAD_REQUEST,
+        );
+        assert_eq!(
+            status(ClusterError::Status(tonic::Status::internal("peer died"))),
+            StatusCode::BAD_GATEWAY,
+        );
+        assert_eq!(
+            status(ClusterError::InvalidAddress {
+                addr: "10.0.0.2:50060".to_string(),
+                reason: "bad".to_string(),
+            }),
+            StatusCode::BAD_GATEWAY,
+        );
+    }
+}

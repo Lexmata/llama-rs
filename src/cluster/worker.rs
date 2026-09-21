@@ -26,6 +26,39 @@ use super::proto::peer_server::Peer;
 /// rather than buffering it without limit.
 const CHUNK_BUFFER: usize = 16;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only seam: records the `use_gpu` a `WorkerService::load` call handed
+    /// to `Engine::load`, so a test can assert the flag reached the engine rather
+    /// than being dropped on the way in.
+    ///
+    /// `Engine::load`'s selected tier is not observable from a CPU-only test
+    /// build without a CUDA device, and the tier depends on feature flags and
+    /// hardware. The thing the fix must guarantee is the *call-site* plumbing —
+    /// the value is passed into `EngineConfig` — so the probe records exactly
+    /// that argument. Thread-local rather than a global: `cargo test` runs tests
+    /// on many threads and a shared cell would race across the worker tests.
+    static LAST_LOAD_USE_GPU: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record `use_gpu` for the in-flight `load` when built for tests.
+#[cfg(test)]
+fn record_load_use_gpu(use_gpu: bool) {
+    LAST_LOAD_USE_GPU.with(|cell| cell.set(Some(use_gpu)));
+}
+
+/// The last `use_gpu` seen by `load` on this thread, if any (test-only).
+#[cfg(test)]
+fn last_load_use_gpu() -> Option<bool> {
+    LAST_LOAD_USE_GPU.with(|cell| cell.get())
+}
+
+/// The no-op production counterpart, so `load` has one call site regardless of
+/// `cfg(test)` and cannot drift from the tested path.
+#[cfg(not(test))]
+#[inline(always)]
+fn record_load_use_gpu(_use_gpu: bool) {}
+
 /// A replica worker: one loaded fused engine behind `Peer.Generate`.
 pub struct WorkerService {
     engine: Arc<Engine>,
@@ -83,20 +116,25 @@ impl WorkerService {
     /// rather than silently meaning "unbounded" (a gateway that omits a window
     /// should hear back, not get an engine sized from host memory). `model_id`
     /// is the identity the gateway sees (config wiring lives in the server's
-    /// role entry point, not here).
+    /// role entry point, not here). `use_gpu` is the replica's own tier: a
+    /// worker runs the whole fused model, so the gateway's `--gpu` must reach
+    /// the worker's engine here (the spec's fused GPU replicas on the Sparks).
     pub fn load(
         model_path: &Path,
         context_window: usize,
         model_id: &str,
+        use_gpu: bool,
     ) -> Result<Self, super::ClusterError> {
         if context_window == 0 {
             return Err(super::ClusterError::Status(Status::invalid_argument(
                 "context_window must be a positive token count",
             )));
         }
+        record_load_use_gpu(use_gpu);
         let engine = Engine::load(EngineConfig {
             model_path: model_path.to_string_lossy().into_owned(),
             max_context_len: Some(context_window),
+            use_gpu,
             ..Default::default()
         })?;
         // `context_window` above is what was *requested*; `Engine::load` clamps
@@ -412,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn worker_generate_matches_a_direct_engine_run() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
         let direct = direct_greedy_ids(&path, &[1, 2, 3], 8);
         let streamed = collect_generate(&svc, &[1, 2, 3], 8).await;
         assert_eq!(streamed, direct);
@@ -425,7 +463,7 @@ mod tests {
     #[tokio::test]
     async fn worker_reports_a_single_sequence_identity_and_status() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
 
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
@@ -454,7 +492,7 @@ mod tests {
     #[tokio::test]
     async fn worker_reports_a_uuid_shaped_instance_id() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
         let first = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -497,7 +535,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_a_nonzero_sequence_id_or_position() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
 
         type Mutate = fn(&mut proto::GenerateRequest);
         let cases: [(&str, Mutate); 2] = [
@@ -522,7 +560,7 @@ mod tests {
     /// path proves the guard runs first.
     #[test]
     fn worker_rejects_a_zero_context_window() {
-        match WorkerService::load(Path::new("no-such-model.gguf"), 0, "tiny-qwen4exp") {
+        match WorkerService::load(Path::new("no-such-model.gguf"), 0, "tiny-qwen4exp", false) {
             Err(crate::cluster::ClusterError::Status(status)) => {
                 assert_eq!(status.code(), tonic::Code::InvalidArgument)
             }
@@ -531,12 +569,39 @@ mod tests {
         }
     }
 
+    /// `use_gpu` must reach `Engine::load`, not be dropped on the way in: a
+    /// replica runs the whole fused model, so `--gpu` on a worker is the
+    /// spec's fused GPU replica. The engine's selected tier is not observable
+    /// on a CPU-only build, so this pins the call-site plumbing with the
+    /// load-time probe.
+    ///
+    /// The probe fires before `Engine::load`, so the load's own outcome is
+    /// irrelevant here: on a build with `cuda` and no device, `Engine::load`
+    /// may fall back or fail, and the assertion still holds.
+    #[test]
+    fn worker_passes_use_gpu_through_to_the_engine() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let _ = WorkerService::load(&path, 64, "tiny-qwen4exp", true);
+        assert_eq!(
+            super::last_load_use_gpu(),
+            Some(true),
+            "WorkerService::load must hand use_gpu = true to Engine::load"
+        );
+
+        let _ = WorkerService::load(&path, 64, "tiny-qwen4exp", false);
+        assert_eq!(
+            super::last_load_use_gpu(),
+            Some(false),
+            "use_gpu = false must reach the engine unchanged"
+        );
+    }
+
     /// The fixture advertises a 64-token context. Asking for more must come
     /// back as what the engine actually allocated, not the request.
     #[tokio::test]
     async fn worker_advertises_the_engine_effective_context_window() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 4096, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 4096, "tiny-qwen4exp", false).unwrap();
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -554,7 +619,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_out_of_range_sampling_params() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
 
         type Mutate = fn(&mut proto::SamplingParams);
         let cases: [(&str, Mutate); 4] = [
@@ -583,7 +648,7 @@ mod tests {
     #[tokio::test]
     async fn worker_refuses_a_second_concurrent_generate() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
         let held = svc
             .generate(tonic::Request::new(generate_request(&[1, 2, 3], 100_000)))
             .await
@@ -602,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_a_request_without_sampling_params() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
         let req = proto::GenerateRequest {
             token_ids: vec![1, 2, 3],
             sampling: None,
@@ -618,7 +683,7 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_an_empty_prompt() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp", false).unwrap();
         match svc
             .generate(tonic::Request::new(generate_request(&[], 8)))
             .await

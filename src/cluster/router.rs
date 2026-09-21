@@ -49,6 +49,14 @@ pub struct ChatStream {
 }
 
 impl ChatStream {
+    /// A stream over an already-built receiver. Test-only: the gateway's unit
+    /// tests drive the SSE framing with a synthetic stream so an error can be
+    /// injected mid-stream without a failing peer process.
+    #[cfg(test)]
+    pub(crate) fn from_receiver(rx: mpsc::Receiver<Result<ChatEvent, ClusterError>>) -> Self {
+        Self { rx }
+    }
+
     /// The next event, or `None` once the peer stopped.
     pub async fn next(&mut self) -> Option<Result<ChatEvent, ClusterError>> {
         self.rx.recv().await
@@ -397,7 +405,7 @@ mod tests {
     /// Spawn a real in-process worker on a loopback tonic server and return
     /// its address, so the router exercises the actual gRPC transport.
     async fn spawn_in_process_worker(path: &Path) -> String {
-        let svc = WorkerService::load(path, 64, "tiny-qwen4exp").unwrap();
+        let svc = WorkerService::load(path, 64, "tiny-qwen4exp", false).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback bind for the worker must succeed");

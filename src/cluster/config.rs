@@ -35,9 +35,8 @@ pub enum Mode {
 /// development. The spec refuses a literal by default so a checkpoint's
 /// published `cluster` value cannot be an offline guessing oracle.
 ///
-/// M1's `Router` never reads it (`ClusterSection` arrives already resolved, so
-/// the embedder owns the policy); Task 6's `--role` wiring is the reader.
-#[allow(dead_code)]
+/// The binary's `--role` wiring reads it; `ClusterSection` itself arrives
+/// already resolved, so the parsing edge owns the policy and tests can vary it.
 pub const ALLOW_LITERAL_SECRET_ENV: &str = "LLAMA_CLUSTER_ALLOW_LITERAL_SECRET";
 
 /// The spec's floor for a shared secret: 32 random bytes. A literal secret is
@@ -187,8 +186,13 @@ impl ClusterSection {
 }
 
 /// Default when a gateway omits `[cluster.peer] port`; matches the spec.
+///
+/// Public so the binary's `--role` wiring defaults to the same port instead of
+/// carrying a second copy of the number.
+pub const DEFAULT_PEER_PORT: u16 = 50060;
+
 fn default_peer_port() -> u16 {
-    50060
+    DEFAULT_PEER_PORT
 }
 
 fn default_mode() -> Mode {
