@@ -150,7 +150,7 @@ tonic = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
 
 # Cluster router: request signing between the gateway and workers
-hmac = { version = "0.12", optional = true }
+hmac = { version = "0.13", optional = true }
 subtle = { version = "2", optional = true }
 
 # Council: SSE byte stream parsing

@@ -17,7 +17,7 @@
 //! println!("{}", response);
 //! ```
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
@@ -691,8 +691,11 @@ impl Default for SamplingParams {
     fn default() -> Self {
         // Mirrors the defaults `EngineConfig` feeds into `SamplerConfig`, so a
         // caller that sets only `max_tokens` gets the engine's usual sampling.
+        // `sampling_params_default_mirrors_engine_config_sampling_defaults`
+        // pins every field that has an `EngineConfig` counterpart; change one
+        // without the other and it fails.
         Self {
-            temperature: 0.8,
+            temperature: 0.7,
             top_k: 40,
             top_p: 0.95,
             frequency_penalty: 0.0,
@@ -760,6 +763,14 @@ impl StopReason {
     }
 }
 
+/// The per-step stopping policy for [`Engine::decode_step`]: the token ids
+/// that end generation, plus the callback that receives each generated id and
+/// returns whether to continue.
+struct DecodePolicy<'a> {
+    stop_token_ids: &'a [u32],
+    on_token: &'a mut dyn FnMut(u32) -> bool,
+}
+
 // ============================================================================
 // Engine
 // ============================================================================
@@ -787,6 +798,12 @@ pub struct Engine {
     /// silently drop the clamp that keeps shards from evicting a sequence
     /// that is still generating.
     cluster_max_sequences: Option<usize>,
+    /// Grammar-constrained generation needs the full token vocabulary as
+    /// strings. Building it walks the tokenizer once; it never changes for a
+    /// loaded engine, so it is built lazily on the first grammar request and
+    /// shared (cheap `Arc` clone) with every `GrammarSampler` after that. A
+    /// worker owns one engine, so this is per-worker, not per-request.
+    grammar_vocab: OnceLock<Arc<[String]>>,
 }
 
 /// A dismantled [`Engine`]: see [`Engine::into_parts`].
@@ -1213,6 +1230,7 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: Some(cluster.max_sequences),
+            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1472,6 +1490,7 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
+            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1691,6 +1710,7 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
+            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1902,6 +1922,7 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
+            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1999,6 +2020,7 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
+            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -2938,6 +2960,88 @@ impl Engine {
         Ok((Arc::new(crate::backend::cpu::CpuBackend::new()), model))
     }
 
+    /// The tokenizer's full vocabulary as strings, built once and cached.
+    ///
+    /// Grammar masking needs every token's text; the tokenizer is immutable
+    /// for a loaded engine, so this walks it at most once and hands out a
+    /// cheap `Arc` clone thereafter.
+    fn grammar_vocab(&self) -> Arc<[String]> {
+        self.grammar_vocab
+            .get_or_init(|| {
+                (0..self.config.vocab_size as u32)
+                    .map(|id| self.tokenizer.get_token(id).unwrap_or("").to_string())
+                    .collect::<Vec<String>>()
+                    .into()
+            })
+            .clone()
+    }
+
+    /// One iteration of the token decode loop shared by [`Engine::generate`]
+    /// and [`Engine::generate_ids`]: pick the input slice (the whole prompt on
+    /// the first step, the last token after), run the forward pass, mask the
+    /// logits with `grammar` when one is present, sample, apply the EOS and
+    /// stop-token rules, advance the grammar state, hand the id to `on_token`,
+    /// and append it to `tokens`.
+    ///
+    /// Returns `Ok(Some(reason))` when generation must stop and `Ok(None)` to
+    /// continue. Callers own the loop bound and the reason plumbing, so their
+    /// state machines cannot drift. `mask_scratch` is reused across steps so
+    /// the grammar path does not allocate a mask per token.
+    fn decode_step(
+        &self,
+        ctx: &mut InferenceContext,
+        sampler: &mut Sampler,
+        tokens: &mut Vec<u32>,
+        mut grammar: Option<&mut crate::sampling::grammar::GrammarSampler>,
+        mask_scratch: &mut Vec<bool>,
+        policy: DecodePolicy<'_>,
+    ) -> Result<Option<StopReason>, EngineError> {
+        let eos = self.tokenizer.special_tokens.eos_token_id;
+        // A prompt (or a previous step's token) that is already EOS has
+        // nothing to generate.
+        if let Some(&last) = tokens.last()
+            && last == eos
+        {
+            return Ok(Some(StopReason::EndOfSequence));
+        }
+
+        let input_tokens = if ctx.position == 0 {
+            &tokens[..]
+        } else {
+            &tokens[tokens.len() - 1..]
+        };
+        let mut logits = forward_prefill(self.model.as_ref(), input_tokens, ctx, PREFILL_CHUNK)?;
+
+        // Mask in place: `apply_mask_into` reuses `mask_scratch`, and mutating
+        // the sampled tensor avoids the per-token `to_vec` + rebuild the
+        // grammar path used to do.
+        if let Some(gs) = grammar.as_mut() {
+            let data = logits
+                .as_f32_mut()
+                .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
+            gs.apply_mask_into(data, mask_scratch);
+        }
+        let next_token = sampler.sample(&logits, tokens);
+
+        if next_token == eos {
+            return Ok(Some(StopReason::EndOfSequence));
+        }
+        if policy.stop_token_ids.contains(&next_token) {
+            return Ok(Some(StopReason::StopToken(next_token)));
+        }
+        if let Some(gs) = grammar.as_mut()
+            && let Ok(text) = self.tokenizer.decode(&[next_token])
+        {
+            gs.record_token(&text);
+        }
+
+        if !(policy.on_token)(next_token) {
+            return Ok(Some(StopReason::Callback));
+        }
+        tokens.push(next_token);
+        Ok(None)
+    }
+
     /// Returns the generated text (not including the prompt).
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, EngineError> {
         let mut ctx = self.create_inference_context();
@@ -3029,62 +3133,57 @@ impl Engine {
         let mut output = String::new();
         let stop_patterns = self.chat_template.stop_patterns();
         let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+        let mut mask_scratch: Vec<bool> = Vec::new();
 
         for _ in 0..max_tokens {
-            // Check if we hit EOS
-            if let Some(&last) = tokens.last()
-                && last == self.tokenizer.special_tokens.eos_token_id
-            {
+            let step = self.decode_step(
+                &mut ctx,
+                &mut sampler,
+                &mut tokens,
+                None,
+                &mut mask_scratch,
+                DecodePolicy {
+                    stop_token_ids: &[],
+                    on_token: &mut |next_token| {
+                        // Decode token
+                        if let Ok(text) = self.tokenizer.decode(&[next_token]) {
+                            // Stop patterns. Prior iterations guarantee `output`
+                            // holds no full pattern, so any new match must end in
+                            // `text`: scanning the last `max_stop_len - 1` bytes
+                            // of the old output plus the new text covers every
+                            // possible match.
+                            let prev_len = output.len();
+                            output.push_str(&text);
+                            let mut window_start =
+                                prev_len.saturating_sub(max_stop_len.saturating_sub(1));
+                            // The byte-offset subtraction may land inside a
+                            // multi-byte UTF-8 char; back up to a char boundary
+                            // before slicing.
+                            while !output.is_char_boundary(window_start) {
+                                window_start -= 1;
+                            }
+                            let window = &output[window_start..];
+                            let mut stop_idx = None;
+                            for pattern in stop_patterns {
+                                if let Some(idx) = window.find(pattern) {
+                                    stop_idx = Some(window_start + idx);
+                                    break;
+                                }
+                            }
+
+                            if let Some(idx) = stop_idx {
+                                // Keep only the text before the stop pattern.
+                                output.truncate(idx);
+                                return false;
+                            }
+                        }
+                        true
+                    },
+                },
+            )?;
+            if step.is_some() {
                 break;
             }
-
-            // Run forward pass
-            let input_tokens = if ctx.position == 0 {
-                &tokens[..]
-            } else {
-                &tokens[tokens.len() - 1..]
-            };
-
-            let logits =
-                forward_prefill(self.model.as_ref(), input_tokens, &mut ctx, PREFILL_CHUNK)?;
-            let next_token = sampler.sample(&logits, &tokens);
-
-            // Check for EOS
-            if next_token == self.tokenizer.special_tokens.eos_token_id {
-                break;
-            }
-
-            // Decode token
-            if let Ok(text) = self.tokenizer.decode(&[next_token]) {
-                // Check for stop patterns. Prior iterations guarantee `output`
-                // holds no full pattern, so any new match must end in `text`:
-                // scanning the last `max_stop_len - 1` bytes of the old output
-                // plus the new text covers every possible match.
-                let prev_len = output.len();
-                output.push_str(&text);
-                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                // The byte-offset subtraction may land inside a multi-byte
-                // UTF-8 char; back up to a char boundary before slicing.
-                while !output.is_char_boundary(window_start) {
-                    window_start -= 1;
-                }
-                let window = &output[window_start..];
-                let mut stop_idx = None;
-                for pattern in stop_patterns {
-                    if let Some(idx) = window.find(pattern) {
-                        stop_idx = Some(window_start + idx);
-                        break;
-                    }
-                }
-
-                if let Some(idx) = stop_idx {
-                    // Keep only the text before the stop pattern
-                    output.truncate(idx);
-                    return Ok(output.trim().to_string());
-                }
-            }
-
-            tokens.push(next_token);
         }
 
         Ok(output.trim().to_string())
@@ -3123,72 +3222,39 @@ impl Engine {
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
                     .map_err(|e| EngineError::Other(format!("invalid GBNF grammar: {e}")))?;
-                let vocab: Vec<String> = (0..self.config.vocab_size as u32)
-                    .map(|id| self.tokenizer.get_token(id).unwrap_or("").to_string())
-                    .collect();
                 Some(crate::sampling::grammar::GrammarSampler::new(
                     crate::sampling::grammar::Grammar::Gbnf(gram),
-                    vocab,
+                    self.grammar_vocab(),
                 ))
             }
             None => None,
         };
 
-        let eos = self.tokenizer.special_tokens.eos_token_id;
         let mut all_tokens: Vec<u32> = tokens.to_vec();
 
+        // A prompt that already ends in EOS is handled by `decode_step`'s
+        // top-of-loop check (its first iteration), exactly as the old inline
+        // loop did -- including reporting `MaxTokens` for a zero-token budget.
+        let mut mask_scratch: Vec<bool> = Vec::new();
+        let mut reason = StopReason::MaxTokens;
         for _ in 0..sampling.max_tokens {
-            // A prompt that already ends in EOS has nothing to generate.
-            if let Some(&last) = all_tokens.last()
-                && last == eos
-            {
-                return Ok(StopReason::EndOfSequence);
+            if let Some(stop) = self.decode_step(
+                &mut ctx,
+                &mut sampler,
+                &mut all_tokens,
+                grammar.as_mut(),
+                &mut mask_scratch,
+                DecodePolicy {
+                    stop_token_ids: &sampling.stop_token_ids,
+                    on_token: &mut on_token,
+                },
+            )? {
+                reason = stop;
+                break;
             }
-
-            // Prefill the whole prompt on the first step, then one token at a
-            // time -- the same state machine `generate` drives.
-            let input_tokens = if ctx.position == 0 {
-                &all_tokens[..]
-            } else {
-                &all_tokens[all_tokens.len() - 1..]
-            };
-            let logits =
-                forward_prefill(self.model.as_ref(), input_tokens, &mut ctx, PREFILL_CHUNK)?;
-
-            let next_token = if let Some(gs) = grammar.as_ref() {
-                let logit_data = logits
-                    .as_f32()
-                    .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?
-                    .to_vec();
-                let mut masked = logit_data;
-                gs.apply_mask(&mut masked);
-                let masked = crate::tensor::Tensor::from_f32(&masked, logits.shape().to_vec())
-                    .map_err(|e| EngineError::Other(format!("masked logits: {e}")))?;
-                sampler.sample(&masked, &all_tokens)
-            } else {
-                sampler.sample(&logits, &all_tokens)
-            };
-
-            if next_token == eos {
-                return Ok(StopReason::EndOfSequence);
-            }
-            if sampling.stop_token_ids.contains(&next_token) {
-                return Ok(StopReason::StopToken(next_token));
-            }
-
-            if let Some(gs) = grammar.as_mut()
-                && let Ok(text) = self.tokenizer.decode(&[next_token])
-            {
-                gs.record_token(&text);
-            }
-
-            if !on_token(next_token) {
-                return Ok(StopReason::Callback);
-            }
-            all_tokens.push(next_token);
         }
 
-        Ok(StopReason::MaxTokens)
+        Ok(reason)
     }
 
     /// Generate text from a prompt, yielding tokens as they are produced.
@@ -5161,6 +5227,27 @@ mod tests {
             ),
             other => panic!("expected the empty-prompt guard, got {other:?}"),
         }
+    }
+
+    /// `SamplingParams::default()` is a hand-written mirror of the sampling
+    /// defaults `EngineConfig` feeds into `SamplerConfig`. Pin every field
+    /// that has an `EngineConfig` counterpart, so editing one default without
+    /// the other fails here.
+    #[test]
+    fn sampling_params_default_mirrors_engine_config_sampling_defaults() {
+        let config = EngineConfig::default();
+        let params = SamplingParams::default();
+        assert_eq!(params.temperature, config.temperature);
+        assert_eq!(params.top_k, config.top_k);
+        assert_eq!(params.top_p, config.top_p);
+        assert_eq!(params.repetition_penalty, config.repeat_penalty);
+        assert_eq!(params.max_tokens, config.max_tokens);
+        assert_eq!(params.seed, config.seed);
+        // No `EngineConfig` counterpart: the sampler's own neutral defaults.
+        assert_eq!(params.frequency_penalty, 0.0);
+        assert_eq!(params.presence_penalty, 0.0);
+        assert!(params.stop_token_ids.is_empty());
+        assert!(params.grammar.is_none());
     }
 
     /// With a CUDA device present, the qwen4exp dispatch arm must actually

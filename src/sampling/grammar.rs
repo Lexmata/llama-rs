@@ -32,6 +32,7 @@
 //!   enforced (the schema is stored but ignored by the filter).
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 /// Grammar constraint for token sampling
 #[derive(Debug, Clone, Default)]
@@ -1395,8 +1396,9 @@ pub struct GrammarSampler {
     grammar: Grammar,
     /// Current generated text
     generated: String,
-    /// Token vocabulary for filtering
-    vocab: Vec<String>,
+    /// Token vocabulary for filtering, shared so a long-lived caller can build
+    /// it once and hand the same allocation to every sampler it creates.
+    vocab: Arc<[String]>,
     /// Incremental bracket depth of `generated` (`{`/`[` minus `}`/`]`).
     ///
     /// Maintained across `record_token`/`reset` for cheap balance inspection.
@@ -1407,12 +1409,16 @@ pub struct GrammarSampler {
 }
 
 impl GrammarSampler {
-    /// Create a new grammar sampler
-    pub fn new(grammar: Grammar, vocab: Vec<String>) -> Self {
+    /// Create a new grammar sampler.
+    ///
+    /// `vocab` accepts an owned `Vec<String>` (the common case) or a shared
+    /// `Arc<[String]>` from a caller that caches the vocabulary across
+    /// requests, which avoids rebuilding it per request.
+    pub fn new(grammar: Grammar, vocab: impl Into<Arc<[String]>>) -> Self {
         Self {
             grammar,
             generated: String::new(),
-            vocab,
+            vocab: vocab.into(),
             json_depth: 0,
             json_state: JsonPrefixState::new(),
         }
@@ -1431,28 +1437,36 @@ impl GrammarSampler {
         d
     }
 
-    /// Get mask of allowed tokens (true = allowed, false = blocked)
-    pub fn get_token_mask(&self) -> Vec<bool> {
-        let mut mask = vec![true; self.vocab.len()];
+    /// Fill `mask` with the allowed-token flags (true = allowed, false =
+    /// blocked), reusing the buffer's allocation. `mask` is resized to the
+    /// vocabulary, so a caller can keep one `Vec<bool>` across decode steps.
+    pub fn get_token_mask_into(&self, mask: &mut Vec<bool>) {
+        mask.clear();
+        mask.resize(self.vocab.len(), true);
 
         match &self.grammar {
             Grammar::None => {
                 // No filtering
             }
             Grammar::Json(_) => {
-                self.filter_json_tokens(&mut mask);
+                self.filter_json_tokens(mask);
             }
             Grammar::Regex(regex) => {
-                self.filter_regex_tokens(&mut mask, regex);
+                self.filter_regex_tokens(mask, regex);
             }
             Grammar::Gbnf(gbnf) => {
-                self.filter_gbnf_tokens(&mut mask, gbnf);
+                self.filter_gbnf_tokens(mask, gbnf);
             }
             Grammar::Choice(choices) => {
-                self.filter_choice_tokens(&mut mask, choices);
+                self.filter_choice_tokens(mask, choices);
             }
         }
+    }
 
+    /// Get mask of allowed tokens (true = allowed, false = blocked)
+    pub fn get_token_mask(&self) -> Vec<bool> {
+        let mut mask = Vec::new();
+        self.get_token_mask_into(&mut mask);
         mask
     }
 
@@ -1497,7 +1511,15 @@ impl GrammarSampler {
 
     /// Apply mask to logits (set blocked tokens to -inf)
     pub fn apply_mask(&self, logits: &mut [f32]) {
-        let mask = self.get_token_mask();
+        let mut mask = Vec::new();
+        self.apply_mask_into(logits, &mut mask);
+    }
+
+    /// Apply the mask to `logits`, reusing `mask` as scratch so the hot decode
+    /// loop does not allocate a fresh mask per token. Blocked tokens are set
+    /// to -inf.
+    pub fn apply_mask_into(&self, logits: &mut [f32], mask: &mut Vec<bool>) {
+        self.get_token_mask_into(mask);
 
         for (i, &allowed) in mask.iter().enumerate() {
             if !allowed && i < logits.len() {

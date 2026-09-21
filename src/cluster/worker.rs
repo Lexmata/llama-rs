@@ -31,10 +31,49 @@ pub struct WorkerService {
     engine: Arc<Engine>,
     model_id: String,
     context_window: u32,
+    /// Opaque per-process id reported in `Hello`; computed once at load so it
+    /// is stable for this worker's lifetime.
+    instance_uuid: String,
     /// Exactly one generation may be in flight: interleaving a second would
     /// advance the shared fused KV at the wrong positions.
     in_flight: Arc<AtomicUsize>,
     tokens_generated: Arc<AtomicU64>,
+}
+
+/// A fresh opaque instance id for this process, shaped as a UUID
+/// (8-4-4-4-12 hex).
+///
+/// M1 only needs `Hello` to distinguish two workers; the id is not a secret
+/// and nothing parses it. The 128 bits are hashed from wall-clock nanos, the
+/// pid, and a stack address, so two workers differ without pulling in an RNG
+/// or `/dev/urandom`. The secret-backed challenge-response UUID is M2.
+fn new_instance_uuid() -> String {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let probe = 0u8;
+    let addr = std::ptr::addr_of!(probe) as usize;
+
+    let mut first = DefaultHasher::new();
+    (nanos, pid, addr).hash(&mut first);
+    let a = first.finish();
+    let mut second = DefaultHasher::new();
+    (addr, pid, nanos ^ (nanos >> 64)).hash(&mut second);
+    let b = second.finish();
+
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        a >> 32,
+        (a >> 16) & 0xffff,
+        a & 0xffff,
+        b >> 48,
+        b & 0x0000_ffff_ffff_ffff
+    )
 }
 
 impl WorkerService {
@@ -72,20 +111,10 @@ impl WorkerService {
             engine: Arc::new(engine),
             model_id: model_id.to_string(),
             context_window,
+            instance_uuid: new_instance_uuid(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             tokens_generated: Arc::new(AtomicU64::new(0)),
         })
-    }
-
-    /// A stable-enough per-process identity for `Hello`. Discovery and the
-    /// HMAC challenge-response (including a real secret-backed UUID) are M2;
-    /// this only needs to distinguish two workers.
-    fn instance_uuid(&self) -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        format!("{:016x}-{:x}", nanos, std::process::id())
     }
 }
 
@@ -180,7 +209,7 @@ impl Peer for WorkerService {
         Ok(Response::new(proto::HelloResponse {
             peer_protocol_version: super::PEER_PROTOCOL_VERSION,
             server_nonce: Vec::new(),
-            instance_uuid: self.instance_uuid(),
+            instance_uuid: self.instance_uuid.clone(),
             role: "replica".to_string(),
             model: self.model_id.clone(),
             layers: "all".to_string(),
@@ -202,6 +231,15 @@ impl Peer for WorkerService {
         if req.token_ids.is_empty() {
             return Err(Status::invalid_argument(
                 "GenerateRequest.token_ids must not be empty",
+            ));
+        }
+        // M1 replica workers hold a single-sequence fused KV, so a request
+        // cannot name a sequence or a start position: either would be a
+        // continuation this worker cannot seed and would silently replay the
+        // prompt as fresh. Refuse rather than mis-seed.
+        if req.sequence_id != 0 || req.position != 0 {
+            return Err(Status::invalid_argument(
+                "M1 replica workers are single-sequence: sequence_id and position must be 0",
             ));
         }
         if self.in_flight.fetch_add(1, Ordering::SeqCst) >= 1 {
@@ -409,6 +447,75 @@ mod tests {
             .expect("status must answer")
             .into_inner();
         assert_eq!(status.in_flight, 0);
+    }
+
+    /// `Hello` reports an opaque instance id shaped like a UUID (8-4-4-4-12
+    /// hex), and it is stable for the worker's lifetime.
+    #[tokio::test]
+    async fn worker_reports_a_uuid_shaped_instance_id() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let first = svc
+            .hello(tonic::Request::new(proto::HelloRequest {
+                peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
+                client_nonce: vec![0u8; 32],
+            }))
+            .await
+            .expect("hello must answer")
+            .into_inner()
+            .instance_uuid;
+        let second = svc
+            .hello(tonic::Request::new(proto::HelloRequest {
+                peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
+                client_nonce: vec![0u8; 32],
+            }))
+            .await
+            .expect("hello must answer")
+            .into_inner()
+            .instance_uuid;
+
+        let groups: Vec<&str> = first.split('-').collect();
+        let lens = [8usize, 4, 4, 4, 12];
+        assert_eq!(
+            groups.len(),
+            lens.len(),
+            "instance_uuid must have 5 groups: {first:?}"
+        );
+        for (group, want) in groups.iter().zip(lens) {
+            assert_eq!(group.len(), want, "group {group:?} of {first:?}");
+            assert!(
+                group.chars().all(|c| c.is_ascii_hexdigit()),
+                "group {group:?} of {first:?} is not hex"
+            );
+        }
+        assert_eq!(first, second, "the instance id must be stable per worker");
+    }
+
+    /// M1 is single-sequence: a request that names a continuation (nonzero
+    /// `sequence_id` or `position`) is refused rather than silently replayed
+    /// as a fresh prompt.
+    #[tokio::test]
+    async fn worker_rejects_a_nonzero_sequence_id_or_position() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+
+        type Mutate = fn(&mut proto::GenerateRequest);
+        let cases: [(&str, Mutate); 2] = [
+            ("sequence_id != 0", |r| r.sequence_id = 3),
+            ("position != 0", |r| r.position = 7),
+        ];
+        for (label, mutate) in cases {
+            let mut req = generate_request(&[1, 2, 3], 8);
+            mutate(&mut req);
+            match svc.generate(tonic::Request::new(req)).await {
+                Err(status) => assert_eq!(
+                    status.code(),
+                    tonic::Code::InvalidArgument,
+                    "{label} must be rejected"
+                ),
+                Ok(_) => panic!("{label} must be rejected"),
+            }
+        }
     }
 
     /// A zero window is refused before the engine opens anything: a missing

@@ -34,11 +34,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn peer_protocol_version_is_independent_of_the_shard_wire() {
-        // The peer service and the shard wire are separate protocols; a change
-        // to one must not bump the other.
+    fn peer_protocol_version_is_pinned() {
+        // Assert the peer wire version itself. The old `assert_ne!` against
+        // `distributed::PROTOCOL_VERSION` was a false proxy for independence:
+        // it would fail if the shard wire ever also became 1, which says
+        // nothing about whether *this* version changed. The "why independent"
+        // rationale lives on the const's doc comment.
         assert_eq!(PEER_PROTOCOL_VERSION, 1);
-        assert_ne!(PEER_PROTOCOL_VERSION, crate::distributed::PROTOCOL_VERSION);
     }
 
     #[test]

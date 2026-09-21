@@ -3,9 +3,9 @@ package peer;
 
 import "distributed.proto";
 
-// Router <-> worker contract. Imports distributed.proto so Forward/Configure/
-// Health are the SAME messages the coordinator already uses -- redeclaring them
-// would let the pipeline wire silently diverge.
+// Router <-> worker contract. Imports distributed.proto so Forward and
+// Configure reuse the SAME messages the coordinator already uses -- redeclaring
+// them would let the pipeline wire silently diverge.
 service Peer {
   rpc Hello(HelloRequest) returns (HelloResponse);
   rpc Generate(GenerateRequest) returns (stream TokenChunk);
