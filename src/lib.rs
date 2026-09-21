@@ -78,6 +78,8 @@ pub mod chat;
 pub mod cli_args;
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "cluster")]
+pub mod cluster;
 pub mod config;
 pub mod convert;
 #[cfg(feature = "council")]
