@@ -645,6 +645,30 @@ mod tests {
         assert_eq!(got[1].shard, "shard-1");
     }
 
+    /// Both planners must choose the same quantizer for the same tensor. The
+    /// streaming planner gets source-order shapes (`[out, in]` from the
+    /// SafeTensors header) and reverses them into GGUF order; without that
+    /// reversal a `[2560, 640]` down projection checks `out` instead of `ne0`
+    /// and picks a quantizer whose blocks straddle its rows.
+    #[test]
+    fn both_planners_agree_on_a_rectangular_weight() {
+        let src = |shape: Vec<usize>| SourceTensor {
+            name: "blk.0.ffn_down_exps.weight".into(),
+            dtype: "F32".into(),
+            shape,
+            shard: "s0".into(),
+        };
+        let streamed = plan_by_input_shard(
+            vec![src(vec![2560, 640])],
+            &["s0".to_string()],
+            GgmlType::Q4K,
+        )
+        .unwrap();
+        let local = plan_output_shards(vec![src(vec![640, 2560])], GgmlType::Q4K, None).unwrap();
+        assert_eq!(streamed.tensors[0].target, GgmlType::Q8_0);
+        assert_eq!(local.tensors[0].target, streamed.tensors[0].target);
+    }
+
     #[test]
     fn a_malformed_header_is_refused_not_guessed() {
         assert!(parse_safetensors_header(b"not json", "s").is_err());
