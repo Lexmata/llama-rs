@@ -186,6 +186,31 @@ pub(crate) fn transform_for(internal: &str) -> Transform {
 mod tests {
     use super::*;
 
+    /// The layer count sizes the converter's per-layer vectors, so the
+    /// SafeTensors-side ceiling (`MAX_QWEN4EXP_LAYERS`) is pinned here exactly
+    /// as the GGUF parser's `block_count` ceiling is.
+    #[test]
+    fn from_hf_rejects_out_of_range_layer_counts() {
+        for (layers, needle) in [
+            (0usize, "missing or zero"),
+            (MAX_QWEN4EXP_LAYERS + 1, "exceeds"),
+        ] {
+            let json = format!(
+                r#"{{"model_type":"qwen4_exp","num_hidden_layers":{layers},
+                    "indexer_n_heads":2,"indexer_head_dim":8}}"#
+            );
+            let hf = HfConfig::from_json(&json).unwrap();
+            match Qwen4ExpGeometry::from_hf(&hf) {
+                Err(ModelError::ConfigError(m)) => assert!(m.contains(needle), "{m}"),
+                other => panic!("expected ConfigError for {layers} layers, got {other:?}"),
+            }
+        }
+        let json = r#"{"model_type":"qwen4_exp","num_hidden_layers":1024,
+            "indexer_n_heads":2,"indexer_head_dim":8}"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert!(Qwen4ExpGeometry::from_hf(&hf).is_ok());
+    }
+
     #[test]
     fn fixture_keys_map_or_are_metadata_buffers() {
         let keys = [

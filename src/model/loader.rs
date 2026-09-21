@@ -9289,9 +9289,6 @@ mod plan_tests {
         );
     }
 
-    /// Each `attention.indexer.*` key reuses the DeepSeek DSA ceiling, so an
-    /// over-bound value is `InvalidMetadata` rather than an over-sized
-    /// selection.
     /// The layer count sizes several vectors in the parser, so a crafted
     /// `block_count` must be refused before those allocations (CWE-789).
     #[test]
@@ -9307,6 +9304,9 @@ mod plan_tests {
         }
     }
 
+    /// Each `attention.indexer.*` key reuses the DeepSeek DSA ceiling, so an
+    /// over-bound value is `InvalidMetadata` rather than an over-sized
+    /// selection.
     #[test]
     fn qwen4exp_rejects_over_bound_indexer_geometry() {
         let over_n_heads = MAX_INDEX_N_HEADS as u32 + 1;
