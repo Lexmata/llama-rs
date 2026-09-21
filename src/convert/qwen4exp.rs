@@ -345,7 +345,7 @@ pub(crate) fn metadata(
         let ple_conv = hf
             .ple_conv_kernel_size
             .ok_or_else(|| missing("ple_conv_kernel_size"))?;
-        let n_heads = ngram
+        let total_ngram_heads = ngram
             .checked_sub(1)
             .and_then(|n| n.checked_mul(per_ngram))
             .ok_or_else(|| {
@@ -353,12 +353,12 @@ pub(crate) fn metadata(
                     "qwen4exp: ngram_size {ngram} * heads_per_ngram {per_ngram} is invalid"
                 ))
             })?;
-        if n_heads == 0 {
+        if total_ngram_heads == 0 {
             return Err(GgufError::InvalidData(
                 "qwen4exp: (ngram_size - 1) * heads_per_ngram is zero".into(),
             ));
         }
-        let row_width = hf.ple_embed_dim.unwrap_or(hidden) / n_heads;
+        let row_width = hf.ple_embed_dim.unwrap_or(hidden) / total_ngram_heads;
         u32_kv(&mut kv, arch, "ple.ngram_size", ngram);
         u32_kv(&mut kv, arch, "ple.heads_per_ngram", per_ngram);
         u32_kv(&mut kv, arch, "ple.conv_kernel", ple_conv);

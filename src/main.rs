@@ -48,9 +48,11 @@ enum Commands {
         #[arg(short, long)]
         output: String,
 
-        /// Quantization for ordinary 2-D weights. Routers and the MTP head
-        /// are always Q8_0, 1-D tensors stay F32, and anything the block
-        /// size cannot divide steps down a tier.
+        /// Quantization for ordinary weights: q4_k (default), q5_k, q6_k,
+        /// q8_0, f32, bf16, f16. Routers and the MTP head are forced to Q8_0
+        /// for block quantizations (bf16/f16 take the source dtype), 1-D
+        /// tensors stay F32, and anything the block size cannot divide steps
+        /// down a tier.
         #[arg(long, default_value = "q4_k")]
         quantize: String,
 

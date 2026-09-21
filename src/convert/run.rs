@@ -95,10 +95,6 @@ pub struct ConvertSummary {
     pub unmapped: Vec<String>,
 }
 
-/// Convert a local SafeTensors directory to a (possibly split) GGUF.
-///
-/// `out_path` names the single-file output or, when sharding, the stem the
-/// `-NNNNN-of-NNNNN` names are derived from.
 /// The metadata for a checkpoint's architecture. Qwen4Exp reads its
 /// schedule/PLE/SSM geometry straight from the HF config (it is not
 /// representable in `ModelConfig`); every other architecture goes through the
@@ -116,6 +112,10 @@ fn architecture_metadata(
     }
 }
 
+/// Convert a local SafeTensors directory to a (possibly split) GGUF.
+///
+/// `out_path` names the single-file output or, when sharding, the stem the
+/// `-NNNNN-of-NNNNN` names are derived from.
 pub fn convert_directory(
     src_dir: &Path,
     out_path: &Path,
@@ -342,10 +342,6 @@ fn write_shard(
                 )));
             }
         };
-        // F32 is a legitimate target -- 1-D tensors and anything the
-        // block sizes cannot divide land there -- but it is not a
-        // QUANTIZATION, and `quantize_from_f32` rejects it. Write the
-        // little-endian f32 bytes directly.
         // F32, F16 and BF16 are storage dtypes, not quantizations, so they
         // are written as raw little-endian elements; `quantize_from_f32`
         // only handles the block-quantized targets.

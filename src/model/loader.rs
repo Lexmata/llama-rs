@@ -5172,10 +5172,6 @@ mod tests {
         assert!(err.to_string().contains("out of bounds"));
     }
 
-    /// C3: router declares a different expert count than `config.num_experts`
-    /// (e.g. config=4 vs fused/router=8). Must be a load-time `ConfigError`
-    /// naming all three counts, not a silent load that panics later when the
-    /// router selects an out-of-range expert index into a 4-expert bank.
     /// A quantized MoE router -- what `--quantize q8_0` emits by policy --
     /// must be widened to f32 at load, because `MoeRouter::route` reads the
     /// weight with `as_f32`. The assertion is at ROUTING, not load: without
@@ -5228,6 +5224,10 @@ mod tests {
             .expect("a quantized router must be widened to f32 at load");
     }
 
+    /// C3: router declares a different expert count than `config.num_experts`
+    /// (e.g. config=4 vs fused/router=8). Must be a load-time `ConfigError`
+    /// naming all three counts, not a silent load that panics later when the
+    /// router selects an out-of-range expert index into a 4-expert bank.
     #[test]
     fn test_load_moe_layer_router_config_mismatch_errors_at_load() {
         let hidden = 2usize;
@@ -9292,6 +9292,21 @@ mod plan_tests {
     /// Each `attention.indexer.*` key reuses the DeepSeek DSA ceiling, so an
     /// over-bound value is `InvalidMetadata` rather than an over-sized
     /// selection.
+    /// The layer count sizes several vectors in the parser, so a crafted
+    /// `block_count` must be refused before those allocations (CWE-789).
+    #[test]
+    fn qwen4exp_rejects_over_bound_block_count() {
+        use crate::safetensors::qwen4exp::MAX_QWEN4EXP_LAYERS;
+        let over = u32::try_from(MAX_QWEN4EXP_LAYERS).unwrap() + 1;
+        let (_dir, gguf) = write_tiny_qwen4exp_gguf_raw(over, Some(4), None, 4, (4, 128, 512), &[]);
+        match ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap_err() {
+            ModelError::InvalidMetadata { key, .. } => {
+                assert!(key.ends_with("block_count"), "got key: {key}");
+            }
+            other => panic!("expected InvalidMetadata, got: {other:?}"),
+        }
+    }
+
     #[test]
     fn qwen4exp_rejects_over_bound_indexer_geometry() {
         let over_n_heads = MAX_INDEX_N_HEADS as u32 + 1;

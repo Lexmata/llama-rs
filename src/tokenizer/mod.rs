@@ -2493,8 +2493,6 @@ mod tests {
         assert_eq!(tok.gpt2_pretokenize(s).unwrap().concat(), s);
     }
 
-    /// The three pre-tokenizer families disagree on digit runs, and the GGUF
-    /// `tokenizer.ggml.pre` selects between them.
     /// The `tokenizer.json` `Split` regex decides the family, and the family
     /// must survive as `tokenizer.ggml.pre` so a reload selects the same
     /// pattern. A bare `ByteLevel` pre-tokenizer is GPT-2.
@@ -2545,6 +2543,8 @@ mod tests {
         );
     }
 
+    /// The three pre-tokenizer families disagree on digit runs, and the GGUF
+    /// `tokenizer.ggml.pre` selects between them.
     #[test]
     fn byte_level_pretokenize_selects_the_family_pattern() {
         let mut deepseek = Tokenizer::empty_for_test();
