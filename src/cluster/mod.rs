@@ -21,6 +21,12 @@ pub mod proto {
 // them here.
 pub(crate) use crate::distributed::proto as distributed;
 
+mod grpc;
+mod transport;
+
+pub use grpc::GrpcTransport;
+pub use transport::{ClusterError, PeerTransport, TokenStream};
+
 #[cfg(test)]
 mod tests {
     use super::*;
