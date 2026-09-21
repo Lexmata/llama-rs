@@ -214,6 +214,15 @@ pub(crate) fn metadata(
                 .collect()
         }
     };
+    // A sparse layer needs its block size. Refusing a missing ratio keeps the
+    // converter from emitting the all-zero schedule the loader now warns about.
+    if layer_types.iter().any(|t| t == "qwen_sparse_attention")
+        && hf.indexer_compress_ratio.is_none()
+    {
+        return Err(GgufError::InvalidData(
+            "qwen4exp: missing indexer_compress_ratio for a qwen_sparse_attention layer".into(),
+        ));
+    }
     // A type this build does not know is refused rather than silently treated
     // as dense: an unrecognized sparse-layer spelling would otherwise emit a
     // zero block schedule and disable QSA without a word.
@@ -306,7 +315,10 @@ pub(crate) fn metadata(
     }
 
     u32_kv(&mut kv, arch, "ssm.conv_kernel", conv);
-    u32_kv(&mut kv, arch, "ssm.inner_size", v_heads * v_head_dim);
+    let inner = v_heads
+        .checked_mul(v_head_dim)
+        .ok_or_else(|| GgufError::InvalidData("qwen4exp: ssm.inner_size overflows".into()))?;
+    u32_kv(&mut kv, arch, "ssm.inner_size", inner);
     u32_kv(&mut kv, arch, "ssm.state_size", k_head_dim);
     u32_kv(&mut kv, arch, "ssm.time_step_rank", v_heads);
     u32_kv(&mut kv, arch, "ssm.group_count", k_heads);
@@ -438,7 +450,8 @@ mod tests {
         let json = r#"{"model_type":"qwen4_exp","hidden_size":64,"vocab_size":128,
             "num_hidden_layers":4,"num_attention_heads":4,"head_dim":16,"hc_count":4,
             "hc_lowrank":8,"indexer_n_heads":2,"indexer_head_dim":8,"indexer_budget":8,
-            "num_experts":4,"num_experts_per_tok":2,"moe_intermediate_size":16,
+            "indexer_compress_ratio":2,"num_experts":4,"num_experts_per_tok":2,
+            "moe_intermediate_size":16,
             "linear_conv_kernel_dim":4,"linear_num_value_heads":4,
             "linear_value_head_dim":8,"linear_key_head_dim":8,"linear_num_key_heads":2}"#;
         let hf = HfConfig::from_json(json).unwrap();

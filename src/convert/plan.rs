@@ -415,10 +415,6 @@ mod tests {
         }
     }
 
-    /// A tensor whose element count is not a multiple of the target's block
-    /// size must degrade, not abort. K-quants need 256-element blocks, and
-    /// failing a multi-hour conversion over one odd-shaped tensor is the
-    /// wrong trade.
     /// A bf16 export is a matching-precision file, so the 3-D routed-expert
     /// tensors (the bulk of a MoE checkpoint) must carry bf16 rather than
     /// falling back to F32, while 1-D norms stay F32 and the Q8_0 router
@@ -507,6 +503,10 @@ mod tests {
         assert_eq!(resolve_target_type("w", &[], GgmlType::Q8_0), GgmlType::F32);
     }
 
+    /// A tensor whose element count is not a multiple of the target's block
+    /// size must degrade, not abort. K-quants need 256-element blocks, and
+    /// failing a multi-hour conversion over one odd-shaped tensor is the
+    /// wrong trade.
     #[test]
     fn a_non_divisible_tensor_falls_back_instead_of_failing() {
         // 32 * 3 = 96: a multiple of Q8_0's block (32) but not Q4_K's (256),

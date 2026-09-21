@@ -44,6 +44,7 @@ where
 
 /// Parsed HuggingFace config.json
 #[derive(Debug, Clone, serde::Deserialize)]
+#[non_exhaustive]
 pub struct HfConfig {
     /// Model type identifier (e.g., "llama", "mistral", "qwen2")
     pub model_type: Option<String>,

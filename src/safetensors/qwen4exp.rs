@@ -15,7 +15,7 @@ use crate::model::{ModelError, ModelResult};
 /// Ceiling on `num_hidden_layers` for a conversion. The converter builds
 /// several vectors sized from this value, so an unbounded one is a
 /// memory-amplification vector (CWE-789).
-const MAX_QWEN4EXP_LAYERS: usize = 1024;
+pub(crate) const MAX_QWEN4EXP_LAYERS: usize = 1024;
 
 /// Converter geometry needed to split the two fused tensors.
 #[derive(Debug, Clone)]

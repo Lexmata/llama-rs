@@ -1656,6 +1656,17 @@ impl ModelLoader {
             .get_u32(&format!("{arch}.block_count"))
             .ok_or_else(|| ModelError::MissingMetadata(format!("{arch}.block_count")))?
             as usize;
+        // The layer count sizes several vectors below, so a crafted file must
+        // not be able to request a multi-gigabyte allocation from it (CWE-789).
+        if n_layers > crate::safetensors::qwen4exp::MAX_QWEN4EXP_LAYERS {
+            return Err(ModelError::InvalidMetadata {
+                key: format!("{arch}.block_count"),
+                message: format!(
+                    "block_count {n_layers} exceeds the supported maximum {}",
+                    crate::safetensors::qwen4exp::MAX_QWEN4EXP_LAYERS
+                ),
+            });
+        }
 
         // ---- layer schedule ----
         let recurrent_layers: Vec<bool> =
@@ -5165,6 +5176,58 @@ mod tests {
     /// (e.g. config=4 vs fused/router=8). Must be a load-time `ConfigError`
     /// naming all three counts, not a silent load that panics later when the
     /// router selects an out-of-range expert index into a 4-expert bank.
+    /// A quantized MoE router -- what `--quantize q8_0` emits by policy --
+    /// must be widened to f32 at load, because `MoeRouter::route` reads the
+    /// weight with `as_f32`. The assertion is at ROUTING, not load: without
+    /// the widening `load_moe_layer` still succeeds and the first route fails
+    /// with `InvalidDType`.
+    #[test]
+    fn test_load_moe_layer_dequantizes_a_quantized_router() {
+        use crate::gguf::GgmlType;
+        use crate::gguf::quantize::quantize_from_f32;
+
+        let hidden = 32usize;
+        let expert_ffn = 4usize;
+        let num_experts = 4usize;
+
+        let vals: Vec<f32> = (0..hidden * num_experts).map(|i| (i % 3) as f32).collect();
+        let bytes = quantize_from_f32(&vals, GgmlType::Q8_0).unwrap();
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.ffn_gate_inp.weight".to_string(),
+            Tensor::new(bytes, vec![hidden, num_experts], DType::Q8_0).unwrap(),
+        );
+        for name in [
+            "blk.0.ffn_gate_exps.weight",
+            "blk.0.ffn_up_exps.weight",
+            "blk.0.ffn_down_exps.weight",
+        ] {
+            tensors.insert(
+                name.to_string(),
+                Tensor::zeros(vec![hidden, expert_ffn, num_experts], DType::F32),
+            );
+        }
+        let src = MockSource {
+            tensors,
+            config: ModelConfig {
+                hidden_size: hidden,
+                num_experts,
+                num_experts_per_token: 2,
+                expert_intermediate_size: expert_ffn,
+                ..Default::default()
+            },
+            arch: Architecture::Qwen3Moe,
+        };
+
+        let FfnLayer::Moe(moe) = load_moe_layer(&src, 0).unwrap() else {
+            panic!("expected a MoE layer");
+        };
+        let input = Tensor::from_f32(&vec![1.0f32; hidden], vec![hidden]).unwrap();
+        moe.router
+            .route(&input)
+            .expect("a quantized router must be widened to f32 at load");
+    }
+
     #[test]
     fn test_load_moe_layer_router_config_mismatch_errors_at_load() {
         let hidden = 2usize;

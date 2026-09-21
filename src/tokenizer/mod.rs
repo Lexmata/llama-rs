@@ -983,12 +983,14 @@ impl Tokenizer {
         const QWEN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
         // DeepSeek's `Split` groups up to three digits.
         const DEEPSEEK: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
-        // GPT-2/StarCoder group a whole digit run and attach spaces to words.
+        // GPT-2/StarCoder group a whole digit run and attach spaces to
+        // words. Their reference regex is case-sensitive, so no `(?i:)`.
         const GPT2: &str =
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
+            r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+";
 
         let pattern = match self.byte_level_pre.as_deref() {
-            Some(p) if p.starts_with("deepseek") => DEEPSEEK,
+            // DeepSeek and LLaMA-3 both group up to three digits.
+            Some(p) if p.starts_with("deepseek") || p.starts_with("llama") => DEEPSEEK,
             Some("gpt-2" | "gpt2" | "starcoder") => GPT2,
             // Qwen (and any unnamed family): Qwen dominates this crate's
             // byte-level checkpoints, and this is the pattern the model
@@ -2101,21 +2103,33 @@ impl Tokenizer {
     /// families differ only in their digit rule, but that rule decides how
     /// number runs tokenize, so it must survive a convert -> reload round trip.
     fn byte_level_family(root: &serde_json::Value) -> Option<String> {
-        let re = root
-            .get("pre_tokenizer")?
-            .get("pretokenizers")?
-            .as_array()?
-            .iter()
-            .find_map(|p| p.get("pattern")?.get("Regex")?.as_str())?;
+        let pt = root.get("pre_tokenizer")?;
+        let is_byte_level = pt.get("type").and_then(|t| t.as_str()) == Some("ByteLevel")
+            || pt
+                .get("pretokenizers")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("ByteLevel"))
+                });
+        if !is_byte_level {
+            return None;
+        }
+        let re = pt
+            .get("pretokenizers")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find_map(|p| p.get("pattern")?.get("Regex")?.as_str())
+            });
         Some(
-            if re.contains("{1,3}") {
-                "deepseek-llm"
-            } else if re.contains(r"\p{N}+") {
-                "gpt2"
-            } else if re.contains(r"\p{N}") {
-                "qwen2"
-            } else {
-                "gpt2"
+            match re {
+                Some(re) if re.contains("{1,3}") => "deepseek-llm",
+                Some(re) if re.contains(r"\p{N}+") => "gpt2",
+                Some(re) if re.contains(r"\p{N}") => "qwen2",
+                // A bare `ByteLevel` pre-tokenizer (GPT-2, StarCoder) declares
+                // its digit rule implicitly; GPT-2 is the family default.
+                _ => "gpt2",
             }
             .to_string(),
         )
@@ -2481,6 +2495,56 @@ mod tests {
 
     /// The three pre-tokenizer families disagree on digit runs, and the GGUF
     /// `tokenizer.ggml.pre` selects between them.
+    /// The `tokenizer.json` `Split` regex decides the family, and the family
+    /// must survive as `tokenizer.ggml.pre` so a reload selects the same
+    /// pattern. A bare `ByteLevel` pre-tokenizer is GPT-2.
+    #[test]
+    fn byte_level_family_is_classified_from_tokenizer_json() {
+        let cases = [
+            (
+                r#"{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\p{N}"}},{"type":"ByteLevel"}]}}"#,
+                "qwen2",
+            ),
+            (
+                r#"{"pre_tokenizer":{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"}},{"type":"ByteLevel"}]}}"#,
+                "deepseek-llm",
+            ),
+            (
+                r#"{"pre_tokenizer":{"type":"ByteLevel","use_regex":true}}"#,
+                "gpt2",
+            ),
+        ];
+        for (json, expected) in cases {
+            let root: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(
+                Tokenizer::byte_level_family(&root).as_deref(),
+                Some(expected),
+                "{json}"
+            );
+        }
+    }
+
+    /// A byte-level tokenizer's family is emitted as `tokenizer.ggml.pre`.
+    #[test]
+    fn emits_the_byte_level_family_as_ggml_pre() {
+        let json = r#"{
+            "model": {"type":"BPE","vocab":{"a":0,"b":1,"ab":2,"<0x0A>":3},"merges":["a b"]},
+            "pre_tokenizer": {"type":"Sequence","pretokenizers":[
+                {"type":"Split","pattern":{"Regex":"\\p{N}{1,3}"},"behavior":"Isolated","invert":false},
+                {"type":"ByteLevel","add_prefix_space":false,"use_regex":false}
+            ]},
+            "decoder": {"type":"ByteLevel"}
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert!(tok.is_byte_level_bpe());
+        let kv = tok.to_gguf_metadata();
+        let pre = kv.iter().find(|(k, _)| k == "tokenizer.ggml.pre");
+        assert!(
+            matches!(pre, Some((_, crate::gguf::MetadataValue::String(s))) if s == "deepseek-llm"),
+            "expected pre=deepseek-llm, got {pre:?}"
+        );
+    }
+
     #[test]
     fn byte_level_pretokenize_selects_the_family_pattern() {
         let mut deepseek = Tokenizer::empty_for_test();
@@ -2519,10 +2583,6 @@ mod tests {
         assert_eq!(special.eos_token_id, 2);
     }
 
-    /// The BOS fallback used when the GGUF omits `add_bos_token`: a model
-    /// that defines a BOS adds it only when it is not byte-level BPE. The real
-    /// Qwen3.8-Flash-Next GGUF has a BOS id but no `add_bos_token` key and must
-    /// not get a synthetic BOS.
     /// A byte-level BPE vocab must serialize as the `"gpt2"` tokenizer model
     /// so the loader re-enables the byte<->unicode mapping on reload.
     #[test]
@@ -2542,6 +2602,10 @@ mod tests {
         );
     }
 
+    /// The BOS fallback used when the GGUF omits `add_bos_token`: a model
+    /// that defines a BOS adds it only when it is not byte-level BPE. The real
+    /// Qwen3.8-Flash-Next GGUF has a BOS id but no `add_bos_token` key and must
+    /// not get a synthetic BOS.
     #[test]
     fn default_add_bos_skips_byte_level_bpe() {
         let mut tok = Tokenizer::empty_for_test();

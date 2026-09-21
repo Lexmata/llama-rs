@@ -99,6 +99,23 @@ pub struct ConvertSummary {
 ///
 /// `out_path` names the single-file output or, when sharding, the stem the
 /// `-NNNNN-of-NNNNN` names are derived from.
+/// The metadata for a checkpoint's architecture. Qwen4Exp reads its
+/// schedule/PLE/SSM geometry straight from the HF config (it is not
+/// representable in `ModelConfig`); every other architecture goes through the
+/// canonical `ModelConfig` emitter. One definition so the two conversion
+/// paths cannot drift.
+fn architecture_metadata(
+    loader: &SafeTensorsLoader,
+    arch: &str,
+) -> Result<Vec<(String, MetadataValue)>, GgufError> {
+    if loader.architecture() == crate::model::Architecture::Qwen4Exp {
+        let ple = super::qwen4exp::ple_consts(loader)?;
+        super::qwen4exp::metadata(loader.hf_config(), arch, ple.as_ref())
+    } else {
+        Ok(model_config_to_metadata(loader.config(), arch))
+    }
+}
+
 pub fn convert_directory(
     src_dir: &Path,
     out_path: &Path,
@@ -167,14 +184,7 @@ pub fn convert_directory(
     // Architecture + tokenizer metadata. Both go in shard 1 only, which is
     // where `GgufFile::open` reads the canonical copy from.
     let arch = arch_key_prefix(&loader.architecture());
-    let mut metadata = if loader.architecture() == crate::model::Architecture::Qwen4Exp {
-        // Qwen4Exp's schedule/PLE/SSM geometry is not representable in
-        // `ModelConfig`, so it is emitted from the HF config directly.
-        let ple = super::qwen4exp::ple_consts(&loader)?;
-        super::qwen4exp::metadata(loader.hf_config(), arch, ple.as_ref())?
-    } else {
-        model_config_to_metadata(loader.config(), arch)
-    };
+    let mut metadata = architecture_metadata(&loader, arch)?;
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => {
@@ -238,14 +248,7 @@ pub(crate) fn checkpoint_metadata(
     src_dir: &Path,
 ) -> Result<Vec<(String, MetadataValue)>, GgufError> {
     let arch = arch_key_prefix(&loader.architecture());
-    let mut metadata = if loader.architecture() == crate::model::Architecture::Qwen4Exp {
-        // Qwen4Exp's schedule/PLE/SSM geometry is not representable in
-        // `ModelConfig`, so it is emitted from the HF config directly.
-        let ple = super::qwen4exp::ple_consts(loader)?;
-        super::qwen4exp::metadata(loader.hf_config(), arch, ple.as_ref())?
-    } else {
-        model_config_to_metadata(loader.config(), arch)
-    };
+    let mut metadata = architecture_metadata(loader, arch)?;
     match load_source_tokenizer(src_dir)? {
         Some(tok) => metadata.extend(tok.to_gguf_metadata()),
         None => tracing::warn!(
