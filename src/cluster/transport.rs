@@ -22,6 +22,12 @@ pub enum ClusterError {
 
     #[error("worker engine error: {0}")]
     Engine(#[from] crate::engine::EngineError),
+
+    #[error(transparent)]
+    Config(#[from] super::config::ConfigError),
+
+    #[error("tokenizer error: {0}")]
+    Tokenizer(#[from] crate::tokenizer::TokenizerError),
 }
 
 /// A stream of token ids produced by a peer's `Generate`.

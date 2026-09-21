@@ -1,0 +1,700 @@
+//! The gateway: OpenAI chat requests routed to a seeded replica peer.
+//!
+//! The gateway owns the entire OpenAI surface. It builds the prompt from the
+//! checkpoint's chat template, encodes it with the tokenizer, sends the token
+//! ids plus normalized sampling parameters to a peer, then detokenizes the
+//! peer's token stream back into an SSE-shaped stream and applies stop
+//! handling. The peer does the forward pass and the sampling.
+//!
+//! A replica worker's fused KV is single-sequence, so the router never issues
+//! a second concurrent `Generate` to a peer: with M1's single peer it holds one
+//! semaphore permit for the life of a generation.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio::sync::{Semaphore, mpsc};
+
+use crate::chat::ChatSetup;
+use crate::engine::ChatTemplate;
+use crate::tokenizer::Tokenizer;
+
+use super::config::{ClusterSection, ConfigError, Mode, Role};
+use super::transport::{ClusterError, PeerTransport};
+use super::{GrpcTransport, proto};
+
+/// The OpenAI chat request shape the gateway accepts, reusing the server's.
+pub type OpenAiChatRequest = crate::server::ChatCompletionRequest;
+
+/// Chunks buffered between the generation task and the consumer. Bounds memory
+/// per request and applies backpressure to the peer.
+const CHUNK_BUFFER: usize = 16;
+
+/// One decoded step of a routed completion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChatEvent {
+    /// A run of decoded text, already stop-trimmed.
+    Delta(String),
+    /// Generation finished; terminal metadata for the usage block.
+    Done {
+        finish_reason: String,
+        prompt_tokens: usize,
+        completion_tokens: usize,
+    },
+}
+
+/// A routed completion: the gateway's SSE stream, one [`ChatEvent`] at a time.
+pub struct ChatStream {
+    rx: mpsc::Receiver<Result<ChatEvent, ClusterError>>,
+}
+
+impl ChatStream {
+    /// The next event, or `None` once the peer stopped.
+    pub async fn next(&mut self) -> Option<Result<ChatEvent, ClusterError>> {
+        self.rx.recv().await
+    }
+
+    /// Drain the stream into the completion text, as a non-streaming request
+    /// would return it. A mid-stream error is surfaced rather than truncated.
+    pub async fn collect_text(mut self) -> Result<String, ClusterError> {
+        let mut out = String::new();
+        while let Some(item) = self.rx.recv().await {
+            match item? {
+                ChatEvent::Delta(text) => out.push_str(&text),
+                ChatEvent::Done { .. } => {}
+            }
+        }
+        Ok(out.trim().to_string())
+    }
+}
+
+impl std::fmt::Debug for ChatStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatStream").finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for Router {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Router")
+            .field("peers", &self.peers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// OpenAI chat over a list of peers.
+///
+/// The peer list is a `Vec` (with a round-robin cursor) even though M1 seeds a
+/// single peer, so M3's *selection* policy drops in without changing a caller.
+/// Its *concurrency* policy does not: see [`Router::slot`].
+pub struct Router {
+    tokenizer: Arc<Tokenizer>,
+    template: ChatTemplate,
+    eog_ids: Vec<u32>,
+    peers: Vec<Arc<dyn PeerTransport>>,
+    rr: AtomicUsize,
+    /// One permit for the whole router: a replica's fused KV is
+    /// single-sequence, so overlapping `Generate`s would corrupt each other.
+    ///
+    /// This is a single global slot, so it serializes across *all* peers, not
+    /// just one. M3's selection policy drops into the `peers` vector without a
+    /// signature change, but its concurrency model does not: an M3 that wants
+    /// per-peer (or per-sequence) parallelism must replace this semaphore,
+    /// not just the round-robin cursor.
+    slot: Arc<Semaphore>,
+}
+
+impl Router {
+    /// Build a gateway from a resolved config, a tokenizer and the
+    /// checkpoint's chat configuration.
+    ///
+    /// Both `template` (legacy prompt construction and text stop patterns) and
+    /// `chat` (`ChatSetup`: end-of-turn ids) come from the same `GgufFile`,
+    /// exactly as the server splits them across `AppState`. The checkpoint's
+    /// Jinja renderer (`ChatSetup::renderer`) is deliberately not consulted:
+    /// the direct OpenAI handler does not consult it either, and the gateway
+    /// must render the same prompt the handler does (see
+    /// [`crate::server::render_chat_prompt`]).
+    pub fn new(
+        cfg: ClusterSection,
+        tokenizer: Tokenizer,
+        template: ChatTemplate,
+        chat: ChatSetup,
+    ) -> Result<Self, ClusterError> {
+        if cfg.role != Role::Gateway {
+            return Err(ClusterError::Config(ConfigError::WrongRole(cfg.role)));
+        }
+        if cfg.mode != Mode::Replica {
+            return Err(ClusterError::Config(ConfigError::PipelineUnsupported));
+        }
+        if cfg.seeds.is_empty() {
+            return Err(ClusterError::Config(ConfigError::NoSeeds));
+        }
+        let peers: Vec<Arc<dyn PeerTransport>> = cfg
+            .seeds
+            .iter()
+            .map(|addr| GrpcTransport::connect(addr).map(|t| Arc::new(t) as Arc<dyn PeerTransport>))
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            tokenizer: Arc::new(tokenizer),
+            template,
+            eog_ids: chat.eog_ids,
+            peers,
+            rr: AtomicUsize::new(0),
+            slot: Arc::new(Semaphore::new(1)),
+        })
+    }
+
+    /// Route one OpenAI chat request and return its token stream.
+    ///
+    /// Errors that can be decided before any peer work (an empty prompt, an
+    /// unreachable address) come back here; a failure once the stream has
+    /// started is delivered as an `Err` item from [`ChatStream::next`].
+    pub async fn chat(&self, req: OpenAiChatRequest) -> Result<ChatStream, ClusterError> {
+        let prompt = self.render_prompt(&req);
+        // The server's OpenAI path always encodes with BOS on (the
+        // `add_bos_token` metadata key is already handled inside `encode`), so
+        // the gateway uses the same constant rather than re-deriving it.
+        let prompt_tokens = self
+            .tokenizer
+            .encode(&prompt, crate::server::OPENAI_ADD_BOS)?;
+        if prompt_tokens.is_empty() {
+            return Err(ClusterError::Status(tonic::Status::invalid_argument(
+                "the request rendered to an empty prompt",
+            )));
+        }
+        let prompt_len = prompt_tokens.len();
+
+        // Normalize to the engine's own defaults for everything the OpenAI
+        // request does not carry (`top_k`, `repetition_penalty`), so a routed
+        // request samples exactly as a direct one would. Every end-of-turn id
+        // is a stop token so the worker ends the turn where the server would.
+        let sampling = crate::engine::SamplingParams {
+            temperature: req.temperature,
+            top_p: req.top_p,
+            frequency_penalty: req.frequency_penalty,
+            presence_penalty: req.presence_penalty,
+            max_tokens: req.max_tokens,
+            stop_token_ids: self.eog_ids.clone(),
+            ..Default::default()
+        };
+
+        // Chat-template patterns plus the caller's own stops; the same set the
+        // direct server path scans.
+        let stops: Vec<String> = self
+            .template
+            .stop_patterns()
+            .iter()
+            .map(|s| s.to_string())
+            .chain(req.stop.iter().flatten().cloned())
+            .collect();
+
+        let peer = &self.peers[self.rr.fetch_add(1, Ordering::Relaxed) % self.peers.len()];
+        let peer = peer.clone();
+        let tokenizer = self.tokenizer.clone();
+        let eog_ids = self.eog_ids.clone();
+        let slot = self.slot.clone();
+        let (tx, rx) = mpsc::channel(CHUNK_BUFFER);
+
+        tokio::spawn(async move {
+            // One permit for the router's lifetime: a replica's fused KV holds
+            // one sequence, so a second overlapping `Generate` would corrupt
+            // the first. Waiting here (rather than in `chat`) lets both
+            // callers make progress once the first stream ends.
+            let _permit = slot
+                .acquire_owned()
+                .await
+                .expect("the router's own semaphore is never closed");
+
+            let mut stream = match peer
+                .generate(proto::GenerateRequest {
+                    token_ids: prompt_tokens,
+                    sampling: Some(to_proto_sampling(&sampling)),
+                    sequence_id: 0,
+                    position: 0,
+                })
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    return;
+                }
+            };
+
+            let stop_refs: Vec<&str> = stops.iter().map(String::as_str).collect();
+            let mut pending: Vec<u8> = Vec::new();
+            let mut leftover = String::new();
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "length".to_string();
+            let mut first = true;
+
+            while let Some(item) = stream.next().await {
+                let chunk = match item {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        return;
+                    }
+                };
+                if chunk.done {
+                    if !chunk.stop_reason.is_empty() {
+                        finish_reason = chunk.stop_reason;
+                    }
+                    break;
+                }
+                // The worker already stops before emitting these, so this is a
+                // belt-and-braces guard against a peer that does not.
+                if eog_ids.contains(&chunk.token_id) {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                let piece = match tokenizer.decode_token_streaming(chunk.token_id, &mut pending) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        // Dropping the token silently would corrupt the text
+                        // stream without a trace; surface it instead.
+                        let _ = tx.send(Err(ClusterError::Tokenizer(e))).await;
+                        return;
+                    }
+                };
+                if piece.is_empty() {
+                    // A byte-fallback token can legitimately decode to nothing
+                    // until its continuation arrives; the direct handler still
+                    // counts it, so count it here too.
+                    completion_tokens += 1;
+                    continue;
+                }
+
+                let mut buf = std::mem::take(&mut leftover);
+                buf.push_str(&piece);
+                let (emit_end, full_stop) = crate::server::stop_boundary(&buf, &stop_refs);
+                if emit_end > 0 {
+                    let mut text = buf[..emit_end].to_string();
+                    if first {
+                        first = false;
+                        text = text.trim_start().to_string();
+                    }
+                    if !text.is_empty() && tx.send(Ok(ChatEvent::Delta(text))).await.is_err() {
+                        return; // consumer hung up; dropping the peer stream cancels it
+                    }
+                }
+                if full_stop.is_some() {
+                    // The direct handler returns before counting the token that
+                    // completed a stop sequence, so the counts line up.
+                    finish_reason = "stop".to_string();
+                    leftover.clear();
+                    break;
+                }
+                completion_tokens += 1;
+                leftover = buf[emit_end..].to_string();
+            }
+
+            // Flush a held-back tail that never became a stop sequence.
+            if !leftover.is_empty() {
+                let text = if first {
+                    leftover.trim_start().to_string()
+                } else {
+                    leftover
+                };
+                if !text.is_empty() {
+                    let _ = tx.send(Ok(ChatEvent::Delta(text))).await;
+                }
+            }
+
+            let _ = tx
+                .send(Ok(ChatEvent::Done {
+                    finish_reason,
+                    prompt_tokens: prompt_len,
+                    completion_tokens,
+                }))
+                .await;
+        });
+
+        Ok(ChatStream { rx })
+    }
+
+    /// Build the prompt string for a request.
+    ///
+    /// Delegates to the server's own `render_chat_prompt`, the exact render the
+    /// direct OpenAI handler calls, so the gateway cannot render differently.
+    /// That path uses the model's hard-coded dialect rather than the
+    /// checkpoint's Jinja template (see the helper's doc), and the gateway
+    /// inherits that behaviour by construction.
+    fn render_prompt(&self, req: &OpenAiChatRequest) -> String {
+        crate::server::render_chat_prompt(&req.messages, &self.template, req.tools.as_deref())
+    }
+}
+
+/// Field-for-field mapping of the engine's sampling shape onto the wire's.
+fn to_proto_sampling(s: &crate::engine::SamplingParams) -> proto::SamplingParams {
+    proto::SamplingParams {
+        temperature: s.temperature,
+        top_p: s.top_p,
+        top_k: u32::try_from(s.top_k).unwrap_or(u32::MAX),
+        frequency_penalty: s.frequency_penalty,
+        presence_penalty: s.presence_penalty,
+        repetition_penalty: s.repetition_penalty,
+        seed: s.seed,
+        max_tokens: u32::try_from(s.max_tokens).unwrap_or(u32::MAX),
+        stop_token_ids: s.stop_token_ids.clone(),
+        grammar: s.grammar.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use axum::extract::State;
+    use tokio::net::TcpListener;
+
+    use crate::chat::ChatSetup;
+    use crate::cluster::config::{ClusterSection, Mode, Role, Secret};
+    use crate::cluster::worker::WorkerService;
+    use crate::cluster::{Router, proto};
+    use crate::engine::ChatTemplate;
+    use crate::gguf::GgufFile;
+    use crate::server::{ChatCompletionRequest, ChatMessage, ServerConfig};
+    use crate::tokenizer::Tokenizer;
+
+    use super::{ChatEvent, OpenAiChatRequest};
+
+    /// Tiny synthetic `qwen4exp` checkpoint, the same fixture every
+    /// engine-level qwen4exp test loads.
+    fn tiny_qwen4exp_model() -> (tempfile::TempDir, PathBuf) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        (dir, path)
+    }
+
+    /// The same checkpoint with a real `tokenizer.chat_template`, so the
+    /// gateway exercises its Jinja path rather than the legacy fallback.
+    fn tiny_qwen4exp_model_with_template() -> (tempfile::TempDir, PathBuf) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf_with_chat_template;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_chat.gguf");
+        write_qwen4exp_model_gguf_with_chat_template(&path, 8, 1, 2);
+        (dir, path)
+    }
+
+    fn tokenizer_of(path: &Path) -> Tokenizer {
+        let gguf = GgufFile::open(path).expect("fixture must open");
+        Tokenizer::from_gguf(&gguf).expect("fixture must tokenize")
+    }
+
+    fn template_of(path: &Path) -> ChatTemplate {
+        ChatTemplate::detect(&GgufFile::open(path).expect("fixture must open"))
+    }
+
+    fn chat_setup_of(path: &Path, tokenizer: &Tokenizer) -> ChatSetup {
+        let gguf = GgufFile::open(path).expect("fixture must open");
+        crate::chat::ChatSetup::from_gguf(&gguf, tokenizer)
+    }
+
+    /// Spawn a real in-process worker on a loopback tonic server and return
+    /// its address, so the router exercises the actual gRPC transport.
+    async fn spawn_in_process_worker(path: &Path) -> String {
+        let svc = WorkerService::load(path, 64, "tiny-qwen4exp").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("loopback bind for the worker must succeed");
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_service(proto::peer_server::PeerServer::new(svc))
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .await
+                .unwrap();
+        });
+        addr.to_string()
+    }
+
+    fn seed_cfg(addr: &str) -> ClusterSection {
+        ClusterSection {
+            role: Role::Gateway,
+            mode: Mode::Replica,
+            secret: Secret::from_bytes(b"in-process-test-secret"),
+            seeds: vec![addr.to_string()],
+            peer_port: 0,
+        }
+    }
+
+    fn chat_req(prompt: &str, max_tokens: usize) -> OpenAiChatRequest {
+        ChatCompletionRequest {
+            model: "tiny-qwen4exp".to_string(),
+            messages: vec![ChatMessage {
+                role: crate::server::Role::User,
+                content: prompt.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            max_tokens,
+            // Greedy: temperature 0 makes the direct server and the worker's
+            // sampler both take the argmax, so the only variable left is the
+            // routing itself.
+            temperature: 0.0,
+            top_p: 1.0,
+            stream: false,
+            stop: None,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            tools: None,
+            tool_choice: None,
+            stream_options: None,
+        }
+    }
+
+    /// The direct server path: the real OpenAI handler over a locally loaded
+    /// model, so the comparison is against the shipped behaviour rather than a
+    /// re-creation of it. Returns the completion text and the handler's own
+    /// `(prompt_tokens, completion_tokens)` usage numbers.
+    async fn direct_server_completion(
+        path: &Path,
+        req: OpenAiChatRequest,
+    ) -> (String, (usize, usize)) {
+        let state = crate::server::build_app_state(&ServerConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("the fixture must load into a direct server state");
+        let response =
+            crate::server::handlers_chat_completions(State(state), axum::Json(req)).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the direct handler body must read");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("the direct handler must return JSON");
+        let text = parsed["choices"][0]["message"]["content"]
+            .as_str()
+            .expect("the direct handler must set message.content")
+            .to_string();
+        let usage = &parsed["usage"];
+        let n = |key: &str| {
+            usage[key]
+                .as_u64()
+                .unwrap_or_else(|| panic!("the direct handler must set usage.{key}"))
+                as usize
+        };
+        (text, (n("prompt_tokens"), n("completion_tokens")))
+    }
+
+    /// Drain a routed stream to its text plus the terminal `Done` metadata.
+    async fn routed_completion(router: &Router, req: OpenAiChatRequest) -> (String, usize, usize) {
+        let mut stream = router.chat(req).await.unwrap();
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ChatEvent::Delta(d) => text.push_str(&d),
+                ChatEvent::Done {
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => return (text.trim().to_string(), prompt_tokens, completion_tokens),
+            }
+        }
+        panic!("routed stream ended without a Done event");
+    }
+
+    async fn router_for(path: &Path, addr: &str) -> Router {
+        let tokenizer = tokenizer_of(path);
+        // No `add_bos` override: the router normalizes the BOS policy itself,
+        // so the parity comparison is evidence rather than test-configured.
+        let chat = chat_setup_of(path, &tokenizer);
+        Router::new(seed_cfg(addr), tokenizer, template_of(path), chat).unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_completion_matches_a_direct_server_completion() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let router = router_for(&path, &addr).await;
+
+        let req = chat_req("Write a Python function that reverses a string.", 8);
+        let (direct, (usage_prompt, usage_completion)) =
+            direct_server_completion(&path, req.clone()).await;
+        let (got, prompt_tokens, completion_tokens) = routed_completion(&router, req).await;
+
+        assert!(
+            !direct.is_empty(),
+            "the fixture must generate at least one token"
+        );
+        assert_eq!(
+            got, direct,
+            "routed completion must match the direct server"
+        );
+        assert_eq!(
+            prompt_tokens, usage_prompt,
+            "prompt_tokens must match the direct handler's usage"
+        );
+        assert_eq!(
+            completion_tokens, usage_completion,
+            "completion_tokens must match the direct handler's usage"
+        );
+    }
+
+    /// A template-carrying checkpoint must still route to the same completion
+    /// as the direct server, because the handler does not apply the Jinja
+    /// template on the OpenAI path either (the discrepancy
+    /// `render_chat_prompt` documents): both use the model's detected dialect.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_matches_the_direct_server_on_a_template_carrying_checkpoint() {
+        let (_dir, path) = tiny_qwen4exp_model_with_template();
+        let addr = spawn_in_process_worker(&path).await;
+        let router = router_for(&path, &addr).await;
+
+        let req = chat_req("reverse a string", 8);
+        let (direct, (usage_prompt, usage_completion)) =
+            direct_server_completion(&path, req.clone()).await;
+        let (got, prompt_tokens, completion_tokens) = routed_completion(&router, req).await;
+        assert!(
+            !direct.is_empty(),
+            "the fixture must generate at least one token"
+        );
+        assert_eq!(
+            got, direct,
+            "the routed completion must match the direct server"
+        );
+        assert_eq!(prompt_tokens, usage_prompt);
+        assert_eq!(completion_tokens, usage_completion);
+    }
+
+    /// `render_prompt` calls the shared handler render, so even a
+    /// template-carrying checkpoint gets the handler's legacy dialect rather
+    /// than its Jinja template -- here ChatML, which the fixture's detected
+    /// template happens to spell the same way.
+    #[test]
+    fn render_prompt_uses_the_handlers_legacy_dialect() {
+        let (_dir, path) = tiny_qwen4exp_model_with_template();
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let router =
+            Router::new(seed_cfg("127.0.0.1:1"), tokenizer, template_of(&path), chat).unwrap();
+        let prompt = router.render_prompt(&chat_req("hi", 4));
+        assert_eq!(
+            prompt, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n",
+            "{prompt:?}"
+        );
+    }
+
+    /// A caller-supplied stop sequence must truncate the routed stream exactly
+    /// where the direct server's stop handling does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_stop_sequence_matches_the_direct_server() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let router = router_for(&path, &addr).await;
+
+        let (base, _) = direct_server_completion(&path, chat_req("count", 8)).await;
+        let stop = base
+            .split_inclusive('>')
+            .next_back()
+            .expect("the fixture emits at least one token")
+            .to_string();
+        assert!(
+            base.len() > stop.len(),
+            "need at least two tokens to stop mid-stream, got {base:?}"
+        );
+
+        let mut req = chat_req("count", 8);
+        req.stop = Some(vec![stop]);
+        let (direct, _) = direct_server_completion(&path, req.clone()).await;
+        let got = router
+            .chat(req)
+            .await
+            .unwrap()
+            .collect_text()
+            .await
+            .unwrap();
+        assert_eq!(got, direct);
+    }
+
+    /// Two requests issued before the first completes must be serialized, not
+    /// overlapped: the peer's fused KV is single-sequence and would refuse a
+    /// second concurrent `Generate` with `ResourceExhausted`.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gateway_serializes_requests_to_a_single_sequence_peer() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let router = router_for(&path, &addr).await;
+
+        let req = chat_req("count", 8);
+        let (direct, _) = direct_server_completion(&path, req.clone()).await;
+        let first = router.chat(req.clone()).await.unwrap();
+        let second = router.chat(req).await.unwrap();
+        let (a, b) = tokio::join!(first.collect_text(), second.collect_text());
+        assert_eq!(a.unwrap(), direct);
+        assert_eq!(b.unwrap(), direct);
+    }
+
+    #[test]
+    fn a_worker_role_cannot_build_a_router() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let cfg = ClusterSection {
+            role: Role::Worker,
+            mode: Mode::Replica,
+            secret: Secret::from_bytes(b"in-process-test-secret"),
+            seeds: vec!["127.0.0.1:1".to_string()],
+            peer_port: 0,
+        };
+        match Router::new(cfg, tokenizer, template_of(&path), chat) {
+            Err(super::ClusterError::Config(crate::cluster::ConfigError::WrongRole(
+                Role::Worker,
+            ))) => {}
+            other => panic!("expected a wrong-role config error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pipeline_mode_is_refused_in_m1() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let mut cfg = seed_cfg("127.0.0.1:1");
+        cfg.mode = Mode::Pipeline;
+        match Router::new(cfg, tokenizer, template_of(&path), chat) {
+            Err(super::ClusterError::Config(crate::cluster::ConfigError::PipelineUnsupported)) => {}
+            other => panic!("expected a pipeline refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_gateway_without_seeds_is_refused() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let mut cfg = seed_cfg("127.0.0.1:1");
+        cfg.seeds.clear();
+        match Router::new(cfg, tokenizer, template_of(&path), chat) {
+            Err(super::ClusterError::Config(crate::cluster::ConfigError::NoSeeds)) => {}
+            other => panic!("expected a no-seeds refusal, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chat_stream_yields_deltas_then_a_done_event() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let router = router_for(&path, &addr).await;
+        let mut stream = router.chat(chat_req("count", 4)).await.unwrap();
+        let mut saw_delta = false;
+        let mut text = String::new();
+        loop {
+            match stream.next().await {
+                Some(Ok(ChatEvent::Delta(d))) => {
+                    saw_delta = true;
+                    text.push_str(&d);
+                }
+                Some(Ok(ChatEvent::Done { .. })) => break,
+                Some(Err(e)) => panic!("stream errored: {e}"),
+                None => panic!("stream ended without a Done event"),
+            }
+        }
+        assert!(saw_delta, "expected at least one content delta");
+        assert!(!text.trim().is_empty());
+    }
+}

@@ -6344,6 +6344,32 @@ pub(crate) mod tests {
         write_qwen4exp_model_gguf_with_scale(path, ple_rows, table_seed, ratio, None);
     }
 
+    /// As [`write_qwen4exp_model_gguf`], plus a real `tokenizer.chat_template`
+    /// and the special-token metadata a Jinja-rendering caller needs. Separate
+    /// from the ID-parity fixture so nothing that loads the plain checkpoint
+    /// changes shape.
+    pub(crate) fn write_qwen4exp_model_gguf_with_chat_template(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        write_qwen4exp_model_gguf_inner_meta(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            false,
+            QE_HEAD_DIM,
+            1,
+            Some(
+                "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
+                 {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
+            ),
+        );
+    }
+
     /// As [`write_qwen4exp_model_gguf`], but optionally writes
     /// `qwen4exp.expert_weights_scale` (absent by default, matching the
     /// oracle's default-1.0 behaviour).
@@ -6436,6 +6462,7 @@ pub(crate) mod tests {
             QE_HEAD_DIM,
             1,
             Some(geometry),
+            None,
         );
     }
 
@@ -6457,6 +6484,32 @@ pub(crate) mod tests {
     // the test call sites vary them, so a config struct would add more ceremony
     // than it removes.
     #[allow(clippy::too_many_arguments)]
+    fn write_qwen4exp_model_gguf_inner_meta(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+        expert_weights_scale: Option<f32>,
+        gamma_1d: bool,
+        rope_dims: usize,
+        expert_used: usize,
+        chat_template: Option<&str>,
+    ) {
+        write_qwen4exp_model_gguf_override(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            expert_weights_scale,
+            gamma_1d,
+            rope_dims,
+            expert_used,
+            None,
+            chat_template,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn write_qwen4exp_model_gguf_inner(
         path: &std::path::Path,
         ple_rows: u64,
@@ -6467,7 +6520,7 @@ pub(crate) mod tests {
         rope_dims: usize,
         expert_used: usize,
     ) {
-        write_qwen4exp_model_gguf_override(
+        write_qwen4exp_model_gguf_inner_meta(
             path,
             ple_rows,
             table_seed,
@@ -6491,6 +6544,7 @@ pub(crate) mod tests {
         rope_dims: usize,
         expert_used: usize,
         geometry: Option<GeometryOverride>,
+        chat_template: Option<&str>,
     ) {
         // Only the *metadata* value is perturbed; every tensor keeps its
         // well-formed shape, so the loaded tensors disagree with the declared
@@ -6656,6 +6710,12 @@ pub(crate) mod tests {
             b = b.metadata(
                 "qwen4exp.expert_weights_scale",
                 MetadataValue::Float32(scale),
+            );
+        }
+        if let Some(template) = chat_template {
+            b = b.metadata(
+                "tokenizer.chat_template",
+                MetadataValue::String(template.to_string()),
             );
         }
 

@@ -21,11 +21,15 @@ pub mod proto {
 // them here.
 pub(crate) use crate::distributed::proto as distributed;
 
+mod config;
 mod grpc;
+mod router;
 mod transport;
 mod worker;
 
+pub use config::{ClusterSection, ConfigError, Mode, Role, Secret};
 pub use grpc::GrpcTransport;
+pub use router::{ChatEvent, ChatStream, OpenAiChatRequest, Router};
 pub use transport::{ClusterError, PeerTransport, TokenStream};
 pub use worker::WorkerService;
 
