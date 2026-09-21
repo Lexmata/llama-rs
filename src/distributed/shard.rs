@@ -2064,32 +2064,17 @@ impl ShardService for ShardServer {
     }
 }
 
-/// Get system RAM info (total, free) in bytes.
+/// Get system RAM info (total, free) in bytes. Reports `(0, 0)` when the
+/// platform query fails, with a warning so a fabricated `(0, 0)` is
+/// distinguishable from a real reading in the logs.
 fn sys_memory_info() -> (u64, u64) {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(content) = std::fs::read_to_string("/proc/meminfo") {
-            let mut total = 0u64;
-            let mut available = 0u64;
-            for line in content.lines() {
-                if line.starts_with("MemTotal:") {
-                    total = parse_meminfo_kb(line) * 1024;
-                } else if line.starts_with("MemAvailable:") {
-                    available = parse_meminfo_kb(line) * 1024;
-                }
-            }
-            return (total, available);
+    match crate::sys_mem::memory_info() {
+        Some(info) => info,
+        None => {
+            tracing::warn!("could not determine host RAM; reporting (0, 0) to the planner");
+            (0, 0)
         }
     }
-    (0, 0)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_meminfo_kb(line: &str) -> u64 {
-    line.split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

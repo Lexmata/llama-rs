@@ -6,9 +6,52 @@
 //! 3. Read back output data
 //! 4. (buffers are dropped automatically via RAII)
 
-use crate::backend::dx12::context::Dx12Context;
+use crate::backend::dx12::context::{Dx12Context, GpuBuffer};
 use crate::backend::{BackendError, BackendResult};
+use crate::tensor::DType;
 use crate::tensor::Tensor;
+use crate::tensor::quant::{BlockQ4K, BlockQ5_0, BlockQ6K, BlockQ8_0};
+
+/// Shader name and block geometry for a GPU-dequantizable dtype:
+/// `(shader, block_size, type_size)`.
+pub(crate) fn dequant_shader(dtype: DType) -> Option<(&'static str, usize, usize)> {
+    Some(match dtype {
+        DType::Q8_0 => ("dequant_q8_0", BlockQ8_0::BLOCK_SIZE, BlockQ8_0::TYPE_SIZE),
+        DType::Q5_0 => ("dequant_q5_0", BlockQ5_0::BLOCK_SIZE, BlockQ5_0::TYPE_SIZE),
+        DType::Q4K => ("dequant_q4_k", BlockQ4K::BLOCK_SIZE, BlockQ4K::TYPE_SIZE),
+        DType::Q6K => ("dequant_q6_k", BlockQ6K::BLOCK_SIZE, BlockQ6K::TYPE_SIZE),
+        _ => return None,
+    })
+}
+
+/// Convert a block count to `u32`, rejecting counts that cannot be addressed.
+pub(crate) fn checked_block_count(num_blocks: usize) -> BackendResult<u32> {
+    u32::try_from(num_blocks).map_err(|_| {
+        BackendError::OperationFailed(format!("dequant block count {num_blocks} exceeds u32"))
+    })
+}
+
+/// Upload raw quantized bytes, dequantize on the GPU, and return the f32
+/// output buffer (default heap + readback). Shared by `dequantize`,
+/// `vec_mat_q` and `matvec_q`.
+fn dispatch_dequant(
+    ctx: &Dx12Context,
+    raw: &[u8],
+    num_elements: usize,
+    shader: &str,
+    block_size: usize,
+) -> BackendResult<GpuBuffer> {
+    let num_blocks = checked_block_count(num_elements / block_size)?;
+    let raw_buf = ctx.create_buffer_with_raw_bytes(raw)?;
+    let out_buf = ctx.create_output_buffer(num_elements)?;
+    ctx.dispatch(
+        shader,
+        &[&raw_buf, &out_buf],
+        &[num_blocks],
+        Dx12Context::dequant_grid(num_blocks),
+    )?;
+    Ok(out_buf)
+}
 
 /// Element-wise addition: out = a + b
 pub fn add(ctx: &Dx12Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
@@ -233,33 +276,20 @@ pub fn dequantize(
     src: &crate::tensor::Tensor,
     out: &mut crate::tensor::Tensor,
 ) -> BackendResult<()> {
-    use crate::tensor::DType;
-
     let raw_data = src.data();
     let out_data = out.as_f32_mut()?;
     let num_elements = out_data.len();
 
-    let (shader, block_size, type_size) = match src.dtype() {
-        DType::Q8_0 => ("dequant_q8_0", 32usize, 34usize),
-        DType::Q4K => ("dequant_q4_k", 256usize, 144usize),
-        DType::Q6K => ("dequant_q6_k", 256usize, 210usize),
-        other => {
-            return Err(BackendError::Unsupported(format!(
-                "GPU dequantize not supported for {:?}",
-                other
-            )));
-        }
-    };
+    let (shader, block_size, type_size) = dequant_shader(src.dtype()).ok_or_else(|| {
+        BackendError::Unsupported(format!(
+            "GPU dequantize not supported for {:?}",
+            src.dtype()
+        ))
+    })?;
 
     let num_blocks = num_elements / block_size;
     debug_assert_eq!(raw_data.len(), num_blocks * type_size);
-
-    let raw_buf = ctx.create_buffer_with_raw_bytes(raw_data)?;
-    let out_buf = ctx.create_output_buffer(num_elements)?;
-
-    let constants = [num_blocks as u32];
-    let wg = (num_blocks as u32, 1, 1);
-    ctx.dispatch(shader, &[&raw_buf, &out_buf], &constants, wg)?;
+    let out_buf = dispatch_dequant(ctx, raw_data, num_elements, shader, block_size)?;
 
     let result = ctx.read_buffer(&out_buf)?;
     out_data.copy_from_slice(&result);
@@ -318,36 +348,18 @@ pub fn matvec(ctx: &Dx12Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> Ba
 
 /// Quantized vector-matrix multiply (2-pass GPU: dequant + vec_mat)
 pub fn vec_mat_q(ctx: &Dx12Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
-    use crate::tensor::DType;
-
     if b.dtype() == DType::F32 {
         return vec_mat(ctx, a, b, out);
     }
 
-    let (block_size, type_size, shader) = match b.dtype() {
-        DType::Q8_0 => (32usize, 34usize, "dequant_q8_0"),
-        DType::Q4K => (256usize, 144usize, "dequant_q4_k"),
-        DType::Q6K => (256usize, 210usize, "dequant_q6_k"),
-        other => {
-            return Err(BackendError::Unsupported(format!(
-                "GPU vec_mat_q not supported for {:?}",
-                other
-            )));
-        }
-    };
+    let (shader, block_size, _) = dequant_shader(b.dtype()).ok_or_else(|| {
+        BackendError::Unsupported(format!("GPU vec_mat_q not supported for {:?}", b.dtype()))
+    })?;
 
     let k_dim = b.shape()[0];
     let n_dim = b.shape()[1];
     let num_elements = k_dim * n_dim;
-    let num_blocks = num_elements / block_size;
-    let _ = type_size;
-
-    let raw_buf = ctx.create_buffer_with_raw_bytes(b.data())?;
-    let dequant_buf = ctx.create_output_buffer(num_elements)?;
-
-    let constants = [num_blocks as u32];
-    let wg = (num_blocks as u32, 1, 1);
-    ctx.dispatch(shader, &[&raw_buf, &dequant_buf], &constants, wg)?;
+    let dequant_buf = dispatch_dequant(ctx, b.data(), num_elements, shader, block_size)?;
 
     let a_data = a.as_f32()?;
     let out_data = out.as_f32_mut()?;
@@ -371,36 +383,18 @@ pub fn vec_mat_q(ctx: &Dx12Context, a: &Tensor, b: &Tensor, out: &mut Tensor) ->
 
 /// Quantized matrix-vector multiply (2-pass GPU: dequant + matvec)
 pub fn matvec_q(ctx: &Dx12Context, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> {
-    use crate::tensor::DType;
-
     if a.dtype() == DType::F32 {
         return matvec(ctx, a, b, out);
     }
 
-    let (block_size, type_size, shader) = match a.dtype() {
-        DType::Q8_0 => (32usize, 34usize, "dequant_q8_0"),
-        DType::Q4K => (256usize, 144usize, "dequant_q4_k"),
-        DType::Q6K => (256usize, 210usize, "dequant_q6_k"),
-        other => {
-            return Err(BackendError::Unsupported(format!(
-                "GPU matvec_q not supported for {:?}",
-                other
-            )));
-        }
-    };
+    let (shader, block_size, _) = dequant_shader(a.dtype()).ok_or_else(|| {
+        BackendError::Unsupported(format!("GPU matvec_q not supported for {:?}", a.dtype()))
+    })?;
 
     let m_dim = a.shape()[0];
     let n_dim = a.shape()[1];
     let num_elements = m_dim * n_dim;
-    let num_blocks = num_elements / block_size;
-    let _ = type_size;
-
-    let raw_buf = ctx.create_buffer_with_raw_bytes(a.data())?;
-    let dequant_buf = ctx.create_output_buffer(num_elements)?;
-
-    let constants = [num_blocks as u32];
-    let wg = (num_blocks as u32, 1, 1);
-    ctx.dispatch(shader, &[&raw_buf, &dequant_buf], &constants, wg)?;
+    let dequant_buf = dispatch_dequant(ctx, a.data(), num_elements, shader, block_size)?;
 
     let b_data = b.as_f32()?;
     let out_data = out.as_f32_mut()?;
@@ -501,6 +495,8 @@ pub fn attention_cached(
         max_seq_len as u32,
         head_dim as u32,
         scale.to_bits(),
+        0.0f32.to_bits(), // softcap disabled on the generic backend path
+        0u32,             // sliding window disabled on the generic backend path
     ];
     let wg = (num_heads as u32, 1, 1);
     ctx.dispatch(
@@ -559,7 +555,9 @@ pub fn rope(
     let q_buf = ctx.create_readwrite_buffer(q_data)?;
     let k_buf = ctx.create_readwrite_buffer(k_data)?;
 
-    // Root constants: [num_q_heads, num_k_heads, head_dim, position, freq_base, freq_scale, use_neox]
+    // Root constants: [num_q_heads, num_k_heads, head_dim, position, freq_base,
+    // freq_scale, use_neox, rope_dims, rope_freq_dim, rope_offset]. The generic
+    // backend path always applies full RoPE over `head_dim`.
     let constants = [
         num_q_heads as u32,
         num_k_heads as u32,
@@ -568,6 +566,9 @@ pub fn rope(
         freq_base.to_bits(),
         freq_scale.to_bits(),
         if use_neox { 1u32 } else { 0u32 },
+        head_dim as u32,
+        head_dim as u32,
+        0u32,
     ];
 
     let max_heads = num_q_heads.max(num_k_heads);

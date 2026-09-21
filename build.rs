@@ -307,11 +307,18 @@ fn compile_dx12_shaders() {
         "dequant_q8_0",
         "dequant_q4_k",
         "dequant_q6_k",
+        "dequant_q5_0",
         "attention",
         "attention_cached",
     ];
 
     let compiler = find_dxc_compiler();
+
+    // Shared helpers included by every dequant shader.
+    println!(
+        "cargo:rerun-if-changed={}",
+        shader_dir.join("dequant_common.hlsli").display()
+    );
 
     for shader_name in &shaders {
         let input = shader_dir.join(format!("{}.hlsl", shader_name));

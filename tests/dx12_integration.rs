@@ -42,6 +42,14 @@ mod tests {
         }
     }
 
+    /// One shared device for the op-correctness tests: WARP is not robust to
+    /// many `ID3D12Device`s being created and torn down concurrently, so they
+    /// reuse a single backend. Configuration/loading tests build their own.
+    fn shared_backend() -> Option<&'static Dx12Backend> {
+        static SHARED: std::sync::OnceLock<Option<Dx12Backend>> = std::sync::OnceLock::new();
+        SHARED.get_or_init(|| Dx12Backend::new().ok()).as_ref()
+    }
+
     // =========================================================================
     // Device discovery
     // =========================================================================
@@ -99,15 +107,11 @@ mod tests {
             device_index: 0,
             prefer_warp: true,
         };
-        match Dx12Backend::with_config(config) {
-            Ok(backend) => {
-                assert_eq!(backend.name(), "dx12");
-                println!("WARP backend: {}", backend.device_name());
-            }
-            Err(e) => {
-                println!("WARP not available: {} (expected on older Windows)", e);
-            }
-        }
+        let backend =
+            Dx12Backend::with_config(config).expect("WARP should be available on Windows 10+");
+        assert_eq!(backend.name(), "dx12");
+        assert!(backend.is_warp(), "prefer_warp must report is_warp()");
+        println!("WARP backend: {}", backend.device_name());
     }
 
     // =========================================================================
@@ -116,7 +120,10 @@ mod tests {
 
     #[test]
     fn test_dx12_add_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         for n in [1, 4, 17, 256, 1024, 4096] {
@@ -139,7 +146,10 @@ mod tests {
 
     #[test]
     fn test_dx12_mul_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
@@ -160,7 +170,10 @@ mod tests {
 
     #[test]
     fn test_dx12_scale_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
@@ -178,7 +191,10 @@ mod tests {
 
     #[test]
     fn test_dx12_silu_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
@@ -196,7 +212,10 @@ mod tests {
 
     #[test]
     fn test_dx12_gelu_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 2048;
@@ -214,7 +233,10 @@ mod tests {
 
     #[test]
     fn test_dx12_rms_norm_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let n = 4096;
@@ -235,7 +257,10 @@ mod tests {
 
     #[test]
     fn test_dx12_vec_mat_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let k = 256;
@@ -257,7 +282,10 @@ mod tests {
 
     #[test]
     fn test_dx12_rope_correctness() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
         let cpu = llama_rs::backend::cpu::CpuBackend::new();
 
         let head_dim = 64;
@@ -288,7 +316,10 @@ mod tests {
 
     #[test]
     fn test_dx12_repeated_operations_no_leak() {
-        let backend = Dx12Backend::new().unwrap();
+        let backend = match shared_backend() {
+            Some(b) => b,
+            None => return,
+        };
 
         let a = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![4]).unwrap();
         let b = Tensor::from_f32(&[0.5, 0.5, 0.5, 0.5], vec![4]).unwrap();

@@ -102,6 +102,7 @@ pub mod safetensors;
 pub mod sampling;
 #[cfg(feature = "server")]
 pub mod server;
+pub(crate) mod sys_mem;
 pub mod tensor;
 pub mod tokenizer;
 

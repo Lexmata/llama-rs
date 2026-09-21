@@ -209,53 +209,30 @@ pub fn streaming_config_from_flags(
 
 /// Available RAM, in bytes, for sizing the default streaming budget.
 ///
-/// On Linux, reads `MemAvailable` from `/proc/meminfo` (the kernel's own
-/// estimate of RAM available for new allocations without swapping). Falls
-/// back to 50% of `MemTotal` if `MemAvailable` isn't present (older
-/// kernels), and to a conservative 4 GiB if `/proc/meminfo` can't be read
-/// at all (e.g. non-Linux platforms).
+/// Uses the platform's own estimate (Linux `MemAvailable`; Windows
+/// `GlobalMemoryStatusEx`'s available physical memory). Falls back to a
+/// conservative 4 GiB only if the query genuinely fails, and warns so the
+/// caller knows to set `--streaming-budget` explicitly.
 pub fn available_ram_bytes() -> u64 {
-    const FALLBACK: u64 = 4 * 1024 * 1024 * 1024;
-
-    let Ok(contents) = std::fs::read_to_string("/proc/meminfo") else {
+    let info = crate::sys_mem::memory_info();
+    if info.is_none() {
         tracing::warn!(
-            "could not determine available RAM (/proc/meminfo unreadable); \
+            "could not determine available RAM; \
              assuming 4 GiB — set --streaming-budget explicitly"
         );
-        return FALLBACK;
-    };
-
-    match available_ram_from_meminfo(&contents) {
-        Some(bytes) => bytes,
-        None => {
-            tracing::warn!(
-                "/proc/meminfo present but unparseable (no MemAvailable/MemTotal); \
-                 assuming 4 GiB — set --streaming-budget explicitly"
-            );
-            FALLBACK
-        }
     }
+    ram_or_fallback(info)
 }
 
-/// Pure parser for `/proc/meminfo` contents: prefers `MemAvailable`, falls
-/// back to half of `MemTotal`, and returns `None` if neither key is present
-/// or parseable (kept separate from [`available_ram_bytes`] so the parsing
-/// logic is unit-testable without touching the filesystem).
-fn available_ram_from_meminfo(contents: &str) -> Option<u64> {
-    let read_kb = |key: &str| -> Option<u64> {
-        contents.lines().find_map(|line| {
-            let rest = line.strip_prefix(key)?;
-            rest.trim().strip_suffix(" kB")?.trim().parse::<u64>().ok()
-        })
-    };
-
-    if let Some(kb) = read_kb("MemAvailable:") {
-        return Some(kb * 1024);
+/// Pick the available figure from a memory query, or the conservative
+/// fallback when the query failed. A real zero is preserved (the host is
+/// genuinely exhausted) rather than replaced with 4 GiB.
+fn ram_or_fallback(info: Option<(u64, u64)>) -> u64 {
+    const FALLBACK: u64 = 4 * 1024 * 1024 * 1024;
+    match info {
+        Some((_total, available)) => available,
+        None => FALLBACK,
     }
-    if let Some(kb) = read_kb("MemTotal:") {
-        return Some((kb * 1024) / 2);
-    }
-    None
 }
 
 /// Parse `--streaming-budget` values: `"50%"`, `"24G"`, `"512M"`, or bytes.
@@ -620,32 +597,9 @@ mod tests {
     }
 
     #[test]
-    fn available_ram_is_positive() {
-        assert!(available_ram_bytes() > 0);
-    }
-
-    #[test]
-    fn meminfo_prefers_mem_available() {
-        let contents =
-            "MemTotal:       16384000 kB\nMemAvailable:    8192000 kB\nMemFree:         100 kB\n";
-        assert_eq!(available_ram_from_meminfo(contents), Some(8192000 * 1024));
-    }
-
-    #[test]
-    fn meminfo_falls_back_to_half_mem_total() {
-        let contents = "MemTotal:       16384000 kB\nMemFree:         100 kB\n";
-        assert_eq!(
-            available_ram_from_meminfo(contents),
-            Some((16384000 * 1024) / 2)
-        );
-    }
-
-    #[test]
-    fn meminfo_garbage_returns_none() {
-        assert_eq!(available_ram_from_meminfo(""), None);
-        assert_eq!(
-            available_ram_from_meminfo("not meminfo at all\ngarbage\n"),
-            None
-        );
+    fn ram_or_fallback_distinguishes_failure_from_real_zero() {
+        assert_eq!(ram_or_fallback(None), 4 * 1024 * 1024 * 1024);
+        assert_eq!(ram_or_fallback(Some((100, 40))), 40);
+        assert_eq!(ram_or_fallback(Some((100, 0))), 0);
     }
 }
