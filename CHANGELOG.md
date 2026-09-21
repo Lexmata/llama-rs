@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.0] - 2026-09-21
+
 ### Changed
 
 - `llama-rs convert --quantize` also accepts `bf16` and `f16` (matching-precision raw-element exports; the router/MTP Q8_0 override is suppressed for those targets), a block-aligned rank-3 routed-expert stack now quantizes instead of staying F32, and a quantized MoE router is dequantized at load, so a `--quantize q4_k`/`q8_0` export of a MoE checkpoint loads. Byte-level BPE tokenizers select their pre-tokenization family pattern from `tokenizer.ggml.pre` (Qwen splits one digit at a time, DeepSeek up to three, GPT-2/StarCoder a whole run) rather than applying Qwen's pattern to every vocabulary, and the converter emits `tokenizer.ggml.pre` next to the `gpt2` model string so a convert -> reload round trip preserves the family. The qwen4exp converter refuses a `config.json` missing `ple_layer_ids` or carrying an unknown `layer_types` spelling, instead of emitting a schedule that silently disables QSA/PLE; the streaming (hub) converter refuses qwen4exp rather than planning half of each fused source.
