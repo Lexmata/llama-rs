@@ -136,6 +136,30 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         model_config.hidden_size
     );
 
+    // Architectures with their own builder and engine tiers (qwen4exp) have
+    // no `build_model` arm; route them through `Engine::load`, which
+    // dispatches to the arch's builder and picks fused/per-op/CPU exactly as
+    // the CLI does, instead of failing here with a generic tensor lookup.
+    if loader.architecture() == crate::model::Architecture::Qwen4Exp {
+        let engine_config = EngineConfig {
+            model_path: config.model_path.clone(),
+            use_gpu: config.use_gpu,
+            max_context_len: (config.max_context_len > 0).then_some(config.max_context_len),
+            ..EngineConfig::default()
+        };
+        let parts = Engine::load(engine_config)?.into_parts();
+        tracing::info!("Model loaded successfully (qwen4exp engine path)");
+        return Ok(LoadedModel {
+            model: parts.model,
+            tokenizer: parts.tokenizer,
+            config: parts.config,
+            backend: parts.backend,
+            chat_template: parts.chat_template,
+            chat_setup,
+            max_sequences: parts.cluster_max_sequences,
+        });
+    }
+
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
