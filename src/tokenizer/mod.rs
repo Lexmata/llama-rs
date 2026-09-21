@@ -411,7 +411,7 @@ pub struct Tokenizer {
 #[cfg(test)]
 impl Tokenizer {
     /// An empty tokenizer for tests to fill in with `..`.
-    fn empty_for_test() -> Self {
+    pub(crate) fn empty_for_test() -> Self {
         Self {
             token_to_id: HashMap::new(),
             id_to_token: Vec::new(),
@@ -432,6 +432,23 @@ impl Tokenizer {
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
+        }
+    }
+
+    /// A SentencePiece-flavoured tokenizer over `vocab` with the given types,
+    /// for tests in other modules that cannot name the private fields.
+    pub(crate) fn for_test(vocab: &[&str], token_types: Vec<TokenType>) -> Self {
+        debug_assert_eq!(vocab.len(), token_types.len());
+        Self {
+            token_to_id: vocab
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), i as u32))
+                .collect(),
+            id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
+            token_types,
+            vocab_size: vocab.len(),
+            ..Self::empty_for_test()
         }
     }
 }
@@ -1501,6 +1518,36 @@ impl Tokenizer {
     /// Get token string by ID
     pub fn get_token(&self, id: u32) -> Option<&str> {
         self.id_to_token.get(id as usize).map(|s| s.as_str())
+    }
+
+    /// Decoded text for `id`, used to build a grammar token mask.
+    ///
+    /// [`Tokenizer::get_token`] returns the raw stored piece — for byte-level
+    /// tokenizers that is the GPT-2 unicode spelling (`Ġ` for space, `Ċ` for
+    /// newline, `<0x0A>` for a SentencePiece byte fallback), not the characters.
+    /// A mask built from raw pieces disagrees with the grammar validator, which
+    /// is fed decoded text: it admits a literal newline inside a JSON string
+    /// (raw `Ċ`/`<0x0A>` looks like ordinary characters to the mask, is a
+    /// control character to the validator), so the model can emit a token the
+    /// validator then rejects. This mirrors the skip rule used by
+    /// [`Tokenizer::decode`] and [`Tokenizer::decode_token_streaming`]:
+    /// everything except special and control tokens is decoded. Special and
+    /// control tokens instead keep their raw piece (not `decode`'s empty
+    /// string) so the mask rejects them wherever they cannot continue a
+    /// document; an absent or undecodable id yields `""`.
+    ///
+    /// This is a conservative approximation of the streaming validator: a token
+    /// that ends mid-UTF-8 decodes here (lossily) to `U+FFFD`, while the
+    /// streaming recorder buffers the bytes. The difference is never a JSON
+    /// structural character, so mask and validator cannot disagree on shape.
+    #[cfg(any(feature = "server", test))]
+    pub(crate) fn grammar_piece(&self, id: u32) -> String {
+        if self.is_special_token(id) || self.get_token_type(id) == TokenType::Control {
+            self.get_token(id).unwrap_or("").to_string()
+        } else {
+            self.decode(&[id])
+                .unwrap_or_else(|_| self.get_token(id).unwrap_or("").to_string())
+        }
     }
 
     /// Get token ID by string
@@ -2658,6 +2705,77 @@ mod tests {
         let bytes: Vec<u8> = "ðŁĺĬ".chars().map(|c| table[&c]).collect();
         let decoded = String::from_utf8(bytes).unwrap();
         assert_eq!(decoded, "😊");
+    }
+
+    #[test]
+    fn grammar_piece_decodes_pieces_the_validator_will_see() {
+        let (u2b, _) = build_gpt2_mappings();
+        // Default specials are bos=1, eos=2 (and unk=0), so keep tested pieces
+        // above them.
+        let vocab = [
+            "<s>",
+            "</s>",
+            "<pad>",
+            "Ġ",
+            "Ċ",
+            "a",
+            "<|im_end|>",
+            "<0x0A>",
+        ];
+        let mut token_types = vec![TokenType::Normal; vocab.len()];
+        token_types[6] = TokenType::Control;
+        token_types[7] = TokenType::Byte;
+        let tok = Tokenizer {
+            token_to_id: vocab
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), i as u32))
+                .collect(),
+            id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
+            token_types,
+            gpt2_unicode_to_byte: Some(u2b),
+            tokenizer_type: TokenizerType::BPE,
+            vocab_size: vocab.len(),
+            ..Tokenizer::empty_for_test()
+        };
+
+        // Raw `Normal` pieces are decoded to what the validator records.
+        assert_eq!(tok.grammar_piece(3), " ");
+        assert_eq!(tok.grammar_piece(4), "\n");
+        assert_eq!(tok.grammar_piece(5), "a");
+        // Byte fallback `<0x0A>` must decode too, or the mask admits a newline
+        // the validator rejects inside a JSON string.
+        assert_eq!(tok.grammar_piece(7), "\n");
+        // Special (bos/eos/unk) and control pieces stay raw so they remain
+        // unselectable where they cannot extend the document.
+        assert_eq!(tok.grammar_piece(0), "<s>");
+        assert_eq!(tok.grammar_piece(6), "<|im_end|>");
+        // Unknown/absent ids contribute nothing rather than panicking.
+        assert_eq!(tok.grammar_piece(vocab.len() as u32), "");
+    }
+
+    #[test]
+    fn grammar_piece_decodes_sentencepiece_byte_fallback() {
+        // Same contract on the SentencePiece path: `▁` becomes a leading space
+        // and `<0x0A>` a real newline, not the raw piece.
+        let vocab = ["<s>", "</s>", "<pad>", "▁hello", "<0x0A>"];
+        let mut token_types = vec![TokenType::Normal; vocab.len()];
+        token_types[4] = TokenType::Byte;
+        let tok = Tokenizer {
+            token_to_id: vocab
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), i as u32))
+                .collect(),
+            id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
+            token_types,
+            vocab_size: vocab.len(),
+            ..Tokenizer::empty_for_test()
+        };
+
+        assert_eq!(tok.get_token_type(4), TokenType::Byte);
+        assert_eq!(tok.grammar_piece(3), " hello");
+        assert_eq!(tok.grammar_piece(4), "\n");
     }
 
     #[test]

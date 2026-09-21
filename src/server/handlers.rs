@@ -20,12 +20,24 @@ use std::collections::HashMap;
 use crate::engine::ChatTemplate;
 use crate::model::ModelConfig;
 use crate::model::embeddings::{EmbeddingConfig, EmbeddingExtractor};
-use crate::sampling::grammar::{Grammar, GrammarSampler};
+use crate::sampling::grammar::{Grammar, GrammarSampler, JsonGrammar};
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 use crate::{Backend, Model};
 
 use super::types::*;
+
+/// JSON grammar over the tokenizer's decoded vocabulary.
+///
+/// The mask must be built from the same text `GrammarSampler::record_token`
+/// sees, so each piece goes through `Tokenizer::grammar_piece` (decoded for
+/// `Normal`/`Byte` tokens).
+fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSampler {
+    let vocab: Vec<String> = (0..vocab_size as u32)
+        .map(|id| tokenizer.grammar_piece(id))
+        .collect();
+    GrammarSampler::new(Grammar::Json(JsonGrammar::any()), vocab)
+}
 
 // =============================================================================
 // Application State
@@ -1048,16 +1060,7 @@ async fn generate_response(
 
     // Optional grammar sampler for structured JSON output
     let mut grammar_sampler = if use_json_grammar {
-        let vocab: Vec<String> = (0..config.vocab_size as u32)
-            .map(|id| tokenizer.get_token(id).unwrap_or("").to_string())
-            .collect();
-        Some(GrammarSampler::new(
-            Grammar::Json(crate::sampling::grammar::JsonGrammar {
-                allow_any: true,
-                ..Default::default()
-            }),
-            vocab,
-        ))
+        Some(json_grammar_sampler(&tokenizer, config.vocab_size))
     } else {
         None
     };
@@ -1357,16 +1360,7 @@ async fn stream_chat_completion(
 
         // Optional JSON grammar for tool calling (mirrors `generate_response`).
         let mut grammar: Option<GrammarSampler> = if has_tools {
-            let vocab: Vec<String> = (0..vocab_size as u32)
-                .map(|id| tokenizer.get_token(id).unwrap_or("").to_string())
-                .collect();
-            Some(GrammarSampler::new(
-                Grammar::Json(crate::sampling::grammar::JsonGrammar {
-                    allow_any: true,
-                    ..Default::default()
-                }),
-                vocab,
-            ))
+            Some(json_grammar_sampler(&tokenizer, vocab_size))
         } else {
             None
         };
@@ -2200,6 +2194,51 @@ pub(in crate::server) mod tests {
     use axum::http::{Request, StatusCode};
     use axum::routing::post;
     use tower::ServiceExt; // for `oneshot`
+
+    // -------------------------------------------------------------------------
+    // Tool-call JSON grammar
+    // -------------------------------------------------------------------------
+
+    /// Contract test for the tool-call path: the JSON grammar must not report
+    /// completeness until the payload is balanced, and once it does the text
+    /// must parse into a tool call.
+    ///
+    /// The decode loops stop on `GrammarSampler::is_complete` (see the
+    /// `grammar_sampler.as_ref().is_some_and(|gs| gs.is_complete())` checks in
+    /// this module) and route the accumulated text through `parse_tool_calls`;
+    /// this exercises that pair for the nested shape every OpenAI tool call
+    /// has. It does not run the model.
+    #[test]
+    fn a_nested_tool_call_is_not_complete_until_balanced_and_then_parses() {
+        use crate::sampling::grammar::{JsonGrammar, NESTED_TOOL_CALL_TOKENS};
+
+        let mut gs = GrammarSampler::new(Grammar::Json(JsonGrammar::any()), Vec::new());
+        let mut text = String::new();
+        for token in NESTED_TOOL_CALL_TOKENS {
+            gs.record_token(token);
+            text.push_str(token);
+            if gs.is_complete() {
+                let calls = parse_tool_calls(&text, None).expect("tool call must parse");
+                assert_eq!(calls[0].function.name, "bash");
+                assert!(calls[0].function.arguments.contains("ls /tmp"));
+                return;
+            }
+        }
+        panic!("grammar never reported completion for {text}");
+    }
+
+    #[test]
+    fn json_grammar_sampler_masks_structural_tokens() {
+        use crate::tokenizer::{TokenType, Tokenizer};
+
+        let vocab = ["<s>", "</s>", "<pad>", "{", "}", "a"];
+        let tokenizer = Tokenizer::for_test(&vocab, vec![TokenType::Normal; vocab.len()]);
+
+        let mask = json_grammar_sampler(&tokenizer, vocab.len()).get_token_mask();
+        assert!(mask[3], "an object opener may start the document");
+        assert!(!mask[4], "a closer may not start the document");
+        assert!(!mask[5], "a bare scalar may not start the document");
+    }
 
     // -------------------------------------------------------------------------
     // Admission control
