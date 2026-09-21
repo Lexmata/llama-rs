@@ -653,6 +653,114 @@ impl ChatTemplate {
 }
 
 // ============================================================================
+// Token-id generation
+// ============================================================================
+
+/// Per-request sampling and stopping parameters for [`Engine::generate_ids`].
+///
+/// The caller has already dressed the prompt (chat template, BOS) and encoded
+/// it, so this carries no prompt text and no chat template — only what the
+/// sampler and the stopping rules need. It is the token-id-only sibling of
+/// [`EngineConfig`]'s sampling fields, so a worker forwarding a request can
+/// build it without touching the engine's own defaults.
+#[derive(Debug, Clone)]
+pub struct SamplingParams {
+    /// Softmax temperature; `0.0` selects greedy argmax.
+    pub temperature: f32,
+    /// Top-K cutoff (`0` disabled; `1` is greedy).
+    pub top_k: usize,
+    /// Top-P (nucleus) cutoff.
+    pub top_p: f32,
+    /// Frequency penalty (0.0 = none).
+    pub frequency_penalty: f32,
+    /// Presence penalty (0.0 = none).
+    pub presence_penalty: f32,
+    /// Repetition penalty (1.0 = none).
+    pub repetition_penalty: f32,
+    /// Sampler RNG seed (`None` = entropy-seeded).
+    pub seed: Option<u64>,
+    /// Hard cap on tokens generated in this call.
+    pub max_tokens: usize,
+    /// Token ids that end generation without being emitted.
+    pub stop_token_ids: Vec<u32>,
+    /// Optional GBNF grammar constraining the sampled tokens.
+    pub grammar: Option<String>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        // Mirrors the defaults `EngineConfig` feeds into `SamplerConfig`, so a
+        // caller that sets only `max_tokens` gets the engine's usual sampling.
+        Self {
+            temperature: 0.8,
+            top_k: 40,
+            top_p: 0.95,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.1,
+            seed: None,
+            max_tokens: 512,
+            stop_token_ids: Vec::new(),
+            grammar: None,
+        }
+    }
+}
+
+impl SamplingParams {
+    /// Greedy parameters with a `max_tokens` budget: temperature 0, no
+    /// penalties, no seed dependence.
+    pub fn greedy(max_tokens: usize) -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 1,
+            top_p: 1.0,
+            repetition_penalty: 1.0,
+            max_tokens,
+            ..Self::default()
+        }
+    }
+
+    /// The [`SamplerConfig`] these parameters describe.
+    fn sampler_config(&self) -> SamplerConfig {
+        SamplerConfig {
+            temperature: self.temperature,
+            top_k: self.top_k,
+            top_p: self.top_p,
+            frequency_penalty: self.frequency_penalty,
+            presence_penalty: self.presence_penalty,
+            repeat_penalty: self.repetition_penalty,
+            seed: self.seed,
+            ..SamplerConfig::default()
+        }
+    }
+}
+
+/// Why [`Engine::generate_ids`] stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model emitted its end-of-sequence token.
+    EndOfSequence,
+    /// The model emitted one of [`SamplingParams::stop_token_ids`].
+    StopToken(u32),
+    /// The `max_tokens` budget was exhausted.
+    MaxTokens,
+    /// The per-token callback returned `false`.
+    Callback,
+}
+
+impl StopReason {
+    /// A short wire-facing reason, matching the server's OpenAI-ish finish
+    /// vocabulary (`"stop"` / `"length"`).
+    pub fn finish_reason(&self) -> &'static str {
+        match self {
+            StopReason::EndOfSequence | StopReason::StopToken(_) => "stop",
+            StopReason::MaxTokens => "length",
+            StopReason::Callback => "cancelled",
+        }
+    }
+}
+
+// ============================================================================
 // Engine
 // ============================================================================
 
@@ -2982,6 +3090,107 @@ impl Engine {
         Ok(output.trim().to_string())
     }
 
+    /// Generate token ids from prompt token ids, one at a time.
+    ///
+    /// This is the token-id-only sibling of [`Engine::generate`]: the prompt is
+    /// already encoded and the output is never detokenized, so a caller that
+    /// owns its own OpenAI surface (the cluster worker, and any future peer
+    /// transport) can drive the sampler without the chat-template and
+    /// stop-string logic that `generate`/`generate_streaming` bundle in.
+    ///
+    /// `on_token` is called with each generated id in order and returns
+    /// whether to keep going; a `false` stops immediately with
+    /// [`StopReason::Callback`] (the hook for a vanished consumer). Generation
+    /// also stops at the model's EOS token, at any
+    /// [`SamplingParams::stop_token_ids`] entry (neither is emitted), or at
+    /// `max_tokens`. The prompt itself is not passed to `on_token` and the
+    /// sampler state is per-call, so the same engine can be reused.
+    pub fn generate_ids(
+        &self,
+        tokens: &[u32],
+        sampling: SamplingParams,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<StopReason, EngineError> {
+        if tokens.is_empty() {
+            return Err(EngineError::Other(
+                "generate_ids requires at least one prompt token".into(),
+            ));
+        }
+
+        let mut ctx = self.create_inference_context();
+        let mut sampler = Sampler::new(sampling.sampler_config(), self.config.vocab_size);
+        let mut grammar = match sampling.grammar.as_deref() {
+            Some(src) => {
+                let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
+                    .map_err(|e| EngineError::Other(format!("invalid GBNF grammar: {e}")))?;
+                let vocab: Vec<String> = (0..self.config.vocab_size as u32)
+                    .map(|id| self.tokenizer.get_token(id).unwrap_or("").to_string())
+                    .collect();
+                Some(crate::sampling::grammar::GrammarSampler::new(
+                    crate::sampling::grammar::Grammar::Gbnf(gram),
+                    vocab,
+                ))
+            }
+            None => None,
+        };
+
+        let eos = self.tokenizer.special_tokens.eos_token_id;
+        let mut all_tokens: Vec<u32> = tokens.to_vec();
+
+        for _ in 0..sampling.max_tokens {
+            // A prompt that already ends in EOS has nothing to generate.
+            if let Some(&last) = all_tokens.last()
+                && last == eos
+            {
+                return Ok(StopReason::EndOfSequence);
+            }
+
+            // Prefill the whole prompt on the first step, then one token at a
+            // time -- the same state machine `generate` drives.
+            let input_tokens = if ctx.position == 0 {
+                &all_tokens[..]
+            } else {
+                &all_tokens[all_tokens.len() - 1..]
+            };
+            let logits =
+                forward_prefill(self.model.as_ref(), input_tokens, &mut ctx, PREFILL_CHUNK)?;
+
+            let next_token = if let Some(gs) = grammar.as_ref() {
+                let logit_data = logits
+                    .as_f32()
+                    .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?
+                    .to_vec();
+                let mut masked = logit_data;
+                gs.apply_mask(&mut masked);
+                let masked = crate::tensor::Tensor::from_f32(&masked, logits.shape().to_vec())
+                    .map_err(|e| EngineError::Other(format!("masked logits: {e}")))?;
+                sampler.sample(&masked, &all_tokens)
+            } else {
+                sampler.sample(&logits, &all_tokens)
+            };
+
+            if next_token == eos {
+                return Ok(StopReason::EndOfSequence);
+            }
+            if sampling.stop_token_ids.contains(&next_token) {
+                return Ok(StopReason::StopToken(next_token));
+            }
+
+            if let Some(gs) = grammar.as_mut()
+                && let Ok(text) = self.tokenizer.decode(&[next_token])
+            {
+                gs.record_token(&text);
+            }
+
+            if !on_token(next_token) {
+                return Ok(StopReason::Callback);
+            }
+            all_tokens.push(next_token);
+        }
+
+        Ok(StopReason::MaxTokens)
+    }
+
     /// Generate text from a prompt, yielding tokens as they are produced.
     ///
     /// Each item in the returned iterator is a `Result<String, EngineError>` containing
@@ -4803,6 +5012,155 @@ mod tests {
             .forward(&[1, 2, 3], &mut engine.create_inference_context())
             .expect("qwen4exp forward must run with a TurboQuant type requested");
         assert!(logits.as_f32().unwrap().iter().all(|v| v.is_finite()));
+    }
+
+    /// Tiny qwen4exp fixture + a loaded engine, shared by the `generate_ids`
+    /// tests below.
+    fn tiny_qwen4exp_engine() -> (tempfile::TempDir, Engine) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("tiny qwen4exp must load");
+        (dir, engine)
+    }
+
+    /// `generate_ids` must reproduce a manual forward+argmax greedy decode
+    /// exactly: it is the server's sampling loop lifted into the engine, so
+    /// the token stream may not change.
+    #[test]
+    fn generate_ids_matches_a_manual_greedy_decode() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let prompt = [1u32, 2, 3];
+        let max_tokens = 8usize;
+
+        let mut ctx = engine.create_inference_context();
+        let mut fed = prompt.to_vec();
+        let mut expected = Vec::new();
+        for _ in 0..max_tokens {
+            let input: &[u32] = if ctx.position == 0 {
+                &fed[..]
+            } else {
+                &fed[fed.len() - 1..]
+            };
+            let logits = engine.model().forward(input, &mut ctx).unwrap();
+            let next = logits
+                .as_f32()
+                .unwrap()
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .map(|(i, _)| i as u32)
+                .unwrap();
+            if next == engine.tokenizer().special_tokens.eos_token_id {
+                break;
+            }
+            fed.push(next);
+            expected.push(next);
+        }
+
+        let mut got = Vec::new();
+        let reason = engine
+            .generate_ids(&prompt, SamplingParams::greedy(max_tokens), |id| {
+                got.push(id);
+                true
+            })
+            .unwrap();
+        assert_eq!(got, expected);
+        assert_eq!(reason, StopReason::MaxTokens);
+    }
+
+    /// A callback that bails stops generation immediately and reports
+    /// [`StopReason::Callback`] — the hook a worker uses when its gRPC client
+    /// has hung up.
+    #[test]
+    fn generate_ids_stops_when_the_callback_bails() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let mut got = Vec::new();
+        let reason = engine
+            .generate_ids(&[1, 2, 3], SamplingParams::greedy(8), |id| {
+                got.push(id);
+                false
+            })
+            .unwrap();
+        assert_eq!(reason, StopReason::Callback);
+        assert_eq!(got.len(), 1, "the first token is delivered, then it stops");
+    }
+
+    /// A GBNF grammar forces the sampled ids: with only `<tok5>` admissible
+    /// three times in a row, no model weight can change the output.
+    #[test]
+    fn generate_ids_applies_a_gbnf_grammar() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let params = SamplingParams {
+            grammar: Some(r#"root ::= "<tok5>" "<tok5>" "<tok5>""#.to_string()),
+            ..SamplingParams::greedy(3)
+        };
+        let mut got = Vec::new();
+        let reason = engine
+            .generate_ids(&[1, 2, 3], params, |id| {
+                got.push(id);
+                true
+            })
+            .unwrap();
+        assert_eq!(got, vec![5, 5, 5]);
+        assert_eq!(reason, StopReason::MaxTokens);
+    }
+
+    /// `stop_token_ids` ends generation without emitting the stop id, the
+    /// worker-side counterpart of a gateway stop-token set.
+    #[test]
+    fn generate_ids_stops_on_a_stop_token_id() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        // Learn the first greedy id from a one-token unconstrained run.
+        let mut first = Vec::new();
+        engine
+            .generate_ids(&[1, 2, 3], SamplingParams::greedy(1), |id| {
+                first.push(id);
+                true
+            })
+            .unwrap();
+        let first = first[0];
+        assert_ne!(
+            first,
+            engine.tokenizer().special_tokens.eos_token_id,
+            "fixture precondition: the first greedy token must not already be EOS"
+        );
+
+        let params = SamplingParams {
+            stop_token_ids: vec![first],
+            ..SamplingParams::greedy(8)
+        };
+        let mut got = Vec::new();
+        let reason = engine
+            .generate_ids(&[1, 2, 3], params, |id| {
+                got.push(id);
+                true
+            })
+            .unwrap();
+        assert_eq!(got, Vec::<u32>::new());
+        assert_eq!(reason, StopReason::StopToken(first));
+    }
+
+    /// An empty prompt is a caller error, not a panic or a zero-token
+    /// "success": the engine has nothing to condition on.
+    #[test]
+    fn generate_ids_rejects_an_empty_prompt() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let err = engine
+            .generate_ids(&[], SamplingParams::greedy(1), |_| true)
+            .expect_err("an empty prompt must be rejected");
+        match err {
+            EngineError::Other(msg) => assert!(
+                msg.contains("at least one prompt token"),
+                "the guard's own message must survive, got {msg:?}"
+            ),
+            other => panic!("expected the empty-prompt guard, got {other:?}"),
+        }
     }
 
     /// With a CUDA device present, the qwen4exp dispatch arm must actually

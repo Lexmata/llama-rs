@@ -1,0 +1,523 @@
+//! Replica worker: serves `Peer.Generate` by driving the fused engine.
+//!
+//! The gateway owns the OpenAI surface (tokenizer, chat template, prompt
+//! encoding, stop strings, detokenization); this worker accepts prompt token
+//! ids plus normalized [`proto::SamplingParams`] and streams generated token
+//! ids back. It holds no detokenization and no chat template.
+//!
+//! A replica worker's fused KV is single-sequence, so the service admits one
+//! `Generate` at a time and advertises `max_inflight = 1`.
+
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use tonic::{Request, Response, Status};
+
+use crate::engine::{Engine, EngineConfig, SamplingParams};
+
+use super::proto;
+use super::proto::peer_server::Peer;
+
+/// Chunks buffered between the generation thread and the gRPC stream. Bounds
+/// memory per in-flight request and applies backpressure: a worker cannot
+/// outrun a slow gateway, and a caller that stops reading stalls generation
+/// rather than buffering it without limit.
+const CHUNK_BUFFER: usize = 16;
+
+/// A replica worker: one loaded fused engine behind `Peer.Generate`.
+pub struct WorkerService {
+    engine: Arc<Engine>,
+    model_id: String,
+    context_window: u32,
+    /// Exactly one generation may be in flight: interleaving a second would
+    /// advance the shared fused KV at the wrong positions.
+    in_flight: Arc<AtomicUsize>,
+    tokens_generated: Arc<AtomicU64>,
+}
+
+impl WorkerService {
+    /// Load a replica worker from an explicit checkpoint.
+    ///
+    /// `context_window` is an upper bound on the engine's KV; `0` is refused
+    /// rather than silently meaning "unbounded" (a gateway that omits a window
+    /// should hear back, not get an engine sized from host memory). `model_id`
+    /// is the identity the gateway sees (config wiring lives in the server's
+    /// role entry point, not here).
+    pub fn load(
+        model_path: &Path,
+        context_window: usize,
+        model_id: &str,
+    ) -> Result<Self, super::ClusterError> {
+        if context_window == 0 {
+            return Err(super::ClusterError::Status(Status::invalid_argument(
+                "context_window must be a positive token count",
+            )));
+        }
+        let engine = Engine::load(EngineConfig {
+            model_path: model_path.to_string_lossy().into_owned(),
+            max_context_len: Some(context_window),
+            ..Default::default()
+        })?;
+        // `context_window` above is what was *requested*; `Engine::load` clamps
+        // it to the model's own `max_seq_len` (and, for an auto-sized cache,
+        // available memory), so it is an upper bound, not the effective limit.
+        // `Hello` must advertise what the engine actually allocated or the
+        // gateway sizes prompts against a window the KV cannot hold:
+        // `model_config().max_seq_len` is the clamped value
+        // `clamp_context_len` writes back.
+        let context_window = u32::try_from(engine.model_config().max_seq_len).unwrap_or(u32::MAX);
+        Ok(Self {
+            engine: Arc::new(engine),
+            model_id: model_id.to_string(),
+            context_window,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            tokens_generated: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// A stable-enough per-process identity for `Hello`. Discovery and the
+    /// HMAC challenge-response (including a real secret-backed UUID) are M2;
+    /// this only needs to distinguish two workers.
+    fn instance_uuid(&self) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:016x}-{:x}", nanos, std::process::id())
+    }
+}
+
+/// Decrements the in-flight counter when the generation thread ends, however
+/// it ends (finished, errored, or dropped with a runtime shutdown).
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Validate the wire sampling shape before mapping it onto the engine's.
+///
+/// Proto3 defaults are hostile to the sampler: an omitted `repetition_penalty`
+/// arrives as `0.0` while the engine's own "no penalty" is `1.0` (zero divides
+/// the logits and can produce inf/NaN), and an omitted `top_p` arrives as `0.0`
+/// (no token passes a zero nucleus). The gateway is expected to normalize, but
+/// a worker must not trust that: reject out-of-range values as invalid
+/// arguments rather than corrupt the sampling loop. `top_k` is `u32` on the
+/// wire, so it can never be negative; `0` already means "disabled".
+fn validate_sampling_params(s: &proto::SamplingParams) -> Result<(), Status> {
+    if !s.repetition_penalty.is_finite() || s.repetition_penalty <= 0.0 {
+        return Err(Status::invalid_argument(
+            "SamplingParams.repetition_penalty must be finite and > 0 (1.0 = none)",
+        ));
+    }
+    if !s.temperature.is_finite() || s.temperature < 0.0 {
+        return Err(Status::invalid_argument(
+            "SamplingParams.temperature must be finite and >= 0",
+        ));
+    }
+    if !s.top_p.is_finite() || s.top_p <= 0.0 || s.top_p > 1.0 {
+        return Err(Status::invalid_argument(
+            "SamplingParams.top_p must be finite and in (0, 1]",
+        ));
+    }
+    if !s.frequency_penalty.is_finite() || !s.presence_penalty.is_finite() {
+        return Err(Status::invalid_argument(
+            "SamplingParams.frequency_penalty and presence_penalty must be finite",
+        ));
+    }
+    Ok(())
+}
+
+/// Translate the wire sampling shape into the engine's. The gateway normalizes
+/// values, so this maps field-for-field once [`validate_sampling_params`] has
+/// rejected anything the sampler cannot use.
+fn request_sampling_params(req: &proto::GenerateRequest) -> Result<SamplingParams, Status> {
+    let s = req
+        .sampling
+        .as_ref()
+        .ok_or_else(|| Status::invalid_argument("GenerateRequest.sampling is required"))?;
+    validate_sampling_params(s)?;
+    Ok(SamplingParams {
+        temperature: s.temperature,
+        top_k: s.top_k as usize,
+        top_p: s.top_p,
+        frequency_penalty: s.frequency_penalty,
+        presence_penalty: s.presence_penalty,
+        repetition_penalty: s.repetition_penalty,
+        seed: s.seed,
+        max_tokens: s.max_tokens as usize,
+        stop_token_ids: s.stop_token_ids.clone(),
+        grammar: s.grammar.clone(),
+    })
+}
+
+#[tonic::async_trait]
+impl Peer for WorkerService {
+    type GenerateStream =
+        Pin<Box<dyn futures::Stream<Item = Result<proto::TokenChunk, Status>> + Send>>;
+
+    /// Report this worker's identity. The nonce/proof challenge-response is
+    /// M2 (see `GrpcTransport::hello_completed`); M1 answers the identity and
+    /// refuses a protocol-version mismatch.
+    async fn hello(
+        &self,
+        request: Request<proto::HelloRequest>,
+    ) -> Result<Response<proto::HelloResponse>, Status> {
+        let req = request.into_inner();
+        if req.peer_protocol_version != super::PEER_PROTOCOL_VERSION {
+            return Err(Status::failed_precondition(format!(
+                "peer protocol version mismatch: client {}, server {}",
+                req.peer_protocol_version,
+                super::PEER_PROTOCOL_VERSION
+            )));
+        }
+        Ok(Response::new(proto::HelloResponse {
+            peer_protocol_version: super::PEER_PROTOCOL_VERSION,
+            server_nonce: Vec::new(),
+            instance_uuid: self.instance_uuid(),
+            role: "replica".to_string(),
+            model: self.model_id.clone(),
+            layers: "all".to_string(),
+            context_window: self.context_window,
+            max_inflight: 1,
+            proof: Vec::new(),
+        }))
+    }
+
+    /// Stream generated token ids. Generation runs on a blocking thread (the
+    /// engine's forward loop is synchronous); each id is handed to the bounded
+    /// channel, and a failed send means the gateway hung up and stops
+    /// generation immediately.
+    async fn generate(
+        &self,
+        request: Request<proto::GenerateRequest>,
+    ) -> Result<Response<Self::GenerateStream>, Status> {
+        let req = request.into_inner();
+        if req.token_ids.is_empty() {
+            return Err(Status::invalid_argument(
+                "GenerateRequest.token_ids must not be empty",
+            ));
+        }
+        if self.in_flight.fetch_add(1, Ordering::SeqCst) >= 1 {
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            return Err(Status::resource_exhausted(
+                "replica worker is single-sequence; a generation is already in flight",
+            ));
+        }
+        let guard = InFlightGuard {
+            counter: self.in_flight.clone(),
+        };
+        let sampling = request_sampling_params(&req)?;
+
+        let engine = self.engine.clone();
+        let tokens_generated = self.tokens_generated.clone();
+        let (tx, rx) =
+            tokio::sync::mpsc::channel::<Result<proto::TokenChunk, Status>>(CHUNK_BUFFER);
+
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let mut emit = |id: u32| -> bool {
+                tokens_generated.fetch_add(1, Ordering::Relaxed);
+                tx.blocking_send(Ok(proto::TokenChunk {
+                    token_id: id,
+                    done: false,
+                    stop_reason: String::new(),
+                }))
+                .is_ok()
+            };
+
+            match engine.generate_ids(&req.token_ids, sampling, &mut emit) {
+                Ok(reason) => {
+                    let _ = tx.blocking_send(Ok(proto::TokenChunk {
+                        token_id: 0,
+                        done: true,
+                        stop_reason: reason.finish_reason().to_string(),
+                    }));
+                }
+                Err(e) => {
+                    let _ =
+                        tx.blocking_send(Err(Status::internal(format!("generation failed: {e}"))));
+                }
+            }
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(Response::new(Box::pin(stream)))
+    }
+
+    /// Pipeline-mode `Forward` is M4 (`local_load`/shard range); a replica
+    /// worker owns the whole model and never forwards a sub-range.
+    async fn forward(
+        &self,
+        _request: Request<super::distributed::ForwardRequest>,
+    ) -> Result<Response<super::distributed::ForwardResponse>, Status> {
+        Err(Status::unimplemented(
+            "replica workers do not serve pipeline Forward (M4)",
+        ))
+    }
+
+    /// Pipeline-mode `Configure` is M4; a replica loads from disk at startup.
+    async fn configure(
+        &self,
+        _request: Request<super::distributed::ConfigureRequest>,
+    ) -> Result<Response<super::distributed::ConfigureResponse>, Status> {
+        Err(Status::unimplemented(
+            "replica workers do not serve pipeline Configure (M4)",
+        ))
+    }
+
+    async fn status(
+        &self,
+        _request: Request<proto::StatusRequest>,
+    ) -> Result<Response<proto::StatusResponse>, Status> {
+        Ok(Response::new(proto::StatusResponse {
+            in_flight: self.in_flight.load(Ordering::SeqCst) as u32,
+            tokens_generated: self.tokens_generated.load(Ordering::Relaxed),
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use futures::StreamExt;
+
+    use crate::cluster::proto;
+    use crate::cluster::proto::peer_server::Peer;
+    use crate::engine::EngineConfig;
+
+    use super::WorkerService;
+
+    /// Tiny synthetic `qwen4exp` checkpoint from the model module's own test
+    /// helpers — the same fixture every engine-level qwen4exp test loads.
+    fn tiny_qwen4exp_model() -> (tempfile::TempDir, PathBuf) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp.gguf");
+        write_qwen4exp_model_gguf(&path, 8, 1, 2);
+        (dir, path)
+    }
+
+    fn greedy_sampling(max_tokens: u32) -> proto::SamplingParams {
+        proto::SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 1,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            repetition_penalty: 1.0,
+            seed: None,
+            max_tokens,
+            stop_token_ids: Vec::new(),
+            grammar: None,
+        }
+    }
+
+    /// Independent greedy run against a freshly loaded engine: the oracle the
+    /// worker's streamed ids must equal.
+    fn direct_greedy_ids(path: &Path, prompt: &[u32], max_tokens: usize) -> Vec<u32> {
+        let engine = crate::engine::Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("the tiny fixture must load");
+        let mut ids = Vec::new();
+        engine
+            .generate_ids(
+                prompt,
+                crate::engine::SamplingParams::greedy(max_tokens),
+                |id| {
+                    ids.push(id);
+                    true
+                },
+            )
+            .expect("a direct greedy run must succeed");
+        ids
+    }
+
+    fn generate_request(prompt: &[u32], max_tokens: u32) -> proto::GenerateRequest {
+        proto::GenerateRequest {
+            token_ids: prompt.to_vec(),
+            sampling: Some(greedy_sampling(max_tokens)),
+            sequence_id: 0,
+            position: 0,
+        }
+    }
+
+    async fn collect_generate(svc: &WorkerService, prompt: &[u32], max_tokens: u32) -> Vec<u32> {
+        let req = generate_request(prompt, max_tokens);
+        let mut stream = svc
+            .generate(tonic::Request::new(req))
+            .await
+            .expect("generate must be accepted")
+            .into_inner();
+        let mut ids = Vec::new();
+        while let Some(item) = stream.next().await {
+            let chunk = item.expect("the worker stream must not error");
+            if chunk.done {
+                break;
+            }
+            ids.push(chunk.token_id);
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn worker_generate_matches_a_direct_engine_run() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let direct = direct_greedy_ids(&path, &[1, 2, 3], 8);
+        let streamed = collect_generate(&svc, &[1, 2, 3], 8).await;
+        assert_eq!(streamed, direct);
+        assert!(
+            !direct.is_empty(),
+            "the fixture must emit at least one token"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_reports_a_single_sequence_identity_and_status() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+
+        let hello = svc
+            .hello(tonic::Request::new(proto::HelloRequest {
+                peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
+                client_nonce: vec![0u8; 32],
+            }))
+            .await
+            .expect("hello must answer")
+            .into_inner();
+        assert_eq!(hello.role, "replica");
+        assert_eq!(hello.model, "tiny-qwen4exp");
+        assert_eq!(hello.layers, "all");
+        assert_eq!(hello.max_inflight, 1, "a fused replica is single-sequence");
+        assert_eq!(hello.context_window, 64);
+
+        let status = svc
+            .status(tonic::Request::new(proto::StatusRequest {}))
+            .await
+            .expect("status must answer")
+            .into_inner();
+        assert_eq!(status.in_flight, 0);
+    }
+
+    /// A zero window is refused before the engine opens anything: a missing
+    /// path proves the guard runs first.
+    #[test]
+    fn worker_rejects_a_zero_context_window() {
+        match WorkerService::load(Path::new("no-such-model.gguf"), 0, "tiny-qwen4exp") {
+            Err(crate::cluster::ClusterError::Status(status)) => {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument)
+            }
+            Err(other) => panic!("expected an invalid-argument status, got {other:?}"),
+            Ok(_) => panic!("a zero context window must be rejected"),
+        }
+    }
+
+    /// The fixture advertises a 64-token context. Asking for more must come
+    /// back as what the engine actually allocated, not the request.
+    #[tokio::test]
+    async fn worker_advertises_the_engine_effective_context_window() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 4096, "tiny-qwen4exp").unwrap();
+        let hello = svc
+            .hello(tonic::Request::new(proto::HelloRequest {
+                peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
+                client_nonce: vec![0u8; 32],
+            }))
+            .await
+            .expect("hello must answer")
+            .into_inner();
+        assert_eq!(
+            hello.context_window, 64,
+            "Hello must advertise the clamped effective window, not the requested one"
+        );
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_out_of_range_sampling_params() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+
+        type Mutate = fn(&mut proto::SamplingParams);
+        let cases: [(&str, Mutate); 4] = [
+            ("repetition_penalty = 0", |s| s.repetition_penalty = 0.0),
+            ("temperature < 0", |s| s.temperature = -0.5),
+            ("top_p = 0", |s| s.top_p = 0.0),
+            ("top_p > 1", |s| s.top_p = 1.5),
+        ];
+        for (label, mutate) in cases {
+            let mut req = generate_request(&[1, 2, 3], 8);
+            mutate(req.sampling.as_mut().expect("fixture sets sampling"));
+            match svc.generate(tonic::Request::new(req)).await {
+                Err(status) => assert_eq!(
+                    status.code(),
+                    tonic::Code::InvalidArgument,
+                    "{label} must be rejected"
+                ),
+                Ok(_) => panic!("{label} must be rejected"),
+            }
+        }
+    }
+
+    /// A second concurrent `Generate` is refused, not interleaved into the
+    /// shared single-sequence KV. The first request is left unconsumed, so its
+    /// bounded channel fills and the generation thread parks — in flight.
+    #[tokio::test]
+    async fn worker_refuses_a_second_concurrent_generate() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let held = svc
+            .generate(tonic::Request::new(generate_request(&[1, 2, 3], 100_000)))
+            .await
+            .expect("the first generate must be accepted");
+
+        match svc
+            .generate(tonic::Request::new(generate_request(&[1, 2, 3], 8)))
+            .await
+        {
+            Err(status) => assert_eq!(status.code(), tonic::Code::ResourceExhausted),
+            Ok(_) => panic!("a second concurrent Generate must be refused"),
+        }
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_a_request_without_sampling_params() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        let req = proto::GenerateRequest {
+            token_ids: vec![1, 2, 3],
+            sampling: None,
+            sequence_id: 0,
+            position: 0,
+        };
+        match svc.generate(tonic::Request::new(req)).await {
+            Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
+            Ok(_) => panic!("a request without sampling params must be rejected"),
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_rejects_an_empty_prompt() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, 64, "tiny-qwen4exp").unwrap();
+        match svc
+            .generate(tonic::Request::new(generate_request(&[], 8)))
+            .await
+        {
+            Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
+            Ok(_) => panic!("an empty prompt must be rejected"),
+        }
+    }
+}

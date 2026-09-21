@@ -23,9 +23,11 @@ pub(crate) use crate::distributed::proto as distributed;
 
 mod grpc;
 mod transport;
+mod worker;
 
 pub use grpc::GrpcTransport;
 pub use transport::{ClusterError, PeerTransport, TokenStream};
+pub use worker::WorkerService;
 
 #[cfg(test)]
 mod tests {

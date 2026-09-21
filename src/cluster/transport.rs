@@ -19,6 +19,9 @@ pub enum ClusterError {
 
     #[error("invalid peer address {addr:?}: {reason}")]
     InvalidAddress { addr: String, reason: String },
+
+    #[error("worker engine error: {0}")]
+    Engine(#[from] crate::engine::EngineError),
 }
 
 /// A stream of token ids produced by a peer's `Generate`.
