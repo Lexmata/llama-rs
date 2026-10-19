@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-09-21
+
+### Fixed
+
+- **Tool calling never worked against the server.** The JSON grammar's `GrammarSampler::is_complete` returned true as soon as the generated text started with `{` and ended with `}`, so a nested payload like `{"tool_calls":[{"name":"bash","arguments":{"command":"ls /tmp"}}` was cut off before its closing `]}`. The strict tool parser then rejected the truncated text, and every OpenAI-compatible tool call came back as raw `content` with no `tool_calls` and `finish_reason: "stop"`. Completeness is now structural (`JsonPrefixState`: container stack empty, no string/number lexeme mid-flight, a top-level object or array consumed) and is permanently false once any character is rejected, so malformed input such as `{]}` can no longer be mistaken for a finished document. `GrammarSampler::is_complete` is public, so its JSON semantics are narrower than before — this is the fix, not a new API.
+- **Grammar masking now sees the same text the validator does.** The server built the JSON mask from `Tokenizer::get_token`, which returns raw byte-level BPE pieces (`Ġ` for space, `Ċ` for newline), while the sampler records decoded text. The mask therefore allowed a literal newline inside a JSON string, which the validator rejects — so a tool call with a multi-line argument could poison the document and never complete. The mask vocabulary is now built from the decoded piece (`Tokenizer::grammar_piece`), matching the validator: every non-special, non-control token is decoded — including the SentencePiece `<0x..>` byte fallback — while special/control pieces stay raw so they remain masked out.
+
 ## [0.23.0] - 2026-09-21
 
 ### Changed
