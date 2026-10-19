@@ -26,7 +26,7 @@ use crate::engine::ChatTemplate;
 use crate::gguf::GgufFile;
 use crate::server::{
     ChatCompletionChoice, ChatCompletionRequest, ChatCompletionResponse, ChatMessage,
-    ErrorResponse, Role as ApiRole, Usage,
+    ErrorResponse, ModelInfo, ModelsResponse, Role as ApiRole, Usage,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -82,11 +82,7 @@ fn model_id_of(path: &Path) -> String {
 /// Run the gateway role: bind the OpenAI HTTP surface and route to seeds.
 pub async fn run_gateway(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     let gateway = Arc::new(Gateway::load(opts.cfg, opts.model_path)?);
-
-    let app = axum::Router::new()
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/health", get(|| async { "ok" }))
-        .with_state(gateway);
+    let app = gateway_app(gateway);
 
     let listener = tokio::net::TcpListener::bind((opts.host, opts.http_port)).await?;
     let bound = listener.local_addr()?;
@@ -97,6 +93,39 @@ pub async fn run_gateway(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error
     tracing::warn!("llama-rs-server: gateway listening on http://{}", bound);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// The gateway's HTTP surface, split from [`run_gateway`] so tests can drive
+/// the real routes without binding a socket.
+fn gateway_app(gateway: Arc<Gateway>) -> axum::Router {
+    axum::Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/models", get(list_models))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(gateway)
+}
+
+/// `GET /v1/models` — the single model id this cluster serves.
+///
+/// The cluster is one logical model replicated across workers, so the list is
+/// one entry named after the checkpoint's file stem (the same id the gateway
+/// accepts in `model`). The shape mirrors the standalone server's response so
+/// OpenAI clients discover the model the same way.
+async fn list_models(State(gateway): State<Arc<Gateway>>) -> Json<ModelsResponse> {
+    Json(models_response(&gateway.model_id))
+}
+
+/// Build the `/v1/models` body for `model_id`.
+fn models_response(model_id: &str) -> ModelsResponse {
+    ModelsResponse {
+        object: "list".to_string(),
+        data: vec![ModelInfo {
+            id: model_id.to_string(),
+            object: "model".to_string(),
+            created: unix_secs(),
+            owned_by: "llama-rs".to_string(),
+        }],
+    }
 }
 
 /// Run the worker role: load the checkpoint and serve `Peer.Generate`.
@@ -563,10 +592,13 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    use axum::body::Body;
     use axum::body::to_bytes;
     use axum::extract::State;
+    use axum::http::Request;
     use axum::http::StatusCode;
     use tokio::net::TcpListener;
+    use tower::ServiceExt;
 
     use crate::cluster::config::{ClusterSection, Mode, Role, Secret};
     use crate::cluster::proto::peer_server::PeerServer;
@@ -623,6 +655,30 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `GET /v1/models` lists the single model the cluster serves, in the same
+    /// shape as the standalone server, so OpenAI clients can discover it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn models_lists_the_served_model() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let gateway = gateway_for(&path, &addr).await;
+        let app = super::gateway_app(gateway);
+
+        let request = Request::builder()
+            .uri("/v1/models")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["object"], "list");
+        assert_eq!(body["data"][0]["id"], "tiny-qwen4exp");
+        assert_eq!(body["data"][0]["object"], "model");
+        assert_eq!(body["data"][0]["owned_by"], "llama-rs");
     }
 
     /// `stream: true` yields the server's SSE framing: `data: ` events ending
