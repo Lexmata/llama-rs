@@ -610,7 +610,7 @@ pub async fn chat_completions(
     let chat_template = state.chat_template.read().await;
     let model_name = state.model_name.read().await;
 
-    let prompt = format_chat_messages(&request.messages, &chat_template, request.tools.as_deref());
+    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -621,10 +621,7 @@ pub async fn chat_completions(
     };
 
     let has_tools = request.tools.is_some();
-    let forced_function = match &request.tool_choice {
-        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
-        _ => None,
-    };
+    let forced_function = forced_function(&request.tool_choice);
 
     match generate_response(
         &state,
@@ -885,11 +882,45 @@ pub async fn reload_model_from_path(
 // Internal helpers
 // =============================================================================
 
+/// The BOS policy a direct OpenAI request encodes with.
+///
+/// The server's handlers call `tokenizer.encode(prompt, true)` unconditionally
+/// rather than consulting `state.add_bos`: the `tokenizer.ggml.add_bos_token`
+/// key is already folded into `Tokenizer::encode`'s byte-level-BPE / explicit
+/// BOS handling, so the handler's literal `true` is the effective policy. The
+/// cluster router shares this constant so its parity with the direct path is
+/// real rather than test-only configuration.
+#[cfg(feature = "cluster")]
+pub(crate) const OPENAI_ADD_BOS: bool = true;
+
+/// Render a chat request exactly as the direct OpenAI handler does, so the
+/// gateway router and `POST /v1/chat/completions` cannot drift: the gateway
+/// calls this same function, so their prompts agree by construction.
+///
+/// # Pre-existing discrepancy, deliberately not fixed here
+///
+/// The OpenAI path has never evaluated a checkpoint's Jinja
+/// `tokenizer.chat_template`. Before this helper existed the handler called
+/// [`format_chat_messages`] directly and only the Anthropic endpoint read
+/// `AppState::renderer`, so a template-carrying checkpoint gets the hard-coded
+/// dialect from [`crate::chat::legacy`] on this path. Making the handler
+/// Jinja-aware would change every direct-server user's prompt and is out of
+/// scope for the cluster work; this helper reproduces the shipped behaviour
+/// instead, and the gateway inherits it.
+pub(crate) fn render_chat_prompt(
+    messages: &[ChatMessage],
+    template: &ChatTemplate,
+    tools: Option<&[ToolDefinition]>,
+) -> String {
+    format_chat_messages(messages, template, tools)
+}
+
 /// Format chat messages into a prompt string, optionally injecting tool definitions.
 ///
 /// Thin adapter over [`crate::chat::legacy`], which is shared with the
-/// Anthropic Messages endpoint so both fallback prompts stay identical.
-fn format_chat_messages(
+/// Anthropic Messages endpoint so both fallback prompts stay identical. The
+/// OpenAI handler reaches it through [`render_chat_prompt`].
+pub(crate) fn format_chat_messages(
     messages: &[ChatMessage],
     template: &ChatTemplate,
     tools: Option<&[ToolDefinition]>,
@@ -942,9 +973,20 @@ fn format_chat_messages(
     crate::chat::legacy::render(template, &hf)
 }
 
+/// The function name a request's `tool_choice` forces, if it names one.
+///
+/// Shared with the cluster gateway so a routed tools request resolves the same
+/// forced name the direct handler would.
+pub(crate) fn forced_function(tool_choice: &Option<ToolChoice>) -> Option<String> {
+    match tool_choice {
+        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
+        _ => None,
+    }
+}
+
 /// Try to parse tool calls from the model's output.
 /// Looks for JSON with a "tool_calls" array, or a single function call object.
-fn parse_tool_calls(text: &str, forced_name: Option<&str>) -> Option<Vec<ToolCall>> {
+pub(crate) fn parse_tool_calls(text: &str, forced_name: Option<&str>) -> Option<Vec<ToolCall>> {
     let trimmed = text.trim();
 
     // Try to find JSON in the response
@@ -1185,7 +1227,7 @@ enum StreamMsg {
 }
 
 /// Build one `chat.completion.chunk` SSE event.
-fn chunk_event(
+pub(crate) fn chunk_event(
     id: &str,
     model: &str,
     created: u64,
@@ -1232,7 +1274,7 @@ fn chunk_event(
 /// the non-stream path (which can retro-actively truncate its accumulated
 /// string), an emitted delta cannot be recalled, so any suffix that might be a
 /// partial stop match must be held back until it is disambiguated.
-fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>) {
+pub(crate) fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>) {
     // Earliest full stop-sequence occurrence, if any.
     let mut full: Option<usize> = None;
     for p in stops {
@@ -1301,7 +1343,7 @@ async fn stream_chat_completion(
     // lock guard has to cross into the blocking thread.
     let prompt = {
         let chat_template = state.chat_template.read().await;
-        format_chat_messages(&request.messages, &chat_template, request.tools.as_deref())
+        render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
     };
     let stops: Vec<String> = {
         let chat_template = state.chat_template.read().await;
@@ -1335,10 +1377,7 @@ async fn stream_chat_completion(
     };
 
     let has_tools = request.tools.is_some();
-    let forced_function = match &request.tool_choice {
-        Some(ToolChoice::Specific { function, .. }) => Some(function.name.clone()),
-        _ => None,
-    };
+    let forced_function = forced_function(&request.tool_choice);
     let max_tokens = request.max_tokens;
     let include_usage = request
         .stream_options
@@ -2610,6 +2649,28 @@ pub(in crate::server) mod tests {
         let (emit_end, full_stop) = stop_boundary("abc", &[""]);
         assert_eq!(full_stop, None);
         assert_eq!(emit_end, 3);
+    }
+
+    // -------------------------------------------------------------------------
+    // Shared chat render helper (the gateway router and the OpenAI handler)
+    // -------------------------------------------------------------------------
+
+    /// The OpenAI path renders with the legacy dialect, never the checkpoint's
+    /// Jinja template (the discrepancy `render_chat_prompt` documents). This
+    /// pins the shipped bytes so making the handler Jinja-aware would have to
+    /// be a deliberate change that updates this test.
+    #[test]
+    fn render_chat_prompt_uses_the_legacy_dialect_the_handler_ships() {
+        let messages = vec![ChatMessage {
+            role: Role::User,
+            content: "hi".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        assert_eq!(
+            render_chat_prompt(&messages, &ChatTemplate::ChatML, None),
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        );
     }
 
     // -------------------------------------------------------------------------

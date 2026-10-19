@@ -84,6 +84,7 @@ hailo = ["dep:hailort-sys", "dep:directories"]
 distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures"]
 council = ["distributed", "server", "client", "huggingface", "dep:bytes"]
 council-e2e = ["council"]
+cluster = ["distributed", "server", "dep:hmac", "dep:subtle"]
 
 [dependencies]
 memmap2 = "0.9"
@@ -147,6 +148,10 @@ prost = { version = "0.14", optional = true }
 # Distributed inference (gRPC)
 tonic = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
+
+# Cluster router: request signing between the gateway and workers
+hmac = { version = "0.13", optional = true }
+subtle = { version = "2", optional = true }
 
 # Council: SSE byte stream parsing
 bytes = { version = "1.11", optional = true }

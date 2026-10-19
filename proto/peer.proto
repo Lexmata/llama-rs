@@ -1,0 +1,55 @@
+syntax = "proto3";
+package peer;
+
+import "distributed.proto";
+
+// Router <-> worker contract. Imports distributed.proto so Forward and
+// Configure reuse the SAME messages the coordinator already uses -- redeclaring
+// them would let the pipeline wire silently diverge.
+service Peer {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+  rpc Generate(GenerateRequest) returns (stream TokenChunk);
+  rpc Forward(distributed.ForwardRequest) returns (distributed.ForwardResponse);
+  rpc Configure(distributed.ConfigureRequest) returns (distributed.ConfigureResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message HelloRequest { uint32 peer_protocol_version = 1; bytes client_nonce = 2; }
+message HelloResponse {
+  uint32 peer_protocol_version = 1;
+  bytes  server_nonce = 2;
+  string instance_uuid = 3;
+  string role = 4;            // "replica" | "pipeline"
+  string model = 5;
+  string layers = 6;          // "all" | "0-23"
+  uint32 context_window = 7;
+  uint32 max_inflight = 8;    // replica workers report 1
+  bytes  proof = 9;           // HMAC(secret, client_nonce||server_nonce||uuid||version)
+}
+
+message SamplingParams {
+  float temperature = 1;
+  float top_p = 2;
+  uint32 top_k = 3;
+  float frequency_penalty = 4;
+  float presence_penalty = 5;
+  float repetition_penalty = 6;
+  optional uint64 seed = 7;
+  uint32 max_tokens = 8;
+  repeated uint32 stop_token_ids = 9;
+  // GBNF, or the reserved marker "@json" selecting the built-in structural-JSON
+  // grammar (the OpenAI tools path). Sampling-time, so it lives on the worker.
+  optional string grammar = 10;
+}
+
+message GenerateRequest {
+  repeated uint32 token_ids = 1;
+  SamplingParams sampling = 2;
+  uint64 sequence_id = 3;
+  uint32 position = 4;
+}
+
+message TokenChunk { uint32 token_id = 1; bool done = 2; string stop_reason = 3; }
+
+message StatusRequest {}
+message StatusResponse { uint32 in_flight = 1; uint64 tokens_generated = 2; }

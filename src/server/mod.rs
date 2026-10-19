@@ -41,5 +41,18 @@ pub use batch::{
 pub use handlers::{AppState, QueueFull, RequestQueue};
 pub use types::*;
 
+// Shared with `crate::cluster`'s gateway: the gateway calls the real OpenAI
+// handler in its parity test and reuses the chat-template, stop helpers and the
+// chunk framer, so its SSE output cannot drift from the server's. `cfg(test)`
+// keeps the aliased handler out of the library itself (it is only ever called
+// from the gateway's tests).
+#[cfg(all(feature = "cluster", test))]
+pub(crate) use handlers::chat_completions as handlers_chat_completions;
+#[cfg(feature = "cluster")]
+pub(crate) use handlers::{
+    OPENAI_ADD_BOS, chunk_event, forced_function, parse_tool_calls, render_chat_prompt,
+    stop_boundary,
+};
+
 #[cfg(feature = "rag")]
 pub use handlers::RagState;
