@@ -2631,10 +2631,16 @@ impl Engine {
                 Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
                 _ => model_config.max_seq_len,
             };
+            let vram_budget = engine_config
+                .streaming
+                .as_ref()
+                .filter(|s| s.enabled)
+                .and_then(|s| s.vram_budget);
             match crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model(
                 &v4_model,
                 gpu_seq_len,
                 expert_store.map(Arc::clone),
+                vram_budget,
             ) {
                 Ok(fused) => {
                     tracing::info!("DeepSeek-V4 on fused CUDA");

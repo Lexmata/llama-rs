@@ -47,6 +47,7 @@ use super::dequant_weights::{
 };
 use super::kernels::CudaKernels;
 use super::launch_config_1d;
+use crate::model::streaming::{CachedExpert, DeviceUploader, VramExpertCache};
 
 /// One grouped-O column block, uploaded separately: the transposed store
 /// layout interleaves groups, but the kernel needs each group's
@@ -150,6 +151,54 @@ struct Scratch {
 }
 
 /// Fused V4 inference engine. See the module docs for the kernel map.
+/// One streamed routed expert's projections resident on the device, in the
+/// kernels' quantized layout: `(data, shape, dtype)` per projection.
+///
+/// Held through an `Arc` (the VRAM cache's handle type): an expert evicted
+/// from [`VramExpertCache`] while the current token still has it queued for
+/// compute keeps its device memory until that last reference drops.
+struct V4DeviceExpert {
+    gate: (CudaSlice<u8>, Vec<usize>, DType),
+    up: (CudaSlice<u8>, Vec<usize>, DType),
+    down: (CudaSlice<u8>, Vec<usize>, DType),
+    swiglu_limit: f32,
+}
+
+type V4ExpertHandle = Arc<V4DeviceExpert>;
+
+/// Uploads a streamed expert's three projections for the V4 VRAM cache.
+struct V4ExpertUploader<'a> {
+    stream: &'a Arc<CudaStream>,
+}
+
+impl DeviceUploader for V4ExpertUploader<'_> {
+    type Handle = V4ExpertHandle;
+
+    fn upload(
+        &mut self,
+        _key: (usize, usize),
+        ex: &CachedExpert,
+    ) -> Result<V4ExpertHandle, String> {
+        let up = |t: &Tensor, what: &str| {
+            LayerView::upload_temp_proj(self.stream, t, what).map_err(|e| e.to_string())
+        };
+        Ok(Arc::new(V4DeviceExpert {
+            gate: up(&ex.expert.gate_proj, "gate")?,
+            up: up(&ex.expert.up_proj, "up")?,
+            down: up(&ex.expert.down_proj, "down")?,
+            swiglu_limit: ex.expert.swiglu_limit,
+        }))
+    }
+
+    /// Device memory is released when the last `Arc` drops (the cache's own
+    /// reference is dropped right after this call).
+    fn free(&mut self, _handle: &V4ExpertHandle) {}
+}
+
+/// VRAM budget for streamed V4 experts when `--streaming-vram-budget` is not
+/// given — the same default the DeepSeek fused path uses.
+const DEFAULT_V4_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
+
 pub struct V4GpuInference {
     // CudaContext owns the driver context; `stream`/`kernels` borrow it.
     #[allow(dead_code)]
@@ -169,6 +218,11 @@ pub struct V4GpuInference {
     /// so the true cause (e.g. OOM) isn't masked as a context-length error.
     reset_error: Option<String>,
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    /// Device-resident streamed experts (used only when streaming): a
+    /// routed expert already here is applied straight from VRAM, without a
+    /// RAM-store fetch or an upload. Before this cache every routed expert
+    /// was uploaded afresh on every token.
+    vram_cache: VramExpertCache<V4ExpertHandle>,
     token_embd: Vec<f32>,
     hc_head: MhcHead,
     scratch: Scratch,
@@ -301,6 +355,7 @@ impl V4GpuInference {
         model: &crate::model::deepseek_v4::DeepSeekV4Model,
         max_seq: usize,
         expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+        vram_budget: Option<u64>,
     ) -> BackendResult<Self> {
         use crate::model::ScoringFunc;
         if model.config().deepseek_moe.scoring_func != ScoringFunc::SqrtSoftplus {
@@ -425,6 +480,8 @@ impl V4GpuInference {
             pos: 0,
             reset_error: None,
             expert_store,
+            // No heat-pinned sub-tier: nothing feeds `mark_hot` on this path.
+            vram_cache: VramExpertCache::new(vram_budget.unwrap_or(DEFAULT_V4_VRAM_BUDGET), 0),
             token_embd,
             hc_head,
             scratch,
@@ -663,6 +720,7 @@ impl V4GpuInference {
 /// explicit slice.
 struct LayerView<'a> {
     stream: &'a Arc<CudaStream>,
+    vram: &'a mut VramExpertCache<V4ExpertHandle>,
     kernels: &'a CudaKernels,
     weights: &'a GpuWeightStore,
     layer: &'a mut V4LayerGpu,
@@ -1555,6 +1613,24 @@ impl<'a> LayerView<'a> {
         }
     }
 
+    /// Compute, in selection order, every pending expert from `*next`
+    /// onward that is available, stopping at the first gap.
+    fn drain_ready_experts(
+        &mut self,
+        idx: &[usize],
+        weights: &[f32],
+        pending: &mut [Option<V4ExpertHandle>],
+        next: &mut usize,
+        hidden: usize,
+        inter: usize,
+    ) -> BackendResult<()> {
+        while let Some(ex) = pending.get_mut(*next).and_then(Option::take) {
+            self.streamed_routed_expert(idx[*next], weights[*next], &ex, hidden, inter)?;
+            *next += 1;
+        }
+        Ok(())
+    }
+
     /// One streamed routed expert `e` for the current token: upload its
     /// three MXFP4 projections as temporaries, run gate/up/SwiGLU/down on
     /// the device, and fold the result into `accum` with weight `w`.
@@ -1562,25 +1638,22 @@ impl<'a> LayerView<'a> {
         &mut self,
         e: usize,
         w: f32,
-        ex: &crate::model::streaming::CachedExpert,
+        ex: &V4DeviceExpert,
         hidden: usize,
         inter: usize,
     ) -> BackendResult<()> {
-        let (g_data, g_shape, g_dt) =
-            LayerView::upload_temp_proj(self.stream, &ex.expert.gate_proj, "gate")?;
-        let (u_data, u_shape, u_dt) =
-            LayerView::upload_temp_proj(self.stream, &ex.expert.up_proj, "up")?;
-        let (d_data, d_shape, d_dt) =
-            LayerView::upload_temp_proj(self.stream, &ex.expert.down_proj, "down")?;
+        let (g_data, g_shape, g_dt) = (&ex.gate.0, &ex.gate.1, ex.gate.2);
+        let (u_data, u_shape, u_dt) = (&ex.up.0, &ex.up.1, ex.up.2);
+        let (d_data, d_shape, d_dt) = (&ex.down.0, &ex.down.1, ex.down.2);
         let gk = g_shape[0];
         let gn = g_shape[1];
         // The kernels write `n` columns into scratch sized from
         // config; a checkpoint whose expert dims disagree would
         // overflow the device buffer, so validate first.
         for (what, shape, want_k, want_n) in [
-            ("gate", &g_shape, hidden, inter),
-            ("up", &u_shape, hidden, inter),
-            ("down", &d_shape, inter, hidden),
+            ("gate", g_shape, hidden, inter),
+            ("up", u_shape, hidden, inter),
+            ("down", d_shape, inter, hidden),
         ] {
             if shape.len() < 2 || shape[0] != want_k || shape[1] != want_n {
                 return Err(BackendError::OperationFailed(format!(
@@ -1618,7 +1691,7 @@ impl<'a> LayerView<'a> {
             &mut self.s.sw.slice_mut(..inter),
             &mut self.s.act.slice_mut(..inter),
             inter,
-            ex.expert.swiglu_limit,
+            ex.swiglu_limit,
         )?;
         LayerView::qmat_raw(
             self.kernels,
@@ -1737,33 +1810,57 @@ impl<'a> LayerView<'a> {
         let rlimit = self.layer.swiglu_routed;
         match store {
             Some(store) => {
-                // Request every routed expert at once, so their reads run in
-                // parallel (this used to fetch them one `get_many(&[e])` at
-                // a time, each read's latency fully exposed), and compute
-                // each one as soon as it AND every expert before it in
-                // selection order are available. Results are folded into
-                // `accum` in selection order exactly as before, so the sum
-                // is bit-identical; only the waiting overlaps.
-                let mut pending: Vec<Option<Arc<crate::model::streaming::CachedExpert>>> =
-                    vec![None; idx.len()];
+                // VRAM-resident experts first: no RAM-store fetch, no
+                // upload (their routing heat is still recorded). The rest
+                // are requested from the store at once, so their reads run
+                // in parallel, and each is uploaded into the VRAM cache the
+                // moment it lands. Every expert is computed as soon as it AND
+                // every expert before it in selection order are available,
+                // and folded into `accum` in selection order exactly as
+                // before, so the sum is bit-identical; only the waiting
+                // overlaps.
+                let mut pending: Vec<Option<V4ExpertHandle>> = vec![None; idx.len()];
+                let mut missing: Vec<usize> = Vec::new();
+                let mut vram_hits: Vec<usize> = Vec::new();
+                for (pos, &e) in idx.iter().enumerate() {
+                    match self.vram.lookup((layer_idx, e)) {
+                        Some(h) => {
+                            pending[pos] = Some(h);
+                            vram_hits.push(e);
+                        }
+                        None => missing.push(pos),
+                    }
+                }
+                store.record_routed(layer_idx, &vram_hits, false);
                 let mut next = 0usize;
-                store
-                    .get_many_each(layer_idx, &idx, false, &mut |pos, c| {
-                        pending[pos] = Some(Arc::clone(c));
-                        while let Some(ex) = pending.get_mut(next).and_then(Option::take) {
-                            self.streamed_routed_expert(
-                                idx[next],
-                                weights[next],
-                                &ex,
+                self.drain_ready_experts(&idx, &weights, &mut pending, &mut next, hidden, inter)?;
+                if !missing.is_empty() {
+                    let ids: Vec<usize> = missing.iter().map(|&p| idx[p]).collect();
+                    store
+                        .get_many_each(layer_idx, &ids, false, &mut |i, c| {
+                            let pos = missing[i];
+                            let mut uploader = V4ExpertUploader {
+                                stream: self.stream,
+                            };
+                            let h = self
+                                .vram
+                                .get_or_upload((layer_idx, idx[pos]), c, &mut uploader)
+                                .map_err(|e| format!("V4 vram cache: {e}"))?;
+                            pending[pos] = Some(h);
+                            self.drain_ready_experts(
+                                &idx,
+                                &weights,
+                                &mut pending,
+                                &mut next,
                                 hidden,
                                 inter,
                             )
-                            .map_err(|e| e.to_string())?;
-                            next += 1;
-                        }
-                        Ok(())
-                    })
-                    .map_err(|e| BackendError::OperationFailed(format!("V4 expert fetch: {e}")))?;
+                            .map_err(|e| e.to_string())
+                        })
+                        .map_err(|e| {
+                            BackendError::OperationFailed(format!("V4 expert fetch: {e}"))
+                        })?;
+                }
                 if next != idx.len() {
                     return Err(BackendError::OperationFailed(format!(
                         "V4 routed experts: computed {next} of {}",
@@ -1843,6 +1940,7 @@ impl V4GpuInference {
         let store = self.expert_store.clone();
         let mut view = LayerView {
             stream: &self.stream,
+            vram: &mut self.vram_cache,
             kernels: &self.kernels,
             weights: &self.weights,
             layer: &mut self.layers[li],
@@ -2331,6 +2429,12 @@ impl V4GpuInference {
 }
 
 impl GpuInference for V4GpuInference {
+    /// The streamed-expert VRAM cache's counters (`None` when not
+    /// streaming: there is no cache traffic to report).
+    fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        self.expert_store.as_ref().map(|_| self.vram_cache.stats())
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         self.run_token(token_id)?;
         self.finish_logits()
@@ -2357,5 +2461,118 @@ impl GpuInference for V4GpuInference {
 
     fn position(&self) -> usize {
         self.pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::deepseek_v4::build_deepseek_v4_model;
+    use crate::model::streaming::{CacheMode, StreamingConfig};
+    use crate::model::{ModelLoader, ModelSource};
+
+    struct Decoded {
+        tokens: Vec<u32>,
+        logits: Vec<Vec<f32>>,
+        store: crate::model::streaming::StoreStats,
+        vram: crate::model::streaming::VramCacheStats,
+    }
+
+    /// Greedy-decode the MXFP4-expert V4 fixture on the fused engine. `None` = no CUDA
+    /// device (skip) unless `LLAMA_RS_REQUIRE_CUDA=1`.
+    fn decode(path: &std::path::Path, streamed: bool, vram: Option<u64>) -> Option<Decoded> {
+        let mut loader = ModelLoader::load(path).unwrap();
+        if streamed {
+            loader.set_streaming(StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            });
+        }
+        let store = loader.expert_store();
+        let model = build_deepseek_v4_model(&loader).unwrap();
+        let mut engine = match V4GpuInference::from_v4_model(&model, 64, store.clone(), vram) {
+            Ok(e) => e,
+            Err(e) => {
+                assert!(
+                    std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
+                    "LLAMA_RS_REQUIRE_CUDA=1 but the V4 fused engine failed: {e}"
+                );
+                eprintln!("skipping: no usable CUDA device ({e})");
+                return None;
+            }
+        };
+        let (mut tokens, mut logits) = (Vec::new(), Vec::new());
+        let mut next = 1u32;
+        for _ in 0..8 {
+            let l = engine.forward(next).unwrap();
+            next = l
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            tokens.push(next);
+            logits.push(l);
+        }
+        Some(Decoded {
+            tokens,
+            logits,
+            store: store.map(|s| s.stats()).unwrap_or_default(),
+            vram: engine.vram_cache_stats().unwrap_or_default(),
+        })
+    }
+
+    fn max_rel_diff(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+        a.iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(x, y)| (x - y).abs() / x.abs().max(y.abs()).max(1e-3))
+            .fold(0.0f32, f32::max)
+    }
+
+    /// Streaming the routed experts on the fused V4 engine decodes exactly
+    /// like the resident engine — with a roomy VRAM budget and with one
+    /// that evicts on nearly every upload.
+    #[test]
+    fn streamed_v4_gpu_matches_resident() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4mx.gguf");
+        crate::model::deepseek_v4::test_fixtures::write_tiny_v4_mxfp4_gguf(&path);
+        let Some(resident) = decode(&path, false, None) else {
+            return;
+        };
+        for vram in [64 << 20, 1] {
+            let streamed = decode(&path, true, Some(vram)).unwrap();
+            assert!(streamed.vram.uploads > 0, "streaming never engaged");
+            assert_eq!(resident.tokens, streamed.tokens, "vram budget {vram}");
+            let d = max_rel_diff(&resident.logits, &streamed.logits);
+            assert!(d < 1e-4, "vram budget {vram}: logits differ by {d}");
+        }
+    }
+
+    /// A routed expert already in VRAM is used from there: the RAM store is
+    /// consulted exactly once per VRAM miss, and the decode reuses VRAM.
+    #[test]
+    fn v4_vram_resident_experts_skip_the_ram_store() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4mx.gguf");
+        crate::model::deepseek_v4::test_fixtures::write_tiny_v4_mxfp4_gguf(&path);
+        let Some(r) = decode(&path, true, Some(64 << 20)) else {
+            return;
+        };
+        assert!(
+            r.vram.hits > 0,
+            "the decode never reused a VRAM expert: {:?}",
+            r.vram
+        );
+        assert_eq!(
+            r.store.hits + r.store.misses,
+            r.vram.misses,
+            "store {:?} vram {:?}",
+            r.store,
+            r.vram
+        );
     }
 }
