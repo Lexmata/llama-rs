@@ -117,6 +117,23 @@ pub trait Backend: Send + Sync {
     /// Quantized vector-matrix multiply (fused dequant + vec_mat for performance)
     fn vec_mat_q(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()>;
 
+    /// Two [`Self::vec_mat_q`]s that share the input vector
+    /// (`out_b = a @ b`, `out_c = a @ c`) — a SwiGLU expert's gate and up
+    /// projections. The default runs them one after the other; a backend
+    /// may run them concurrently, but each output must equal what its own
+    /// `vec_mat_q` call would produce.
+    fn vec_mat_q_pair(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        out_b: &mut Tensor,
+        c: &Tensor,
+        out_c: &mut Tensor,
+    ) -> BackendResult<()> {
+        self.vec_mat_q(a, b, out_b)?;
+        self.vec_mat_q(a, c, out_c)
+    }
+
     // =========================================================================
     // Position embeddings
     // =========================================================================

@@ -165,6 +165,25 @@ impl Backend for CpuBackend {
         ops::vec_mat_q(a, b, out)
     }
 
+    /// Both matvecs at once on the rayon pool: one fork-join phase instead
+    /// of two per SwiGLU expert, so the gate and up projections share the
+    /// cores rather than each waiting on the other's slowest task. Each
+    /// output is computed exactly as by its own `vec_mat_q`.
+    fn vec_mat_q_pair(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        out_b: &mut Tensor,
+        c: &Tensor,
+        out_c: &mut Tensor,
+    ) -> BackendResult<()> {
+        let (rb, rc) = rayon::join(
+            || ops::vec_mat_q(a, b, out_b),
+            || ops::vec_mat_q(a, c, out_c),
+        );
+        rb.and(rc)
+    }
+
     fn rope(
         &self,
         q: &mut Tensor,

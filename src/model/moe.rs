@@ -549,13 +549,31 @@ impl MoeExpert {
         let intermediate_dim = self.gate_proj.shape()[1];
         let hidden_dim = self.down_proj.shape()[1];
 
-        // Gate projection: x @ gate_proj
+        // Gate and up projections: x @ gate_proj, x @ up_proj. Both
+        // quantized/half → one `vec_mat_q_pair` (the CPU backend runs them
+        // concurrently); `vec_mat` only handles F32, so any F32 projection
+        // goes through the per-projection calls.
         let mut gate_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
-        if self.gate_proj.dtype() == DType::F32 {
-            backend.vec_mat(x, &self.gate_proj, &mut gate_out)?;
+        let mut up_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
+        if self.gate_proj.dtype() != DType::F32 && self.up_proj.dtype() != DType::F32 {
+            backend.vec_mat_q_pair(
+                x,
+                &self.gate_proj,
+                &mut gate_out,
+                &self.up_proj,
+                &mut up_out,
+            )?;
         } else {
-            backend.vec_mat_q(x, &self.gate_proj, &mut gate_out)?;
+            for (w, out) in [
+                (&self.gate_proj, &mut gate_out),
+                (&self.up_proj, &mut up_out),
+            ] {
+                if w.dtype() == DType::F32 {
+                    backend.vec_mat(x, w, out)?;
+                } else {
+                    backend.vec_mat_q(x, w, out)?;
+                }
+            }
         }
 
         // Clamped SwiGLU (DeepSeek V4, `Expert` in the reference
@@ -568,6 +586,7 @@ impl MoeExpert {
         // flips the sign of the product.
         if self.swiglu_limit > 0.0 {
             clamp_range(gate_out.as_f32_mut()?, f32::NEG_INFINITY, self.swiglu_limit);
+            clamp_range(up_out.as_f32_mut()?, -self.swiglu_limit, self.swiglu_limit);
         }
 
         // Apply activation to gate
@@ -580,18 +599,6 @@ impl MoeExpert {
             }
         } else {
             backend.silu(&gate_out, &mut gate_act)?;
-        }
-
-        // Up projection: x @ up_proj
-        let mut up_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
-        if self.up_proj.dtype() == DType::F32 {
-            backend.vec_mat(x, &self.up_proj, &mut up_out)?;
-        } else {
-            backend.vec_mat_q(x, &self.up_proj, &mut up_out)?;
-        }
-        if self.swiglu_limit > 0.0 {
-            clamp_range(up_out.as_f32_mut()?, -self.swiglu_limit, self.swiglu_limit);
         }
 
         // Element-wise multiply
