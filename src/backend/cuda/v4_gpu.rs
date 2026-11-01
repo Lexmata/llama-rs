@@ -1555,6 +1555,92 @@ impl<'a> LayerView<'a> {
         }
     }
 
+    /// One streamed routed expert `e` for the current token: upload its
+    /// three MXFP4 projections as temporaries, run gate/up/SwiGLU/down on
+    /// the device, and fold the result into `accum` with weight `w`.
+    fn streamed_routed_expert(
+        &mut self,
+        e: usize,
+        w: f32,
+        ex: &crate::model::streaming::CachedExpert,
+        hidden: usize,
+        inter: usize,
+    ) -> BackendResult<()> {
+        let (g_data, g_shape, g_dt) =
+            LayerView::upload_temp_proj(self.stream, &ex.expert.gate_proj, "gate")?;
+        let (u_data, u_shape, _) =
+            LayerView::upload_temp_proj(self.stream, &ex.expert.up_proj, "up")?;
+        let (d_data, d_shape, _) =
+            LayerView::upload_temp_proj(self.stream, &ex.expert.down_proj, "down")?;
+        let gk = g_shape[0];
+        let gn = g_shape[1];
+        // The kernels write `n` columns into scratch sized from
+        // config; a checkpoint whose expert dims disagree would
+        // overflow the device buffer, so validate first.
+        for (what, shape, want_k, want_n) in [
+            ("gate", &g_shape, hidden, inter),
+            ("up", &u_shape, hidden, inter),
+            ("down", &d_shape, inter, hidden),
+        ] {
+            if shape.len() < 2 || shape[0] != want_k || shape[1] != want_n {
+                return Err(BackendError::OperationFailed(format!(
+                    "V4 streamed expert {e} {what} shape {shape:?} != [{want_k}, {want_n}]"
+                )));
+            }
+        }
+        LayerView::qmat_raw(
+            self.kernels,
+            self.stream,
+            &g_data.slice(..),
+            g_dt,
+            &self.s.fnorm.slice(..hidden),
+            &mut self.s.inter.slice_mut(..inter),
+            gk,
+            gn,
+            "gate",
+        )?;
+        LayerView::qmat_raw(
+            self.kernels,
+            self.stream,
+            &u_data.slice(..),
+            g_dt,
+            &self.s.fnorm.slice(..hidden),
+            &mut self.s.eout.slice_mut(..inter),
+            gk,
+            gn,
+            "up",
+        )?;
+        LayerView::swiglu(
+            self.stream,
+            self.kernels,
+            &self.s.inter.slice(..inter),
+            &self.s.eout.slice(..inter),
+            &mut self.s.sw.slice_mut(..inter),
+            &mut self.s.act.slice_mut(..inter),
+            inter,
+            ex.expert.swiglu_limit,
+        )?;
+        LayerView::qmat_raw(
+            self.kernels,
+            self.stream,
+            &d_data.slice(..),
+            g_dt,
+            &self.s.sw.slice(..inter),
+            &mut self.s.tmp.slice_mut(..hidden),
+            inter,
+            hidden,
+            "down",
+        )?;
+        LayerView::scaled_add(
+            self.stream,
+            self.kernels,
+            &mut self.s.accum.slice_mut(..hidden),
+            &self.s.tmp.slice(..hidden),
+            w,
+            hidden,
+        )
+    }
+
     /// MoE forward for one token: host routing, shared expert, routed
     /// experts (resident named weights or streamed fetch+upload temps),
     /// weighted accumulation. `f_host` is the downloaded normed input;
@@ -1649,136 +1735,97 @@ impl<'a> LayerView<'a> {
         )?;
         // Routed experts.
         let rlimit = self.layer.swiglu_routed;
-        let streamed = store.is_some();
-        for (&e, &w) in idx.iter().zip(weights.iter()) {
-            if streamed {
-                let store = store.clone().ok_or_else(|| {
-                    BackendError::OperationFailed("V4 expert store vanished".into())
-                })?;
-                let got = store
-                    .get_many(layer_idx, &[e])
+        match store {
+            Some(store) => {
+                // Request every routed expert at once, so their reads run in
+                // parallel (this used to fetch them one `get_many(&[e])` at
+                // a time, each read's latency fully exposed), and compute
+                // each one as soon as it AND every expert before it in
+                // selection order are available. Results are folded into
+                // `accum` in selection order exactly as before, so the sum
+                // is bit-identical; only the waiting overlaps.
+                let mut pending: Vec<Option<Arc<crate::model::streaming::CachedExpert>>> =
+                    vec![None; idx.len()];
+                let mut next = 0usize;
+                store
+                    .get_many_each(layer_idx, &idx, false, &mut |pos, c| {
+                        pending[pos] = Some(Arc::clone(c));
+                        while let Some(ex) = pending.get_mut(next).and_then(Option::take) {
+                            self.streamed_routed_expert(
+                                idx[next],
+                                weights[next],
+                                &ex,
+                                hidden,
+                                inter,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            next += 1;
+                        }
+                        Ok(())
+                    })
                     .map_err(|e| BackendError::OperationFailed(format!("V4 expert fetch: {e}")))?;
-                let ex = got.into_iter().next().ok_or_else(|| {
-                    BackendError::OperationFailed(format!("V4 expert {e} missing from fetch"))
-                })?;
-                let (g_data, g_shape, g_dt) =
-                    LayerView::upload_temp_proj(self.stream, &ex.expert.gate_proj, "gate")?;
-                let (u_data, u_shape, _) =
-                    LayerView::upload_temp_proj(self.stream, &ex.expert.up_proj, "up")?;
-                let (d_data, d_shape, _) =
-                    LayerView::upload_temp_proj(self.stream, &ex.expert.down_proj, "down")?;
-                let gk = g_shape[0];
-                let gn = g_shape[1];
-                // The kernels write `n` columns into scratch sized from
-                // config; a checkpoint whose expert dims disagree would
-                // overflow the device buffer, so validate first.
-                for (what, shape, want_k, want_n) in [
-                    ("gate", &g_shape, hidden, inter),
-                    ("up", &u_shape, hidden, inter),
-                    ("down", &d_shape, inter, hidden),
-                ] {
-                    if shape.len() < 2 || shape[0] != want_k || shape[1] != want_n {
-                        return Err(BackendError::OperationFailed(format!(
-                            "V4 streamed expert {e} {what} shape {shape:?} != [{want_k}, {want_n}]"
-                        )));
-                    }
+                if next != idx.len() {
+                    return Err(BackendError::OperationFailed(format!(
+                        "V4 routed experts: computed {next} of {}",
+                        idx.len()
+                    )));
                 }
-                LayerView::qmat_raw(
-                    self.kernels,
-                    self.stream,
-                    &g_data.slice(..),
-                    g_dt,
-                    &self.s.fnorm.slice(..hidden),
-                    &mut self.s.inter.slice_mut(..inter),
-                    gk,
-                    gn,
-                    "gate",
-                )?;
-                LayerView::qmat_raw(
-                    self.kernels,
-                    self.stream,
-                    &u_data.slice(..),
-                    g_dt,
-                    &self.s.fnorm.slice(..hidden),
-                    &mut self.s.eout.slice_mut(..inter),
-                    gk,
-                    gn,
-                    "up",
-                )?;
-                LayerView::swiglu(
-                    self.stream,
-                    self.kernels,
-                    &self.s.inter.slice(..inter),
-                    &self.s.eout.slice(..inter),
-                    &mut self.s.sw.slice_mut(..inter),
-                    &mut self.s.act.slice_mut(..inter),
-                    inter,
-                    ex.expert.swiglu_limit,
-                )?;
-                LayerView::qmat_raw(
-                    self.kernels,
-                    self.stream,
-                    &d_data.slice(..),
-                    g_dt,
-                    &self.s.sw.slice(..inter),
-                    &mut self.s.tmp.slice_mut(..hidden),
-                    inter,
-                    hidden,
-                    "down",
-                )?;
-            } else {
-                let gn = format!("{pfx}.ffn_gate_exps.{e}.weight");
-                let un = format!("{pfx}.ffn_up_exps.{e}.weight");
-                let dn = format!("{pfx}.ffn_down_exps.{e}.weight");
-                LayerView::mat(
-                    self.weights,
-                    self.kernels,
-                    self.stream,
-                    &gn,
-                    &self.s.fnorm.slice(..hidden),
-                    &mut self.s.inter.slice_mut(..inter),
-                    hidden,
-                    inter,
-                )?;
-                LayerView::mat(
-                    self.weights,
-                    self.kernels,
-                    self.stream,
-                    &un,
-                    &self.s.fnorm.slice(..hidden),
-                    &mut self.s.eout.slice_mut(..inter),
-                    hidden,
-                    inter,
-                )?;
-                LayerView::swiglu(
-                    self.stream,
-                    self.kernels,
-                    &self.s.inter.slice(..inter),
-                    &self.s.eout.slice(..inter),
-                    &mut self.s.sw.slice_mut(..inter),
-                    &mut self.s.act.slice_mut(..inter),
-                    inter,
-                    rlimit,
-                )?;
-                LayerView::mat(
-                    self.weights,
-                    self.kernels,
-                    self.stream,
-                    &dn,
-                    &self.s.sw.slice(..inter),
-                    &mut self.s.tmp.slice_mut(..hidden),
-                    inter,
-                    hidden,
-                )?;
             }
-            LayerView::scaled_add(
-                self.stream,
-                self.kernels,
-                &mut self.s.accum.slice_mut(..hidden),
-                &self.s.tmp.slice(..hidden),
-                w,
-                hidden,
-            )?;
+            None => {
+                for (&e, &w) in idx.iter().zip(weights.iter()) {
+                    let gn = format!("{pfx}.ffn_gate_exps.{e}.weight");
+                    let un = format!("{pfx}.ffn_up_exps.{e}.weight");
+                    let dn = format!("{pfx}.ffn_down_exps.{e}.weight");
+                    LayerView::mat(
+                        self.weights,
+                        self.kernels,
+                        self.stream,
+                        &gn,
+                        &self.s.fnorm.slice(..hidden),
+                        &mut self.s.inter.slice_mut(..inter),
+                        hidden,
+                        inter,
+                    )?;
+                    LayerView::mat(
+                        self.weights,
+                        self.kernels,
+                        self.stream,
+                        &un,
+                        &self.s.fnorm.slice(..hidden),
+                        &mut self.s.eout.slice_mut(..inter),
+                        hidden,
+                        inter,
+                    )?;
+                    LayerView::swiglu(
+                        self.stream,
+                        self.kernels,
+                        &self.s.inter.slice(..inter),
+                        &self.s.eout.slice(..inter),
+                        &mut self.s.sw.slice_mut(..inter),
+                        &mut self.s.act.slice_mut(..inter),
+                        inter,
+                        rlimit,
+                    )?;
+                    LayerView::mat(
+                        self.weights,
+                        self.kernels,
+                        self.stream,
+                        &dn,
+                        &self.s.sw.slice(..inter),
+                        &mut self.s.tmp.slice_mut(..hidden),
+                        inter,
+                        hidden,
+                    )?;
+                    LayerView::scaled_add(
+                        self.stream,
+                        self.kernels,
+                        &mut self.s.accum.slice_mut(..hidden),
+                        &self.s.tmp.slice(..hidden),
+                        w,
+                        hidden,
+                    )?;
+                }
+            }
         }
         dtoh(self.stream, &self.s.accum.slice(..hidden))
     }

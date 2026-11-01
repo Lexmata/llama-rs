@@ -2110,15 +2110,15 @@ impl DeepSeekV41Layer {
             swiglu_limit: V41_SWIGLU_LIMIT,
         };
         if let Some(bank) = self.expert_bank.as_ref() {
-            let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
             let x_t = Tensor::from_f32(x, vec![hidden])?;
+            // Routed experts run in parallel; a streamed bank overlaps their
+            // compute with the fetch (`ExpertBank::forward_routed`). Outputs
+            // come back in selection order and are reduced in that order.
+            let ys = bank
+                .forward_routed(&idx, &x_t, backend, false)
+                .map_err(ModelError::Backend)?;
             let mut out = vec![0.0f32; hidden];
-            for (position, (&id, &w)) in idx.iter().zip(weights.iter()).enumerate() {
-                let y = resolved
-                    .expert(position, id)
-                    .forward(&x_t, backend)
-                    .map_err(ModelError::Backend)?;
-                let y = y.as_f32()?;
+            for (y, &w) in ys.iter().zip(weights.iter()) {
                 for (o, &e) in out.iter_mut().zip(y.iter()) {
                     *o += w * e;
                 }
@@ -3911,15 +3911,15 @@ impl DeepSeekV41Model {
         }
         let hidden = self.config.hidden_size;
         if let Some(bank) = layer.expert_bank.as_ref() {
-            let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
             let f_t = Tensor::from_f32(f, vec![hidden])?;
+            // Routed experts run in parallel; a streamed bank overlaps their
+            // compute with the fetch (`ExpertBank::forward_routed`). Outputs
+            // come back in selection order and are reduced in that order.
+            let ys = bank
+                .forward_routed(&idx, &f_t, backend, false)
+                .map_err(ModelError::Backend)?;
             let mut out = vec![0.0f32; hidden];
-            for (position, (&id, &w)) in idx.iter().zip(weights.iter()).enumerate() {
-                let y = resolved
-                    .expert(position, id)
-                    .forward(&f_t, backend)
-                    .map_err(ModelError::Backend)?;
-                let y = y.as_f32()?;
+            for (y, &w) in ys.iter().zip(weights.iter()) {
                 for (o, &e) in out.iter_mut().zip(y.iter()) {
                     *o += w * e;
                 }

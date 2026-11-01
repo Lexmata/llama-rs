@@ -93,6 +93,26 @@ impl<H: Clone> VramExpertCache<H> {
         self.stats
     }
 
+    /// The device handle for `key` if it is already resident (pinned tier
+    /// first, then the LRU tier, which is touched), counting a hit; `None`
+    /// on a miss, counting nothing — the caller then fetches the expert's
+    /// bytes and calls [`Self::get_or_upload`], which counts the miss.
+    ///
+    /// This is what lets a VRAM-resident expert skip the RAM store (and,
+    /// when the store has evicted it, the disk) entirely. Use the handle
+    /// before the next `get_or_upload`, whose eviction may free it.
+    pub fn lookup(&mut self, key: (usize, usize)) -> Option<H> {
+        self.clock += 1;
+        if let Some(e) = self.pinned.get(&key) {
+            self.stats.hits += 1;
+            return Some(e.handle.clone());
+        }
+        let e = self.entries.get_mut(&key)?;
+        e.last_used = self.clock;
+        self.stats.hits += 1;
+        Some(e.handle.clone())
+    }
+
     /// Fetch `key` from the device cache, uploading on a miss. Pinned tier is
     /// consulted first (never evicted); then the LRU tier (touch on hit);
     /// otherwise upload via `uploader`, route the new entry into the pinned
@@ -320,6 +340,27 @@ mod tests {
             self.live.remove(handle);
             self.freed.push(*handle);
         }
+    }
+
+    /// `lookup` returns resident handles (touching LRU recency) and counts
+    /// only hits; a miss counts nothing until the follow-up `get_or_upload`.
+    #[test]
+    fn lookup_serves_resident_experts_and_leaves_misses_to_get_or_upload() {
+        let ex = real_experts(3);
+        let one = ex[0].bytes as u64;
+        let mut cache: VramExpertCache<u64> = VramExpertCache::new(2 * one, 0);
+        let mut up = MockUploader::default();
+        assert_eq!(cache.lookup((0, 0)), None);
+        assert_eq!(cache.stats().misses, 0, "lookup never counts a miss");
+        let h0 = cache.get_or_upload((0, 0), &ex[0], &mut up).unwrap();
+        let _h1 = cache.get_or_upload((0, 1), &ex[1], &mut up).unwrap();
+        // Touch 0 through lookup, so 1 is now the LRU victim.
+        assert_eq!(cache.lookup((0, 0)), Some(h0));
+        cache.get_or_upload((0, 2), &ex[2], &mut up).unwrap();
+        assert!(cache.lookup((0, 0)).is_some(), "touched entry survived");
+        assert_eq!(cache.lookup((0, 1)), None, "untouched entry was evicted");
+        let s = cache.stats();
+        assert_eq!((s.hits, s.misses, s.uploads), (2, 3, 3));
     }
 
     /// Build N real `CachedExpert`s from the shared GGUF fixture (F32, LRU

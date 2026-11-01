@@ -2483,86 +2483,86 @@ impl DeepSeekGpuInference {
                 // `None` to check, so the same invariant needs its own
                 // witness. Unreachable by construction — `union` is built
                 // from exactly these `(row, position)` pairs — which is
-                // why it is an assert rather than an error return, and
-                // why it costs nothing in release builds.
-                #[cfg(debug_assertions)]
+                // why it is only asserted in debug builds.
                 let mut filled_slots = vec![false; t * top_k];
 
-                // Fetch in budget-sized chunks and drop each chunk's `Arc`s
-                // before the next `get_many`, exactly as the CPU reference
-                // `model::moe::fill_union_expert_slots` does. Holding the
-                // whole union alive would defeat `chunk_union_by_budget`,
-                // which packs against the LRU tier's HEADROOM precisely
-                // because externally-referenced victims cannot be reclaimed
-                // (`store.rs`'s `chunk_union_by_budget` comment).
-                for chunk in store.chunk_union_by_budget(layer_idx, &union) {
-                    let cached = if speculative {
-                        store.get_many_speculative(layer_idx, &chunk)
-                    } else {
-                        store.get_many(layer_idx, &chunk)
-                    }
-                    .map_err(|e| BackendError::OperationFailed(format!("stream get_many: {e}")))?;
-                    for (&e, c) in chunk.iter().zip(cached.iter()) {
-                        let key = (layer_idx, e);
-                        let handle = {
-                            let mut uploader = match self.upload_ring.as_mut() {
-                                Some(ring) => super::vram_uploader::GpuExpertUploader::with_ring(
-                                    &mut self.weights,
-                                    ring,
-                                ),
-                                None => {
-                                    super::vram_uploader::GpuExpertUploader::new(&mut self.weights)
-                                }
-                            };
-                            self.vram_cache
-                                .get_or_upload(key, c.as_ref(), &mut uploader)
-                                .map_err(|e| {
-                                    BackendError::OperationFailed(format!("vram cache: {e}"))
-                                })?
-                        };
-                        // Apply this expert to EVERY (row, position) that
-                        // routes to it, writing each result into that
-                        // pair's own indexed slot rather than accumulating
-                        // it into `ffn_accum` as it arrives. Slot writes
-                        // are indexed, so the chunk order the budget
-                        // happens to produce cannot reorder any row's
-                        // reduce — the reduce below runs in selection
-                        // order per row, bit-identically to the pre-union
-                        // per-row loop.
-                        for (row, (idx, _w)) in routes.iter().enumerate() {
-                            for (position, &id) in idx.iter().enumerate() {
-                                if id != e {
-                                    continue;
-                                }
-                                let slot = row * top_k + position;
-                                #[cfg(debug_assertions)]
-                                {
-                                    filled_slots[slot] = true;
-                                }
-                                swiglu_ffn(
-                                    &self.kernels,
-                                    &self.weights,
-                                    &self.stream,
-                                    &self.h_norm,
-                                    &mut self.ffn_gate,
-                                    &mut self.ffn_up,
-                                    &mut self.ffn_act,
-                                    &mut self.expert_slots,
-                                    &handle.gate,
-                                    &handle.up,
-                                    &handle.down,
-                                    e_inter,
-                                    RowSpan {
-                                        in_row: row,
-                                        out_row: slot,
-                                        n_rows: 1,
-                                    },
-                                )?;
-                            }
+                // VRAM-resident experts first. They need nothing from the
+                // RAM store: going through `get_many` for them (as this loop
+                // used to, for the whole union) re-read from disk any expert
+                // the RAM LRU had evicted while it stayed resident in VRAM.
+                // Each handle is used immediately — before the next upload,
+                // whose eviction could free it. Their routing heat is still
+                // recorded, since the VRAM hot-pinning tier and the other
+                // learning features are fed from the store's heat map.
+                let mut to_fetch: Vec<usize> = Vec::with_capacity(union.len());
+                let mut vram_hits: Vec<usize> = Vec::with_capacity(union.len());
+                for &e in &union {
+                    match self.vram_cache.lookup((layer_idx, e)) {
+                        Some(handle) => {
+                            self.apply_streamed_expert(
+                                &routes,
+                                e,
+                                &handle,
+                                e_inter,
+                                top_k,
+                                &mut filled_slots,
+                            )?;
+                            vram_hits.push(e);
                         }
+                        None => to_fetch.push(e),
                     }
-                    // `cached` (and its `Arc`s) drop here, before the next
-                    // chunk's `get_many`.
+                }
+                store.record_routed(layer_idx, &vram_hits, speculative);
+
+                // The rest stream from the RAM store in budget-sized chunks,
+                // each chunk's `Arc`s dropped before the next fetch, exactly
+                // as the CPU reference `model::moe::fill_union_expert_slots`
+                // does. Holding the whole union alive would defeat
+                // `chunk_union_by_budget`, which packs against the LRU tier's
+                // HEADROOM precisely because externally-referenced victims
+                // cannot be reclaimed (`store.rs`'s `chunk_union_by_budget`
+                // comment).
+                //
+                // `get_many_each` hands each expert over on THIS thread as
+                // soon as it is available — RAM-resident ones at once,
+                // missing ones as their reads land — so its upload and
+                // kernels are queued while the remaining reads are still in
+                // flight, instead of after the whole chunk has been read.
+                for chunk in store.chunk_union_by_budget(layer_idx, &to_fetch) {
+                    store
+                        .get_many_each(layer_idx, &chunk, speculative, &mut |pos, c| {
+                            let e = chunk[pos];
+                            let handle = {
+                                let mut uploader = match self.upload_ring.as_mut() {
+                                    Some(ring) => {
+                                        super::vram_uploader::GpuExpertUploader::with_ring(
+                                            &mut self.weights,
+                                            ring,
+                                        )
+                                    }
+                                    None => super::vram_uploader::GpuExpertUploader::new(
+                                        &mut self.weights,
+                                    ),
+                                };
+                                self.vram_cache
+                                    .get_or_upload((layer_idx, e), c.as_ref(), &mut uploader)
+                                    .map_err(|e| format!("vram cache: {e}"))?
+                            };
+                            self.apply_streamed_expert(
+                                &routes,
+                                e,
+                                &handle,
+                                e_inter,
+                                top_k,
+                                &mut filled_slots,
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .map_err(|e| {
+                            BackendError::OperationFailed(format!("stream get_many: {e}"))
+                        })?;
+                    // The chunk's `Arc`s dropped with `get_many_each`'s
+                    // return value, before the next chunk's fetch.
                 }
 
                 // Reduce each row's slots in ITS OWN selection order with
@@ -2571,11 +2571,7 @@ impl DeepSeekGpuInference {
                 for (row, (idx, w)) in routes.iter().enumerate() {
                     for (position, (_id, &we)) in idx.iter().zip(w.iter()).enumerate() {
                         let slot = row * top_k + position;
-                        // `debug_assert!` would still TYPE-CHECK its
-                        // operand in release, where `filled_slots` does
-                        // not exist, so the whole statement is gated.
-                        #[cfg(debug_assertions)]
-                        assert!(
+                        debug_assert!(
                             filled_slots[slot],
                             "layer {layer_idx}: expert slot {slot} (row {row}, \
                              position {position}) was never written by the union \
@@ -3268,6 +3264,55 @@ impl DeepSeekGpuInference {
     /// destination row and the source slot are addressed independently so
     /// that a row's positions can be summed in ITS OWN selection order
     /// regardless of the chunk order the fetch happened to produce.
+    /// Apply streamed routed expert `e` (resident on the device as
+    /// `handle`) to EVERY `(row, position)` of `routes` that routes to it,
+    /// writing each result into that pair's own indexed slot
+    /// (`row * top_k + position`) rather than accumulating it as it arrives.
+    /// Slot writes are indexed, so the order experts arrive in (VRAM hits
+    /// first, then the RAM store's chunks in read-completion order) cannot
+    /// reorder any row's reduce — that runs afterwards in selection order
+    /// per row, bit-identically to a per-row loop. Marks each written slot
+    /// in `filled`.
+    fn apply_streamed_expert(
+        &mut self,
+        routes: &[(Vec<usize>, Vec<f32>)],
+        e: usize,
+        handle: &super::vram_uploader::ExpertVramNames,
+        e_inter: usize,
+        top_k: usize,
+        filled: &mut [bool],
+    ) -> BackendResult<()> {
+        for (row, (idx, _w)) in routes.iter().enumerate() {
+            for (position, &id) in idx.iter().enumerate() {
+                if id != e {
+                    continue;
+                }
+                let slot = row * top_k + position;
+                filled[slot] = true;
+                swiglu_ffn(
+                    &self.kernels,
+                    &self.weights,
+                    &self.stream,
+                    &self.h_norm,
+                    &mut self.ffn_gate,
+                    &mut self.ffn_up,
+                    &mut self.ffn_act,
+                    &mut self.expert_slots,
+                    &handle.gate,
+                    &handle.up,
+                    &handle.down,
+                    e_inter,
+                    RowSpan {
+                        in_row: row,
+                        out_row: slot,
+                        n_rows: 1,
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     fn scale_add_slot(&mut self, w: f32, row: usize, slot: usize, n: usize) -> BackendResult<()> {
         let dst = row * n;
         let src = slot * n;

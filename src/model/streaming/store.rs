@@ -67,6 +67,43 @@ fn fetch_ordered<T>(
     ))
 }
 
+/// Hand position `i`'s expert to the caller per `ready` (see `Ready`).
+fn deliver<'scope>(
+    ready: &mut Ready<'scope>,
+    serial_err: &mut Option<String>,
+    cs: &rayon::Scope<'scope>,
+    i: usize,
+    entry: &Arc<CachedExpert>,
+) {
+    match ready {
+        Ready::Nothing => {}
+        Ready::Parallel(f) => {
+            let f: OnReady<'scope> = *f;
+            let entry = Arc::clone(entry);
+            cs.spawn(move |_| f(i, &entry));
+        }
+        Ready::Serial(f) => {
+            if serial_err.is_none()
+                && let Err(e) = f(i, entry)
+            {
+                *serial_err = Some(e);
+            }
+        }
+    }
+}
+
+/// Hand every position of an already-complete fetch to the caller (no I/O
+/// left to overlap).
+fn deliver_all(out: &[Arc<CachedExpert>], ready: Ready<'_>) -> Result<(), String> {
+    match ready {
+        Ready::Nothing => Ok(()),
+        Ready::Parallel(f) => {
+            catch_fetch_panic(|| out.par_iter().enumerate().for_each(|(i, x)| f(i, x)))
+        }
+        Ready::Serial(f) => out.iter().enumerate().try_for_each(|(i, x)| f(i, x)),
+    }
+}
+
 /// Run `f`, mapping a panic (from a fetch or a caller's `on_ready`) to an
 /// `Err` naming its payload, so a panicking fetch degrades to an error
 /// return instead of unwinding through the store.
@@ -402,6 +439,22 @@ struct CacheState {
 
 /// `ExpertStore::get_many_with`'s per-position callback.
 type OnReady<'a> = &'a (dyn Fn(usize, &CachedExpert) + Sync);
+
+/// `ExpertStore::get_many_each`'s per-position callback.
+type OnReadySerial<'a> = &'a mut dyn FnMut(usize, &Arc<CachedExpert>) -> Result<(), String>;
+
+/// What a fetch does with each requested position as its expert becomes
+/// available (see `get_many_with` / `get_many_each`).
+enum Ready<'a> {
+    /// Nothing: plain `get_many`.
+    Nothing,
+    /// Fan out to the global rayon pool, concurrently with remaining reads.
+    Parallel(OnReady<'a>),
+    /// Run on the CALLING thread, in arrival order (hits first). The first
+    /// error stops further calls; the fetch still completes its bookkeeping
+    /// and then returns that error.
+    Serial(OnReadySerial<'a>),
+}
 
 /// One expert read landing: `(key, outcome, awaited)`. `awaited` is true
 /// when the read was owned by someone else (another demand fetch or the
@@ -958,8 +1011,49 @@ impl ExpertStore {
         on_ready: &(dyn Fn(usize, &CachedExpert) + Sync),
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         self.drop_queued_speculative(layer_idx);
+        self.inner.get_many_inner(
+            layer_idx,
+            expert_ids,
+            !speculative,
+            Ready::Parallel(on_ready),
+        )
+    }
+
+    /// Record routed accesses to experts the caller served WITHOUT fetching
+    /// them from this store — a VRAM-resident expert on the CUDA path. Bumps
+    /// routing heat exactly like a `get_many` access would (so the learning
+    /// features — usage file, repin, VRAM hot-pinning — keep seeing the
+    /// experts routing uses most, which are precisely the ones that stay
+    /// VRAM-resident), and nothing else: no hit/miss counts, no recency.
+    /// `speculative` (MTP draft) accesses record nothing, as in
+    /// [`Self::get_many_speculative`].
+    pub fn record_routed(&self, layer_idx: usize, expert_ids: &[usize], speculative: bool) {
+        if speculative || !self.inner.learning_active || expert_ids.is_empty() {
+            return;
+        }
+        let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
+        for &e in expert_ids {
+            *cache.heats.entry((layer_idx, e)).or_insert(0.0) += 1.0;
+        }
+    }
+
+    /// [`Self::get_many_with`] for a caller whose per-expert work must run
+    /// on ITS OWN thread — e.g. uploading to a device through `&mut` state.
+    /// `on_ready(position, expert)` is called on the calling thread, exactly
+    /// once per requested position, in arrival order: resident experts
+    /// first (while the misses' reads are already in flight), then each
+    /// missing expert as its read lands. The first `Err` it returns stops
+    /// further calls and is returned once the fetch's bookkeeping is done.
+    pub fn get_many_each(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+        speculative: bool,
+        on_ready: OnReadySerial<'_>,
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.drop_queued_speculative(layer_idx);
         self.inner
-            .get_many_inner(layer_idx, expert_ids, !speculative, Some(on_ready))
+            .get_many_inner(layer_idx, expert_ids, !speculative, Ready::Serial(on_ready))
     }
 
     /// Partition `ids` (the routed union for `layer_idx`) into groups whose
@@ -1751,7 +1845,7 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
-        self.get_many_inner(layer_idx, expert_ids, true, None)
+        self.get_many_inner(layer_idx, expert_ids, true, Ready::Nothing)
     }
 
     /// Speculative (MTP-draft) fetch: identical to [`Self::get_many`] but does
@@ -1762,7 +1856,7 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
-        self.get_many_inner(layer_idx, expert_ids, false, None)
+        self.get_many_inner(layer_idx, expert_ids, false, Ready::Nothing)
     }
 
     /// `record_heat` is `false` for speculative (MTP-draft) fetches, which
@@ -1783,7 +1877,7 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
         record_heat: bool,
-        on_ready: Option<OnReady<'_>>,
+        ready: Ready<'_>,
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         let specs = {
             let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
@@ -1839,15 +1933,13 @@ impl ExpertStoreInner {
                 out.push(view);
             }
             drop(cache);
-            if let Some(f) = on_ready {
-                // Views are zero-copy, so there is no I/O to overlap; just
-                // fan the callbacks out.
-                catch_fetch_panic(|| out.par_iter().enumerate().for_each(|(i, x)| f(i, x)))?;
-            }
+            // Views are zero-copy, so there is no I/O to overlap; just hand
+            // every position out.
+            deliver_all(&out, ready)?;
             return Ok(out);
         }
 
-        self.get_many_lru(layer_idx, &specs, expert_ids, record_heat, on_ready)
+        self.get_many_lru(layer_idx, &specs, expert_ids, record_heat, ready)
     }
 
     /// LRU cache path (1b): owned-buffer entries, budget-accounted, with
@@ -1859,7 +1951,7 @@ impl ExpertStoreInner {
         specs: &[ExpertSpec],
         expert_ids: &[usize],
         record_heat: bool,
-        on_ready: Option<OnReady<'_>>,
+        ready: Ready<'_>,
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         // Look up what's already resident; collect misses (dedup'd for the
         // fetch, but results are assembled in full request order below,
@@ -1953,46 +2045,42 @@ impl ExpertStoreInner {
                 .into_iter()
                 .map(|r| r.expect("no misses and no awaited reads: every position resolved"))
                 .collect();
-            if let Some(f) = on_ready {
-                catch_fetch_panic(|| results.par_iter().enumerate().for_each(|(i, x)| f(i, x)))?;
-            }
+            deliver_all(&results, ready)?;
             return Ok(results);
         }
+        let mut ready = ready;
+        let mut serial_err: Option<String> = None;
         let fetched: Vec<FetchResult> = catch_fetch_panic(|| {
             let mut fetched = Vec::with_capacity(miss_keys.len() + awaited.len());
             let expected = miss_keys.len() + awaited.len();
-            self.io_pool.in_place_scope(|io| {
-                // Issue a read on the I/O pool. It ALWAYS sends exactly one
-                // message (a panicking read is caught and sent as an error),
-                // which the counted receive loop below relies on.
-                let spawn_read = |key: (usize, usize)| {
-                    let tx = tx.clone();
-                    io.spawn(move |_| {
-                        let res = catch_fetch_panic(|| self.materialize_owned(&specs[key.1]))
-                            .and_then(|r| r);
-                        // The receiver lives until every expected message
-                        // has arrived, so this cannot fail.
-                        let _ = tx.send((key, res, false));
-                    });
-                };
-                for &key in &miss_keys {
-                    spawn_read(key);
-                }
-                let fetched = &mut fetched;
-                let results = &results;
-                let claims = &mut claims;
-                // `move` so the scope body owns `rx` (a `Receiver` is `Send`
-                // but not `Sync`).
-                rayon::scope(move |cs| {
-                    // Compute: resident experts start at once, each missing
-                    // one the moment its read arrives — all on the global
-                    // pool, concurrently with the reads still in flight on
-                    // the I/O pool.
-                    if let Some(f) = on_ready {
-                        for (i, r) in results.iter().enumerate() {
-                            if let Some(entry) = r {
-                                cs.spawn(move |_| f(i, entry));
-                            }
+            // Two in-place scopes, neither of which moves this body to
+            // another thread: `cs` (global pool) for parallel compute
+            // callbacks, `io` (I/O pool) for the reads. The receive loop
+            // runs here, on the calling thread, which is what lets a
+            // `Ready::Serial` callback hold non-`Send` `&mut` state.
+            rayon::in_place_scope(|cs| {
+                self.io_pool.in_place_scope(|io| {
+                    // Issue a read on the I/O pool. It ALWAYS sends exactly
+                    // one message (a panicking read is caught and sent as an
+                    // error), which the counted receive loop relies on.
+                    let spawn_read = |key: (usize, usize)| {
+                        let tx = tx.clone();
+                        io.spawn(move |_| {
+                            let res = catch_fetch_panic(|| self.materialize_owned(&specs[key.1]))
+                                .and_then(|r| r);
+                            // The receiver lives until every expected
+                            // message has arrived, so this cannot fail.
+                            let _ = tx.send((key, res, false));
+                        });
+                    };
+                    for &key in &miss_keys {
+                        spawn_read(key);
+                    }
+                    // Resident experts are handed out at once, while the
+                    // misses' reads are in flight.
+                    for (i, r) in results.iter().enumerate() {
+                        if let Some(entry) = r {
+                            deliver(&mut ready, &mut serial_err, cs, i, entry);
                         }
                     }
                     let mut remaining = expected;
@@ -2018,10 +2106,9 @@ impl ExpertStoreInner {
                             // key must not deadlock.
                             claims.resolve(key, &res);
                         }
-                        if let (Some(f), Ok(entry)) = (on_ready, &res) {
+                        if let Ok(entry) = &res {
                             for i in positions_of(key.1) {
-                                let entry = Arc::clone(entry);
-                                cs.spawn(move |_| f(i, &entry));
+                                deliver(&mut ready, &mut serial_err, cs, i, entry);
                             }
                         }
                         fetched.push((key, res, was_awaited));
@@ -2127,6 +2214,11 @@ impl ExpertStoreInner {
             }
         }
 
+        // A serial callback's error is returned only now, after the fetched
+        // experts were accounted and inserted like any other fetch's.
+        if let Some(e) = serial_err {
+            return Err(e);
+        }
         results
             .into_iter()
             .map(|r| {
@@ -2784,6 +2876,90 @@ mod tests {
         // once) and 5.
         let s = store.stats();
         assert_eq!((s.hits, s.misses), (2, 4));
+    }
+
+    /// `get_many_each` runs its callback on the CALLING thread, once per
+    /// position, resident experts before missing ones; a callback error is
+    /// returned after the fetched experts were cached as usual.
+    #[test]
+    fn get_many_each_is_serial_hits_first_and_propagates_errors() {
+        let (_dir, f, specs) = test_fixture_n(6);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        drop(store.get_many(0, &[3]).unwrap()); // 3 resident
+        let me = std::thread::current().id();
+        let ids = [0, 3, 5, 0];
+        let mut seen: Vec<usize> = Vec::new();
+        let got = store
+            .get_many_each(0, &ids, false, &mut |pos, c| {
+                assert_eq!(std::thread::current().id(), me, "ran off the caller thread");
+                assert_eq!(
+                    c.expert.gate_proj.as_f32().unwrap()[0],
+                    (ids[pos] * 1000) as f32
+                );
+                seen.push(pos);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(got.len(), 4);
+        assert_eq!(seen[0], 1, "the resident expert is delivered first");
+        let mut sorted = seen.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![0, 1, 2, 3], "each position exactly once");
+
+        // An error stops further calls, is returned, and leaves the fetched
+        // experts cached: the retry is all hits.
+        let mut calls = 0;
+        let err = store
+            .get_many_each(0, &[1, 2, 4], false, &mut |_, _| {
+                calls += 1;
+                Err("upload failed".to_string())
+            })
+            .unwrap_err();
+        assert_eq!(err, "upload failed");
+        assert_eq!(calls, 1);
+        let before = store.stats();
+        drop(store.get_many(0, &[1, 2, 4]).unwrap());
+        assert_eq!(store.stats().hits, before.hits + 3);
+    }
+
+    /// `record_routed` feeds heat like a routed `get_many` access (only when
+    /// learning is active, never for speculative accesses) without touching
+    /// hit/miss accounting.
+    #[test]
+    fn record_routed_bumps_heat_only() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                repin: 1, // learning active
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.record_routed(0, &[2, 2, 3], false);
+        store.record_routed(0, &[1], true);
+        let heat: HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(heat.get(&(0, 2)), Some(&2.0));
+        assert_eq!(heat.get(&(0, 3)), Some(&1.0));
+        assert_eq!(
+            heat.get(&(0, 1)),
+            None,
+            "speculative access records nothing"
+        );
+        let s = store.stats();
+        assert_eq!(s.hits + s.misses, 0);
     }
 
     /// A panic inside `on_ready` surfaces as an `Err`, never a hang.
