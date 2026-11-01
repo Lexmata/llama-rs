@@ -156,3 +156,55 @@ fn vram_hits_still_record_routing_heat() {
         r.vram
     );
 }
+
+/// A pipeline shard's later sequence needs its own K/V set. If that
+/// allocation fails while experts fill the VRAM cache, the engine gives the
+/// cache's LRU tier back and retries instead of failing the sequence, and a
+/// default budget is then re-derived (never above what it was) so the cache
+/// does not refill into the memory the new set now occupies.
+#[test]
+fn a_failed_sequence_cache_allocation_evicts_experts_and_retries() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let mut loader = ModelLoader::load(&path).unwrap();
+    loader.set_streaming(streaming());
+    let store = loader.expert_store();
+    let model = build_glm_model(&loader).unwrap();
+    let mut engine = match DeepSeekGpuInference::from_model(model, 64, store, None) {
+        Ok(e) => e,
+        Err(e) => {
+            if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                panic!("LLAMA_RS_REQUIRE_CUDA=1 but the fused engine failed: {e}");
+            }
+            eprintln!("skipping: no usable CUDA device ({e})");
+            return;
+        }
+    };
+    engine.prefill_tokens(PROMPT).unwrap();
+    let before = engine.vram_cache_stats();
+    assert!(
+        before.resident_bytes > 0,
+        "the prefill cached no experts: {before:?}"
+    );
+    let budget_before = engine.expert_vram_budget();
+
+    // The first set is the engine's own caches; the second is a fresh one.
+    let _first = engine.take_sequence_cache().unwrap();
+    engine.fail_next_sequence_cache_alloc();
+    let _second = engine
+        .take_sequence_cache()
+        .expect("the retry after evicting cached experts must succeed");
+
+    let after = engine.vram_cache_stats();
+    assert!(
+        after.evictions > before.evictions,
+        "nothing was evicted: {after:?}"
+    );
+    assert_eq!(
+        after.resident_bytes, 0,
+        "the LRU tier was given back: {after:?}"
+    );
+    assert!(
+        engine.expert_vram_budget() <= budget_before,
+        "the default budget was re-derived with the new set resident"
+    );
+}

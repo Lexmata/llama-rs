@@ -149,6 +149,14 @@ impl StagingRing {
     /// Max bytes a single `upload_bytes` call can stage. Tensors larger than
     /// this fall back to the synchronous path (`upload_expert_weight_via_ring`
     /// in `dequant_weights.rs`).
+    /// Block until every upload enqueued on the copy stream has completed
+    /// (and frees enqueued there have taken effect).
+    pub fn synchronize(&self) -> Result<(), crate::backend::BackendError> {
+        self.copy_stream.synchronize().map_err(|e| {
+            crate::backend::BackendError::OperationFailed(format!("copy stream sync: {e}"))
+        })
+    }
+
     pub fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }

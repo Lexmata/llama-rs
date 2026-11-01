@@ -604,13 +604,17 @@ impl GpuSequenceCache {
 /// over-committed. (The pinned sub-tier, a quarter of the budget, comes out
 /// of the same figure.) 0 if the device cannot report free memory, which
 /// degrades to holding only the expert in use.
-fn default_expert_vram_budget(ctx: &Arc<cudarc::driver::CudaContext>) -> u64 {
+///
+/// `already_cached` is what the expert cache itself holds right now: those
+/// bytes are not "free" but are the cache's to keep, so a re-derivation
+/// while it is populated (see `take_sequence_cache`) counts them in.
+fn default_expert_vram_budget(ctx: &Arc<cudarc::driver::CudaContext>, already_cached: u64) -> u64 {
     const CAP: u64 = 12 * 1024 * 1024 * 1024;
     let free = ctx
         .mem_get_info()
         .map(|(free, _)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
         .unwrap_or(0);
-    CAP.min(free)
+    CAP.min(already_cached.saturating_add(free))
 }
 
 pub struct DeepSeekGpuInference {
@@ -629,6 +633,13 @@ pub struct DeepSeekGpuInference {
     expert_store: Option<Arc<ExpertStore>>,
     /// VRAM expert cache (spec §3). Inert when `expert_store` is `None`.
     vram_cache: VramExpertCache<ExpertVramNames>,
+    /// Whether `--streaming-vram-budget` set the cache's budget. A default
+    /// budget is re-derived from free VRAM whenever a new sequence's caches
+    /// are allocated (see `take_sequence_cache`); an explicit one is kept.
+    vram_budget_explicit: bool,
+    /// Test seam: make the next `alloc_sequence_cache` fail as if out of
+    /// VRAM (see `fail_next_sequence_cache_alloc`).
+    fail_next_sequence_cache_alloc: bool,
     /// Async staging ring (Task 6): overlaps VRAM expert uploads with GPU
     /// compute via a dedicated copy stream. `Some` only when `expert_store`
     /// is `Some` (streaming enabled) — inert (and unallocated) otherwise.
@@ -1388,9 +1399,11 @@ impl DeepSeekGpuInference {
             // `--streaming-vram-budget` always wins; the pinned sub-tier gets
             // up to a quarter of the budget for hot experts.
             vram_cache: {
-                let budget = vram_budget.unwrap_or_else(|| default_expert_vram_budget(&ctx));
+                let budget = vram_budget.unwrap_or_else(|| default_expert_vram_budget(&ctx, 0));
                 VramExpertCache::new(budget, budget / 4)
             },
+            vram_budget_explicit: vram_budget.is_some(),
+            fail_next_sequence_cache_alloc: false,
             upload_ring,
             max_seq,
             pos: 0,
@@ -3022,23 +3035,64 @@ impl DeepSeekGpuInference {
                 poisoned: false,
             });
         }
-        match self.alloc_sequence_cache() {
-            Ok(cache) => Ok(cache),
+        let cache = match self.alloc_sequence_cache() {
+            Ok(cache) => cache,
             // The VRAM expert cache may have grown into the memory a new
-            // sequence's caches need (its budget is sized once, at build).
-            // Give its LRU tier back — its experts are re-uploaded on demand
-            // — and retry once before failing the sequence.
+            // sequence's caches need. Give its LRU tier back — its experts
+            // are re-uploaded on demand — and retry once before failing the
+            // sequence. Frees are stream-ordered (and staging-ring uploads
+            // were allocated on the ring's copy stream), so wait for both
+            // streams first, or the retry may not see the memory yet.
             Err(_) if self.expert_store.is_some() => {
                 let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
                 self.vram_cache.evict_all_lru(&mut uploader);
-                self.alloc_sequence_cache()
+                if let Some(ring) = self.upload_ring.as_ref() {
+                    ring.synchronize()?;
+                }
+                self.stream
+                    .synchronize()
+                    .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))?;
+                self.alloc_sequence_cache()?
             }
-            Err(e) => Err(e),
+            Err(e) => return Err(e),
+        };
+        // The default expert budget was sized for the caches that existed
+        // when it was derived. Re-derive it now that another sequence's set
+        // is resident, so the cache does not refill into memory that no
+        // longer exists and then flush itself on every failed upload. (It
+        // also lets the budget grow back once earlier sequences' caches have
+        // been released.)
+        if self.expert_store.is_some() && !self.vram_budget_explicit {
+            let s = self.vram_cache.stats();
+            let budget = default_expert_vram_budget(
+                self.stream.context(),
+                s.resident_bytes + s.pinned_bytes,
+            );
+            self.vram_cache.set_budget(budget);
         }
+        Ok(cache)
+    }
+
+    /// Test seam: the next per-sequence cache allocation fails as if VRAM
+    /// were exhausted, exercising `take_sequence_cache`'s evict-and-retry.
+    #[doc(hidden)]
+    pub fn fail_next_sequence_cache_alloc(&mut self) {
+        self.fail_next_sequence_cache_alloc = true;
+    }
+
+    /// Current byte budget of the streamed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_budget(&self) -> u64 {
+        self.vram_cache.budget()
     }
 
     /// Allocate a fresh, zeroed K/V (+ DSA key) cache set for one sequence.
-    fn alloc_sequence_cache(&self) -> BackendResult<GpuSequenceCache> {
+    fn alloc_sequence_cache(&mut self) -> BackendResult<GpuSequenceCache> {
+        if std::mem::take(&mut self.fail_next_sequence_cache_alloc) {
+            return Err(BackendError::AllocationFailed(
+                "injected sequence-cache allocation failure (test seam)".into(),
+            ));
+        }
         let alloc = |n: usize| -> BackendResult<CudaSlice<f32>> {
             self.stream
                 .alloc_zeros::<f32>(n.max(1))

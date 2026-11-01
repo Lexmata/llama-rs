@@ -1015,15 +1015,23 @@ pub fn vec_mat_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> 
 /// Output rows per rayon task for a fused quantized matvec over `raw_len`
 /// bytes of weights producing `rows` outputs.
 ///
-/// Called from a rayon worker — the matvec is nested inside an outer
-/// parallel loop, as when a MoE layer runs its routed experts in parallel —
-/// it batches rows so each task covers ~64 KiB of weights: there, one task
+/// The heuristic is "am I already on a rayon worker?". That is how the MoE
+/// expert loop (`ExpertBank::forward_routed`, the batched-prefill fill)
+/// runs each expert's matvecs — in parallel with the other experts' — and
+/// there it batches rows so each task covers ~64 KiB of weights: one task
 /// per ~0.5 µs row from several experts' matvecs at once made rayon's
 /// work-stealing a third of compute time. Called from outside the pool (a
 /// dense projection on the forward thread) it returns 1, leaving rayon's
 /// adaptive split alone: measured on the same box, batching an isolated
-/// 512x2048 Q4_K/Q8_0 matvec made it 1.25-2.3x slower. Each output is one
-/// dot product either way, so results never depend on this.
+/// 512x2048 Q4_K/Q8_0 matvec made it 1.25-2.3x slower.
+///
+/// It is a heuristic, not a guarantee that other work is in flight: a
+/// matvec that runs on a worker alone (a single shared expert's projection,
+/// or `vec_mat_q_pair`'s `rayon::join` halves) is batched too. Measured,
+/// that case goes both ways by shape (~0.7-1.4x of the per-row split for a
+/// single matvec) and the gate/up pair still beats the two sequential calls
+/// it replaced. Each output is one dot product either way, so results never
+/// depend on this.
 fn min_rows_per_task(raw_len: usize, rows: usize) -> usize {
     if rayon::current_thread_index().is_none() {
         return 1;
@@ -1737,6 +1745,54 @@ fn check_dtype(t: &Tensor, expected: DType) -> BackendResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same bit-identity, through the BATCHED task split: run on a rayon
+    /// worker (as inside the MoE expert loop) with rows wide enough that
+    /// each task covers several rows and the last chunk is ragged, so the
+    /// multi-row indexing in `dot_decoded_rows` and the fused dispatchers is
+    /// what is checked — the libtest thread alone only ever sees one-row
+    /// tasks.
+    #[test]
+    fn batched_row_tasks_are_bit_identical_inside_a_worker() {
+        let (k, rows) = (8192usize, 37usize); // BF16: 16 KiB rows
+        let raw: Vec<u8> = (0..k * rows)
+            .flat_map(|i| {
+                half::bf16::from_f32(((i * 7919 % 1000) as f32 - 500.0) * 1e-3)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect();
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i * 31 % 17) as f32 - 8.0) * 0.125)
+            .collect();
+        let w = Tensor::new(raw.clone(), vec![k, rows], DType::BF16).unwrap();
+        let mut w_f32 = Tensor::zeros(vec![k, rows], DType::F32);
+        dequantize(&w, &mut w_f32).unwrap();
+        let wf = w_f32.as_f32().unwrap().to_vec();
+        let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+        rayon::scope(|sc| {
+            sc.spawn(|_| {
+                let per_task = min_rows_per_task(raw.len(), rows);
+                assert!(per_task > 1, "the batched split must engage on a worker");
+                assert_ne!(rows % per_task, 0, "the last chunk must be ragged");
+                let mut out = Tensor::zeros(vec![rows], DType::F32);
+                vec_mat_q(&xt, &w, &mut out).unwrap();
+                let mut out2 = vec![0.0f32; rows];
+                fused_matvec_dispatch(DType::BF16, &raw, &x, &mut out2, rows, k).unwrap();
+                for j in 0..rows {
+                    let row = &wf[j * k..(j + 1) * k];
+                    let want = super::super::simd::dot_f32(&x, row);
+                    assert_eq!(
+                        out.as_f32().unwrap()[j].to_bits(),
+                        want.to_bits(),
+                        "vec_mat row {j}"
+                    );
+                    let want2 = super::super::simd::dot_f32(row, &x);
+                    assert_eq!(out2[j].to_bits(), want2.to_bits(), "matvec row {j}");
+                }
+            });
+        });
+    }
 
     /// The row-streaming path for dtypes without a fused dot kernel is
     /// bit-identical to dequantizing the whole matrix first (the path it

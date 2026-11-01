@@ -108,6 +108,11 @@ impl<H: Clone> VramExpertCache<H> {
         }
     }
 
+    /// Current byte budget.
+    pub fn budget(&self) -> u64 {
+        self.budget_bytes
+    }
+
     pub fn stats(&self) -> VramCacheStats {
         self.stats
     }

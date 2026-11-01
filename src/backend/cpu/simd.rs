@@ -1042,7 +1042,6 @@ pub fn dot_q4_0(weights: &[BlockQ4_0], x: &[f32]) -> f32 {
             return unsafe { dot_q4_0_neon(weights, x) };
         }
     }
-    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
     dot_q4_0_scalar(weights, x)
 }
 
@@ -1090,7 +1089,6 @@ pub fn dot_q8_0(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
             return unsafe { dot_q8_0_neon(weights, x) };
         }
     }
-    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
     dot_q8_0_scalar(weights, x)
 }
 
@@ -1218,7 +1216,6 @@ pub fn dot_q4_k(weights: &[BlockQ4K], x: &[f32]) -> f32 {
             return unsafe { dot_q4_k_neon(weights, x) };
         }
     }
-    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
     dot_q4_k_scalar(weights, x)
 }
 
@@ -1707,7 +1704,6 @@ pub fn dot_q5_k(weights: &[BlockQ5K], x: &[f32]) -> f32 {
             return unsafe { dot_q5_k_neon(weights, x) };
         }
     }
-    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
     dot_q5_k_scalar(weights, x)
 }
 
@@ -1784,7 +1780,6 @@ pub fn dot_q6_k(weights: &[BlockQ6K], x: &[f32]) -> f32 {
             return unsafe { dot_q6_k_neon(weights, x) };
         }
     }
-    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
     dot_q6_k_scalar(weights, x)
 }
 

@@ -1320,26 +1320,22 @@ mod tests {
         out
     }
 
-    /// `upload_supported` accepts what `upload_weight` can upload (the CPU
-    /// `dequantize`'s dtypes plus the kernel-eligible ones) and nothing else.
+    /// `upload_supported` accepts exactly what `upload_weight` can upload —
+    /// a kernel-eligible quantized tensor, or anything the CPU `dequantize`
+    /// handles — for EVERY dtype, so the two cannot drift apart.
     #[test]
-    fn upload_supported_matches_what_dequantize_handles() {
-        let q2 = Tensor::new(
-            vec![0u8; DType::Q2K.size_for_elements(256)],
-            vec![256, 1],
-            DType::Q2K,
-        )
-        .unwrap();
-        assert!(upload_supported(&q2));
-        let mut out = Tensor::zeros(vec![256], DType::F32);
-        assert!(crate::backend::cpu::ops::dequantize(&q2, &mut out).is_ok());
-        let i8t = Tensor::new(vec![0u8; 64], vec![64], DType::I8).unwrap();
-        assert!(!upload_supported(&i8t));
-        let mut out = Tensor::zeros(vec![64], DType::F32);
-        assert!(
-            crate::backend::cpu::ops::dequantize(&i8t, &mut out).is_err(),
-            "a dtype upload_supported rejects must be one dequantize rejects"
-        );
+    fn upload_supported_matches_what_upload_weight_can_upload() {
+        for &dtype in DType::ALL {
+            // A 2D tensor whose element count is a multiple of every block
+            // size, with zeroed (valid) bytes.
+            let (k, n) = (256usize, 2usize);
+            let t =
+                Tensor::new(vec![0u8; dtype.size_for_elements(k * n)], vec![k, n], dtype).unwrap();
+            let mut out = Tensor::zeros(vec![k * n], DType::F32);
+            let uploadable = is_quantized_kernel_eligible(&t)
+                || crate::backend::cpu::ops::dequantize(&t, &mut out).is_ok();
+            assert_eq!(upload_supported(&t), uploadable, "{dtype:?}");
+        }
     }
 
     /// Device bytes follow the upload rule: kernel-eligible quantized

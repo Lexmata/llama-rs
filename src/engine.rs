@@ -2070,8 +2070,9 @@ impl Engine {
             if cudarc::driver::CudaContext::new(0).is_ok() {
                 let architecture = model.architecture();
                 // `--streaming-vram-budget` also caps this engine's routed-expert
-                // VRAM cache, with or without `--streaming` (the CLI always
-                // resolves a `StreamingConfig`, `enabled` or not).
+                // VRAM cache. These architectures refuse `--gpu --streaming`
+                // (`reject_non_mla_gpu_streaming`), so it is read from the
+                // `StreamingConfig` the CLI always resolves, `enabled` or not.
                 let expert_vram_budget =
                     engine_config.streaming.as_ref().and_then(|s| s.vram_budget);
                 match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model_with_expert_vram_budget(
