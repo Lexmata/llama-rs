@@ -26,7 +26,7 @@
 //! (target/moe-bench), MOE_BENCH_REPS (3), MOE_BENCH_LOOKAHEAD (simulated
 //! router-lookahead accuracy in 0..=1; 0 = prefetch off), MOE_BENCH_ATTN_US
 //! (busy-wait per layer standing in for attention, 0), MOE_BENCH_DTYPE
-//! (`q8_0` default, or `bf16`; the fixture is built in memory, so a BF16
+//! (`q8_0` default, `bf16` or `q4_k`; the fixture is built in memory, so a BF16
 //! one at the default size needs ~5 GB of RAM — use fewer layers/experts on
 //! a small machine).
 
@@ -72,17 +72,45 @@ struct Dims {
     ffn: usize,
 }
 
-/// Expert weight dtype (`MOE_BENCH_DTYPE`: `q8_0` default, or `bf16`).
+/// Expert weight dtype (`MOE_BENCH_DTYPE`: `q8_0` default, `bf16`, `q4_k`).
+fn bench_dtype() -> String {
+    std::env::var("MOE_BENCH_DTYPE")
+        .map(|v| v.to_ascii_lowercase())
+        .unwrap_or_else(|_| "q8_0".to_string())
+}
+
 fn bench_bf16() -> bool {
-    std::env::var("MOE_BENCH_DTYPE").is_ok_and(|v| v.eq_ignore_ascii_case("bf16"))
+    bench_dtype() == "bf16"
+}
+
+fn bench_q4_k() -> bool {
+    bench_dtype() == "q4_k"
 }
 
 fn expert_proj_bytes(numel: usize) -> usize {
     if bench_bf16() {
         numel * 2
+    } else if bench_q4_k() {
+        numel / 256 * 144
     } else {
         numel / 32 * 34
     }
+}
+
+/// A Q4_K payload: finite small `d`/`dmin`, varied scales and nibbles.
+fn q4_k_payload(numel: usize, seed: u8) -> Vec<u8> {
+    let blocks = numel / 256;
+    let mut out = Vec::with_capacity(blocks * 144);
+    let d = half::f16::from_f32(0.002).to_bits().to_le_bytes();
+    let dmin = half::f16::from_f32(0.001).to_bits().to_le_bytes();
+    for b in 0..blocks {
+        out.extend_from_slice(&d);
+        out.extend_from_slice(&dmin);
+        for i in 0..140u32 {
+            out.push(((b as u32).wrapping_mul(2654435761) ^ i.wrapping_mul(40503)) as u8 ^ seed);
+        }
+    }
+    out
 }
 
 /// A BF16 payload of small finite values.
@@ -123,7 +151,11 @@ fn build_or_open(dir: &Path, d: &Dims) -> PathBuf {
         d.experts,
         d.hidden,
         d.ffn,
-        if bench_bf16() { "_bf16" } else { "" }
+        match bench_dtype().as_str() {
+            "bf16" => "_bf16",
+            "q4_k" => "_q4k",
+            _ => "",
+        }
     ));
     if path.exists() {
         return path;
@@ -136,6 +168,12 @@ fn build_or_open(dir: &Path, d: &Dims) -> PathBuf {
             bf16_payload(d.hidden * d.ffn * d.experts, 1),
             bf16_payload(d.hidden * d.ffn * d.experts, 7),
             GgmlType::BF16,
+        )
+    } else if bench_q4_k() {
+        (
+            q4_k_payload(d.hidden * d.ffn * d.experts, 1),
+            q4_k_payload(d.hidden * d.ffn * d.experts, 7),
+            GgmlType::Q4K,
         )
     } else {
         (

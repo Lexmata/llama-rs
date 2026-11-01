@@ -1176,23 +1176,273 @@ unsafe fn dot_q8_0_neon(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
 /// accumulate integer-weighted sums, multiplying by the per-sub-block
 /// scale/min factors once per 32-element group.
 pub fn dot_q4_k(weights: &[BlockQ4K], x: &[f32]) -> f32 {
+    debug_assert!(x.len() >= weights.len() * 256);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() && x.len() >= weights.len() * 256 {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support before this
+            // #[target_feature(enable = "avx2,fma")] call, and `x` holds 256
+            // floats per block (checked just above), every element read.
+            return unsafe { dot_q4_k_avx2(weights, x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if x.len() >= weights.len() * 256 {
+            // SAFETY: NEON is baseline on aarch64; `x` holds 256 floats per
+            // block, every element the kernel reads.
+            return unsafe { dot_q4_k_neon(weights, x) };
+        }
+    }
+    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
+    dot_q4_k_scalar(weights, x)
+}
+
+/// AVX2+FMA Q4_K dot. Per 32-element sub-block it accumulates
+/// `sum(q * x)` and `sum(x)` as vectors, then folds
+/// `d * scale * qx - dmin * min * xs` into the running total — the scalar
+/// kernel's math, vectorized across the sub-block's 32 lanes (summation
+/// order differs, so ULP-level differences).
+///
+/// # Safety
+/// Requires AVX2 and FMA, and `x.len() >= weights.len() * 256`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q4_k_avx2(weights: &[BlockQ4K], x: &[f32]) -> f32 {
+    let mut total = _mm256_setzero_ps();
+    let mask = _mm_set1_epi8(0x0F);
+    for (b, block) in weights.iter().enumerate() {
+        let d = block.d.to_f32();
+        let dmin = block.dmin.to_f32();
+        let (scales, mins) = q4k_scales_mins(block);
+        let xb = x.as_ptr().add(b * 256);
+        for g in 0..4 {
+            // SAFETY (all loads): `qs` holds 128 bytes (g*32+16+16 <= 128);
+            // `x` reads stay inside this block's 256 floats.
+            let q = block.qs.as_ptr().add(g * 32) as *const __m128i;
+            let raw = [_mm_loadu_si128(q), _mm_loadu_si128(q.add(1))];
+            for half in 0..2 {
+                // half 0: low nibbles (sub-block 2g); half 1: high (2g+1).
+                let xs = xb.add(g * 64 + half * 32);
+                let mut qx = _mm256_setzero_ps();
+                let mut sx = _mm256_setzero_ps();
+                for (r, &v) in raw.iter().enumerate() {
+                    let nib = if half == 0 {
+                        _mm_and_si128(v, mask)
+                    } else {
+                        _mm_and_si128(_mm_srli_epi16(v, 4), mask)
+                    };
+                    let f_lo = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(nib));
+                    let f_hi = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(nib, 8)));
+                    let x0 = _mm256_loadu_ps(xs.add(r * 16));
+                    let x1 = _mm256_loadu_ps(xs.add(r * 16 + 8));
+                    qx = _mm256_fmadd_ps(f_lo, x0, qx);
+                    qx = _mm256_fmadd_ps(f_hi, x1, qx);
+                    sx = _mm256_add_ps(sx, _mm256_add_ps(x0, x1));
+                }
+                let sb = 2 * g + half;
+                total = _mm256_fmadd_ps(_mm256_set1_ps(d * scales[sb] as f32), qx, total);
+                total = _mm256_fnmadd_ps(_mm256_set1_ps(dmin * mins[sb] as f32), sx, total);
+            }
+        }
+    }
+    hsum_avx2(total)
+}
+
+/// NEON Q4_K dot: as `dot_q4_k_avx2`, four lanes at a time.
+///
+/// # Safety
+/// `x.len() >= weights.len() * 256`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_q4_k_neon(weights: &[BlockQ4K], x: &[f32]) -> f32 {
+    let mut total = vdupq_n_f32(0.0);
+    let mask = vdupq_n_u8(0x0F);
+    for (b, block) in weights.iter().enumerate() {
+        let d = block.d.to_f32();
+        let dmin = block.dmin.to_f32();
+        let (scales, mins) = q4k_scales_mins(block);
+        let xb = x.as_ptr().add(b * 256);
+        for g in 0..4 {
+            // SAFETY (all loads): `qs` holds 128 bytes; `x` reads stay
+            // inside this block's 256 floats.
+            let raw = [
+                vld1q_u8(block.qs.as_ptr().add(g * 32)),
+                vld1q_u8(block.qs.as_ptr().add(g * 32 + 16)),
+            ];
+            for half in 0..2 {
+                let xs = xb.add(g * 64 + half * 32);
+                let mut qx = vdupq_n_f32(0.0);
+                let mut sx = vdupq_n_f32(0.0);
+                for (r, &v) in raw.iter().enumerate() {
+                    let nib = if half == 0 {
+                        vandq_u8(v, mask)
+                    } else {
+                        vshrq_n_u8::<4>(v)
+                    };
+                    let lo = vmovl_u8(vget_low_u8(nib));
+                    let hi = vmovl_u8(vget_high_u8(nib));
+                    let parts = [
+                        vmovl_u16(vget_low_u16(lo)),
+                        vmovl_u16(vget_high_u16(lo)),
+                        vmovl_u16(vget_low_u16(hi)),
+                        vmovl_u16(vget_high_u16(hi)),
+                    ];
+                    for (p, &q) in parts.iter().enumerate() {
+                        let xv = vld1q_f32(xs.add(r * 16 + p * 4));
+                        qx = vfmaq_f32(qx, vcvtq_f32_u32(q), xv);
+                        sx = vaddq_f32(sx, xv);
+                    }
+                }
+                let sb = 2 * g + half;
+                total = vfmaq_n_f32(total, qx, d * scales[sb] as f32);
+                total = vfmsq_n_f32(total, sx, dmin * mins[sb] as f32);
+            }
+        }
+    }
+    vaddvq_f32(total)
+}
+
+/// AVX2+FMA Q6_K dot: the scalar kernel's per-element terms
+/// `d * scale * q * x`, eight lanes at a time (summation order differs, so
+/// ULP-level differences).
+///
+/// # Safety
+/// Requires AVX2 and FMA, and `x.len() >= weights.len() * 256`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q6_k_avx2(weights: &[BlockQ6K], x: &[f32]) -> f32 {
+    let mut total = _mm256_setzero_ps();
+    let m4 = _mm256_set1_epi32(0x0F);
+    let m2 = _mm256_set1_epi32(0x03);
+    let bias = _mm256_set1_epi32(32);
+    for (b, block) in weights.iter().enumerate() {
+        let d = block.d.to_f32();
+        let xb = x.as_ptr().add(b * 256);
+        for n in 0..2 {
+            let ql = block.ql.as_ptr().add(n * 64);
+            let qh = block.qh.as_ptr().add(n * 32);
+            let sc = n * 8;
+            let xo = xb.add(n * 128);
+            for c in 0..4 {
+                let l0 = c * 8;
+                let is = l0 / 16;
+                // SAFETY (all loads): 8-byte loads at `ql + l0 (+32)` and
+                // `qh + l0` stay inside `ql` (128 B) / `qh` (64 B); `x`
+                // reads stay inside this block's 256 floats.
+                let a = _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql.add(l0) as *const __m128i));
+                let bq = _mm256_cvtepu8_epi32(_mm_loadl_epi64(ql.add(l0 + 32) as *const __m128i));
+                let h = _mm256_cvtepu8_epi32(_mm_loadl_epi64(qh.add(l0) as *const __m128i));
+                let q1 = _mm256_or_si256(
+                    _mm256_and_si256(a, m4),
+                    _mm256_slli_epi32(_mm256_and_si256(h, m2), 4),
+                );
+                let q2 = _mm256_or_si256(
+                    _mm256_and_si256(bq, m4),
+                    _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 2), m2), 4),
+                );
+                let q3 = _mm256_or_si256(
+                    _mm256_srli_epi32(a, 4),
+                    _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 4), m2), 4),
+                );
+                let q4 = _mm256_or_si256(
+                    _mm256_srli_epi32(bq, 4),
+                    _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(h, 6), m2), 4),
+                );
+                for (k, q) in [q1, q2, q3, q4].into_iter().enumerate() {
+                    let qf = _mm256_cvtepi32_ps(_mm256_sub_epi32(q, bias));
+                    let s = d * block.scales[sc + is + 2 * k] as f32;
+                    let xv = _mm256_loadu_ps(xo.add(l0 + 32 * k));
+                    total = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(s), qf), xv, total);
+                }
+            }
+        }
+    }
+    hsum_avx2(total)
+}
+
+/// NEON Q6_K dot: as `dot_q6_k_avx2`, four lanes at a time.
+///
+/// # Safety
+/// `x.len() >= weights.len() * 256`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_q6_k_neon(weights: &[BlockQ6K], x: &[f32]) -> f32 {
+    let mut total = vdupq_n_f32(0.0);
+    let m4 = vdupq_n_u32(0x0F);
+    let m2 = vdupq_n_u32(0x03);
+    let bias = vdupq_n_s32(32);
+    for (b, block) in weights.iter().enumerate() {
+        let d = block.d.to_f32();
+        let xb = x.as_ptr().add(b * 256);
+        for n in 0..2 {
+            let sc = n * 8;
+            let xo = xb.add(n * 128);
+            for c in 0..8 {
+                let l0 = c * 4;
+                let is = l0 / 16;
+                // Four lanes: widen 4 bytes each of ql[l0..], ql[l0+32..],
+                // qh[l0..] to u32. All indices stay inside `ql`/`qh`.
+                let ld4 = |p: *const u8| -> uint32x4_t {
+                    let v = [
+                        *p as u32,
+                        *p.add(1) as u32,
+                        *p.add(2) as u32,
+                        *p.add(3) as u32,
+                    ];
+                    vld1q_u32(v.as_ptr())
+                };
+                let a = ld4(block.ql.as_ptr().add(n * 64 + l0));
+                let bq = ld4(block.ql.as_ptr().add(n * 64 + l0 + 32));
+                let h = ld4(block.qh.as_ptr().add(n * 32 + l0));
+                let q1 = vorrq_u32(vandq_u32(a, m4), vshlq_n_u32::<4>(vandq_u32(h, m2)));
+                let q2 = vorrq_u32(
+                    vandq_u32(bq, m4),
+                    vshlq_n_u32::<4>(vandq_u32(vshrq_n_u32::<2>(h), m2)),
+                );
+                let q3 = vorrq_u32(
+                    vshrq_n_u32::<4>(a),
+                    vshlq_n_u32::<4>(vandq_u32(vshrq_n_u32::<4>(h), m2)),
+                );
+                let q4 = vorrq_u32(
+                    vshrq_n_u32::<4>(bq),
+                    vshlq_n_u32::<4>(vandq_u32(vshrq_n_u32::<6>(h), m2)),
+                );
+                for (k, q) in [q1, q2, q3, q4].into_iter().enumerate() {
+                    let qf = vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(q), bias));
+                    let s = d * block.scales[sc + is + 2 * k] as f32;
+                    let xv = vld1q_f32(xo.add(l0 + 32 * k));
+                    total = vfmaq_f32(total, vmulq_n_f32(qf, s), xv);
+                }
+            }
+        }
+    }
+    vaddvq_f32(total)
+}
+
+/// Unpack a Q4_K block's eight 6-bit sub-block scales and mins.
+#[inline(always)]
+fn q4k_scales_mins(block: &BlockQ4K) -> ([u8; 8], [u8; 8]) {
+    let mut scales = [0u8; 8];
+    let mut mins = [0u8; 8];
+    for j in 0..4 {
+        scales[j] = block.scales[j] & 0x3F;
+        mins[j] = block.scales[j + 4] & 0x3F;
+    }
+    for j in 4..8 {
+        scales[j] = (block.scales[j + 4] & 0x0F) | ((block.scales[j - 4] >> 6) << 4);
+        mins[j] = ((block.scales[j + 4] >> 4) & 0x0F) | ((block.scales[j] >> 6) << 4);
+    }
+    (scales, mins)
+}
+
+/// Scalar reference for [`dot_q4_k`].
+fn dot_q4_k_scalar(weights: &[BlockQ4K], x: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     let mut x_off = 0;
 
     for block in weights {
         let d = block.d.to_f32();
         let dmin = block.dmin.to_f32();
-
-        let mut scales = [0u8; 8];
-        let mut mins = [0u8; 8];
-        for j in 0..4 {
-            scales[j] = block.scales[j] & 0x3F;
-            mins[j] = block.scales[j + 4] & 0x3F;
-        }
-        for j in 4..8 {
-            scales[j] = (block.scales[j + 4] & 0x0F) | ((block.scales[j - 4] >> 6) << 4);
-            mins[j] = ((block.scales[j + 4] >> 4) & 0x0F) | ((block.scales[j] >> 6) << 4);
-        }
+        let (scales, mins) = q4k_scales_mins(block);
 
         let mut qs_ptr = 0;
         let mut is = 0;
@@ -1296,6 +1546,30 @@ pub fn dot_q5_k(weights: &[BlockQ5K], x: &[f32]) -> f32 {
 
 /// Fused dot product: Q6_K blocks against f32 vector (256 elements/block)
 pub fn dot_q6_k(weights: &[BlockQ6K], x: &[f32]) -> f32 {
+    debug_assert!(x.len() >= weights.len() * 256);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() && x.len() >= weights.len() * 256 {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support before this
+            // #[target_feature(enable = "avx2,fma")] call, and `x` holds 256
+            // floats per block (checked just above), every element read.
+            return unsafe { dot_q6_k_avx2(weights, x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if x.len() >= weights.len() * 256 {
+            // SAFETY: NEON is baseline on aarch64; `x` holds 256 floats per
+            // block, every element the kernel reads.
+            return unsafe { dot_q6_k_neon(weights, x) };
+        }
+    }
+    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
+    dot_q6_k_scalar(weights, x)
+}
+
+/// Scalar reference for [`dot_q6_k`].
+fn dot_q6_k_scalar(weights: &[BlockQ6K], x: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     let mut x_off = 0;
 
@@ -1543,6 +1817,52 @@ unsafe fn dot_sign_bits_neon(values: &[f32], bits: &[u64], count: usize) -> f32 
 
 #[cfg(test)]
 mod tests {
+    /// The dispatched Q4_K / Q6_K dots match their scalar kernels to float
+    /// rounding (the SIMD kernels only reorder the summation).
+    #[test]
+    fn dot_q4_k_and_q6_k_simd_match_scalar() {
+        use crate::tensor::quant::{BlockQ4K, BlockQ6K};
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        let mut byte = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+        for n_blocks in [1usize, 3, 8] {
+            let x: Vec<f32> = (0..n_blocks * 256)
+                .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.03)
+                .collect();
+            let q4: Vec<BlockQ4K> = (0..n_blocks)
+                .map(|_| BlockQ4K {
+                    d: half::f16::from_f32(0.01 + (byte() as f32) * 1e-4),
+                    dmin: half::f16::from_f32(0.005 + (byte() as f32) * 1e-4),
+                    scales: std::array::from_fn(|_| byte()),
+                    qs: std::array::from_fn(|_| byte()),
+                })
+                .collect();
+            let q6: Vec<BlockQ6K> = (0..n_blocks)
+                .map(|_| BlockQ6K {
+                    ql: std::array::from_fn(|_| byte()),
+                    qh: std::array::from_fn(|_| byte()),
+                    scales: std::array::from_fn(|_| byte() as i8),
+                    d: half::f16::from_f32(0.002 + (byte() as f32) * 1e-5),
+                })
+                .collect();
+            let mag: f32 = x.iter().map(|v| v.abs()).sum::<f32>() * 64.0 * 0.05;
+            let (f4, s4) = (super::dot_q4_k(&q4, &x), super::dot_q4_k_scalar(&q4, &x));
+            assert!(
+                (f4 - s4).abs() <= mag * 1e-6 + 1e-5,
+                "q4_k n_blocks={n_blocks}: simd {f4} vs scalar {s4}"
+            );
+            let (f6, s6) = (super::dot_q6_k(&q6, &x), super::dot_q6_k_scalar(&q6, &x));
+            assert!(
+                (f6 - s6).abs() <= mag * 1e-6 + 1e-5,
+                "q6_k n_blocks={n_blocks}: simd {f6} vs scalar {s6}"
+            );
+        }
+    }
+
     /// The dispatched Q8_0 dot (AVX2/NEON where available) matches the
     /// scalar kernel to float rounding: the SIMD kernels only reorder the
     /// summation, so the difference is bounded by a few ULPs of the
