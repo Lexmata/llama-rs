@@ -3727,6 +3727,17 @@ impl GpuInference for DeepSeekGpuInference {
         self.pos
     }
 
+    fn release_device_caches(&mut self) -> BackendResult<()> {
+        let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+        self.vram_cache.evict_all_lru(&mut uploader);
+        if let Some(ring) = self.upload_ring.as_ref() {
+            ring.synchronize()?;
+        }
+        self.stream
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+    }
+
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         Some(self.vram_cache_stats())
     }

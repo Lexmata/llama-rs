@@ -1767,25 +1767,28 @@ mod tests {
     /// could not discriminate: the tiny GGUF fixture has a stable top-2 per
     /// layer across all positions, so every token routes to the same
     /// experts and there's nothing for a per-token path to thrash on. Here
-    /// we control routing directly: 4 tokens, top-2 = {shared expert 0,
-    /// token-specific expert}, over an 8-expert fixture (`test_fixture_n(8)`,
+    /// we control routing directly: 4 tokens, top-2 = {token-specific expert
+    /// i+1, a shared expert reused by every OTHER token: 5 for tokens 0/2,
+    /// 6 for tokens 1/3}, over an 8-expert fixture (`test_fixture_n(8)`,
     /// hidden=4/ffn=8/F32 -> 384 disk bytes/expert) with `budget_bytes:
     /// Some(400)` (holds exactly ONE resident expert).
     ///
     /// Per-token path: each `forward` call fetches its token's 2-expert
-    /// selection in one `get_many`. Since only 1 expert fits resident,
-    /// expert 0 (shared by every token) is evicted after each token and
-    /// re-fetched (a miss) by the next token's call: 4 tokens x 2 ids = 8
-    /// misses total.
+    /// selection in one `get_many`. Eviction never drops the experts the
+    /// current call holds, so when token t's two experts are inserted the
+    /// only freeable victim is what token t-1 left resident; a shared expert
+    /// therefore never survives the token between its two uses, and every
+    /// access misses: 4 tokens x 2 ids = 8 misses. (A shared expert reused by
+    /// CONSECUTIVE tokens would legitimately stay cached — the SLRU keeps a
+    /// repeat-routed expert — which is why the sharing here alternates.)
     ///
-    /// Union path: `forward_batch` computes the deduped union {0,1,2,3,4}
-    /// (5 ids) up front and fetches it in budget-sized chunks (one expert
-    /// per chunk here). Each id appears exactly once in the union, so it is
+    /// Union path: `forward_batch` computes the deduped union {1..=6}
+    /// (6 ids) up front and fetches it in budget-sized chunks. Each id is
     /// fetched exactly once — applied to every token that routes to it while
-    /// resident, then dropped before the next chunk: 5 misses total.
+    /// resident: 6 misses.
     ///
-    /// 5 < 8: union strictly reduces fetch count under budget pressure that
-    /// forces the per-token path to re-fetch a shared expert repeatedly.
+    /// 6 < 8: union strictly reduces fetch count under budget pressure that
+    /// forces the per-token path to re-fetch shared experts.
     #[test]
     fn forward_batch_streamed_union_reduces_fetch_count_vs_per_token() {
         use crate::model::streaming::{
@@ -1809,16 +1812,17 @@ mod tests {
             renormalize_topk: true,
         };
 
-        // Router weights (expert-major, [hidden=4, num_experts=8]): expert 0
-        // scores 100 against ANY one-hot token (shared "always top-2"
-        // expert); expert (i+1) scores 1000 against token i only, 0 against
-        // the rest (token-specific expert). Experts 5..7 are never routed.
-        // Top-2 per token i is therefore unambiguously {i+1, 0}.
+        // Router weights (expert-major, [hidden=4, num_experts=8]): expert
+        // (i+1) scores 1000 against token i only (token-specific); expert 5
+        // scores 100 against tokens 0 and 2, expert 6 against tokens 1 and 3
+        // (shared, alternating); experts 0 and 7 are never routed. Top-2 per
+        // token i is therefore unambiguously {i+1, 5 + i % 2}.
         let hidden = 4usize;
+        let shared = |i: usize| 5 + i % 2;
         let mut router_w = vec![0f32; hidden * N_EXPERTS];
-        router_w[..hidden].fill(10.0); // expert 0 (row 0): shared across tokens
         for i in 0..N_TOKENS {
             router_w[(i + 1) * hidden + i] = 100.0; // expert i+1: token-i-only
+            router_w[shared(i) * hidden + i] = 10.0; // shared, every other token
         }
         let router = MoeRouter::from_weight(
             Tensor::from_f32(&router_w, vec![hidden, N_EXPERTS]).unwrap(),
@@ -1850,10 +1854,11 @@ mod tests {
             routed_sets.windows(2).any(|w| w[0] != w[1]),
             "routing must be diverse across tokens, got {routed_sets:?}"
         );
-        // And each set really is {0, i+1}, confirming the intended overlap
-        // (shared expert 0) plus per-token uniqueness (expert i+1).
+        // And each set really is {i+1, shared(i)}, confirming the intended
+        // overlap (alternating shared experts) plus per-token uniqueness.
         for (i, set) in routed_sets.iter().enumerate() {
-            let expected: std::collections::BTreeSet<usize> = [0, i + 1].into_iter().collect();
+            let expected: std::collections::BTreeSet<usize> =
+                [shared(i), i + 1].into_iter().collect();
             assert_eq!(*set, expected, "token {i} routed set");
         }
 
@@ -1920,10 +1925,10 @@ mod tests {
             );
         }
 
-        assert!(
-            misses_union < misses_per_token,
-            "expected union to issue strictly fewer fetches than per-token; \
-             misses_per_token={misses_per_token} misses_union={misses_union}"
+        assert_eq!(
+            (misses_per_token, misses_union),
+            (8, 6),
+            "per-token must re-fetch the shared experts; the union fetches each once"
         );
     }
 

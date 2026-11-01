@@ -104,7 +104,57 @@ fn streamed_gpu_matches_resident_gpu() {
         let d = max_rel_diff(&resident.logits, &streamed.logits);
         assert!(d < 1e-4, "vram budget {vram}: logits differ by {d}");
         assert!(streamed.vram.uploads > 0, "streaming never engaged");
+        if vram == 1 {
+            assert!(
+                streamed.vram.evictions > 0,
+                "the 1-byte budget never evicted: {:?}",
+                streamed.vram
+            );
+        }
     }
+}
+
+/// `release_device_caches` (what a server calls on the old model before
+/// building a replacement) gives the expert cache's LRU tier back and
+/// leaves the engine working: decoding afterwards re-uploads on demand and
+/// produces the same tokens.
+#[test]
+fn releasing_device_caches_frees_experts_and_keeps_decoding() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let Some(reference) = run(&path, Some(streaming()), Some(64 << 20)) else {
+        return;
+    };
+    let mut loader = ModelLoader::load(&path).unwrap();
+    loader.set_streaming(streaming());
+    let store = loader.expert_store();
+    let model = build_glm_model(&loader).unwrap();
+    let mut engine = DeepSeekGpuInference::from_model(model, 64, store, Some(64 << 20)).unwrap();
+    engine.prefill_tokens(&PROMPT[..PROMPT.len() - 1]).unwrap();
+    assert!(engine.vram_cache_stats().resident_bytes > 0);
+    GpuInference::release_device_caches(&mut engine).unwrap();
+    let s = engine.vram_cache_stats();
+    assert_eq!(s.resident_bytes, 0, "the LRU tier was released: {s:?}");
+    let argmax = |l: &[f32]| {
+        l.iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap()
+            .0 as u32
+    };
+    let mut next = *PROMPT.last().unwrap();
+    let mut tokens = Vec::new();
+    for _ in 0..DECODE {
+        next = argmax(&engine.forward(next).unwrap());
+        tokens.push(next);
+    }
+    assert_eq!(
+        tokens, reference.tokens,
+        "decoding is unchanged after the release"
+    );
+    assert!(
+        engine.vram_cache_stats().uploads > s.uploads,
+        "experts were re-uploaded"
+    );
 }
 
 /// An expert already resident in VRAM is used from VRAM without going

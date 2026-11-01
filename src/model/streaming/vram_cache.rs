@@ -41,6 +41,11 @@ pub trait DeviceUploader {
     fn validate(&self, _expert: &MoeExpert) -> Result<(), String> {
         Ok(())
     }
+
+    /// Called after the cache freed memory to make room (the degrade
+    /// retry): wait until those frees have taken effect, so the retry can
+    /// reuse the memory. Defaults to nothing (frees are immediate).
+    fn settle(&mut self) {}
     /// Free a previously-uploaded expert's device memory.
     fn free(&mut self, handle: &Self::Handle);
 }
@@ -177,6 +182,7 @@ impl<H: Clone> VramExpertCache<H> {
                 // retry once. Pinned entries stay put — they are the hot set.
                 self.stats.degrade_retries += 1;
                 self.evict_all_lru(uploader);
+                uploader.settle();
                 uploader.upload(key, expert)?
             }
         };

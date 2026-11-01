@@ -99,6 +99,22 @@ fn moe_gpu_matches_cpu_and_reuses_vram_experts() {
     );
 }
 
+/// `release_device_caches` empties the routed-expert cache's LRU tier and
+/// the engine keeps producing the same logits (experts re-upload on demand).
+#[test]
+fn moe_gpu_release_device_caches_keeps_results() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let Some((before, mut engine)) = gpu_logits(&path, None) else {
+        return;
+    };
+    assert!(engine.vram_cache_stats().unwrap().resident_bytes > 0);
+    engine.release_device_caches().unwrap();
+    assert_eq!(engine.vram_cache_stats().unwrap().resident_bytes, 0);
+    engine.reset();
+    let after: Vec<Vec<f32>> = PROMPT.iter().map(|&t| engine.forward(t).unwrap()).collect();
+    assert_eq!(after, before, "same logits after releasing the cache");
+}
+
 /// With a budget too small to keep anything, every upload evicts the
 /// previous expert (freeing its device copy) and the output is unchanged:
 /// a freed expert is never used.

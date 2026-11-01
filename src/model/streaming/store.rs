@@ -223,10 +223,11 @@ impl WeightSource {
     /// file rather than copied out of the mmap.
     ///
     /// This is the expert-streaming hot path. Page-fault-driven copies ran at
-    /// 400-750 MB/s per node against drives measured at 6.7 GB/s; one
-    /// `read_exact_at` per tensor lets the device serve the range as a single
-    /// large request. On any I/O error it falls back to the mmap copy, so the
-    /// result is identical either way -- only the speed differs.
+    /// 400-750 MB/s per node against drives measured at 6.7 GB/s; positional
+    /// reads (split into parallel pieces, see `read_owned_split`) let the
+    /// device serve the range as large requests. Only where the platform has
+    /// no positional read is the mmap copied instead; an I/O error is
+    /// returned as an error naming the tensor (see `owned_from_read`).
     pub fn read_owned(&self, spec: &TensorSpec) -> Result<Vec<u8>, String> {
         self.read_owned_split(spec, crate::io::PARALLEL_READ_PIECE)
     }
@@ -356,8 +357,9 @@ pub struct StoreStats {
     /// Queued (not yet started) lookahead guesses dropped because the
     /// forward pass had moved past their layer (a demand fetch for a later
     /// layer started first; see `ExpertStore::get_many`).
-    /// `prefetch_submitted - prefetch_dropped` is what the pool actually
-    /// got to attempt.
+    /// (An upper bound on what the pool then attempted: requests it drops as
+    /// stale after an epoch bump, and duplicates `LoaderPool::submit`
+    /// dedups, are not subtracted.)
     pub prefetch_dropped: u64,
     /// Subset of `hits`: demand accesses served by waiting on a read another
     /// fetch (the prefetch pool, or a concurrent demand fetch) already had
@@ -486,6 +488,9 @@ enum Ready<'a> {
 /// when the read was owned by someone else (another demand fetch or the
 /// prefetch pool) and this fetch only subscribed to it.
 type Landed = ((usize, usize), Result<Arc<CachedExpert>, String>, bool);
+
+/// One recency-queue item: `(last_used stamp, key)`.
+type RecencyItem = (u64, (usize, usize));
 
 /// The state of one key in `CacheState::inflight`.
 #[derive(Debug)]
@@ -729,7 +734,44 @@ impl CacheState {
                 self.protected_bytes = self.protected_bytes.saturating_sub(b);
                 self.push_recency(false, stamp, key);
             }
-            let Some((_, victim_key)) = self.pop_lru(false).or_else(|| self.pop_lru(true)) else {
+            // Victim: the least-recently-used entry nobody outside the cache
+            // still holds — probationary first, then protected. A held entry
+            // (e.g. one this very `get_many` just fetched and is about to
+            // return) frees nothing when evicted, so evicting it only throws
+            // away a hot expert and lets the loop run on into the rest of
+            // the cache. Held entries are skipped and put back in place; if
+            // ONLY held entries remain, stop: the cache stays over budget
+            // until their holders drop them, and the next access evicts
+            // down (see `get_many_lru`).
+            let mut held: Vec<(bool, RecencyItem)> = Vec::new();
+            let victim = loop {
+                let next = self
+                    .pop_lru(false)
+                    .map(|item| (false, item))
+                    .or_else(|| self.pop_lru(true).map(|item| (true, item)));
+                let Some((protected, (stamp, key))) = next else {
+                    break None;
+                };
+                let in_use = self
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| Arc::strong_count(&e.expert) > 1);
+                if in_use {
+                    held.push((protected, (stamp, key)));
+                } else {
+                    break Some(key);
+                }
+            };
+            // Restore skipped items to the front of their queues, in their
+            // original order (they were popped oldest-first).
+            for (protected, item) in held.into_iter().rev() {
+                if protected {
+                    self.protected_order.push_front(item);
+                } else {
+                    self.probation.push_front(item);
+                }
+            }
+            let Some(victim_key) = victim else {
                 break;
             };
             if let Some(victim) = self.remove_entry(&victim_key) {
@@ -739,6 +781,9 @@ impl CacheState {
                 self.prefetched.remove(&victim_key);
                 self.stats.evictions += 1;
                 let victim = victim.expert;
+                // Only unheld entries are chosen, but keep the reclaim path
+                // for a holder that appeared since the check (none can while
+                // the lock is held; this is belt and braces).
                 if Arc::strong_count(&victim) == 1 {
                     debug_assert!(
                         self.stats.resident_bytes >= victim.bytes as u64,
@@ -2039,6 +2084,14 @@ impl ExpertStoreInner {
             // Arc has since dropped — reclaims are observable at the top of
             // each get_many call (implementation note).
             cache.drain_reclaimed();
+            // Eviction skips entries callers still hold, so the cache can be
+            // left over budget until they drop them; settle that now, before
+            // this call's own results are held.
+            if let Some(budget) = self.config.budget_bytes
+                && cache.stats.resident_bytes + cache.stats.pinned_bytes > budget
+            {
+                cache.evict_to_budget(budget);
+            }
             for (i, &e) in expert_ids.iter().enumerate() {
                 let key = (layer_idx, e);
                 if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
@@ -3239,7 +3292,14 @@ mod tests {
         assert_eq!(s.hits + s.misses, 6 * 150 * 2);
         // Let the prefetch pool drain (bump the epoch to cancel stale work).
         store.new_generation_epoch();
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // In-flight prefetch reads are not cancelled by the epoch bump; wait
+        // (bounded) for them to land rather than for a fixed time.
+        let t0 = std::time::Instant::now();
+        while !store.inner.cache.lock().unwrap().inflight.is_empty()
+            && t0.elapsed() < std::time::Duration::from_secs(10)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let _drain = store.get_many(0, &[0]).unwrap();
         let s = store.stats();
         assert!(s.resident_bytes <= (per_expert * 4) as u64, "{s:?}");
@@ -3508,20 +3568,21 @@ mod tests {
             },
         );
         store.register_layer(0, specs);
-        // Hold expert 1 and force its eviction: it lands in evicted_pending.
+        // Hold expert 1 and move it out of the LRU tier while held, exactly
+        // as an eviction or a pin transfer (`take_lru_entry_for_pin`) does:
+        // it lands in evicted_pending with its bytes still counted.
+        // (Ordinary eviction skips held entries, so it is set up directly.)
         let held = store.get_many(0, &[1]).unwrap().remove(0);
         drop(store.get_many(0, &[0]).unwrap());
-        assert!(
-            store
-                .inner
-                .cache
-                .lock()
-                .unwrap()
-                .evicted_pending
-                .iter()
-                .any(|p| Arc::ptr_eq(p, &held)),
-            "the held expert was evicted into evicted_pending"
-        );
+        {
+            let mut cache = store.inner.cache.lock().unwrap();
+            let entry = cache.remove_entry(&(0, 1)).expect("expert 1 is resident");
+            cache.evicted_pending.push(entry.expert);
+            assert!(
+                cache.evicted_pending.iter().any(|p| Arc::ptr_eq(p, &held)),
+                "the held expert sits in evicted_pending"
+            );
+        }
         let bytes_read_before = store.stats().bytes_read;
 
         let mut claims = claim_inflight(&store, (0, 1));
@@ -3532,6 +3593,10 @@ mod tests {
             let got = waiter.join().unwrap().unwrap();
             assert!(Arc::ptr_eq(&got[0], &held));
         });
+        // The simulated owner retires its `Landed` marker, as a real owner
+        // does when it re-locks (the marker holds the expert, which would
+        // otherwise keep it unevictable).
+        store.inner.cache.lock().unwrap().inflight.remove(&(0, 1));
         let s = store.stats();
         assert_eq!(s.inflight_waits, 1);
         assert_eq!(s.bytes_read, bytes_read_before, "the waiter read nothing");
@@ -3660,6 +3725,75 @@ mod tests {
             (s.hits, s.misses, s.inflight_waits, s.bytes_read),
             (1, 0, 1, 0),
             "{s:?}"
+        );
+    }
+
+    /// Eviction never throws away what the current call is about to
+    /// return: experts a `get_many` just fetched are still held by it, so
+    /// evicting them would free nothing and only cascade into the rest of
+    /// the cache. With a 4-expert budget, a protected hot set of 3 and a
+    /// fetch of 4 new experts, the 3 old (unheld) entries are evicted and the
+    /// 4 just fetched stay resident.
+    #[test]
+    fn eviction_spares_the_experts_the_current_fetch_holds() {
+        let (_dir, f, specs) = test_fixture_n(8);
+        let per_expert = (specs[0].gate.len + specs[0].up.len + specs[0].down.len) as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(4 * per_expert),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        for _ in 0..2 {
+            drop(store.get_many(0, &[0, 1, 2]).unwrap()); // 0-2 protected
+        }
+        let fresh = store.get_many(0, &[3, 4, 5, 6]).unwrap();
+        let s = store.stats();
+        assert_eq!(
+            s.evictions, 3,
+            "only the three unheld old entries go: {s:?}"
+        );
+        drop(fresh);
+        let before = store.stats();
+        drop(store.get_many(0, &[3, 4, 5, 6]).unwrap());
+        let after = store.stats();
+        assert_eq!(
+            after.hits - before.hits,
+            4,
+            "the fetched experts stayed resident"
+        );
+        assert!(after.resident_bytes <= 4 * per_expert, "{after:?}");
+    }
+
+    /// When every candidate is held, eviction stops instead of discarding
+    /// in-use experts; the next access after they are released brings the
+    /// cache back within budget.
+    #[test]
+    fn an_all_held_cache_settles_within_budget_on_the_next_access() {
+        let (_dir, f, specs) = test_fixture_n(6);
+        let per_expert = (specs[0].gate.len + specs[0].up.len + specs[0].down.len) as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(2 * per_expert),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let held = store.get_many(0, &[0, 1, 2, 3]).unwrap(); // over budget, all held
+        assert_eq!(store.stats().evictions, 0, "nothing unheld to evict");
+        drop(held);
+        drop(store.get_many(0, &[0]).unwrap());
+        let s = store.stats();
+        assert!(
+            s.resident_bytes <= 2 * per_expert,
+            "settled within budget: {s:?}"
         );
     }
 

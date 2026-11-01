@@ -2902,6 +2902,14 @@ impl GpuOnlyInference {
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for GpuOnlyInference {
+    fn release_device_caches(&mut self) -> BackendResult<()> {
+        let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+        self.expert_vram.evict_all_lru(&mut uploader);
+        self.stream
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+    }
+
     /// The routed-expert VRAM cache's counters (`None` for a model without
     /// MoE layers).
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {

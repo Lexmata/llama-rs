@@ -331,13 +331,23 @@ pub trait GpuInference: Send {
     /// Current sequence position (number of tokens processed so far).
     fn position(&self) -> usize;
 
-    /// VRAM expert-cache counters (spec §3), for backends that stream MoE
-    /// experts through a device-side cache. Default `None`; only the CUDA
-    /// DeepSeek fused path (`DeepSeekGpuInference`) overrides this. Lets
-    /// callers (tests, diagnostics) confirm the streamed path actually
-    /// uploaded/evicted experts rather than silently falling back.
+    /// VRAM expert-cache counters (spec §3), for backends that keep MoE
+    /// experts in a device-side cache. Default `None`; the CUDA engines with
+    /// a VRAM expert cache override this. Lets callers (tests, diagnostics)
+    /// confirm the cached path actually uploaded/evicted experts rather than
+    /// silently falling back.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         None
+    }
+
+    /// Give back device memory this engine holds only as a re-fillable cache
+    /// (the evictable tier of a VRAM expert cache), and wait until it is
+    /// actually free. The engine stays fully usable: evicted experts are
+    /// re-uploaded on demand. Called before something else needs the memory,
+    /// e.g. a server building a replacement model while this one is still
+    /// loaded. Default: nothing to release.
+    fn release_device_caches(&mut self) -> BackendResult<()> {
+        Ok(())
     }
 
     /// Whether this backend can serve [`Self::hidden_states`].
@@ -640,6 +650,15 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// reach them through the `dyn Model` handle without downcasting.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         self.gpu.lock().ok().and_then(|gpu| gpu.vram_cache_stats())
+    }
+
+    /// Delegates to the wrapped `GpuInference::release_device_caches`.
+    fn release_device_caches(&self) {
+        if let Ok(mut gpu) = self.gpu.lock()
+            && let Err(e) = gpu.release_device_caches()
+        {
+            tracing::warn!("releasing device caches failed: {e}");
+        }
     }
 
     /// MTP speculative decoding driven by the wrapped engine's own

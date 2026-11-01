@@ -2032,6 +2032,19 @@ unsafe fn dot_sign_bits_neon(values: &[f32], bits: &[u64], count: usize) -> f32 
 
 #[cfg(test)]
 mod tests {
+    /// Whether the dispatched kernels in these tests actually run SIMD on
+    /// this host; if not they compare scalar against scalar, so say so
+    /// rather than pass silently.
+    fn note_if_simd_unavailable(test: &str) {
+        #[cfg(target_arch = "x86_64")]
+        if !super::has_avx2_fma() {
+            eprintln!(
+                "{test}: AVX2+FMA unavailable on this host; the SIMD kernels were not exercised"
+            );
+        }
+        let _ = test;
+    }
+
     /// A rounding-error scale for comparing a SIMD dot against its scalar
     /// reference: the sum of the MAGNITUDES of every product the kernels
     /// accumulate, `sum_i |term_i| * |x_i|`. Each block is dequantized with
@@ -2071,6 +2084,7 @@ mod tests {
     /// rounding (the SIMD kernels only reorder the summation).
     #[test]
     fn dot_q4_k_and_q6_k_simd_match_scalar() {
+        note_if_simd_unavailable("dot_q4_k_and_q6_k_simd_match_scalar");
         use crate::tensor::quant::{BlockQ4K, BlockQ6K};
         let mut state = 0x1234_5678_9ABC_DEF1u64;
         let mut byte = move || {
@@ -2135,6 +2149,7 @@ mod tests {
     /// rounding.
     #[test]
     fn dot_q5_k_and_q4_0_simd_match_scalar() {
+        note_if_simd_unavailable("dot_q5_k_and_q4_0_simd_match_scalar");
         use crate::tensor::quant::{BlockQ4_0, BlockQ5K};
         let mut state = 0x0BAD_C0DE_F00D_1234u64;
         let mut byte = move || {
@@ -2200,6 +2215,7 @@ mod tests {
     /// magnitude sum, never a real deviation.
     #[test]
     fn dot_q8_0_simd_matches_scalar() {
+        note_if_simd_unavailable("dot_q8_0_simd_matches_scalar");
         use crate::tensor::quant::BlockQ8_0;
         let mut state = 0x9E37_79B9_7F4A_7C15u64;
         let mut rnd = move || {

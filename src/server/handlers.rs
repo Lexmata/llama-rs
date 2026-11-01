@@ -218,7 +218,7 @@ impl RequestQueue {
     fn release_slot(&self) {
         let _ = self
             .queue_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
     }
 
     fn promote_to_active(&self) {
@@ -228,7 +228,7 @@ impl RequestQueue {
     fn release_active(&self) {
         let _ = self
             .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
     }
 
     /// Try to enqueue a request, returning the guard that owns the slot.
@@ -850,6 +850,14 @@ pub async fn reload_model_from_path(
     let loader = ModelLoader::load(model_path)?;
     let model_config = loader.config().clone();
     let model = loader.build_model()?;
+
+    // The current model stays loaded until the swap below, so the new one is
+    // built next to it. Give back what the current model holds only as a
+    // re-fillable device cache (a GPU engine's VRAM expert cache can occupy
+    // most of the free VRAM) first, so the replacement's upload — and its own
+    // free-VRAM sizing — is not starved by it. The current model keeps
+    // serving; evicted experts are re-uploaded on demand.
+    state.model.read().await.release_device_caches();
 
     let (gpu_model, backend) =
         super::api::select_model_and_backend(model, &model_config, state.use_gpu);

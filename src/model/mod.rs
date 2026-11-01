@@ -786,6 +786,13 @@ pub trait Model: Send + Sync {
     fn vram_cache_stats(&self) -> Option<streaming::VramCacheStats> {
         None
     }
+
+    /// Give back device memory held only as a re-fillable cache (a GPU
+    /// engine's VRAM expert cache), before something else needs it — e.g. a
+    /// server building a replacement model while this one is still loaded.
+    /// The model stays usable. Default: nothing to release;
+    /// `backend::GpuModelWrapper` delegates to its engine.
+    fn release_device_caches(&self) {}
 }
 
 #[cfg(test)]

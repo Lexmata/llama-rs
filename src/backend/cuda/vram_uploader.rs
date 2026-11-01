@@ -146,9 +146,6 @@ impl StagingRing {
         })
     }
 
-    /// Max bytes a single `upload_bytes` call can stage. Tensors larger than
-    /// this fall back to the synchronous path (`upload_expert_weight_via_ring`
-    /// in `dequant_weights.rs`).
     /// Block until every upload enqueued on the copy stream has completed
     /// (and frees enqueued there have taken effect).
     pub fn synchronize(&self) -> Result<(), crate::backend::BackendError> {
@@ -157,6 +154,9 @@ impl StagingRing {
         })
     }
 
+    /// Max bytes a single `upload_bytes` call can stage. Tensors larger than
+    /// this fall back to the synchronous path (`upload_expert_weight_via_ring`
+    /// in `dequant_weights.rs`).
     pub fn slot_bytes(&self) -> usize {
         self.slot_bytes
     }
@@ -363,6 +363,16 @@ impl DeviceUploader for GpuExpertUploader<'_> {
         uploaded_device_bytes(&expert.gate_proj)
             + uploaded_device_bytes(&expert.up_proj)
             + uploaded_device_bytes(&expert.down_proj)
+    }
+
+    /// Device frees are stream-ordered — on the store's stream, and (for
+    /// staging-ring uploads) the ring's copy stream — so wait for both
+    /// before the degrade retry allocates again.
+    fn settle(&mut self) {
+        if let Some(ring) = self.ring.as_deref() {
+            let _ = ring.synchronize();
+        }
+        let _ = self.store.stream().synchronize();
     }
 
     fn free(&mut self, handle: &ExpertVramNames) {
