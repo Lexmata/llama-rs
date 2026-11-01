@@ -207,4 +207,42 @@ fn a_failed_sequence_cache_allocation_evicts_experts_and_retries() {
         engine.expert_vram_budget() <= budget_before,
         "the default budget was re-derived with the new set resident"
     );
+
+    // The re-derivation itself, observably: start the default budget at 1
+    // byte, admit another sequence, and it must be re-derived from free
+    // VRAM (far above 1 byte on any real device) with the pinned sub-tier
+    // restored to a quarter of it.
+    engine.set_default_expert_vram_budget_for_test(1);
+    let _third = engine.take_sequence_cache().unwrap();
+    let rederived = engine.expert_vram_budget();
+    assert!(
+        rederived > 1 << 20,
+        "admission did not re-derive the budget: {rederived}"
+    );
+}
+
+/// An explicit `--streaming-vram-budget` is the user's: admitting more
+/// sequences never re-derives it.
+#[test]
+fn an_explicit_vram_budget_is_kept_across_sequence_admissions() {
+    const BUDGET: u64 = 48 << 20;
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let mut loader = ModelLoader::load(&path).unwrap();
+    loader.set_streaming(streaming());
+    let store = loader.expert_store();
+    let model = build_glm_model(&loader).unwrap();
+    let mut engine = match DeepSeekGpuInference::from_model(model, 64, store, Some(BUDGET)) {
+        Ok(e) => e,
+        Err(e) => {
+            if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                panic!("LLAMA_RS_REQUIRE_CUDA=1 but the fused engine failed: {e}");
+            }
+            eprintln!("skipping: no usable CUDA device ({e})");
+            return;
+        }
+    };
+    let _first = engine.take_sequence_cache().unwrap();
+    let _second = engine.take_sequence_cache().unwrap();
+    let _third = engine.take_sequence_cache().unwrap();
+    assert_eq!(engine.expert_vram_budget(), BUDGET);
 }

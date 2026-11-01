@@ -1214,6 +1214,12 @@ impl GpuOnlyInference {
             moe_count,
         );
 
+        // Unlike the DeepSeek/V4 fused paths there is no 12 GiB cap (that is
+        // those paths' historical default for streamed checkpoints far larger
+        // than VRAM; here every expert is already in host RAM and the cache
+        // is the only consumer of the remaining VRAM) and no pinned sub-tier
+        // (nothing feeds this engine a routing-heat map to pin from).
+        //
         // VRAM for routed experts kept between tokens: the caller's cap if
         // given, else three quarters of what is still free once every
         // resident weight, cache and scratch buffer above is allocated, after

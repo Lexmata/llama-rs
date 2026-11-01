@@ -3059,16 +3059,18 @@ impl DeepSeekGpuInference {
         // The default expert budget was sized for the caches that existed
         // when it was derived. Re-derive it now that another sequence's set
         // is resident, so the cache does not refill into memory that no
-        // longer exists and then flush itself on every failed upload. (It
-        // also lets the budget grow back once earlier sequences' caches have
-        // been released.)
+        // longer exists and then flush itself on every failed upload.
+        // (Released sequences' memory is picked up at the NEXT admission —
+        // nothing re-derives on release.) The pinned sub-tier keeps its
+        // quarter of the budget, so a tight moment does not shrink it for
+        // good.
         if self.expert_store.is_some() && !self.vram_budget_explicit {
             let s = self.vram_cache.stats();
             let budget = default_expert_vram_budget(
                 self.stream.context(),
                 s.resident_bytes + s.pinned_bytes,
             );
-            self.vram_cache.set_budget(budget);
+            self.vram_cache.set_budgets(budget, budget / 4);
         }
         Ok(cache)
     }
@@ -3084,6 +3086,13 @@ impl DeepSeekGpuInference {
     #[doc(hidden)]
     pub fn expert_vram_budget(&self) -> u64 {
         self.vram_cache.budget()
+    }
+
+    /// Test seam: overwrite the current budget WITHOUT making it explicit,
+    /// so the next sequence admission's re-derivation is observable.
+    #[doc(hidden)]
+    pub fn set_default_expert_vram_budget_for_test(&mut self, bytes: u64) {
+        self.vram_cache.set_budgets(bytes, bytes / 4);
     }
 
     /// Allocate a fresh, zeroed K/V (+ DSA key) cache set for one sequence.

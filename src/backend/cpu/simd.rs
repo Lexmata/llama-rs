@@ -2032,6 +2032,41 @@ unsafe fn dot_sign_bits_neon(values: &[f32], bits: &[u64], count: usize) -> f32 
 
 #[cfg(test)]
 mod tests {
+    /// A rounding-error scale for comparing a SIMD dot against its scalar
+    /// reference: the sum of the MAGNITUDES of every product the kernels
+    /// accumulate, `sum_i |term_i| * |x_i|`. Each block is dequantized with
+    /// its scales made non-negative (and a K-quant's `dmin` negated, so its
+    /// min term ADDS), so the decoded values are exactly those term
+    /// magnitudes with nothing cancelling. Summation-order differences are
+    /// bounded by a few ULPs of this.
+    fn term_magnitude<B: Copy, const N: usize>(
+        blocks: &[B],
+        x: &[f32],
+        positive: impl Fn(B) -> B,
+        dequant: fn(&B, &mut [f32; N]),
+    ) -> f32 {
+        let mut out = [0.0f32; N];
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(b, &blk)| {
+                dequant(&positive(blk), &mut out);
+                out.iter()
+                    .zip(&x[b * N..(b + 1) * N])
+                    .map(|(w, v)| w.abs() * v.abs())
+                    .sum::<f32>()
+            })
+            .sum()
+    }
+
+    fn abs_f16(h: half::f16) -> half::f16 {
+        half::f16::from_f32(h.to_f32().abs())
+    }
+
+    fn neg_abs_f16(h: half::f16) -> half::f16 {
+        half::f16::from_f32(-h.to_f32().abs())
+    }
+
     /// The dispatched Q4_K / Q6_K dots match their scalar kernels to float
     /// rounding (the SIMD kernels only reorder the summation).
     #[test]
@@ -2064,15 +2099,33 @@ mod tests {
                     d: half::f16::from_f32(0.002 + (byte() as f32) * 1e-5),
                 })
                 .collect();
-            let mag: f32 = x.iter().map(|v| v.abs()).sum::<f32>() * 64.0 * 0.05;
+            let mag4 = term_magnitude(
+                &q4,
+                &x,
+                |mut b: BlockQ4K| {
+                    b.d = abs_f16(b.d);
+                    b.dmin = neg_abs_f16(b.dmin);
+                    b
+                },
+                crate::tensor::quant::dequantize_q4_k,
+            );
+            let mag6 = term_magnitude(
+                &q6,
+                &x,
+                |mut b: BlockQ6K| {
+                    b.d = abs_f16(b.d);
+                    b
+                },
+                crate::tensor::quant::dequantize_q6_k,
+            );
             let (f4, s4) = (super::dot_q4_k(&q4, &x), super::dot_q4_k_scalar(&q4, &x));
             assert!(
-                (f4 - s4).abs() <= mag * 1e-6 + 1e-5,
+                (f4 - s4).abs() <= mag4 * 1e-6 + 1e-6,
                 "q4_k n_blocks={n_blocks}: simd {f4} vs scalar {s4}"
             );
             let (f6, s6) = (super::dot_q6_k(&q6, &x), super::dot_q6_k_scalar(&q6, &x));
             assert!(
-                (f6 - s6).abs() <= mag * 1e-6 + 1e-5,
+                (f6 - s6).abs() <= mag6 * 1e-6 + 1e-6,
                 "q6_k n_blocks={n_blocks}: simd {f6} vs scalar {s6}"
             );
         }
@@ -2094,7 +2147,6 @@ mod tests {
             let x: Vec<f32> = (0..n_blocks * 256)
                 .map(|i| ((i * 37 % 101) as f32 - 50.0) * 0.03)
                 .collect();
-            let mag: f32 = x.iter().map(|v| v.abs()).sum::<f32>() * 64.0 * 0.05;
             let q5: Vec<BlockQ5K> = (0..n_blocks)
                 .map(|_| BlockQ5K {
                     d: half::f16::from_f32(0.01 + (byte() as f32) * 1e-4),
@@ -2104,9 +2156,19 @@ mod tests {
                     qs: std::array::from_fn(|_| byte()),
                 })
                 .collect();
+            let mag5 = term_magnitude(
+                &q5,
+                &x,
+                |mut b: BlockQ5K| {
+                    b.d = abs_f16(b.d);
+                    b.dmin = neg_abs_f16(b.dmin);
+                    b
+                },
+                crate::tensor::quant::dequantize_q5_k,
+            );
             let (f, sl) = (super::dot_q5_k(&q5, &x), super::dot_q5_k_scalar(&q5, &x));
             assert!(
-                (f - sl).abs() <= mag * 1e-6 + 1e-5,
+                (f - sl).abs() <= mag5 * 1e-6 + 1e-6,
                 "q5_k n_blocks={n_blocks}: simd {f} vs scalar {sl}"
             );
             let q40: Vec<BlockQ4_0> = (0..n_blocks * 8)
@@ -2115,9 +2177,18 @@ mod tests {
                     qs: std::array::from_fn(|_| byte()),
                 })
                 .collect();
+            let mag40 = term_magnitude(
+                &q40,
+                &x,
+                |mut b: BlockQ4_0| {
+                    b.d = abs_f16(b.d);
+                    b
+                },
+                crate::tensor::quant::dequantize_q4_0,
+            );
             let (f, sl) = (super::dot_q4_0(&q40, &x), super::dot_q4_0_scalar(&q40, &x));
             assert!(
-                (f - sl).abs() <= mag * 1e-6 + 1e-5,
+                (f - sl).abs() <= mag40 * 1e-6 + 1e-6,
                 "q4_0 n_blocks={n_blocks}: simd {f} vs scalar {sl}"
             );
         }

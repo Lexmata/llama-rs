@@ -106,7 +106,12 @@ fn deliver_all(out: &[Arc<CachedExpert>], ready: Ready<'_>) -> Result<(), String
         Ready::Parallel(f) => {
             catch_fetch_panic(|| out.par_iter().enumerate().for_each(|(i, x)| f(i, x)))
         }
-        Ready::Serial(f) => out.iter().enumerate().try_for_each(|(i, x)| f(i, x)),
+        // A panic is reported as an `Err` here too, as on the miss path
+        // (`deliver`), so the contract does not depend on cache residency.
+        Ready::Serial(f) => {
+            catch_fetch_panic(|| out.iter().enumerate().try_for_each(|(i, x)| f(i, x)))
+                .and_then(|r| r)
+        }
     }
 }
 
@@ -1090,6 +1095,13 @@ impl ExpertStore {
 
     /// [`Self::get_many_with`] for a caller whose per-expert work must run
     /// on ITS OWN thread — e.g. uploading to a device through `&mut` state.
+    ///
+    /// The callback runs while this fetch still owns in-flight reads that
+    /// other fetches may be waiting on, so it must not block on the GLOBAL
+    /// rayon pool (`join`, `par_iter`, …) when called from a rayon worker:
+    /// the worker could pick up a job that waits on one of those reads on
+    /// the same stack. (The CUDA callers run on the forward thread and do
+    /// plain host copies and device launches.)
     /// `on_ready(position, expert)` is called on the calling thread, exactly
     /// once per requested position, in arrival order: resident experts
     /// first (while the misses' reads are already in flight), then each

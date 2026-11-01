@@ -1748,10 +1748,11 @@ mod tests {
 
     /// The same bit-identity, through the BATCHED task split: run on a rayon
     /// worker (as inside the MoE expert loop) with rows wide enough that
-    /// each task covers several rows and the last chunk is ragged, so the
-    /// multi-row indexing in `dot_decoded_rows` and the fused dispatchers is
-    /// what is checked — the libtest thread alone only ever sees one-row
-    /// tasks.
+    /// each task covers several rows and the last chunk is ragged — the
+    /// libtest thread alone only ever sees one-row tasks. BF16 exercises the
+    /// decoded-row path's multi-row indexing; a Q4_K matrix exercises the
+    /// fused-kernel dispatch under the same batching, compared bit-for-bit
+    /// against the same call made off the pool (one-row tasks).
     #[test]
     fn batched_row_tasks_are_bit_identical_inside_a_worker() {
         let (k, rows) = (8192usize, 37usize); // BF16: 16 KiB rows
@@ -1770,6 +1771,21 @@ mod tests {
         dequantize(&w, &mut w_f32).unwrap();
         let wf = w_f32.as_f32().unwrap().to_vec();
         let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+        // Q4_K: finite scales, varied quants; reference computed off the
+        // pool (one-row tasks).
+        let mut q4k: Vec<u8> = (0..DType::Q4K.size_for_elements(k * rows))
+            .map(|i| (i * 131 % 251) as u8)
+            .collect();
+        for blk in q4k
+            .as_chunks_mut::<{ crate::tensor::quant::BlockQ4K::TYPE_SIZE }>()
+            .0
+        {
+            blk[..2].copy_from_slice(&half::f16::from_f32(0.01).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(0.005).to_bits().to_le_bytes());
+        }
+        let wq = Tensor::new(q4k.clone(), vec![k, rows], DType::Q4K).unwrap();
+        let mut q_ref = Tensor::zeros(vec![rows], DType::F32);
+        vec_mat_q(&xt, &wq, &mut q_ref).unwrap();
         rayon::scope(|sc| {
             sc.spawn(|_| {
                 let per_task = min_rows_per_task(raw.len(), rows);
@@ -1779,6 +1795,21 @@ mod tests {
                 vec_mat_q(&xt, &w, &mut out).unwrap();
                 let mut out2 = vec![0.0f32; rows];
                 fused_matvec_dispatch(DType::BF16, &raw, &x, &mut out2, rows, k).unwrap();
+                assert!(
+                    min_rows_per_task(q4k.len(), rows) > 1,
+                    "the Q4_K matvec must batch too"
+                );
+                let mut q_out = Tensor::zeros(vec![rows], DType::F32);
+                vec_mat_q(&xt, &wq, &mut q_out).unwrap();
+                for (j, (a, b)) in q_out
+                    .as_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(q_ref.as_f32().unwrap())
+                    .enumerate()
+                {
+                    assert_eq!(a.to_bits(), b.to_bits(), "Q4_K row {j}");
+                }
                 for j in 0..rows {
                     let row = &wf[j * k..(j + 1) * k];
                     let want = super::super::simd::dot_f32(&x, row);

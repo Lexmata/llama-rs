@@ -271,6 +271,20 @@ impl<H: Clone> VramExpertCache<H> {
         self.pin_budget_bytes = self.pin_budget_bytes.min(budget_bytes);
     }
 
+    /// Change both budgets at once (the pinned sub-tier is clamped to the
+    /// total, as in [`Self::new`]). Unlike [`Self::set_budget`], this can
+    /// raise the pin budget again, so re-sizing to a smaller budget and
+    /// later back up does not leave hot-expert pinning permanently reduced.
+    pub fn set_budgets(&mut self, budget_bytes: u64, pin_budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+        self.pin_budget_bytes = pin_budget_bytes.min(budget_bytes);
+    }
+
+    /// Current pinned sub-tier budget.
+    pub fn pin_budget(&self) -> u64 {
+        self.pin_budget_bytes
+    }
+
     /// Designate `keys` as the hot set (spec §3: pinned-hot sub-tier fed by
     /// the ExpertStore heat map). A designated key that later misses is
     /// routed into the never-evicted pinned tier when it fits under
