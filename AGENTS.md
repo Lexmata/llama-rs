@@ -52,7 +52,7 @@ The CUDA backend's primary inference engine is `backend/cuda/gpu_only.rs` (`GpuO
 - **Quantized weights** are dequantized on-GPU via `dequant_weights.rs`
 - **Fused kernels** for RMS norm, RoPE, softmax, SiLU, and element-wise ops
 - **DeltaNet** recurrent layers execute entirely on GPU with custom kernels
-- **MoE** expert routing and dispatch run on GPU with weight streaming for active experts
+- **MoE** expert routing and dispatch run on GPU; routed experts are uploaded on demand into a VRAM expert cache (sized from the VRAM free after load) and reused across tokens
 - **Attention** uses a hybrid CPU roundtrip for correctness with Qwen3Next-specific features (QK norm, partial RoPE, attention gating)
 
 Other GPU backends (Metal, DX12, Vulkan) use the generic `TransformerLayer::forward()` path from `model/layers.rs`, which dispatches to each backend's `Backend` trait implementation and falls back to CPU for unimplemented operations.
