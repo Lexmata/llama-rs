@@ -83,10 +83,16 @@ fn deliver<'scope>(
             cs.spawn(move |_| f(i, &entry));
         }
         Ready::Serial(f) => {
-            if serial_err.is_none()
-                && let Err(e) = f(i, entry)
-            {
-                *serial_err = Some(e);
+            if serial_err.is_none() {
+                // A panic is caught HERE, not at the fetch's outer boundary:
+                // this runs inline in the receive loop, and unwinding out of
+                // it would skip the bookkeeping for reads already landed
+                // (leaving their in-flight markers behind forever). It is
+                // reported like an `Err`, after the fetch completes.
+                match catch_fetch_panic(|| f(i, entry)) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) | Err(e) => *serial_err = Some(e),
+                }
             }
         }
     }
@@ -2194,12 +2200,16 @@ impl ExpertStoreInner {
                             // key must not deadlock.
                             claims.resolve(key, &res);
                         }
-                        if let Ok(entry) = &res {
+                        // Record the read BEFORE handing it out, so the
+                        // re-lock below accounts and inserts it whatever the
+                        // callback does.
+                        let landed = res.as_ref().ok().map(Arc::clone);
+                        fetched.push((key, res, was_awaited));
+                        if let Some(entry) = landed {
                             for i in positions_of(key.1) {
-                                deliver(&mut ready, &mut serial_err, cs, i, entry);
+                                deliver(&mut ready, &mut serial_err, cs, i, &entry);
                             }
                         }
-                        fetched.push((key, res, was_awaited));
                     }
                 });
             });
@@ -2255,11 +2265,17 @@ impl ExpertStoreInner {
                 if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
                     // Raced with a concurrent `pin_experts` that installed
                     // this key into the pinned tier while our fetch was in
-                    // flight: the pinned copy wins, our redundant fetch is
-                    // discarded (not stored, not double-accounted), and we
-                    // count as a pinned hit rather than an LRU insert.
-                    cache.stats.hits += 1;
-                    cache.stats.pin_hits += 1;
+                    // flight: the pinned copy wins and our redundant copy is
+                    // discarded (not stored, not double-accounted). If WE did
+                    // the read it is still our miss (its `bytes_read` was
+                    // charged above); a read we only waited on is a pinned
+                    // hit.
+                    if awaited {
+                        cache.stats.hits += 1;
+                        cache.stats.pin_hits += 1;
+                    } else {
+                        cache.stats.misses += 1;
+                    }
                     if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
@@ -3529,7 +3545,10 @@ mod tests {
     /// interleave (one waits on the other's read, or they run one after the
     /// other), the expert is read once and attributed once — one miss for
     /// the read, one hit for the other access — never two misses or a miss
-    /// credited to the fetch that only waited.
+    /// credited to the fetch that only waited. (Whether a given iteration
+    /// overlaps is up to the scheduler; the overlap windows are pinned
+    /// deterministically by `a_landed_but_uninserted_read_is_taken_not_reread`
+    /// and `waiting_on_an_inserted_read_does_not_promote`.)
     #[test]
     fn racing_demand_fetches_read_once_and_attribute_one_miss() {
         for _ in 0..100 {
@@ -3558,6 +3577,78 @@ mod tests {
                 "{s:?}"
             );
         }
+    }
+
+    /// A serial `on_ready` that panics on a freshly read expert is reported
+    /// as an `Err`, and the read is still recorded: no in-flight marker is
+    /// left behind, the expert is cached, and `hits + misses` matches the
+    /// accesses made.
+    #[test]
+    fn a_panicking_serial_callback_leaves_no_inflight_state() {
+        let (_dir, f, specs) = test_fixture_n(3);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let err = store
+            .get_many_each(0, &[1, 2], false, &mut |_, _| panic!("serial boom"))
+            .unwrap_err();
+        assert!(err.contains("serial boom"), "{err}");
+        assert!(
+            store.inner.cache.lock().unwrap().inflight.is_empty(),
+            "no marker may outlive the fetch"
+        );
+        let s = store.stats();
+        assert_eq!((s.hits, s.misses), (0, 2), "{s:?}");
+        let before = store.stats();
+        drop(store.get_many(0, &[1, 2]).unwrap());
+        assert_eq!(
+            store.stats().hits,
+            before.hits + 2,
+            "both reads were cached"
+        );
+    }
+
+    /// Deterministic cover for the window the racing test can only hit by
+    /// chance: a demand owner's read has landed (published as `Landed`) but
+    /// is not yet inserted. A fetch arriving then takes that copy as a wait
+    /// — no second read, counted as a hit + `inflight_waits` — instead of
+    /// reading the bytes again.
+    #[test]
+    fn a_landed_but_uninserted_read_is_taken_not_reread() {
+        let (_dir, f, specs) = test_fixture_n(3);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs.clone());
+        let entry = store.inner.materialize_owned(&specs[2]).unwrap();
+        let mut claims = claim_inflight(&store, (0, 2));
+        // The owner's receive loop publishes as `Landed` (demand owner).
+        claims.resolve((0, 2), &Ok(Arc::clone(&entry)));
+        assert!(matches!(
+            store.inner.cache.lock().unwrap().inflight.get(&(0, 2)),
+            Some(Inflight::Landed(_))
+        ));
+        let got = store.get_many(0, &[2]).unwrap();
+        assert!(Arc::ptr_eq(&got[0], &entry), "took the landed copy");
+        let s = store.stats();
+        assert_eq!(
+            (s.hits, s.misses, s.inflight_waits, s.bytes_read),
+            (1, 0, 1, 0),
+            "{s:?}"
+        );
     }
 
     /// Waiting on another fetch's read of a cold expert is one disk read, not
