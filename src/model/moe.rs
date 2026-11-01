@@ -674,6 +674,78 @@ impl ExpertBank {
         }
     }
 
+    /// Run every routed expert in `ids` on the single-token input `x` and
+    /// return each one's output, indexed by selection POSITION (so
+    /// `out[p]` is expert `ids[p]`'s output — duplicates included).
+    ///
+    /// Experts run in parallel. For a streamed bank the compute is
+    /// overlapped with the fetch ([`ExpertStore::get_many_with`]): resident
+    /// experts start computing immediately and each missing expert starts
+    /// the moment its own read lands, so a decode step costs roughly
+    /// `max(fetch, compute)` rather than `fetch + compute`.
+    ///
+    /// Only the ORDER experts finish in varies; each output is written to its
+    /// own position slot, so a caller that reduces `out` in position order
+    /// gets bit-identical results to the sequential resolve-then-compute
+    /// path. `speculative` suppresses routing heat exactly like
+    /// [`Self::resolve_speculative`].
+    ///
+    /// [`ExpertStore::get_many_with`]: crate::model::streaming::ExpertStore::get_many_with
+    pub(crate) fn forward_routed(
+        &self,
+        ids: &[usize],
+        x: &Tensor,
+        backend: &dyn Backend,
+        speculative: bool,
+    ) -> Result<Vec<Vec<f32>>, crate::backend::BackendError> {
+        use crate::backend::BackendError;
+        type Slot = std::sync::Mutex<Option<Result<Vec<f32>, BackendError>>>;
+        let slots: Vec<Slot> = (0..ids.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        let run = |position: usize, expert: &MoeExpert| {
+            let out = expert
+                .forward(x, backend)
+                .and_then(|t| Ok(t.as_f32()?.to_vec()));
+            *slots[position].lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
+        };
+        match self {
+            Self::Resident(v) => {
+                if let Some(&bad) = ids.iter().find(|&&id| id >= v.len()) {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "routed expert {bad} out of range ({} experts)",
+                        v.len()
+                    )));
+                }
+                ids.par_iter()
+                    .enumerate()
+                    .for_each(|(position, &id)| run(position, &v[id]));
+            }
+            Self::Streamed {
+                store, layer_idx, ..
+            } => {
+                store
+                    .get_many_with(*layer_idx, ids, speculative, &|position, cached| {
+                        run(position, &cached.expert)
+                    })
+                    .map_err(BackendError::Streaming)?;
+            }
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(position, slot)| {
+                slot.into_inner()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .unwrap_or_else(|| {
+                        Err(BackendError::Streaming(format!(
+                            "routed expert at position {position} was never computed"
+                        )))
+                    })
+            })
+            .collect()
+    }
+
     pub fn as_resident(&self) -> Option<&Vec<MoeExpert>> {
         match self {
             Self::Resident(v) => Some(v),
@@ -828,25 +900,58 @@ pub(crate) fn fill_union_expert_slots(
             // union resident (spec §2). Each chunk's experts are applied to
             // every token/position routing to them, then the chunk's Arcs
             // are dropped before the next `get_many`.
+            //
+            // Within a chunk, each expert is applied to all of its routed
+            // tokens the moment it is available (`get_many_with`): resident
+            // experts at once, missing ones as their reads land, different
+            // experts in parallel. Each (token, position) slot is written by
+            // exactly one expert, so the fill order cannot change the result.
+            let slot_cells: Vec<Vec<std::sync::Mutex<Option<Vec<f32>>>>> = per_token_ids
+                .iter()
+                .map(|idx| idx.iter().map(|_| std::sync::Mutex::new(None)).collect())
+                .collect();
+            let first_err: std::sync::Mutex<Option<crate::backend::BackendError>> =
+                std::sync::Mutex::new(None);
             for chunk in store.chunk_union_by_budget(*layer_idx, &union) {
-                let fetched = store
-                    .get_many(*layer_idx, &chunk)
-                    .map_err(crate::backend::BackendError::Streaming)?;
-                let chunk_map: std::collections::HashMap<usize, &MoeExpert> = chunk
-                    .iter()
-                    .zip(fetched.iter())
-                    .map(|(&id, cached)| (id, &cached.expert))
-                    .collect();
-
-                for t in 0..n {
-                    for (position, &id) in per_token_ids[t].iter().enumerate() {
-                        if let Some(expert) = chunk_map.get(&id) {
-                            let out = expert.forward(token_inputs[t], backend)?;
-                            slots[t][position] = Some(out.as_f32()?.to_vec());
+                store
+                    .get_many_with(*layer_idx, &chunk, false, &|chunk_pos, cached| {
+                        let id = chunk[chunk_pos];
+                        for t in 0..n {
+                            for (position, &rid) in per_token_ids[t].iter().enumerate() {
+                                if rid != id {
+                                    continue;
+                                }
+                                let out = cached
+                                    .expert
+                                    .forward(token_inputs[t], backend)
+                                    .and_then(|o| Ok(o.as_f32()?.to_vec()));
+                                match out {
+                                    Ok(v) => {
+                                        *slot_cells[t][position]
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner()) = Some(v)
+                                    }
+                                    Err(e) => {
+                                        first_err
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .get_or_insert(e);
+                                    }
+                                }
+                            }
                         }
-                    }
+                    })
+                    .map_err(crate::backend::BackendError::Streaming)?;
+                if let Some(e) = first_err.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    return Err(e);
                 }
-                // `fetched` (and its Arcs) drop here.
+                // The chunk's Arcs dropped inside `get_many_with`'s return
+                // value above, before the next chunk is fetched.
+            }
+            for (t, row) in slot_cells.into_iter().enumerate() {
+                for (position, cell) in row.into_iter().enumerate() {
+                    slots[t][position] = cell.into_inner().unwrap_or_else(|p| p.into_inner());
+                }
             }
         }
     }
@@ -967,27 +1072,16 @@ impl MoeLayer {
                 Tensor::from_f32(&h_data[h_offset..h_offset + hidden_dim], vec![hidden_dim])?
             };
 
-            // Resolve this token's routed experts once, up front. For the
-            // streamed bank this is the get_many fetch (spec §1); for the
-            // resident bank it borrows in place (no allocation). `resolved`
-            // keeps streamed Arcs alive across the parallel compute below.
-            let resolved = self.experts.resolve(indices.as_slice())?;
+            // Run this token's routed experts in parallel. For the streamed
+            // bank the compute overlaps the get_many fetch (spec §1): a
+            // resident expert starts at once, a missing one as soon as its
+            // read lands. Outputs come back in selection order, so the
+            // position-order reduce below is unchanged.
+            let expert_outputs =
+                self.experts
+                    .forward_routed(indices.as_slice(), &token_input, backend, false)?;
 
-            // Run selected experts in parallel
-            let expert_results: Vec<(Vec<f32>, f32)> = indices
-                .par_iter()
-                .zip(weights.par_iter())
-                .enumerate()
-                .map(|(position, (&id, &weight))| {
-                    let expert = resolved.expert(position, id);
-                    let out = expert
-                        .forward(&token_input, backend)
-                        .expect("expert forward failed");
-                    (out.as_f32().unwrap().to_vec(), weight)
-                })
-                .collect();
-
-            for (expert_data, weight) in &expert_results {
+            for (expert_data, weight) in expert_outputs.iter().zip(weights.iter()) {
                 let out_slice = &mut output_data[b * hidden_dim..(b + 1) * hidden_dim];
                 for (o, &e) in out_slice.iter_mut().zip(expert_data.iter()) {
                     *o += weight * e;

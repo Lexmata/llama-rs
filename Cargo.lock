@@ -1538,6 +1538,7 @@ dependencies = [
  "half",
  "hmac",
  "indicatif",
+ "libc",
  "memmap2",
  "metal",
  "minijinja",

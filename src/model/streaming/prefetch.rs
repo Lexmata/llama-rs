@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 /// Whether a prefetch request is on the hot path (blocking the current
 /// forward pass) or purely speculative lookahead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Priority {
+pub enum Priority {
     /// Needed now — never cancelled by an epoch bump.
     Demand,
     /// Best-effort lookahead — dropped if stale (`epoch < current`) by the
@@ -219,6 +219,31 @@ impl LoaderPool {
         guard.epoch
     }
 
+    /// Drop every still-QUEUED speculative request for `layer` (in-flight
+    /// ones finish). Called when a demand fetch for `layer` starts: from that
+    /// point a queued lookahead guess for the layer is either something the
+    /// demand fetch reads itself right now, or a misprediction whose read
+    /// would only steal device bandwidth from the layers still to come.
+    /// Returns how many were dropped.
+    pub(crate) fn drop_speculative_for_layer(&self, layer: usize) -> usize {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.speculative.len();
+        let PoolState {
+            speculative,
+            queued,
+            ..
+        } = &mut *guard;
+        speculative.retain(|r| {
+            if r.layer == layer {
+                queued.remove(&(r.layer, r.expert));
+                false
+            } else {
+                true
+            }
+        });
+        before - guard.speculative.len()
+    }
+
     /// The pool's current epoch, read under the lock. New speculative
     /// submissions stamp themselves with this so a later `bump_epoch` can
     /// cancel them; demand submissions ignore epoch entirely.
@@ -244,6 +269,51 @@ impl Drop for LoaderPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_speculative_for_layer_only_drops_that_layers_queued_guesses() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let gate = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (g, st, r) = (Arc::clone(&gate), Arc::clone(&started), Arc::clone(&ran));
+        let pool = LoaderPool::new(1, move |layer, expert| {
+            if (layer, expert) == (9, 9) {
+                st.store(true, Ordering::Release);
+                while !g.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+            r.lock().unwrap().push((layer, expert));
+        });
+        let req = |layer, expert, priority| PrefetchRequest {
+            layer,
+            expert,
+            epoch: 0,
+            priority,
+        };
+        // Park the only worker so everything below stays queued.
+        pool.submit(req(9, 9, Priority::Demand));
+        while !started.load(Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        pool.submit(req(3, 1, Priority::Speculative));
+        pool.submit(req(4, 1, Priority::Speculative));
+        pool.submit(req(3, 2, Priority::Speculative));
+        pool.submit(req(3, 5, Priority::Demand));
+        assert_eq!(pool.drop_speculative_for_layer(3), 2);
+        // A dropped key can be submitted again (its dedup entry is gone).
+        pool.submit(req(3, 2, Priority::Speculative));
+        gate.store(true, Ordering::Release);
+        let t0 = std::time::Instant::now();
+        while ran.lock().unwrap().len() < 4 && t0.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut got = ran.lock().unwrap().clone();
+        got.sort_unstable();
+        assert_eq!(got, vec![(3, 2), (3, 5), (4, 1), (9, 9)]);
+    }
 
     #[test]
     fn pool_runs_demand_before_speculative_and_cancels_stale() {

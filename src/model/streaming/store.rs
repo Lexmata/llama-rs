@@ -67,6 +67,30 @@ fn fetch_ordered<T>(
     ))
 }
 
+/// Run `f`, mapping a panic (from a fetch or a caller's `on_ready`) to an
+/// `Err` naming its payload, so a panicking fetch degrades to an error
+/// return instead of unwinding through the store.
+fn catch_fetch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|e| {
+        if let Some(s) = e.downcast_ref::<&str>() {
+            format!("expert fetch panicked: {s}")
+        } else if let Some(s) = e.downcast_ref::<String>() {
+            format!("expert fetch panicked: {s}")
+        } else {
+            "expert fetch panicked".to_string()
+        }
+    })
+}
+
+/// The store's dedicated expert-read pool (see `ExpertStoreInner::io_pool`).
+fn build_io_pool(threads: usize, name: &'static str) -> rayon::ThreadPool {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads)
+        .thread_name(move |i| format!("{name}-{i}"))
+        .build()
+        .expect("spawning the expert-streaming I/O threads")
+}
+
 /// Requantize a BF16 or F16 byte buffer to Q8_0 block bytes. Returns `None`
 /// if `raw`'s length isn't a whole number of Q8_0 blocks (32 elements * 2
 /// bytes/element = 64 bytes) — the caller falls through to the raw-copy
@@ -156,16 +180,25 @@ impl WeightSource {
     /// large request. On any I/O error it falls back to the mmap copy, so the
     /// result is identical either way -- only the speed differs.
     pub fn read_owned(&self, spec: &TensorSpec) -> Result<Vec<u8>, String> {
+        self.read_owned_split(spec, crate::io::PARALLEL_READ_PIECE)
+    }
+
+    /// [`Self::read_owned`] with an explicit split: the range is read as
+    /// parallel `piece`-byte positional reads on the CURRENT rayon pool
+    /// (`usize::MAX` = one read on the calling thread).
+    pub fn read_owned_split(&self, spec: &TensorSpec, piece: usize) -> Result<Vec<u8>, String> {
         // Bounds first, through the mmap view, BEFORE allocating: a corrupt
         // spec length must come back as the named error `bytes` produces,
         // not as an aborting multi-exabyte allocation.
         let view = self.bytes(spec)?;
-        let mut buf = vec![0u8; view.len()];
+        // Read into uninitialized capacity: zero-filling a multi-MB buffer
+        // that the read immediately overwrites was most of the CPU cost of
+        // a page-cache-warm expert fetch.
         let read = match self {
-            Self::Gguf(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
-            Self::SafeTensors(f) => f.read_tensor_range(spec.shard, spec.offset, &mut buf),
+            Self::Gguf(f) => f.read_tensor_vec(spec.shard, spec.offset, view.len(), piece),
+            Self::SafeTensors(f) => f.read_tensor_vec(spec.shard, spec.offset, view.len(), piece),
         };
-        owned_from_read(&spec.name, view, buf, read)
+        owned_from_read(&spec.name, view, read)
     }
 }
 
@@ -180,11 +213,10 @@ impl WeightSource {
 fn owned_from_read(
     name: &str,
     view: &[u8],
-    buf: Vec<u8>,
-    read: Option<std::io::Result<()>>,
+    read: Option<std::io::Result<Vec<u8>>>,
 ) -> Result<Vec<u8>, String> {
     match read {
-        Some(Ok(())) => Ok(buf),
+        Some(Ok(buf)) => Ok(buf),
         None => Ok(view.to_vec()),
         Some(Err(e)) => Err(format!("positional read of {name} failed: {e}")),
     }
@@ -276,16 +308,40 @@ pub struct StoreStats {
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
-/// `u64` from `CacheState::clock` rather than an intrusive list node: with
-/// it, `touch` is a single field write and `evict_to_budget` does a linear
-/// scan for the minimum stamp. Hits vastly outnumber evictions in this
-/// workload, so O(1) touch / O(n) evict is the right trade (was O(n) touch
-/// via a `Vec`-based recency list, which dominated hot-path cost).
+/// `u64` from `CacheState::clock`; the entry's segment keeps an append-only
+/// recency queue of `(stamp, key)` (`CacheState::probation` /
+/// `protected_order`), so `touch` and picking an eviction victim are both
+/// O(1) amortized (an earlier linear victim scan ran under the cache lock on
+/// every eviction).
+///
+/// Segmented LRU: an entry starts PROBATIONARY and becomes `protected` on
+/// its second demand access. Eviction takes the least-recently-used
+/// probationary entry first, so experts touched once (a routing one-off, a
+/// mispredicted prefetch) cannot push out the ones routing keeps coming back
+/// to. See `evict_to_budget`.
 #[derive(Debug, Clone)]
 struct CacheEntry {
     expert: Arc<CachedExpert>,
     last_used: u64,
+    protected: bool,
 }
+
+impl CacheEntry {
+    fn new(expert: Arc<CachedExpert>, stamp: u64) -> Self {
+        Self {
+            expert,
+            last_used: stamp,
+            protected: false,
+        }
+    }
+}
+
+/// Share of the evictable LRU budget (`budget - pinned_bytes`) the protected
+/// segment may hold; beyond it the protected LRU entry is demoted back to
+/// probation. 0.8 kept hit rates highest on skewed routing traces while still
+/// letting a drifting hot set turn over (at 0.9 the probationary segment got
+/// too small and a drifting trace collapsed below plain LRU).
+const PROTECTED_FRACTION: f64 = 0.8;
 
 /// Mutable LRU cache state, all mutated under a single `Mutex` (spec §1:
 /// fetches happen outside the lock, only bookkeeping happens inside it).
@@ -325,6 +381,101 @@ struct CacheState {
     /// stale key that no longer maps to a live entry just never gets a hit
     /// counted, which is harmless; it's re-added if prefetched again).
     prefetched: HashSet<(usize, usize)>,
+    /// Keys whose bytes are being read right now, by a demand `get_many` or
+    /// a background prefetch, mapped to the demand fetches waiting on that
+    /// read. A demand miss on an in-flight key subscribes here instead of
+    /// issuing a second read of the same bytes, and a prefetch skips it.
+    /// The owner of a read always publishes its outcome (see
+    /// [`InflightClaims`]), which removes the key and wakes every waiter.
+    inflight: HashMap<(usize, usize), Vec<std::sync::mpsc::Sender<Landed>>>,
+    /// Bytes of `entries` currently in the protected segment (a subset of
+    /// `stats.resident_bytes`'s live entries).
+    protected_bytes: u64,
+    /// Recency queue of the probationary segment, oldest first:
+    /// `(last_used stamp, key)`. Append-only with lazy deletion — an item is
+    /// live only while it matches its entry's current stamp and segment (see
+    /// `CacheState::push_recency`).
+    probation: std::collections::VecDeque<(u64, (usize, usize))>,
+    /// Recency queue of the protected segment, as `probation`.
+    protected_order: std::collections::VecDeque<(u64, (usize, usize))>,
+}
+
+/// `ExpertStore::get_many_with`'s per-position callback.
+type OnReady<'a> = &'a (dyn Fn(usize, &CachedExpert) + Sync);
+
+/// One expert read landing: `(key, outcome, awaited)`. `awaited` is true
+/// when the read was owned by someone else (another demand fetch or the
+/// prefetch pool) and this fetch only subscribed to it.
+type Landed = ((usize, usize), Result<Arc<CachedExpert>, String>, bool);
+
+/// Remove `key` from the in-flight map and hand `res` to everyone waiting
+/// on it.
+fn publish_inflight(
+    cache: &mut CacheState,
+    key: (usize, usize),
+    res: &Result<Arc<CachedExpert>, String>,
+) {
+    if let Some(waiters) = cache.inflight.remove(&key) {
+        for w in waiters {
+            // A waiter that has gone away (its fetch errored out) no longer
+            // needs the result.
+            let _ = w.send((key, res.clone(), true));
+        }
+    }
+}
+
+/// The in-flight reads one fetch has claimed (inserted into
+/// `CacheState::inflight`) and still owes an outcome for. Whatever is still
+/// owed when this drops — an early error return, a panic — is published as
+/// an error, so a waiter can never block on a read nobody will finish; a
+/// waiter that receives that error re-reads the expert itself.
+struct InflightClaims<'a> {
+    cache: &'a Mutex<CacheState>,
+    keys: Vec<(usize, usize)>,
+}
+
+impl<'a> InflightClaims<'a> {
+    fn new(cache: &'a Mutex<CacheState>) -> Self {
+        Self {
+            cache,
+            keys: Vec::new(),
+        }
+    }
+
+    /// Publish `key`'s outcome, with the cache lock already held.
+    fn resolve_locked(
+        &mut self,
+        cache: &mut CacheState,
+        key: (usize, usize),
+        res: &Result<Arc<CachedExpert>, String>,
+    ) {
+        if let Some(pos) = self.keys.iter().position(|k| *k == key) {
+            self.keys.swap_remove(pos);
+            publish_inflight(cache, key, res);
+        }
+    }
+
+    /// Publish `key`'s outcome, taking the cache lock.
+    fn resolve(&mut self, key: (usize, usize), res: &Result<Arc<CachedExpert>, String>) {
+        if self.keys.contains(&key) {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            self.resolve_locked(&mut cache, key, res);
+        }
+    }
+}
+
+impl Drop for InflightClaims<'_> {
+    fn drop(&mut self) {
+        if self.keys.is_empty() {
+            return;
+        }
+        let abandoned: Result<Arc<CachedExpert>, String> =
+            Err("expert read abandoned before completing".to_string());
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        for key in std::mem::take(&mut self.keys) {
+            publish_inflight(&mut cache, key, &abandoned);
+        }
+    }
 }
 
 impl CacheState {
@@ -347,13 +498,95 @@ impl CacheState {
         });
     }
 
-    /// Stamp `key`'s entry as most-recently-used: a single field write plus
-    /// the shared counter increment (O(1), no list mutation).
-    fn touch(&mut self, key: (usize, usize)) {
+    /// Insert a fresh (probationary, most-recently-used) entry for `key`,
+    /// which the caller has checked is not resident.
+    fn insert_entry(&mut self, key: (usize, usize), expert: Arc<CachedExpert>) {
         self.clock += 1;
-        if let Some(entry) = self.entries.get_mut(&key) {
-            entry.last_used = self.clock;
+        let stamp = self.clock;
+        debug_assert!(
+            !self.entries.contains_key(&key),
+            "insert over a resident entry"
+        );
+        self.entries.insert(key, CacheEntry::new(expert, stamp));
+        self.push_recency(false, stamp, key);
+    }
+
+    /// Append `(stamp, key)` at the most-recent end of a segment's recency
+    /// queue. Stamps only grow, so each queue stays ordered oldest-first;
+    /// superseded items are left behind and skipped lazily (`is_live`), and
+    /// the queue is compacted once stale items outnumber live entries, which
+    /// keeps every operation O(1) amortized.
+    fn push_recency(&mut self, protected: bool, stamp: u64, key: (usize, usize)) {
+        let limit = 2 * self.entries.len() + 64;
+        let q = if protected {
+            &mut self.protected_order
+        } else {
+            &mut self.probation
+        };
+        q.push_back((stamp, key));
+        if q.len() > limit {
+            let entries = &self.entries;
+            q.retain(|&(st, k)| Self::is_live(entries, protected, st, k));
         }
+    }
+
+    /// Whether a recency-queue item still describes `key`'s entry (it is
+    /// resident, in that segment, with that stamp).
+    fn is_live(
+        entries: &HashMap<(usize, usize), CacheEntry>,
+        protected: bool,
+        stamp: u64,
+        key: (usize, usize),
+    ) -> bool {
+        entries
+            .get(&key)
+            .is_some_and(|e| e.last_used == stamp && e.protected == protected)
+    }
+
+    /// Pop a segment's least-recently-used live item, discarding stale ones.
+    fn pop_lru(&mut self, protected: bool) -> Option<(u64, (usize, usize))> {
+        let q = if protected {
+            &mut self.protected_order
+        } else {
+            &mut self.probation
+        };
+        while let Some((stamp, key)) = q.pop_front() {
+            if Self::is_live(&self.entries, protected, stamp, key) {
+                return Some((stamp, key));
+            }
+        }
+        None
+    }
+
+    /// Stamp `key`'s entry as most-recently-used: a field write plus an O(1)
+    /// append to its segment's recency queue. `promote` marks a repeat
+    /// demand access, which moves a probationary entry into the protected
+    /// segment; the first demand use of a PREFETCHED entry is its first real
+    /// access and does not promote.
+    fn touch(&mut self, key: (usize, usize), promote: bool) {
+        self.clock += 1;
+        let stamp = self.clock;
+        let Some(entry) = self.entries.get_mut(&key) else {
+            return;
+        };
+        let was_protected = entry.protected;
+        let now_protected = was_protected || promote;
+        entry.last_used = stamp;
+        entry.protected = now_protected;
+        if now_protected && !was_protected {
+            self.protected_bytes += entry.expert.bytes as u64;
+        }
+        self.push_recency(now_protected, stamp, key);
+    }
+
+    /// Remove `key`'s entry, keeping `protected_bytes` in step (its
+    /// recency-queue item goes stale and is skipped later).
+    fn remove_entry(&mut self, key: &(usize, usize)) -> Option<CacheEntry> {
+        let e = self.entries.remove(key)?;
+        if e.protected {
+            self.protected_bytes = self.protected_bytes.saturating_sub(e.expert.bytes as u64);
+        }
+        Some(e)
     }
 
     /// Evict least-recently-used entries until total resident bytes —
@@ -362,20 +595,41 @@ impl CacheState {
     /// budget, not `resident_bytes` alone). Pinned entries are still never
     /// evicted; this only shrinks the LRU tier to make room, so the total
     /// footprint never exceeds the user's stated `--streaming-budget`.
-    /// Linear scan for the minimum `last_used` per eviction: evictions are
-    /// rare relative to hits, so this is the right place to pay O(n) rather
-    /// than on every touch.
+    ///
+    /// Segmented LRU (see `CacheEntry`): the victim is the least-recently-used
+    /// PROBATIONARY entry, falling back to the oldest protected entry only
+    /// when every resident entry is protected. Before choosing, the protected
+    /// segment is held to `PROTECTED_FRACTION` of the LRU tier's share of
+    /// the budget by demoting its own LRU entries to probation, so a hot set
+    /// that has gone cold still ages out. Both choices are O(log n) through
+    /// the per-segment recency indices — this runs under the cache lock.
     fn evict_to_budget(&mut self, budget: u64) {
+        let lru_budget = budget.saturating_sub(self.stats.pinned_bytes);
+        let protected_cap = (lru_budget as f64 * PROTECTED_FRACTION) as u64;
         while self.stats.resident_bytes + self.stats.pinned_bytes > budget {
-            let Some(victim_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k)
-            else {
+            while self.protected_bytes > protected_cap {
+                // Textbook SLRU demotion: the protected segment's LRU entry
+                // moves to the MOST-recent end of probation, a second chance
+                // before it can be evicted.
+                let Some((_, key)) = self.pop_lru(true) else {
+                    break;
+                };
+                self.clock += 1;
+                let stamp = self.clock;
+                let entry = self
+                    .entries
+                    .get_mut(&key)
+                    .expect("pop_lru only returns resident keys");
+                entry.protected = false;
+                entry.last_used = stamp;
+                let b = entry.expert.bytes as u64;
+                self.protected_bytes = self.protected_bytes.saturating_sub(b);
+                self.push_recency(false, stamp, key);
+            }
+            let Some((_, victim_key)) = self.pop_lru(false).or_else(|| self.pop_lru(true)) else {
                 break;
             };
-            if let Some(victim) = self.entries.remove(&victim_key) {
+            if let Some(victim) = self.remove_entry(&victim_key) {
                 // Keep `prefetched` a strict subset of `entries`: an evicted
                 // prefetch entry that never got a demand hit is gone now, so
                 // a later re-fetch of the same key isn't mis-counted.
@@ -396,6 +650,19 @@ impl CacheState {
                 }
             }
         }
+        #[cfg(debug_assertions)]
+        {
+            let live = |protected: bool, q: &std::collections::VecDeque<(u64, (usize, usize))>| {
+                q.iter()
+                    .filter(|&&(st, k)| Self::is_live(&self.entries, protected, st, k))
+                    .count()
+            };
+            debug_assert_eq!(
+                self.entries.len(),
+                live(false, &self.probation) + live(true, &self.protected_order),
+                "every resident entry has exactly one live recency item"
+            );
+        }
     }
 
     /// Transfer `key`'s plain-LRU entry (if resident) out of `entries` and
@@ -410,7 +677,7 @@ impl CacheState {
         // The pinned tier wins; drop any prefetch marker so it stays a strict
         // subset of `entries`.
         self.prefetched.remove(&key);
-        if let Some(existing) = self.entries.remove(&key) {
+        if let Some(existing) = self.remove_entry(&key) {
             if Arc::strong_count(&existing.expert) == 1 {
                 debug_assert!(
                     self.stats.resident_bytes >= existing.expert.bytes as u64,
@@ -451,6 +718,20 @@ struct ExpertStoreInner {
     /// phase-2-equivalent config (streaming with the cache off learning
     /// features) never paid, so `get_many`/`get_many_lru` skip it entirely.
     learning_active: bool,
+    /// Dedicated pool (`io_threads` workers) that every expert read runs on.
+    ///
+    /// Reads must not share the global rayon pool with expert compute: when
+    /// the matmuls saturate it, a miss's `pread` is not even ISSUED until a
+    /// worker frees up, which serializes I/O behind compute and defeats
+    /// `get_many_with`'s overlap. On its own pool a read is issued at once
+    /// and the device works while the cores compute. Its workers mostly sit
+    /// in syscalls, so the extra threads do not compete for cores.
+    io_pool: rayon::ThreadPool,
+    /// Separate split-read pool for background prefetch (present only when
+    /// prefetch is enabled). Speculative reads get the same per-read
+    /// parallelism as demand reads, but can never occupy the pool a demand
+    /// read is waiting on.
+    prefetch_io_pool: Option<rayon::ThreadPool>,
 }
 
 /// Budget-accounted expert cache over a retained mmap (spec §1).
@@ -492,12 +773,16 @@ impl ExpertStore {
         // Read the pool-gating config before `config` is moved into `inner`.
         let prefetch_enabled =
             config.prefetch != PrefetchMode::Off && config.cache == CacheMode::Lru;
+        let config_io_threads = config.io_threads.max(1);
         let inner = Arc::new(ExpertStoreInner {
             source,
             config,
             layers: RwLock::new(HashMap::new()),
             cache: Mutex::new(CacheState::default()),
             learning_active,
+            io_pool: build_io_pool(config_io_threads, "llrs-expert-io"),
+            prefetch_io_pool: prefetch_enabled
+                .then(|| build_io_pool(config_io_threads, "llrs-prefetch-io")),
         });
         let pool = if prefetch_enabled {
             let weak = Arc::downgrade(&inner);
@@ -521,7 +806,7 @@ impl ExpertStore {
     /// in the store that hands a job to the background pool, so it's also
     /// where `StoreStats::prefetch_submitted` is bumped — synchronously, on
     /// this calling thread, one increment per key actually submitted.
-    pub(crate) fn prefetch(&self, layer_idx: usize, expert_ids: &[usize], priority: Priority) {
+    pub fn prefetch(&self, layer_idx: usize, expert_ids: &[usize], priority: Priority) {
         let Some(pool) = self.pool.as_ref() else {
             return;
         };
@@ -530,7 +815,10 @@ impl ExpertStore {
             let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
             for &e in expert_ids {
                 let key = (layer_idx, e);
-                if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
+                if cache.entries.contains_key(&key)
+                    || cache.pinned.contains_key(&key)
+                    || cache.inflight.contains_key(&key)
+                {
                     continue;
                 }
                 pool.submit(PrefetchRequest {
@@ -562,7 +850,7 @@ impl ExpertStore {
     /// which discards the new epoch value — so this returns `()` rather than
     /// the epoch (`LoaderPool::bump_epoch` keeps its `-> u64` for its own
     /// unit tests).
-    pub(crate) fn new_generation_epoch(&self) {
+    pub fn new_generation_epoch(&self) {
         if let Some(p) = self.pool.as_ref() {
             p.bump_epoch();
         }
@@ -614,7 +902,19 @@ impl ExpertStore {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.drop_queued_speculative(layer_idx);
         self.inner.get_many(layer_idx, expert_ids)
+    }
+
+    /// A demand fetch for `layer_idx` is starting: its queued (not yet
+    /// started) lookahead guesses are now either read by this fetch itself
+    /// or mispredictions, so drop them before they steal bandwidth from the
+    /// next layers. In-flight guesses keep running — the demand fetch
+    /// subscribes to those it needs instead of re-reading them.
+    fn drop_queued_speculative(&self, layer_idx: usize) {
+        if let Some(pool) = &self.pool {
+            pool.drop_speculative_for_layer(layer_idx);
+        }
     }
 
     /// Like [`Self::get_many`], but the accesses do NOT accumulate routing
@@ -631,7 +931,35 @@ impl ExpertStore {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.drop_queued_speculative(layer_idx);
         self.inner.get_many_speculative(layer_idx, expert_ids)
+    }
+
+    /// [`Self::get_many`] (or, with `speculative`, [`Self::get_many_speculative`])
+    /// that also hands each requested position's expert to `on_ready` the
+    /// moment it is available: cache hits immediately, misses as soon as their
+    /// own read completes — while the remaining misses are still in flight.
+    ///
+    /// This is what lets a caller overlap expert COMPUTE with expert I/O
+    /// instead of paying `fetch(all) + compute(all)`. `on_ready(position,
+    /// expert)` is called exactly once per entry of `expert_ids` (duplicates
+    /// included) before a successful return, possibly concurrently from rayon
+    /// worker threads and in no particular order; callers that need a
+    /// deterministic reduction must write into per-position slots and reduce
+    /// afterwards. On `Err` it may have been called for any subset.
+    ///
+    /// Cache accounting (hits, misses, heat, insertion, eviction) is exactly
+    /// that of the plain call.
+    pub fn get_many_with(
+        &self,
+        layer_idx: usize,
+        expert_ids: &[usize],
+        speculative: bool,
+        on_ready: &(dyn Fn(usize, &CachedExpert) + Sync),
+    ) -> Result<Vec<Arc<CachedExpert>>, String> {
+        self.drop_queued_speculative(layer_idx);
+        self.inner
+            .get_many_inner(layer_idx, expert_ids, !speculative, Some(on_ready))
     }
 
     /// Partition `ids` (the routed union for `layer_idx`) into groups whose
@@ -1423,7 +1751,7 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
-        self.get_many_inner(layer_idx, expert_ids, true)
+        self.get_many_inner(layer_idx, expert_ids, true, None)
     }
 
     /// Speculative (MTP-draft) fetch: identical to [`Self::get_many`] but does
@@ -1434,7 +1762,7 @@ impl ExpertStoreInner {
         layer_idx: usize,
         expert_ids: &[usize],
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
-        self.get_many_inner(layer_idx, expert_ids, false)
+        self.get_many_inner(layer_idx, expert_ids, false, None)
     }
 
     /// `record_heat` is `false` for speculative (MTP-draft) fetches, which
@@ -1448,11 +1776,14 @@ impl ExpertStoreInner {
     /// `speculative` or thread `speculative` down into `get_many_lru`, or the
     /// heat gate below silently inverts and every draft starts polluting the
     /// usage profile — the exact bug phase 7 exists to prevent.
+    ///
+    /// `on_ready`: see [`ExpertStore::get_many_with`].
     fn get_many_inner(
         &self,
         layer_idx: usize,
         expert_ids: &[usize],
         record_heat: bool,
+        on_ready: Option<OnReady<'_>>,
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         let specs = {
             let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
@@ -1507,10 +1838,16 @@ impl ExpertStoreInner {
                 }
                 out.push(view);
             }
+            drop(cache);
+            if let Some(f) = on_ready {
+                // Views are zero-copy, so there is no I/O to overlap; just
+                // fan the callbacks out.
+                catch_fetch_panic(|| out.par_iter().enumerate().for_each(|(i, x)| f(i, x)))?;
+            }
             return Ok(out);
         }
 
-        self.get_many_lru(layer_idx, &specs, expert_ids, record_heat)
+        self.get_many_lru(layer_idx, &specs, expert_ids, record_heat, on_ready)
     }
 
     /// LRU cache path (1b): owned-buffer entries, budget-accounted, with
@@ -1522,6 +1859,7 @@ impl ExpertStoreInner {
         specs: &[ExpertSpec],
         expert_ids: &[usize],
         record_heat: bool,
+        on_ready: Option<OnReady<'_>>,
     ) -> Result<Vec<Arc<CachedExpert>>, String> {
         // Look up what's already resident; collect misses (dedup'd for the
         // fetch, but results are assembled in full request order below,
@@ -1530,6 +1868,11 @@ impl ExpertStoreInner {
         // lock/unlock round trip on every call.
         let mut results: Vec<Option<Arc<CachedExpert>>> = vec![None; expert_ids.len()];
         let mut miss_keys: Vec<(usize, usize)> = Vec::with_capacity(expert_ids.len());
+        // Keys someone else is already reading; we subscribe instead of
+        // reading them again.
+        let mut awaited: Vec<(usize, usize)> = Vec::new();
+        let mut claims = InflightClaims::new(&self.cache);
+        let (tx, rx) = std::sync::mpsc::channel::<Landed>();
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             // Drain any evicted-but-referenced entries whose last external
@@ -1554,15 +1897,23 @@ impl ExpertStoreInner {
                     cache.stats.hits += 1;
                     // First demand access of a prefetched entry: overlay a
                     // prefetch_hit (still counts as an ordinary hit above).
-                    if cache.prefetched.remove(&key) {
+                    let first_use_of_prefetch = cache.prefetched.remove(&key);
+                    if first_use_of_prefetch {
                         cache.stats.prefetch_hits += 1;
                     }
-                    cache.touch(key);
+                    cache.touch(key, !first_use_of_prefetch);
                     if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
                     results[i] = Some(entry);
-                } else if !miss_keys.contains(&key) {
+                } else if miss_keys.contains(&key) || awaited.contains(&key) {
+                    // Duplicate id in this request: served by the one fetch.
+                } else if let Some(waiters) = cache.inflight.get_mut(&key) {
+                    waiters.push(tx.clone());
+                    awaited.push(key);
+                } else {
+                    cache.inflight.insert(key, Vec::new());
+                    claims.keys.push(key);
                     miss_keys.push(key);
                 }
             }
@@ -1574,49 +1925,136 @@ impl ExpertStoreInner {
         miss_keys.sort_unstable_by_key(|&(_, e)| e);
 
         // Fetch misses in parallel via rayon, bounded by io_threads, OUTSIDE
-        // the lock. A panic inside any chunk propagates through the
-        // `collect()` call; `catch_unwind` maps that to an `Err` so a
-        // panicking fetch degrades to an error return rather than poisoning
-        // the whole process (the cache lock is unaffected since it's not
-        // held here).
-        type FetchResult = ((usize, usize), Result<Arc<CachedExpert>, String>);
-        let io_threads = self.config.io_threads.max(1);
-        let fetched: Vec<FetchResult> = if miss_keys.is_empty() {
-            Vec::new()
-        } else {
-            let chunk_size = miss_keys.len().div_ceil(io_threads).max(1);
-            let chunks_result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                miss_keys
-                    .par_chunks(chunk_size)
-                    .map(|chunk| {
-                        chunk
-                            .iter()
-                            .map(|&(_, e)| ((layer_idx, e), self.materialize_owned(&specs[e])))
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
-            }));
-            match chunks_result {
-                Ok(chunks) => chunks.into_iter().flatten().collect(),
-                Err(e) => {
-                    let msg = if let Some(s) = e.downcast_ref::<&str>() {
-                        format!("expert fetch panicked: {}", s)
-                    } else if let Some(s) = e.downcast_ref::<String>() {
-                        format!("expert fetch panicked: {}", s)
-                    } else {
-                        "expert fetch panicked".to_string()
-                    };
-                    return Err(msg);
-                }
-            }
+        // the lock. A panic inside any chunk (or inside `on_ready`) is mapped
+        // to an `Err` by `catch_fetch_panic`, so a panicking fetch degrades to
+        // an error return rather than poisoning the whole process (the cache
+        // lock is unaffected since it's not held here).
+        //
+        // With `on_ready`, the already-resident positions are handed out on
+        // one side of a `rayon::join` while the misses are read on the other,
+        // and each miss is handed out the moment ITS read lands: the caller's
+        // compute overlaps the remaining I/O.
+        // `(key, outcome, awaited)`: `awaited` = someone else performed the
+        // read and we subscribed to it (see `Landed`).
+        type FetchResult = Landed;
+        let positions_of = |e: usize| {
+            expert_ids
+                .iter()
+                .enumerate()
+                .filter(move |&(_, &id)| id == e)
+                .map(|(i, _)| i)
         };
+        if miss_keys.is_empty() && awaited.is_empty() {
+            // Everything was resident: no I/O to overlap, so skip the I/O
+            // scope / channel machinery entirely (it costs tens of
+            // microseconds per call — a large share of an all-hit lookup).
+            drop(claims);
+            let results: Vec<Arc<CachedExpert>> = results
+                .into_iter()
+                .map(|r| r.expect("no misses and no awaited reads: every position resolved"))
+                .collect();
+            if let Some(f) = on_ready {
+                catch_fetch_panic(|| results.par_iter().enumerate().for_each(|(i, x)| f(i, x)))?;
+            }
+            return Ok(results);
+        }
+        let fetched: Vec<FetchResult> = catch_fetch_panic(|| {
+            let mut fetched = Vec::with_capacity(miss_keys.len() + awaited.len());
+            let expected = miss_keys.len() + awaited.len();
+            self.io_pool.in_place_scope(|io| {
+                // Issue a read on the I/O pool. It ALWAYS sends exactly one
+                // message (a panicking read is caught and sent as an error),
+                // which the counted receive loop below relies on.
+                let spawn_read = |key: (usize, usize)| {
+                    let tx = tx.clone();
+                    io.spawn(move |_| {
+                        let res = catch_fetch_panic(|| self.materialize_owned(&specs[key.1]))
+                            .and_then(|r| r);
+                        // The receiver lives until every expected message
+                        // has arrived, so this cannot fail.
+                        let _ = tx.send((key, res, false));
+                    });
+                };
+                for &key in &miss_keys {
+                    spawn_read(key);
+                }
+                let fetched = &mut fetched;
+                let results = &results;
+                let claims = &mut claims;
+                // `move` so the scope body owns `rx` (a `Receiver` is `Send`
+                // but not `Sync`).
+                rayon::scope(move |cs| {
+                    // Compute: resident experts start at once, each missing
+                    // one the moment its read arrives — all on the global
+                    // pool, concurrently with the reads still in flight on
+                    // the I/O pool.
+                    if let Some(f) = on_ready {
+                        for (i, r) in results.iter().enumerate() {
+                            if let Some(entry) = r {
+                                cs.spawn(move |_| f(i, entry));
+                            }
+                        }
+                    }
+                    let mut remaining = expected;
+                    while remaining > 0 {
+                        // We hold a `tx` ourselves, so the channel never
+                        // disconnects; every expected message is guaranteed
+                        // by `spawn_read` and `InflightClaims`.
+                        let Ok((key, res, was_awaited)) = rx.recv() else {
+                            break;
+                        };
+                        remaining -= 1;
+                        if was_awaited && res.is_err() {
+                            // The read we subscribed to failed or was
+                            // abandoned: read it ourselves.
+                            remaining += 1;
+                            spawn_read(key);
+                            continue;
+                        }
+                        if !was_awaited {
+                            // Wake anyone who subscribed to OUR read now,
+                            // not after this whole call finishes — two
+                            // concurrent fetches each waiting on the other's
+                            // key must not deadlock.
+                            claims.resolve(key, &res);
+                        }
+                        if let (Some(f), Ok(entry)) = (on_ready, &res) {
+                            for i in positions_of(key.1) {
+                                let entry = Arc::clone(entry);
+                                cs.spawn(move |_| f(i, &entry));
+                            }
+                        }
+                        fetched.push((key, res, was_awaited));
+                    }
+                });
+            });
+            fetched
+        })?;
+        drop(claims);
 
         // Re-lock, insert fetched entries (first inserter wins on a race),
         // then evict down to budget.
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            for (key, res) in fetched {
+            for (key, res, awaited) in fetched {
                 let entry = res?;
+                if !awaited {
+                    // `bytes_read` accounts disk I/O, not resident footprint,
+                    // and is charged to whoever performed the read — once,
+                    // whichever branch below the result lands in. Under
+                    // requant, `entry.bytes` is the post-quantization
+                    // (smaller) cached size, but the fetch actually read the
+                    // full on-disk (BF16/F16) tensor bytes, so use the spec's
+                    // on-disk lengths; `resident_bytes`/eviction still track
+                    // the (possibly quantized) `entry.bytes`.
+                    let e = key.1;
+                    let disk_bytes = specs[e]
+                        .gate
+                        .len
+                        .saturating_add(specs[e].up.len)
+                        .saturating_add(specs[e].down.len);
+                    cache.stats.bytes_read += disk_bytes as u64;
+                }
                 if let Some(pinned) = cache.pinned.get(&key).map(Arc::clone) {
                     // Raced with a concurrent `pin_experts` that installed
                     // this key into the pinned tier while our fetch was in
@@ -1642,10 +2080,11 @@ impl ExpertStoreInner {
                     // insert, overlay a prefetch_hit the same as the
                     // classify-loop branch.
                     cache.stats.hits += 1;
-                    if cache.prefetched.remove(&key) {
+                    let first_use_of_prefetch = cache.prefetched.remove(&key);
+                    if first_use_of_prefetch {
                         cache.stats.prefetch_hits += 1;
                     }
-                    cache.touch(key);
+                    cache.touch(key, !first_use_of_prefetch);
                     if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
@@ -1656,32 +2095,26 @@ impl ExpertStoreInner {
                     }
                 } else {
                     cache.stats.misses += 1;
-                    // `bytes_read` accounts disk I/O, not resident footprint:
-                    // under requant, `entry.bytes` is the post-quantization
-                    // (smaller) cached size, but the fetch actually read the
-                    // full on-disk (BF16/F16) tensor bytes. Use the spec's
-                    // on-disk lengths here; `resident_bytes`/eviction still
-                    // track the (possibly quantized) `entry.bytes`.
-                    let (_, e) = key;
-                    let disk_bytes = specs[e]
-                        .gate
-                        .len
-                        .saturating_add(specs[e].up.len)
-                        .saturating_add(specs[e].down.len);
-                    cache.stats.bytes_read += disk_bytes as u64;
-                    cache.stats.resident_bytes += entry.bytes as u64;
+                    // An awaited read may hand us an `Arc` its owner already
+                    // inserted AND evicted (it then sits in `evicted_pending`
+                    // because we hold a clone, its bytes still counted).
+                    // Re-inserting it transfers that accounting back instead
+                    // of counting the same buffer twice — which would also
+                    // keep its strong count above 1 forever and leak the
+                    // bytes out of every future reclaim.
+                    if let Some(pos) = cache
+                        .evicted_pending
+                        .iter()
+                        .position(|p| Arc::ptr_eq(p, &entry))
+                    {
+                        cache.evicted_pending.swap_remove(pos);
+                    } else {
+                        cache.stats.resident_bytes += entry.bytes as u64;
+                    }
                     if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
-                    cache.clock += 1;
-                    let stamp = cache.clock;
-                    cache.entries.insert(
-                        key,
-                        CacheEntry {
-                            expert: Arc::clone(&entry),
-                            last_used: stamp,
-                        },
-                    );
+                    cache.insert_entry(key, Arc::clone(&entry));
                     for (i, &e) in expert_ids.iter().enumerate() {
                         if (layer_idx, e) == key {
                             results[i] = Some(Arc::clone(&entry));
@@ -1711,8 +2144,22 @@ impl ExpertStoreInner {
     /// already-quantized dtypes, or non-32-aligned numel) fall through to a
     /// raw copy — requant never fails a fetch.
     fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
+        self.materialize_owned_on(spec, &self.io_pool)
+    }
+
+    /// `materialize_owned`, choosing which pool the reads run on (each
+    /// projection split into parallel pieces there). `get_many` and pin
+    /// fetches use the demand `io_pool`; background prefetch passes
+    /// `prefetch_io_pool`, so a speculative read never occupies a thread a
+    /// demand read is waiting for.
+    fn materialize_owned_on(
+        &self,
+        spec: &ExpertSpec,
+        pool: &rayon::ThreadPool,
+    ) -> Result<Arc<CachedExpert>, String> {
+        let piece = crate::io::PARALLEL_READ_PIECE;
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
-            let bytes = self.source.read_owned(ts)?;
+            let bytes = self.source.read_owned_split(ts, piece)?;
             let bytes = self.dequantize_nvfp4(ts, bytes)?;
             let (data, dtype) = self.maybe_requant(ts, bytes);
             let mut t = Tensor::new(data, ts.shape.clone(), dtype)
@@ -1720,7 +2167,9 @@ impl ExpertStoreInner {
             t.set_name(ts.name.clone());
             Ok(t)
         };
-        let (gate_proj, up_proj, down_proj) = fetch_ordered(spec, mk)?;
+        // `install` is a no-op hop when already on the I/O pool, as from
+        // `get_many_lru`; pin/repin callers arrive from elsewhere.
+        let (gate_proj, up_proj, down_proj) = pool.install(|| fetch_ordered(spec, mk))?;
         let bytes = gate_proj.data().len() + up_proj.data().len() + down_proj.data().len();
         Ok(Arc::new(CachedExpert {
             expert: MoeExpert {
@@ -1879,23 +2328,37 @@ impl ExpertStoreInner {
         // Decision under the lock: skip if already resident or pinned so we
         // never double-fetch a key demand (or a prior prefetch) already
         // installed.
+        //
+        // A key already being read (by demand or another prefetch) is
+        // skipped too; otherwise we claim it, so a demand miss that arrives
+        // while this read is in flight waits for it instead of re-reading.
+        let mut claims = InflightClaims::new(&self.cache);
         {
-            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
+            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.entries.contains_key(&key)
+                || cache.pinned.contains_key(&key)
+                || cache.inflight.contains_key(&key)
+            {
                 return;
             }
+            cache.inflight.insert(key, Vec::new());
+            claims.keys.push(key);
         }
 
         // Materialize OUTSIDE the lock (real disk I/O + optional requant).
-        let entry = match self.materialize_owned(spec) {
+        let pool = self.prefetch_io_pool.as_ref().unwrap_or(&self.io_pool);
+        let entry = match self.materialize_owned_on(spec, pool) {
             Ok(entry) => entry,
-            Err(_err) => {
+            Err(err) => {
                 // Speculative fetch is advisory: a bad expert re-predicted every
                 // forward would spam the log unboundedly. Record the failure as
                 // a silent counter instead (the DEMAND path keeps the loud,
                 // surfaced error). Poison-recovered lock, held only for the bump.
+                // Any demand fetch waiting on this read gets the error and
+                // re-reads the expert itself.
                 let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
                 cache.stats.prefetch_failures += 1;
+                claims.resolve_locked(&mut cache, key, &Err(err));
                 return;
             }
         };
@@ -1915,22 +2378,19 @@ impl ExpertStoreInner {
         // reading.
         cache.drain_reclaimed();
         if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
-            // Raced: drop our redundant materialize, account nothing.
+            // Raced (e.g. a concurrent `pin_experts`): drop our redundant
+            // materialize, account nothing; waiters still get a valid copy.
+            claims.resolve_locked(&mut cache, key, &Ok(entry));
             return;
         }
         cache.stats.prefetch_loads += 1;
         cache.stats.bytes_read += disk_bytes;
         cache.stats.resident_bytes += entry.bytes as u64;
         cache.prefetched.insert(key);
-        cache.clock += 1;
-        let stamp = cache.clock;
-        cache.entries.insert(
-            key,
-            CacheEntry {
-                expert: entry,
-                last_used: stamp,
-            },
-        );
+        cache.insert_entry(key, Arc::clone(&entry));
+        // Wake waiting demand fetches with the entry now in the cache (their
+        // re-lock finds it resident and counts a prefetch hit).
+        claims.resolve_locked(&mut cache, key, &Ok(entry));
         if let Some(budget) = self.config.budget_bytes {
             cache.evict_to_budget(budget);
         }
@@ -2253,6 +2713,195 @@ mod tests {
         assert_eq!(store.stats().misses, 4);
     }
 
+    /// Segmented LRU: an expert accessed twice is protected, so a run of
+    /// one-off experts evicts each other instead of the repeat-routed one —
+    /// where plain LRU would have evicted it as the oldest entry.
+    #[test]
+    fn slru_keeps_a_repeat_routed_expert_through_a_run_of_one_offs() {
+        let (_dir, f, specs) = test_fixture_n(6);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                // 3 experts: protected segment cap = 0.8 * 3 = 2.4 experts.
+                budget_bytes: Some((per_expert * 3) as u64),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        drop(store.get_many(0, &[0]).unwrap()); // miss: 0 probationary
+        drop(store.get_many(0, &[0]).unwrap()); // hit: 0 protected
+        for e in 1..6 {
+            drop(store.get_many(0, &[e]).unwrap()); // one-offs churn probation
+        }
+        let before = store.stats();
+        drop(store.get_many(0, &[0]).unwrap());
+        let after = store.stats();
+        assert_eq!(after.hits, before.hits + 1, "protected expert 0 survived");
+        assert!(after.resident_bytes <= (per_expert * 3) as u64);
+    }
+
+    /// `get_many_with` hands every requested position (duplicates included)
+    /// to `on_ready` exactly once, for hits and misses alike, and returns
+    /// the same experts as `get_many`.
+    #[test]
+    fn get_many_with_calls_on_ready_once_per_position() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, f, specs) = test_fixture_n(6);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        drop(store.get_many(0, &[1, 4]).unwrap()); // make 1 and 4 hits
+        let ids = [4, 2, 1, 2, 5];
+        let calls: Vec<AtomicUsize> = ids.iter().map(|_| AtomicUsize::new(0)).collect();
+        let got = store
+            .get_many_with(0, &ids, false, &|pos, c| {
+                assert_eq!(
+                    c.expert.gate_proj.as_f32().unwrap()[0],
+                    (ids[pos] * 1000) as f32,
+                    "position {pos} got the wrong expert"
+                );
+                calls[pos].fetch_add(1, Ordering::SeqCst);
+            })
+            .unwrap();
+        for (pos, c) in calls.iter().enumerate() {
+            assert_eq!(c.load(Ordering::SeqCst), 1, "position {pos}");
+        }
+        for (arc, &e) in got.iter().zip(ids.iter()) {
+            assert_eq!(arc.expert.gate_proj.as_f32().unwrap()[0], (e * 1000) as f32);
+        }
+        // Accounting is that of `get_many`: 2 misses for the warm-up, then
+        // hits for 4 and 1 and one miss each for 2 (requested twice, fetched
+        // once) and 5.
+        let s = store.stats();
+        assert_eq!((s.hits, s.misses), (2, 4));
+    }
+
+    /// A panic inside `on_ready` surfaces as an `Err`, never a hang.
+    #[test]
+    fn get_many_with_maps_a_callback_panic_to_err() {
+        let (_dir, f, specs) = test_fixture_n(3);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let err = store
+            .get_many_with(0, &[0, 1, 2], false, &|_, _| panic!("boom"))
+            .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+        // The store is still usable and nothing is left claimed in flight.
+        assert_eq!(store.get_many(0, &[0, 1, 2]).unwrap().len(), 3);
+    }
+
+    /// A prefetch and a demand fetch racing for the same expert read its
+    /// bytes from disk exactly once: whichever claims it first reads, the
+    /// other waits on (demand) or skips (prefetch) the in-flight read.
+    #[test]
+    fn prefetch_and_demand_for_one_expert_read_it_once() {
+        for _ in 0..50 {
+            let (_dir, f, specs) = test_fixture_n(4);
+            let per_expert = (specs[2].gate.len + specs[2].up.len + specs[2].down.len) as u64;
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(f)),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(1 << 20),
+                    prefetch: crate::model::streaming::PrefetchMode::Lookahead,
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs);
+            store.prefetch(0, &[2], crate::model::streaming::Priority::Speculative);
+            let got = store.get_many(0, &[2]).unwrap();
+            assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 2000.0);
+            // Let a still-queued prefetch job (if demand won) run and skip.
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_millis(20) {
+                std::thread::yield_now();
+            }
+            let s = store.stats();
+            assert_eq!(s.bytes_read, per_expert, "{s:?}");
+            assert_eq!(s.hits + s.misses, 1);
+        }
+    }
+
+    /// Concurrent demand fetches plus a busy speculative prefetch pool under
+    /// heavy eviction pressure: no hangs, correct bytes, the hit/miss
+    /// identity holds, and once nothing is held the cache is back within
+    /// budget (every in-flight read was resolved and every evicted buffer
+    /// reclaimed).
+    #[test]
+    fn concurrent_demand_and_prefetch_hold_invariants() {
+        let (_dir, f, specs) = test_fixture_n(8);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some((per_expert * 3) as u64),
+                io_threads: 3,
+                prefetch: crate::model::streaming::PrefetchMode::Lookahead,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs);
+        std::thread::scope(|s| {
+            for t in 0..6 {
+                let store = Arc::clone(&store);
+                s.spawn(move || {
+                    for i in 0..150 {
+                        store.prefetch(
+                            0,
+                            &[(t + i + 1) % 8, (t * 3 + i) % 8],
+                            crate::model::streaming::Priority::Speculative,
+                        );
+                        let ids = [(t + i) % 8, (t + i + 5) % 8];
+                        let got = if i % 2 == 0 {
+                            store.get_many(0, &ids).unwrap()
+                        } else {
+                            store.get_many_with(0, &ids, false, &|_, _| {}).unwrap()
+                        };
+                        for (arc, &e) in got.iter().zip(ids.iter()) {
+                            assert_eq!(
+                                arc.expert.gate_proj.as_f32().unwrap()[0],
+                                (e * 1000) as f32
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        let s = store.stats();
+        assert_eq!(s.hits + s.misses, 6 * 150 * 2);
+        // Let the prefetch pool drain (bump the epoch to cancel stale work).
+        store.new_generation_epoch();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let _drain = store.get_many(0, &[0]).unwrap();
+        let s = store.stats();
+        assert!(s.resident_bytes <= (per_expert * 4) as u64, "{s:?}");
+        assert!(
+            store.inner.cache.lock().unwrap().inflight.is_empty(),
+            "every in-flight read was resolved"
+        );
+    }
+
     #[test]
     fn evicted_entry_stays_valid_while_referenced() {
         let (_dir, f, specs) = test_fixture_n(4);
@@ -2410,17 +3059,16 @@ mod tests {
         let view = [1u8, 2, 3];
         let buf = vec![9u8, 9, 9];
         assert_eq!(
-            super::owned_from_read("w", &view, buf.clone(), Some(Ok(()))).unwrap(),
+            super::owned_from_read("w", &view, Some(Ok(buf.clone()))).unwrap(),
             buf
         );
         assert_eq!(
-            super::owned_from_read("w", &view, buf.clone(), None).unwrap(),
+            super::owned_from_read("w", &view, None).unwrap(),
             view.to_vec()
         );
         let err = super::owned_from_read(
             "blk.0.ffn_gate_exps.weight",
             &view,
-            buf,
             Some(Err(std::io::Error::other("EIO"))),
         )
         .unwrap_err();

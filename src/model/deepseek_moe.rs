@@ -457,18 +457,16 @@ impl DeepSeekMoeLayer {
         // (spec Task 9). `fetched` keeps the streamed Arcs alive across the
         // loop below.
         // -----------------------------------------------------------------
-        let resolved = if speculative {
-            self.routed_experts.resolve_speculative(topk_idx)
-        } else {
-            self.routed_experts.resolve(topk_idx)
-        }
-        .map_err(ModelError::Backend)?;
+        // Experts run in parallel; for the streamed bank their compute
+        // overlaps the fetch (`ExpertBank::forward_routed`). Outputs come
+        // back in selection order and are reduced in that order below.
+        let expert_outputs = self
+            .routed_experts
+            .forward_routed(topk_idx, x, backend, speculative)
+            .map_err(ModelError::Backend)?;
 
         let mut output_data = vec![0.0_f32; self.hidden_dim];
-        for (position, (&id, &weight)) in topk_idx.iter().zip(topk_weight.iter()).enumerate() {
-            let expert = resolved.expert(position, id);
-            let expert_out = expert.forward(x, backend).map_err(ModelError::Backend)?;
-            let expert_data = expert_out.as_f32()?;
+        for (expert_data, &weight) in expert_outputs.iter().zip(topk_weight.iter()) {
             for (o, &e) in output_data.iter_mut().zip(expert_data.iter()) {
                 *o += weight * e;
             }
