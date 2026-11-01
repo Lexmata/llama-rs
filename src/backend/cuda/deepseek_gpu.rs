@@ -596,6 +596,23 @@ impl GpuSequenceCache {
     }
 }
 
+/// Default VRAM budget for streamed experts when `--streaming-vram-budget` is
+/// not given: 12 GiB (comfortably under a 24 GB card's free VRAM after the
+/// resident dense core, KV and workspace), but never more than three quarters
+/// of what is actually still free once those are allocated, after 1 GiB of
+/// headroom for per-token allocations — so a smaller card is not
+/// over-committed. (The pinned sub-tier, a quarter of the budget, comes out
+/// of the same figure.) 0 if the device cannot report free memory, which
+/// degrades to holding only the expert in use.
+fn default_expert_vram_budget(ctx: &Arc<cudarc::driver::CudaContext>) -> u64 {
+    const CAP: u64 = 12 * 1024 * 1024 * 1024;
+    let free = ctx
+        .mem_get_info()
+        .map(|(free, _)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
+        .unwrap_or(0);
+    CAP.min(free)
+}
+
 pub struct DeepSeekGpuInference {
     blocks: GpuBlocks,
     cfg: crate::model::ModelConfig,
@@ -1146,25 +1163,6 @@ impl DeepSeekGpuInference {
         let shexp_inter = cfg.deepseek_moe.n_shared_experts.max(1) * expert_inter;
         let ffn_inter = dense_inter.max(shexp_inter);
 
-        // Default VRAM budget when the flag is absent: a conservative fixed
-        // cap (12 GiB — comfortably under a 24 GB 4090's free VRAM after the
-        // resident dense core + KV + workspace). A precise free-VRAM query is
-        // added in Task 6 once the capability probe confirms cudarc's exact
-        // memory-info API. An explicit `--streaming-vram-budget` always wins.
-        //
-        // WARNING: this is a fixed cap, not device-aware. On CUDA GPUs with
-        // <24 GB VRAM, 12 GiB (plus the `vram_budget / 4` pinned sub-tier
-        // below, which the degradation path does NOT reclaim once entries
-        // are pinned — see `VramExpertCache::mark_hot`) can over-commit the
-        // card alongside the resident dense core + KV + workspace. Users on
-        // smaller cards should pass an explicit `--streaming-vram-budget`
-        // rather than relying on this default.
-        const DEFAULT_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
-        let vram_budget_bytes = vram_budget.unwrap_or(DEFAULT_VRAM_BUDGET);
-        // Pin sub-tier gets up to a quarter of the VRAM budget for hot experts.
-        let vram_pin_budget = vram_budget_bytes / 4;
-        let vram_cache = VramExpertCache::new(vram_budget_bytes, vram_pin_budget);
-
         // Async staging ring (Task 6): only when streaming is enabled — 3
         // slots x 128 MiB (384 MiB constant footprint, independent of the
         // VRAM cache's own budget). A ring construction failure (e.g. pinned
@@ -1385,7 +1383,14 @@ impl DeepSeekGpuInference {
             kernels,
             weights,
             expert_store,
-            vram_cache,
+            // VRAM expert cache, sized only now that the resident dense
+            // core, KV caches and workspace are on the device. An explicit
+            // `--streaming-vram-budget` always wins; the pinned sub-tier gets
+            // up to a quarter of the budget for hot experts.
+            vram_cache: {
+                let budget = vram_budget.unwrap_or_else(|| default_expert_vram_budget(&ctx));
+                VramExpertCache::new(budget, budget / 4)
+            },
             upload_ring,
             max_seq,
             pos: 0,

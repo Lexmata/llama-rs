@@ -84,9 +84,8 @@ pub struct StreamingArgs {
 
     /// VRAM budget for the CUDA hybrid expert cache: "18G", "512M", or
     /// bytes. Only used with --gpu + --streaming on a DeepSeek model.
-    /// Default: a fixed 12 GiB cap (device-aware free-VRAM sizing is not
-    /// yet implemented). On GPUs with <24 GB VRAM the default can
-    /// over-commit — pass an explicit value on smaller cards.
+    /// Default: 12 GiB, capped at three quarters of the VRAM still free once
+    /// the model is loaded (after 1 GiB of headroom).
     #[arg(long, value_name = "SIZE")]
     pub streaming_vram_budget: Option<String>,
 }
