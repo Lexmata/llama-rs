@@ -25,7 +25,10 @@
 //! MOE_BENCH_BUDGET_MB (1024), MOE_BENCH_IO_THREADS (8), MOE_BENCH_DIR
 //! (target/moe-bench), MOE_BENCH_REPS (3), MOE_BENCH_LOOKAHEAD (simulated
 //! router-lookahead accuracy in 0..=1; 0 = prefetch off), MOE_BENCH_ATTN_US
-//! (busy-wait per layer standing in for attention, 0).
+//! (busy-wait per layer standing in for attention, 0), MOE_BENCH_DTYPE
+//! (`q8_0` default, or `bf16`; the fixture is built in memory, so a BF16
+//! one at the default size needs ~5 GB of RAM — use fewer layers/experts on
+//! a small machine).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -69,8 +72,27 @@ struct Dims {
     ffn: usize,
 }
 
-fn q8_0_bytes(numel: usize) -> usize {
-    numel / 32 * 34
+/// Expert weight dtype (`MOE_BENCH_DTYPE`: `q8_0` default, or `bf16`).
+fn bench_bf16() -> bool {
+    std::env::var("MOE_BENCH_DTYPE").is_ok_and(|v| v.eq_ignore_ascii_case("bf16"))
+}
+
+fn expert_proj_bytes(numel: usize) -> usize {
+    if bench_bf16() {
+        numel * 2
+    } else {
+        numel / 32 * 34
+    }
+}
+
+/// A BF16 payload of small finite values.
+fn bf16_payload(numel: usize, seed: u8) -> Vec<u8> {
+    (0..numel)
+        .flat_map(|i| {
+            let v = (((i as u32).wrapping_mul(2654435761) >> 24) as u8 ^ seed) as f32 / 256.0 - 0.5;
+            half::bf16::from_f32(v * 0.02).to_bits().to_le_bytes()
+        })
+        .collect()
 }
 
 /// A Q8_0 payload with a finite scale (0.01 as f16) and varied quants, so
@@ -96,8 +118,12 @@ fn q8_0_payload(numel: usize, seed: u8) -> Vec<u8> {
 
 fn build_or_open(dir: &Path, d: &Dims) -> PathBuf {
     let path = dir.join(format!(
-        "moe_bench_L{}_E{}_H{}_F{}.gguf",
-        d.layers, d.experts, d.hidden, d.ffn
+        "moe_bench_L{}_E{}_H{}_F{}{}.gguf",
+        d.layers,
+        d.experts,
+        d.hidden,
+        d.ffn,
+        if bench_bf16() { "_bf16" } else { "" }
     ));
     if path.exists() {
         return path;
@@ -105,21 +131,32 @@ fn build_or_open(dir: &Path, d: &Dims) -> PathBuf {
     std::fs::create_dir_all(dir).unwrap();
     eprintln!("building {} ...", path.display());
     let mut b = GgufBuilder::new().version(3).architecture("llama");
-    let gu = q8_0_payload(d.hidden * d.ffn * d.experts, 1);
-    let dn = q8_0_payload(d.hidden * d.ffn * d.experts, 7);
+    let (gu, dn, ty) = if bench_bf16() {
+        (
+            bf16_payload(d.hidden * d.ffn * d.experts, 1),
+            bf16_payload(d.hidden * d.ffn * d.experts, 7),
+            GgmlType::BF16,
+        )
+    } else {
+        (
+            q8_0_payload(d.hidden * d.ffn * d.experts, 1),
+            q8_0_payload(d.hidden * d.ffn * d.experts, 7),
+            GgmlType::Q8_0,
+        )
+    };
     for l in 0..d.layers {
         for (n, data) in [("gate", &gu), ("up", &gu)] {
             b = b.tensor(TensorToWrite::new(
                 format!("blk.{l}.ffn_{n}_exps.weight"),
                 vec![d.hidden as u64, d.ffn as u64, d.experts as u64],
-                GgmlType::Q8_0,
+                ty,
                 data.clone(),
             ));
         }
         b = b.tensor(TensorToWrite::new(
             format!("blk.{l}.ffn_down_exps.weight"),
             vec![d.ffn as u64, d.hidden as u64, d.experts as u64],
-            GgmlType::Q8_0,
+            ty,
             dn.clone(),
         ));
     }
@@ -342,7 +379,7 @@ fn main() {
         std::env::var("MOE_BENCH_DIR").unwrap_or_else(|_| "target/moe-bench".to_string()),
     );
     let path = build_or_open(&dir, &d);
-    let per_expert = 3 * q8_0_bytes(d.hidden * d.ffn);
+    let per_expert = 3 * expert_proj_bytes(d.hidden * d.ffn);
     println!(
         "file={} ({:.2} GB)  expert={:.2} MB  layers={} experts={} top_k={} tokens={} budget={} MB io_threads={}",
         path.display(),
