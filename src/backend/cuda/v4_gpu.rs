@@ -47,7 +47,8 @@ use super::dequant_weights::{
 };
 use super::kernels::CudaKernels;
 use super::launch_config_1d;
-use crate::model::streaming::{CachedExpert, DeviceUploader, VramExpertCache};
+use crate::model::moe::MoeExpert;
+use crate::model::streaming::{DeviceUploader, VramExpertCache};
 
 /// One grouped-O column block, uploaded separately: the transposed store
 /// layout interleaves groups, but the kernel needs each group's
@@ -174,19 +175,15 @@ struct V4ExpertUploader<'a> {
 impl DeviceUploader for V4ExpertUploader<'_> {
     type Handle = V4ExpertHandle;
 
-    fn upload(
-        &mut self,
-        _key: (usize, usize),
-        ex: &CachedExpert,
-    ) -> Result<V4ExpertHandle, String> {
+    fn upload(&mut self, _key: (usize, usize), ex: &MoeExpert) -> Result<V4ExpertHandle, String> {
         let up = |t: &Tensor, what: &str| {
             LayerView::upload_temp_proj(self.stream, t, what).map_err(|e| e.to_string())
         };
         Ok(Arc::new(V4DeviceExpert {
-            gate: up(&ex.expert.gate_proj, "gate")?,
-            up: up(&ex.expert.up_proj, "up")?,
-            down: up(&ex.expert.down_proj, "down")?,
-            swiglu_limit: ex.expert.swiglu_limit,
+            gate: up(&ex.gate_proj, "gate")?,
+            up: up(&ex.up_proj, "up")?,
+            down: up(&ex.down_proj, "down")?,
+            swiglu_limit: ex.swiglu_limit,
         }))
     }
 
@@ -1844,7 +1841,7 @@ impl<'a> LayerView<'a> {
                             };
                             let h = self
                                 .vram
-                                .get_or_upload((layer_idx, idx[pos]), c, &mut uploader)
+                                .get_or_upload((layer_idx, idx[pos]), &c.expert, &mut uploader)
                                 .map_err(|e| format!("V4 vram cache: {e}"))?;
                             pending[pos] = Some(h);
                             self.drain_ready_experts(

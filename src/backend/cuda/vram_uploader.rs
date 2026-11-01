@@ -65,9 +65,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 
-use crate::model::streaming::{
-    CachedExpert, DeviceUploader, ProjectionSink, upload_projections_transactional,
-};
+use crate::model::streaming::{DeviceUploader, ProjectionSink, upload_projections_transactional};
 
 use super::dequant_weights::{
     GpuWeightStore, upload_expert_weight_to_store, upload_expert_weight_via_ring,
@@ -317,14 +315,14 @@ impl DeviceUploader for GpuExpertUploader<'_> {
     fn upload(
         &mut self,
         key: (usize, usize),
-        expert: &CachedExpert,
+        expert: &crate::model::moe::MoeExpert,
     ) -> Result<ExpertVramNames, String> {
         let names = Self::names(key);
         upload_projections_transactional(
             self,
-            (&names.gate, &expert.expert.gate_proj),
-            (&names.up, &expert.expert.up_proj),
-            (&names.down, &expert.expert.down_proj),
+            (&names.gate, &expert.gate_proj),
+            (&names.up, &expert.up_proj),
+            (&names.down, &expert.down_proj),
         )
         .map_err(|e| format!("vram upload {e} {key:?}"))?;
         Ok(names)

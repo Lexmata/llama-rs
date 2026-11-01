@@ -8,7 +8,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::CachedExpert;
+use crate::model::moe::MoeExpert;
+
+/// Bytes an expert's three projections occupy once uploaded.
+pub fn expert_device_bytes(expert: &MoeExpert) -> u64 {
+    (expert.gate_proj.data().len() + expert.up_proj.data().len() + expert.down_proj.data().len())
+        as u64
+}
 
 /// Abstracts the device side of an upload/free. The cache decides WHAT to
 /// hold; the uploader performs the actual H2D copy (and its inverse).
@@ -16,12 +22,10 @@ pub trait DeviceUploader {
     /// Opaque handle identifying an uploaded expert on the device (for the
     /// CUDA impl: the scratch weight names the matmul resolves against).
     type Handle;
-    /// Upload one routed expert's three projections to the device.
-    fn upload(
-        &mut self,
-        key: (usize, usize),
-        expert: &CachedExpert,
-    ) -> Result<Self::Handle, String>;
+    /// Upload one routed expert's three projections to the device. The
+    /// expert may come from the streaming store (`CachedExpert::expert`) or
+    /// from a resident bank.
+    fn upload(&mut self, key: (usize, usize), expert: &MoeExpert) -> Result<Self::Handle, String>;
     /// Free a previously-uploaded expert's device memory.
     fn free(&mut self, handle: &Self::Handle);
 }
@@ -124,7 +128,7 @@ impl<H: Clone> VramExpertCache<H> {
     pub fn get_or_upload<U: DeviceUploader<Handle = H>>(
         &mut self,
         key: (usize, usize),
-        expert: &CachedExpert,
+        expert: &MoeExpert,
         uploader: &mut U,
     ) -> Result<H, String> {
         self.clock += 1;
@@ -139,7 +143,11 @@ impl<H: Clone> VramExpertCache<H> {
         }
         self.stats.misses += 1;
 
-        let bytes = expert.bytes as u64;
+        // The device copy is the projections' own bytes (quantized blocks
+        // stay quantized, f32 stays f32); counting them directly also covers
+        // a resident expert or a zero-copy view, whose `CachedExpert::bytes`
+        // would be 0.
+        let bytes = expert_device_bytes(expert);
         let handle = match uploader.upload(key, expert) {
             Ok(h) => h,
             Err(_first) => {
@@ -308,7 +316,9 @@ pub fn upload_projections_transactional<S: ProjectionSink<P>, P: ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::streaming::{CacheMode, ExpertStore, StreamingConfig, WeightSource};
+    use crate::model::streaming::{
+        CacheMode, CachedExpert, ExpertStore, StreamingConfig, WeightSource,
+    };
     use std::sync::Arc;
 
     /// Vec-backed uploader: hands out monotonically increasing u64 handles,
@@ -325,7 +335,7 @@ mod tests {
 
     impl DeviceUploader for MockUploader {
         type Handle = u64;
-        fn upload(&mut self, key: (usize, usize), _expert: &CachedExpert) -> Result<u64, String> {
+        fn upload(&mut self, key: (usize, usize), _expert: &MoeExpert) -> Result<u64, String> {
             if self.fail_next {
                 self.fail_next = false;
                 return Err("mock upload failure".into());
@@ -352,11 +362,11 @@ mod tests {
         let mut up = MockUploader::default();
         assert_eq!(cache.lookup((0, 0)), None);
         assert_eq!(cache.stats().misses, 0, "lookup never counts a miss");
-        let h0 = cache.get_or_upload((0, 0), &ex[0], &mut up).unwrap();
-        let _h1 = cache.get_or_upload((0, 1), &ex[1], &mut up).unwrap();
+        let h0 = cache.get_or_upload((0, 0), &ex[0].expert, &mut up).unwrap();
+        let _h1 = cache.get_or_upload((0, 1), &ex[1].expert, &mut up).unwrap();
         // Touch 0 through lookup, so 1 is now the LRU victim.
         assert_eq!(cache.lookup((0, 0)), Some(h0));
-        cache.get_or_upload((0, 2), &ex[2], &mut up).unwrap();
+        cache.get_or_upload((0, 2), &ex[2].expert, &mut up).unwrap();
         assert!(cache.lookup((0, 0)).is_some(), "touched entry survived");
         assert_eq!(cache.lookup((0, 1)), None, "untouched entry was evicted");
         let s = cache.stats();
@@ -389,8 +399,12 @@ mod tests {
         let mut cache: VramExpertCache<u64> = VramExpertCache::new(u64::MAX, 0);
         let mut up = MockUploader::default();
 
-        let h0 = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
-        let h0_again = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        let h0 = cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
+        let h0_again = cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         assert_eq!(h0, h0_again, "second access is a hit, same handle");
         assert_eq!(up.uploaded, vec![(0, 0)], "uploaded exactly once");
         let s = cache.stats();
@@ -407,10 +421,18 @@ mod tests {
         let mut cache: VramExpertCache<u64> = VramExpertCache::new(per * 2, 0);
         let mut up = MockUploader::default();
 
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap(); // resident: {0}
-        cache.get_or_upload((0, 1), &experts[1], &mut up).unwrap(); // resident: {0,1}
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap(); // touch 0 (MRU)
-        cache.get_or_upload((0, 2), &experts[2], &mut up).unwrap(); // miss -> evict LRU (1)
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap(); // resident: {0}
+        cache
+            .get_or_upload((0, 1), &experts[1].expert, &mut up)
+            .unwrap(); // resident: {0,1}
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap(); // touch 0 (MRU)
+        cache
+            .get_or_upload((0, 2), &experts[2].expert, &mut up)
+            .unwrap(); // miss -> evict LRU (1)
 
         let s = cache.stats();
         assert_eq!(s.uploads, 3);
@@ -422,9 +444,13 @@ mod tests {
 
         // Expert 0 is still resident (a hit, no re-upload); expert 1 is gone
         // (a miss, re-upload).
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         assert_eq!(cache.stats().hits, 2); // (the touch above) + this
-        cache.get_or_upload((0, 1), &experts[1], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 1), &experts[1].expert, &mut up)
+            .unwrap();
         assert_eq!(cache.stats().uploads, 4);
     }
 
@@ -437,19 +463,29 @@ mod tests {
         let mut up = MockUploader::default();
 
         cache.mark_hot(&[(0, 0)]); // expert 0 is the hot key
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap(); // -> pinned tier
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap(); // -> pinned tier
         assert_eq!(cache.stats().pinned_bytes, per);
 
         // Fill and overflow the LRU tier with cold experts 1,2,3.
-        cache.get_or_upload((0, 1), &experts[1], &mut up).unwrap();
-        cache.get_or_upload((0, 2), &experts[2], &mut up).unwrap();
-        cache.get_or_upload((0, 3), &experts[3], &mut up).unwrap(); // evicts an LRU one
+        cache
+            .get_or_upload((0, 1), &experts[1].expert, &mut up)
+            .unwrap();
+        cache
+            .get_or_upload((0, 2), &experts[2].expert, &mut up)
+            .unwrap();
+        cache
+            .get_or_upload((0, 3), &experts[3].expert, &mut up)
+            .unwrap(); // evicts an LRU one
 
         // The pinned hot expert 0 was NEVER freed (handle 0).
         assert!(!up.freed.contains(&0), "pinned expert must not be evicted");
         // Re-touching expert 0 is a pinned hit (no re-upload).
         let before = cache.stats().uploads;
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         assert_eq!(cache.stats().uploads, before);
     }
 
@@ -461,7 +497,9 @@ mod tests {
         let mut cache: VramExpertCache<u64> = VramExpertCache::new(per * 4, per - 1);
         let mut up = MockUploader::default();
         cache.mark_hot(&[(0, 0)]);
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         assert_eq!(cache.stats().pinned_bytes, 0, "did not fit pin budget");
         assert_eq!(cache.stats().resident_bytes, per, "went to LRU instead");
     }
@@ -479,7 +517,9 @@ mod tests {
         let mut cache: VramExpertCache<u64> = VramExpertCache::new(per - 1, 0);
         let mut up = MockUploader::default();
 
-        let h = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        let h = cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         // The just-uploaded expert must still be live (not freed): the returned
         // handle is usable, even though it temporarily exceeds `budget_bytes`.
         assert!(
@@ -494,7 +534,9 @@ mod tests {
 
         // It is a resident hit on the next access — same handle, no re-upload,
         // not a dangling re-fetch.
-        let h_again = cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        let h_again = cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         assert_eq!(h, h_again, "same live handle on the second access");
         assert_eq!(
             cache.stats().uploads,
@@ -520,7 +562,9 @@ mod tests {
         cache.mark_hot(&[(0, 0)]);
 
         // A fresh miss on the now-cold key (0, 1) must NOT be pinned.
-        cache.get_or_upload((0, 1), &experts[1], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 1), &experts[1].expert, &mut up)
+            .unwrap();
         assert_eq!(
             cache.stats().pinned_bytes,
             0,
@@ -533,7 +577,9 @@ mod tests {
         );
 
         // The still-hot key (0, 0) is pinned as expected on its own miss.
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
         assert_eq!(
             cache.stats().pinned_bytes,
             per,
@@ -548,14 +594,20 @@ mod tests {
         let mut cache: VramExpertCache<u64> = VramExpertCache::new(per * 8, 0);
         let mut up = MockUploader::default();
 
-        cache.get_or_upload((0, 0), &experts[0], &mut up).unwrap();
-        cache.get_or_upload((0, 1), &experts[1], &mut up).unwrap();
+        cache
+            .get_or_upload((0, 0), &experts[0].expert, &mut up)
+            .unwrap();
+        cache
+            .get_or_upload((0, 1), &experts[1].expert, &mut up)
+            .unwrap();
         assert_eq!(cache.stats().resident_bytes, per * 2);
 
         // The next upload fails once; the cache evicts the whole LRU tier and
         // retries, succeeding.
         up.fail_next = true;
-        let h = cache.get_or_upload((0, 2), &experts[2], &mut up).unwrap();
+        let h = cache
+            .get_or_upload((0, 2), &experts[2].expert, &mut up)
+            .unwrap();
         assert_eq!(cache.stats().degrade_retries, 1);
         // Prior two entries were freed during evict_all; only the retried
         // expert 2 is resident.

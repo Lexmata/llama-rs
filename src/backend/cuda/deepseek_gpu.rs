@@ -2545,7 +2545,7 @@ impl DeepSeekGpuInference {
                                     ),
                                 };
                                 self.vram_cache
-                                    .get_or_upload((layer_idx, e), c.as_ref(), &mut uploader)
+                                    .get_or_upload((layer_idx, e), &c.expert, &mut uploader)
                                     .map_err(|e| format!("vram cache: {e}"))?
                             };
                             self.apply_streamed_expert(
