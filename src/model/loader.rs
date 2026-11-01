@@ -9177,6 +9177,17 @@ mod plan_tests {
 
         struct Flag(Arc<AtomicBool>);
         impl tracing::Subscriber for Flag {
+            // `sometimes`, not the default `always`/`never` derived from
+            // `enabled`: the warning's callsite may first be registered by
+            // another test thread under the global no-op dispatcher and get
+            // its interest cached as `never`, which would hide the event from
+            // this scoped subscriber. `sometimes` forces a per-event check.
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::sometimes()
+            }
             fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
                 true
             }
@@ -9210,6 +9221,9 @@ mod plan_tests {
         let flag = Arc::new(AtomicBool::new(false));
         let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
         let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
+            // Re-evaluate every cached callsite interest now that this
+            // subscriber is installed (see `register_callsite` above).
+            tracing::callsite::rebuild_interest_cache();
             ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
         });
         assert!(
