@@ -634,8 +634,9 @@ pub struct DeepSeekGpuInference {
     /// VRAM expert cache (spec §3). Inert when `expert_store` is `None`.
     vram_cache: VramExpertCache<ExpertVramNames>,
     /// Whether `--streaming-vram-budget` set the cache's budget. A default
-    /// budget is re-derived from free VRAM whenever a new sequence's caches
-    /// are allocated (see `take_sequence_cache`); an explicit one is kept.
+    /// budget is re-derived from free VRAM whenever a fresh per-sequence
+    /// cache set is allocated (`take_sequence_cache`; not when the engine's
+    /// own set is handed over by the first call); an explicit one is kept.
     vram_budget_explicit: bool,
     /// Test seam: make the next `alloc_sequence_cache` fail as if out of
     /// VRAM (see `fail_next_sequence_cache_alloc`).
@@ -3086,6 +3087,12 @@ impl DeepSeekGpuInference {
     #[doc(hidden)]
     pub fn expert_vram_budget(&self) -> u64 {
         self.vram_cache.budget()
+    }
+
+    /// Current pinned sub-tier budget of the streamed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_pin_budget(&self) -> u64 {
+        self.vram_cache.pin_budget()
     }
 
     /// Test seam: overwrite the current budget WITHOUT making it explicit,

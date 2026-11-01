@@ -219,6 +219,11 @@ fn a_failed_sequence_cache_allocation_evicts_experts_and_retries() {
         rederived > 1 << 20,
         "admission did not re-derive the budget: {rederived}"
     );
+    assert_eq!(
+        engine.expert_vram_pin_budget(),
+        rederived / 4,
+        "the pinned sub-tier was restored to a quarter of the new budget"
+    );
 }
 
 /// An explicit `--streaming-vram-budget` is the user's: admitting more
