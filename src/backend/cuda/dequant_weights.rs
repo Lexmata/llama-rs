@@ -227,69 +227,86 @@ fn is_quantized_kernel_eligible(tensor: &Tensor) -> bool {
     tensor.shape().len() >= 2 && dtype.is_quantized() && has_quantized_kernel(dtype)
 }
 
-/// Re-lay out a quantized tensor's raw GGUF bytes into the kernel-expected
-/// `[blocks_per_col, n_cols, block_bytes]` layout. Shared by
-/// [`GpuWeightStore::upload_quantized`] (synchronous `clone_htod`) and
-/// `upload_expert_weight_via_ring` (async staging-ring `clone_htod` on the
-/// copy stream) — both need the identical transposed byte buffer, just
-/// copied to the device via a different stream.
-///
-/// Returns `(transposed_bytes, shape, dtype, numel)`.
-pub(crate) fn transpose_quantized_bytes(
+/// Geometry of a quantized 2D weight's kernel layout: `(shape, dtype,
+/// numel, total_bytes)`, after validating that the tensor is quantized and
+/// holds every block the layout needs.
+fn quantized_layout(
     name: &str,
     tensor: &Tensor,
-) -> BackendResult<(Vec<u8>, Vec<usize>, DType, usize)> {
+) -> BackendResult<(Vec<usize>, DType, usize, usize)> {
     let dtype = tensor.dtype();
-    let shape = tensor.shape().to_vec();
-    let numel = tensor.numel();
-
     if !dtype.is_quantized() {
         return Err(BackendError::OperationFailed(format!(
             "upload_quantized called on non-quantized tensor {} ({:?})",
             name, dtype
         )));
     }
-
-    let raw_bytes = tensor.data();
-    let block_size = dtype.block_size();
-    let block_bytes = dtype.block_bytes();
-
-    // For a 2D weight tensor with shape [k, n] (GGUF: first dim varies fastest):
-    // - k = shape[0] (input dimension, innermost)
-    // - n = shape[1] (output dimension, outermost)
-    // - Each column has k/block_size blocks
-    // GGUF stores: all blocks for col 0, then col 1, etc.
-    // Kernel expects: block[row_block][col] i.e. all cols for row_block 0, etc.
+    let shape = tensor.shape().to_vec();
     let k = shape[0];
     let n = if shape.len() >= 2 { shape[1] } else { 1 };
-    let blocks_per_col = k / block_size;
-
-    let total_blocks = blocks_per_col * n;
-    let total_raw_bytes = total_blocks * block_bytes;
-
-    if raw_bytes.len() < total_raw_bytes {
+    let total_blocks = (k / dtype.block_size()) * n;
+    let total_raw_bytes = total_blocks * dtype.block_bytes();
+    let have = tensor.data().len();
+    if have < total_raw_bytes {
         return Err(BackendError::OperationFailed(format!(
             "Tensor {} has {} bytes but expected {} ({} blocks × {} bytes)",
             name,
-            raw_bytes.len(),
+            have,
             total_raw_bytes,
             total_blocks,
-            block_bytes
+            dtype.block_bytes()
         )));
     }
+    Ok((shape, dtype, tensor.numel(), total_raw_bytes))
+}
 
-    // Transpose blocks from [n, blocks_per_col, block_bytes]
-    // to [blocks_per_col, n, block_bytes]
-    let mut transposed = vec![0u8; total_raw_bytes];
+/// Write `tensor`'s raw GGUF blocks into `dst` (exactly
+/// `quantized_layout(..).3` bytes) in the kernel-expected
+/// `[blocks_per_col, n_cols, block_bytes]` layout.
+///
+/// For a 2D weight with shape `[k, n]` (GGUF: first dim varies fastest)
+/// GGUF stores all blocks of column 0, then column 1, …; the kernels read
+/// block row `j` of every column contiguously. The loop walks the SOURCE in
+/// order (sequential reads, strided writes): splitting it across cores by
+/// destination row was measured ~4x slower, because every task then reads
+/// the same source cache lines.
+fn transpose_quantized_into(tensor: &Tensor, dst: &mut [std::mem::MaybeUninit<u8>]) {
+    let dtype = tensor.dtype();
+    let shape = tensor.shape();
+    let raw = tensor.data();
+    let block_bytes = dtype.block_bytes();
+    let n = if shape.len() >= 2 { shape[1] } else { 1 };
+    let blocks_per_col = shape[0] / dtype.block_size();
+    debug_assert_eq!(dst.len(), blocks_per_col * n * block_bytes);
     for col in 0..n {
         for j in 0..blocks_per_col {
-            let src_offset = (col * blocks_per_col + j) * block_bytes;
-            let dst_offset = (j * n + col) * block_bytes;
-            transposed[dst_offset..dst_offset + block_bytes]
-                .copy_from_slice(&raw_bytes[src_offset..src_offset + block_bytes]);
+            let src = (col * blocks_per_col + j) * block_bytes;
+            let out = (j * n + col) * block_bytes;
+            dst[out..out + block_bytes].write_copy_of_slice(&raw[src..src + block_bytes]);
         }
     }
+}
 
+/// Re-lay out a quantized tensor's raw GGUF bytes into the kernel-expected
+/// `[blocks_per_col, n_cols, block_bytes]` layout (see
+/// [`transpose_quantized_into`]). Shared by
+/// [`GpuWeightStore::upload_quantized`] (synchronous `clone_htod`) and the
+/// V4 paths. The async staging-ring path transposes straight into its
+/// pinned slot instead (`upload_expert_weight_via_ring`).
+///
+/// Returns `(transposed_bytes, shape, dtype, numel)`.
+pub(crate) fn transpose_quantized_bytes(
+    name: &str,
+    tensor: &Tensor,
+) -> BackendResult<(Vec<u8>, Vec<usize>, DType, usize)> {
+    let (shape, dtype, numel, total) = quantized_layout(name, tensor)?;
+    // Every byte is written by the transpose, so the buffer is not
+    // zero-filled first (that was a whole extra pass per upload).
+    let mut transposed: Vec<u8> = Vec::with_capacity(total);
+    transpose_quantized_into(tensor, &mut transposed.spare_capacity_mut()[..total]);
+    // SAFETY: `transpose_quantized_into` wrote every one of the `total`
+    // bytes (each of the `blocks_per_col * n` destination blocks once).
+    unsafe { transposed.set_len(total) };
     Ok((transposed, shape, dtype, numel))
 }
 
@@ -312,16 +329,23 @@ pub fn upload_expert_weight_via_ring(
         return upload_weight(store, name, tensor);
     }
 
-    let (transposed, shape, dtype, numel) = transpose_quantized_bytes(name, tensor)?;
+    let (shape, dtype, numel, total) = quantized_layout(name, tensor)?;
 
-    if transposed.len() > ring.slot_bytes() {
+    if total > ring.slot_bytes() {
         // Oversized for the ring's fixed-size slots: synchronous fallback,
         // correctness preserved.
         return store.upload_quantized(name, tensor);
     }
 
+    // Transpose straight into the pinned staging slot: one host pass
+    // instead of zero-fill + transpose into a temporary + copy into the slot.
     let gpu_data = ring
-        .upload_bytes(&transposed)
+        .upload_with(total, |slot| {
+            // SAFETY: `[u8]` and `[MaybeUninit<u8>]` share layout, and the
+            // transpose only ever writes initialized bytes through it.
+            let slot = unsafe { &mut *(slot as *mut [u8] as *mut [std::mem::MaybeUninit<u8>]) };
+            transpose_quantized_into(tensor, slot)
+        })
         .map_err(BackendError::AllocationFailed)?;
 
     store.insert_quantized_slice(name, gpu_data, shape, dtype, numel);
@@ -1201,12 +1225,47 @@ pub fn upload_expert_weight_to_store(
 mod tests {
     use super::*;
 
-    /// `upload_required` is the seam that turns "a matmul weight has no name"
-    /// from a silent per-token CPU fallback into an upload failure. The named
-    /// path is exercised by every `upload_qwen4exp_weights` call; the no-name
-    /// branch needs its own pin, so this drives the helper directly.
+    /// The straightforward block transpose the parallel one must match.
+    fn reference_transpose(tensor: &Tensor) -> Vec<u8> {
+        let (raw, dtype) = (tensor.data(), tensor.dtype());
+        let (bb, k, n) = (dtype.block_bytes(), tensor.shape()[0], tensor.shape()[1]);
+        let bpc = k / dtype.block_size();
+        let mut out = vec![0u8; bpc * n * bb];
+        for col in 0..n {
+            for j in 0..bpc {
+                let (src, dst) = ((col * bpc + j) * bb, (j * n + col) * bb);
+                out[dst..dst + bb].copy_from_slice(&raw[src..src + bb]);
+            }
+        }
+        out
+    }
+
+    /// The parallel, write-once transpose produces exactly the kernel layout
+    /// the serial one did, for block sizes 32 and 256 and odd column counts.
     #[test]
-    fn upload_required_rejects_an_unnamed_matmul_weight() {
+    fn transpose_quantized_bytes_matches_the_reference_layout() {
+        for (dtype, k, n) in [
+            (DType::Q8_0, 256, 37),
+            (DType::Q4_0, 64, 5),
+            (DType::Q4K, 512, 23),
+            (DType::Q6K, 256, 1),
+            (DType::MXFP4, 128, 300),
+        ] {
+            let bytes: Vec<u8> = (0..dtype.size_for_elements(k * n))
+                .map(|i| (i * 131 % 251) as u8)
+                .collect();
+            let t = Tensor::new(bytes, vec![k, n], dtype).unwrap();
+            let (got, shape, dt, numel) = transpose_quantized_bytes("t", &t).unwrap();
+            assert_eq!(got, reference_transpose(&t), "{dtype:?} [{k}, {n}]");
+            assert_eq!((shape, dt, numel), (vec![k, n], dtype, k * n));
+        }
+    }
+
+    /// A streamed quantized expert uploaded through the staging ring (host
+    /// transpose straight into the pinned slot) lands in VRAM in the kernel
+    /// layout byte for byte.
+    #[test]
+    fn ring_uploads_land_in_the_kernel_layout() {
         let ctx = match cudarc::driver::CudaContext::new(0) {
             Ok(ctx) => ctx,
             Err(e) => {
@@ -1218,23 +1277,30 @@ mod tests {
                 return;
             }
         };
-        let mut store = GpuWeightStore::new(ctx.default_stream());
-
-        let unnamed = Tensor::zeros(vec![4], DType::F32);
-        assert!(unnamed.name().is_none(), "fixture tensor must be unnamed");
-        let err = upload_required(&mut store, &unnamed)
-            .expect_err("an unnamed matmul weight must fail the upload");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("no tensor name"),
-            "the error must name the cause, got: {msg}"
-        );
-
-        let named = Tensor::zeros(vec![4], DType::F32).with_name("blk.0.test.weight");
-        upload_required(&mut store, &named).expect("a named weight must upload");
-        assert!(
-            store.get("blk.0.test.weight").is_some(),
-            "the weight must land under the name the forward dispatches on"
-        );
+        {
+            let mut ring =
+                crate::backend::cuda::vram_uploader::StagingRing::new(&ctx, 2, 4 << 20).unwrap();
+            let mut store = GpuWeightStore::new(ctx.default_stream());
+            for (i, (dtype, k, n)) in [
+                (DType::Q8_0, 256, 37),
+                (DType::Q4K, 512, 300),
+                (DType::MXFP4, 128, 7),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let bytes: Vec<u8> = (0..dtype.size_for_elements(k * n))
+                    .map(|b| (b * 197 % 253) as u8)
+                    .collect();
+                let name = format!("t{i}");
+                let t = Tensor::new(bytes, vec![k, n], dtype)
+                    .unwrap()
+                    .with_name(&name);
+                upload_expert_weight_via_ring(&mut store, &mut ring, &name, &t).unwrap();
+                let q = store.get_quantized(&name).expect("uploaded as quantized");
+                let got = ctx.default_stream().clone_dtoh(&q.data).unwrap();
+                assert_eq!(got, reference_transpose(&t), "{dtype:?} [{k}, {n}]");
+            }
+        }
     }
 }

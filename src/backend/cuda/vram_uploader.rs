@@ -171,11 +171,23 @@ impl StagingRing {
     /// redundant. With `num_slots > 1` the synchronize below still overlaps
     /// with compute/copies on the other slots.
     pub fn upload_bytes(&mut self, bytes: &[u8]) -> Result<CudaSlice<u8>, String> {
-        if bytes.len() > self.slot_bytes {
+        self.upload_with(bytes.len(), |dst| dst.copy_from_slice(bytes))
+    }
+
+    /// [`Self::upload_bytes`], but `fill` writes the `len` bytes straight
+    /// into the pinned staging slot (it must write all of them), so a caller
+    /// that has to reshape the bytes anyway — the quantized block transpose
+    /// — does it in the same pass instead of into a temporary that is then
+    /// copied here.
+    pub fn upload_with(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<CudaSlice<u8>, String> {
+        if len > self.slot_bytes {
             return Err(format!(
                 "upload_bytes: {} bytes exceeds ring slot size {}",
-                bytes.len(),
-                self.slot_bytes
+                len, self.slot_bytes
             ));
         }
         let idx = self.next;
@@ -199,14 +211,14 @@ impl StagingRing {
             let host = slot
                 .as_mut_slice()
                 .map_err(|e| format!("pinned slot view (slot {idx}): {e}"))?;
-            host[..bytes.len()].copy_from_slice(bytes);
+            fill(&mut host[..len]);
         }
         let host_view = slot
             .as_slice()
             .map_err(|e| format!("pinned slot view (slot {idx}): {e}"))?;
         let device_slice = self
             .copy_stream
-            .clone_htod(&host_view[..bytes.len()])
+            .clone_htod(&host_view[..len])
             .map_err(|e| format!("async H2D (slot {idx}): {e}"))?;
 
         // Arm slot `idx`'s reuse guard: the next call that picks this slot
