@@ -88,6 +88,8 @@ pub struct GpuOnlyInference {
     /// straight from VRAM. Sized from the VRAM left free once the rest of
     /// the model is resident (see `from_model`).
     expert_vram: crate::model::streaming::VramExpertCache<super::vram_uploader::ExpertVramNames>,
+    /// Whether any layer is MoE (gates `vram_cache_stats`).
+    has_moe: bool,
     // Per-layer flag: true if this layer has full attention
     has_gpu_attention: Vec<bool>,
     // Per-layer flag: true if this layer is DeltaNet
@@ -1210,7 +1212,8 @@ impl GpuOnlyInference {
             .mem_get_info()
             .map(|(free, _total)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
             .unwrap_or(0);
-        if layers.iter().any(|l| l.moe().is_some()) {
+        let has_moe = layers.iter().any(|l| l.moe().is_some());
+        if has_moe {
             tracing::info!(
                 "MoE expert VRAM cache: {:.1} GiB",
                 expert_vram_budget as f64 / (1u64 << 30) as f64
@@ -1264,6 +1267,7 @@ impl GpuOnlyInference {
             moe_expert_up,
             moe_expert_down,
             expert_vram: crate::model::streaming::VramExpertCache::new(expert_vram_budget, 0),
+            has_moe,
             has_gpu_attention,
             is_deltanet,
             is_mamba,
@@ -1280,9 +1284,12 @@ impl GpuOnlyInference {
         })
     }
 
-    /// Counters of the routed-expert VRAM cache.
-    pub fn expert_vram_stats(&self) -> crate::model::streaming::VramCacheStats {
-        self.expert_vram.stats()
+    /// Override the routed-expert VRAM budget (sized from free VRAM at
+    /// load). Takes effect at the next upload. Exists so tests can exercise
+    /// eviction on models far smaller than any real VRAM.
+    #[doc(hidden)]
+    pub fn set_expert_vram_budget(&mut self, bytes: u64) {
+        self.expert_vram.set_budget(bytes);
     }
 
     pub fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
@@ -2878,8 +2885,7 @@ impl crate::backend::GpuInference for GpuOnlyInference {
     /// The routed-expert VRAM cache's counters (`None` for a model without
     /// MoE layers).
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
-        let s = self.expert_vram.stats();
-        (s.uploads > 0 || s.hits > 0 || s.misses > 0).then_some(s)
+        self.has_moe.then(|| self.expert_vram.stats())
     }
 
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {

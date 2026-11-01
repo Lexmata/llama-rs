@@ -187,13 +187,33 @@ impl DeviceUploader for V4ExpertUploader<'_> {
         }))
     }
 
+    /// Streamed V4 experts are MXFP4 by construction; anything else is a
+    /// deterministic refusal, not VRAM pressure (see `DeviceUploader::validate`).
+    fn validate(&self, ex: &MoeExpert) -> Result<(), String> {
+        for (what, t) in [
+            ("gate", &ex.gate_proj),
+            ("up", &ex.up_proj),
+            ("down", &ex.down_proj),
+        ] {
+            if t.dtype() != DType::MXFP4 {
+                return Err(format!(
+                    "V4 streamed expert proj {what} has unexpected dtype {:?} (expected MXFP4)",
+                    t.dtype()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Device memory is released when the last `Arc` drops (the cache's own
     /// reference is dropped right after this call).
     fn free(&mut self, _handle: &V4ExpertHandle) {}
 }
 
-/// VRAM budget for streamed V4 experts when `--streaming-vram-budget` is not
-/// given — the same default the DeepSeek fused path uses.
+/// Cap on the VRAM budget for streamed V4 experts when
+/// `--streaming-vram-budget` is not given (the DeepSeek fused path's
+/// default); the default is further limited by the VRAM actually free once
+/// the engine is built (see `from_v4_model`).
 const DEFAULT_V4_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
 
 pub struct V4GpuInference {
@@ -463,6 +483,19 @@ impl V4GpuInference {
             logits: alloc_f32(&stream, config.vocab_size.max(1), "logits")?,
         };
 
+        // An explicit `--streaming-vram-budget` is taken as given. The
+        // default is the DeepSeek path's 12 GiB, but never more than three
+        // quarters of what is still free now that weights, caches and scratch
+        // are allocated (less 1 GiB for per-token allocations) — a fixed
+        // 12 GiB on a smaller card would starve the forward's own buffers.
+        let expert_vram_budget = vram_budget.unwrap_or_else(|| {
+            let free = ctx
+                .mem_get_info()
+                .map(|(free, _)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
+                .unwrap_or(0);
+            DEFAULT_V4_VRAM_BUDGET.min(free)
+        });
+
         Ok(Self {
             ctx,
             stream,
@@ -478,7 +511,7 @@ impl V4GpuInference {
             reset_error: None,
             expert_store,
             // No heat-pinned sub-tier: nothing feeds `mark_hot` on this path.
-            vram_cache: VramExpertCache::new(vram_budget.unwrap_or(DEFAULT_V4_VRAM_BUDGET), 0),
+            vram_cache: VramExpertCache::new(expert_vram_budget, 0),
             token_embd,
             hc_head,
             scratch,

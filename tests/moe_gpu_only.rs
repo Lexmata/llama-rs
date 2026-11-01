@@ -19,8 +19,12 @@ fn argmax(l: &[f32]) -> u32 {
         .0 as u32
 }
 
-/// GPU logits for the prompt, step by step (one token at a time).
-fn gpu_logits(path: &std::path::Path) -> Option<(Vec<Vec<f32>>, GpuOnlyInference)> {
+/// GPU logits for the prompt, step by step (one token at a time), with the
+/// expert VRAM budget optionally overridden.
+fn gpu_logits(
+    path: &std::path::Path,
+    budget: Option<u64>,
+) -> Option<(Vec<Vec<f32>>, GpuOnlyInference)> {
     let model = load_llama_model(path).unwrap();
     let mut gpu = match GpuOnlyInference::from_model(model, 64) {
         Ok(g) => g,
@@ -32,8 +36,44 @@ fn gpu_logits(path: &std::path::Path) -> Option<(Vec<Vec<f32>>, GpuOnlyInference
             return None;
         }
     };
+    if let Some(b) = budget {
+        gpu.set_expert_vram_budget(b);
+    }
     let logits = PROMPT.iter().map(|&t| gpu.forward(t).unwrap()).collect();
     Some((logits, gpu))
+}
+
+fn cpu_logits(path: &std::path::Path) -> Vec<Vec<f32>> {
+    let model = load_llama_model(path).unwrap();
+    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
+        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
+    let mut ctx = model.create_context(backend);
+    PROMPT
+        .iter()
+        .map(|&t| {
+            model
+                .forward(&[t], &mut ctx)
+                .unwrap()
+                .as_f32()
+                .unwrap()
+                .to_vec()
+        })
+        .collect()
+}
+
+fn assert_matches_cpu(cpu: &[Vec<f32>], gpu: &[Vec<f32>], what: &str) {
+    for (i, (c, g)) in cpu.iter().zip(gpu).enumerate() {
+        assert_eq!(argmax(c), argmax(g), "{what}: position {i}");
+        let worst = c
+            .iter()
+            .zip(g)
+            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1e-2))
+            .fold(0.0f32, f32::max);
+        assert!(
+            worst < 1e-3,
+            "{what}: position {i}: GPU vs CPU logits differ by {worst}"
+        );
+    }
 }
 
 /// The cached-expert GPU forward matches the CPU forward on every prompt
@@ -42,27 +82,10 @@ fn gpu_logits(path: &std::path::Path) -> Option<(Vec<Vec<f32>>, GpuOnlyInference
 #[test]
 fn moe_gpu_matches_cpu_and_reuses_vram_experts() {
     let (_dir, path) = common::write_tiny_moe_gguf();
-    let Some((gpu, engine)) = gpu_logits(&path) else {
+    let Some((gpu, engine)) = gpu_logits(&path, None) else {
         return;
     };
-    let model = load_llama_model(&path).unwrap();
-    let backend: std::sync::Arc<dyn llama_rs::backend::Backend> =
-        std::sync::Arc::new(llama_rs::backend::cpu::CpuBackend::default());
-    let mut ctx = model.create_context(backend);
-    for (i, (&tok, g)) in PROMPT.iter().zip(&gpu).enumerate() {
-        let c = model.forward(&[tok], &mut ctx).unwrap();
-        let c = c.as_f32().unwrap();
-        assert_eq!(argmax(c), argmax(g), "position {i}");
-        let worst = c
-            .iter()
-            .zip(g)
-            .map(|(a, b)| (a - b).abs() / a.abs().max(b.abs()).max(1e-2))
-            .fold(0.0f32, f32::max);
-        assert!(
-            worst < 1e-3,
-            "position {i}: GPU vs CPU logits differ by {worst}"
-        );
-    }
+    assert_matches_cpu(&cpu_logits(&path), &gpu, "default budget");
     let s = engine
         .vram_cache_stats()
         .expect("an MoE model reports cache stats");
@@ -73,5 +96,24 @@ fn moe_gpu_matches_cpu_and_reuses_vram_experts() {
     assert_eq!(
         s.misses, s.uploads,
         "every miss uploads exactly once: {s:?}"
+    );
+}
+
+/// With a budget too small to keep anything, every upload evicts the
+/// previous expert (freeing its device copy) and the output is unchanged:
+/// a freed expert is never used.
+#[test]
+fn moe_gpu_matches_cpu_under_eviction_every_upload() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let Some((gpu, engine)) = gpu_logits(&path, Some(1)) else {
+        return;
+    };
+    assert_matches_cpu(&cpu_logits(&path), &gpu, "budget 1");
+    let s = engine
+        .vram_cache_stats()
+        .expect("an MoE model reports cache stats");
+    assert!(
+        s.evictions > 0 && s.frees > 0,
+        "the tiny budget never evicted: {s:?}"
     );
 }

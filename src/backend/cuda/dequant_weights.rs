@@ -227,6 +227,18 @@ fn is_quantized_kernel_eligible(tensor: &Tensor) -> bool {
     tensor.shape().len() >= 2 && dtype.is_quantized() && has_quantized_kernel(dtype)
 }
 
+/// Device bytes [`upload_weight`] (and the staging-ring path) allocate for
+/// `tensor`: its own bytes when it stays quantized, `numel * 4` when it is
+/// dequantized to f32 (BF16/F16, and quantized types without a GPU kernel —
+/// Q2_K/Q3_K/Q4_1/Q5_0/IQ*, which expand 2-12x).
+pub(crate) fn uploaded_device_bytes(tensor: &Tensor) -> u64 {
+    if is_quantized_kernel_eligible(tensor) || tensor.dtype() == DType::F32 {
+        tensor.data().len() as u64
+    } else {
+        tensor.numel() as u64 * 4
+    }
+}
+
 /// Geometry of a quantized 2D weight's kernel layout: `(shape, dtype,
 /// numel, total_bytes)`, after validating that the tensor is quantized and
 /// holds every block the layout needs.
@@ -277,7 +289,9 @@ fn transpose_quantized_into(tensor: &Tensor, dst: &mut [std::mem::MaybeUninit<u8
     let block_bytes = dtype.block_bytes();
     let n = if shape.len() >= 2 { shape[1] } else { 1 };
     let blocks_per_col = shape[0] / dtype.block_size();
-    debug_assert_eq!(dst.len(), blocks_per_col * n * block_bytes);
+    // A hard check: callers hand in uninitialized buffers and then
+    // `set_len`, so a short destination must never be accepted silently.
+    assert_eq!(dst.len(), blocks_per_col * n * block_bytes);
     for col in 0..n {
         for j in 0..blocks_per_col {
             let src = (col * blocks_per_col + j) * block_bytes;
@@ -1238,6 +1252,34 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Device bytes follow the upload rule: kernel-eligible quantized
+    /// tensors stay compressed, everything else becomes f32.
+    #[test]
+    fn uploaded_device_bytes_counts_the_f32_fallback() {
+        let q8 = Tensor::new(
+            vec![0u8; DType::Q8_0.size_for_elements(64 * 4)],
+            vec![64, 4],
+            DType::Q8_0,
+        )
+        .unwrap();
+        assert_eq!(uploaded_device_bytes(&q8), q8.data().len() as u64);
+        let bf = Tensor::new(vec![0u8; 64 * 4 * 2], vec![64, 4], DType::BF16).unwrap();
+        assert_eq!(uploaded_device_bytes(&bf), 64 * 4 * 4);
+        let q2 = Tensor::new(
+            vec![0u8; DType::Q2K.size_for_elements(256 * 2)],
+            vec![256, 2],
+            DType::Q2K,
+        )
+        .unwrap();
+        assert_eq!(
+            uploaded_device_bytes(&q2),
+            256 * 2 * 4,
+            "Q2_K has no GPU kernel"
+        );
+        let f = Tensor::zeros(vec![8, 8], DType::F32);
+        assert_eq!(uploaded_device_bytes(&f), 256);
     }
 
     /// The parallel, write-once transpose produces exactly the kernel layout

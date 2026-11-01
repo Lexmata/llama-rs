@@ -26,6 +26,21 @@ pub trait DeviceUploader {
     /// expert may come from the streaming store (`CachedExpert::expert`) or
     /// from a resident bank.
     fn upload(&mut self, key: (usize, usize), expert: &MoeExpert) -> Result<Self::Handle, String>;
+
+    /// Bytes `expert` will occupy on the device once uploaded — what the
+    /// cache budgets against. Defaults to the projections' host bytes; an
+    /// uploader that changes the representation (e.g. dequantizes a dtype it
+    /// has no kernel for to f32) must report the real size.
+    fn device_bytes(&self, expert: &MoeExpert) -> u64 {
+        expert_device_bytes(expert)
+    }
+
+    /// Reject an expert this uploader can never upload (wrong dtype, …)
+    /// BEFORE the cache treats an upload failure as memory pressure and
+    /// evicts its whole LRU tier to retry. Defaults to accepting everything.
+    fn validate(&self, _expert: &MoeExpert) -> Result<(), String> {
+        Ok(())
+    }
     /// Free a previously-uploaded expert's device memory.
     fn free(&mut self, handle: &Self::Handle);
 }
@@ -143,11 +158,13 @@ impl<H: Clone> VramExpertCache<H> {
         }
         self.stats.misses += 1;
 
-        // The device copy is the projections' own bytes (quantized blocks
-        // stay quantized, f32 stays f32); counting them directly also covers
-        // a resident expert or a zero-copy view, whose `CachedExpert::bytes`
-        // would be 0.
-        let bytes = expert_device_bytes(expert);
+        // A deterministic refusal must not look like VRAM pressure: the
+        // degrade path below would flush the whole warm LRU tier for an
+        // upload that can never succeed.
+        uploader.validate(expert)?;
+        // Counted from what the upload really allocates, which also covers a
+        // resident expert or a zero-copy view (`CachedExpert::bytes` == 0).
+        let bytes = uploader.device_bytes(expert);
         let handle = match uploader.upload(key, expert) {
             Ok(h) => h,
             Err(_first) => {
@@ -256,6 +273,13 @@ impl<H: Clone> VramExpertCache<H> {
     /// the LRU tier, since it is no longer in `self.hot` — but an
     /// already-pinned key is never demoted back to LRU by this function. A
     /// future wave may add explicit demotion for cold pinned entries.
+    /// Change the byte budget. Takes effect at the next upload, which evicts
+    /// down to it. (Used to exercise eviction on tiny test models.)
+    pub fn set_budget(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+        self.pin_budget_bytes = self.pin_budget_bytes.min(budget_bytes);
+    }
+
     pub fn mark_hot(&mut self, keys: &[(usize, usize)]) {
         self.hot = keys.iter().copied().collect();
     }
@@ -350,6 +374,82 @@ mod tests {
             self.live.remove(handle);
             self.freed.push(*handle);
         }
+    }
+
+    /// Wraps `MockUploader` with an inflated device size and a refusal
+    /// switch, to pin how the cache uses `device_bytes` and `validate`.
+    #[derive(Default)]
+    struct SizedUploader {
+        inner: MockUploader,
+        scale: u64,
+        refuse: bool,
+    }
+
+    impl DeviceUploader for SizedUploader {
+        type Handle = u64;
+        fn upload(&mut self, key: (usize, usize), e: &MoeExpert) -> Result<u64, String> {
+            self.inner.upload(key, e)
+        }
+        fn device_bytes(&self, e: &MoeExpert) -> u64 {
+            expert_device_bytes(e) * self.scale
+        }
+        fn validate(&self, _e: &MoeExpert) -> Result<(), String> {
+            if self.refuse {
+                Err("never uploadable".into())
+            } else {
+                Ok(())
+            }
+        }
+        fn free(&mut self, h: &u64) {
+            self.inner.free(h)
+        }
+    }
+
+    /// The budget is charged with the uploader's real device size (an f32
+    /// expansion of a dtype without a GPU kernel), not the host bytes.
+    #[test]
+    fn budget_is_charged_with_the_uploaders_device_bytes() {
+        let ex = real_experts(3);
+        let host = ex[0].bytes as u64;
+        // Room for 2 experts at host size, but only 1 at 4x device size.
+        let mut cache: VramExpertCache<u64> = VramExpertCache::new(2 * host, 0);
+        let mut up = SizedUploader {
+            scale: 4,
+            ..Default::default()
+        };
+        cache.get_or_upload((0, 0), &ex[0].expert, &mut up).unwrap();
+        cache.get_or_upload((0, 1), &ex[1].expert, &mut up).unwrap();
+        let s = cache.stats();
+        assert_eq!(
+            s.evictions, 1,
+            "the 4x-sized second expert must evict the first"
+        );
+        assert_eq!(s.resident_bytes, 4 * host);
+    }
+
+    /// A deterministic refusal is returned as-is: it is not treated as VRAM
+    /// pressure, so the warm LRU tier is not flushed to retry.
+    #[test]
+    fn a_validation_refusal_does_not_flush_the_cache() {
+        let ex = real_experts(2);
+        let mut cache: VramExpertCache<u64> = VramExpertCache::new(u64::MAX / 2, 0);
+        let mut up = SizedUploader {
+            scale: 1,
+            ..Default::default()
+        };
+        cache.get_or_upload((0, 0), &ex[0].expert, &mut up).unwrap();
+        up.refuse = true;
+        let err = cache
+            .get_or_upload((0, 1), &ex[1].expert, &mut up)
+            .unwrap_err();
+        assert!(err.contains("never uploadable"), "{err}");
+        let s = cache.stats();
+        assert_eq!(
+            (s.degrade_retries, s.evictions, s.frees),
+            (0, 0, 0),
+            "{s:?}"
+        );
+        assert!(cache.lookup((0, 0)).is_some(), "the warm entry survived");
     }
 
     /// `lookup` returns resident handles (touching LRU recency) and counts

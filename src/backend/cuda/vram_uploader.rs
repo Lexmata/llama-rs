@@ -328,6 +328,15 @@ impl DeviceUploader for GpuExpertUploader<'_> {
         Ok(names)
     }
 
+    /// What the upload really allocates: projections without a quantized
+    /// kernel are stored as f32 on the device.
+    fn device_bytes(&self, expert: &crate::model::moe::MoeExpert) -> u64 {
+        use super::dequant_weights::uploaded_device_bytes;
+        uploaded_device_bytes(&expert.gate_proj)
+            + uploaded_device_bytes(&expert.up_proj)
+            + uploaded_device_bytes(&expert.down_proj)
+    }
+
     fn free(&mut self, handle: &ExpertVramNames) {
         self.store.remove(&handle.gate);
         self.store.remove(&handle.up);
