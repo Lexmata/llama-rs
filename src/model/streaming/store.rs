@@ -342,6 +342,17 @@ pub struct StoreStats {
     /// submission that did happen. A test that wants to assert "prefetch
     /// engaged" should assert on this counter, not on `prefetch_loads`.
     pub prefetch_submitted: u64,
+    /// Queued (not yet started) lookahead guesses dropped because a demand
+    /// fetch for their layer started first (see `ExpertStore::get_many`).
+    /// `prefetch_submitted - prefetch_dropped` is what the pool actually
+    /// got to attempt.
+    pub prefetch_dropped: u64,
+    /// Accounting overlay on `hits`/`misses`: demand accesses served by
+    /// waiting on a read another fetch (the prefetch pool, or a concurrent
+    /// demand fetch) already had in flight, instead of reading the bytes
+    /// again. Such an access never promotes the expert into the protected
+    /// cache segment — it is one disk read, not a repeat use.
+    pub inflight_waits: u64,
 }
 
 /// A resident cache entry plus its recency stamp. The stamp is a plain
@@ -966,7 +977,11 @@ impl ExpertStore {
     /// subscribes to those it needs instead of re-reading them.
     fn drop_queued_speculative(&self, layer_idx: usize) {
         if let Some(pool) = &self.pool {
-            pool.drop_speculative_for_layer(layer_idx);
+            let dropped = pool.drop_speculative_for_layer(layer_idx);
+            if dropped > 0 {
+                let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
+                cache.stats.prefetch_dropped += dropped as u64;
+            }
         }
     }
 
@@ -1964,7 +1979,12 @@ impl ExpertStoreInner {
         // reading them again.
         let mut awaited: Vec<(usize, usize)> = Vec::new();
         let mut claims = InflightClaims::new(&self.cache);
-        let (tx, rx) = std::sync::mpsc::channel::<Landed>();
+        // Created on the first miss/subscription only: an all-hit lookup
+        // (the common case) never allocates a channel.
+        let mut chan: Option<(
+            std::sync::mpsc::Sender<Landed>,
+            std::sync::mpsc::Receiver<Landed>,
+        )> = None;
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             // Drain any evicted-but-referenced entries whose last external
@@ -2001,6 +2021,7 @@ impl ExpertStoreInner {
                 } else if miss_keys.contains(&key) || awaited.contains(&key) {
                     // Duplicate id in this request: served by the one fetch.
                 } else if let Some(waiters) = cache.inflight.get_mut(&key) {
+                    let tx = &chan.get_or_insert_with(std::sync::mpsc::channel).0;
                     waiters.push(tx.clone());
                     awaited.push(key);
                 } else {
@@ -2050,6 +2071,8 @@ impl ExpertStoreInner {
         }
         let mut ready = ready;
         let mut serial_err: Option<String> = None;
+        let mut fetch_err: Option<String> = None;
+        let (tx, rx) = chan.unwrap_or_else(std::sync::mpsc::channel);
         let fetched: Vec<FetchResult> = catch_fetch_panic(|| {
             let mut fetched = Vec::with_capacity(miss_keys.len() + awaited.len());
             let expected = miss_keys.len() + awaited.len();
@@ -2124,7 +2147,20 @@ impl ExpertStoreInner {
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             for (key, res, awaited) in fetched {
-                let entry = res?;
+                // A failed read is returned only after every successful one
+                // has been inserted AND the cache evicted back under budget;
+                // returning straight out of this loop left the earlier
+                // inserts over budget until the next call.
+                let entry = match res {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        fetch_err.get_or_insert(e);
+                        continue;
+                    }
+                };
+                if awaited {
+                    cache.stats.inflight_waits += 1;
+                }
                 if !awaited {
                     // `bytes_read` accounts disk I/O, not resident footprint,
                     // and is charged to whoever performed the read — once,
@@ -2171,7 +2207,9 @@ impl ExpertStoreInner {
                     if first_use_of_prefetch {
                         cache.stats.prefetch_hits += 1;
                     }
-                    cache.touch(key, !first_use_of_prefetch);
+                    // Waiting on someone else's read of a cold expert is not a
+                    // repeat use: only promote a genuinely resident entry.
+                    cache.touch(key, !first_use_of_prefetch && !awaited);
                     if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
@@ -2212,6 +2250,9 @@ impl ExpertStoreInner {
             if let Some(budget) = self.config.budget_bytes {
                 cache.evict_to_budget(budget);
             }
+        }
+        if let Some(e) = fetch_err {
+            return Err(e);
         }
 
         // A serial callback's error is returned only now, after the fetched
@@ -2424,6 +2465,11 @@ impl ExpertStoreInner {
         // A key already being read (by demand or another prefetch) is
         // skipped too; otherwise we claim it, so a demand miss that arrives
         // while this read is in flight waits for it instead of re-reading.
+        //
+        // A demand fetch waiting on this claim never queues behind OTHER
+        // speculative reads: the loader pool and `prefetch_io_pool` both have
+        // `io_threads` workers, so every claimed speculative read has a
+        // prefetch I/O worker of its own the moment it starts.
         let mut claims = InflightClaims::new(&self.cache);
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -3225,6 +3271,197 @@ mod tests {
                 "mode {mode:?}: err {err} did not contain tensor name {gate_name}"
             );
         }
+    }
+
+    /// A failed read in a multi-expert fetch is returned only after the
+    /// successful reads were inserted AND the cache evicted back under
+    /// budget.
+    #[test]
+    fn a_failed_read_still_leaves_the_cache_within_budget() {
+        let (_dir, f, mut specs) = test_fixture_n(4);
+        let per_expert: usize = specs[1].gate.len + specs[1].up.len + specs[1].down.len;
+        specs[3].gate.len = usize::MAX / 2; // expert 3's read fails
+        let budget = per_expert as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        drop(store.get_many(0, &[0]).unwrap()); // fills the budget
+        assert!(store.get_many(0, &[1, 3]).is_err());
+        let s = store.stats();
+        assert!(s.resident_bytes <= budget, "{s:?}");
+    }
+
+    /// Helpers for driving the in-flight protocol by hand: claim `key` as if
+    /// some other fetch were reading it, and wait until `n` demand fetches
+    /// have subscribed to it.
+    fn claim_inflight(store: &ExpertStore, key: (usize, usize)) -> InflightClaims<'_> {
+        let mut claims = InflightClaims::new(&store.inner.cache);
+        store
+            .inner
+            .cache
+            .lock()
+            .unwrap()
+            .inflight
+            .insert(key, Vec::new());
+        claims.keys.push(key);
+        claims
+    }
+
+    fn wait_for_waiters(store: &ExpertStore, key: (usize, usize), n: usize) {
+        let t0 = std::time::Instant::now();
+        loop {
+            let waiting = store
+                .inner
+                .cache
+                .lock()
+                .unwrap()
+                .inflight
+                .get(&key)
+                .map_or(0, Vec::len);
+            if waiting >= n {
+                return;
+            }
+            assert!(t0.elapsed().as_secs() < 10, "no demand fetch subscribed");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A demand fetch waiting on a read that its owner abandons (error
+    /// return or panic: the claims guard drops unresolved) re-reads the
+    /// expert itself and succeeds.
+    #[test]
+    fn a_waiter_rereads_when_the_owned_read_is_abandoned() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let claims = claim_inflight(&store, (0, 2));
+        std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| store.get_many(0, &[2]));
+            wait_for_waiters(&store, (0, 2), 1);
+            drop(claims); // abandon: publishes an error to the waiter
+            let got = waiter.join().unwrap().unwrap();
+            assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 2000.0);
+        });
+        let s = store.stats();
+        assert_eq!(s.misses, 1, "the re-read is an ordinary miss: {s:?}");
+        assert!(s.bytes_read > 0);
+        assert!(store.inner.cache.lock().unwrap().inflight.is_empty());
+    }
+
+    /// A waiter handed an `Arc` its owner already inserted AND evicted (so it
+    /// sits in `evicted_pending`, bytes still counted) re-inserts it by
+    /// transferring that accounting — counting it twice would pin its strong
+    /// count above 1 and leak the bytes forever. It is an `inflight_waits`
+    /// access, charges no `bytes_read` (the owner did the I/O) and is not
+    /// promoted.
+    #[test]
+    fn an_awaited_evicted_arc_is_transferred_not_double_counted() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(per_expert as u64),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        // Hold expert 1 and force its eviction: it lands in evicted_pending.
+        let held = store.get_many(0, &[1]).unwrap().remove(0);
+        drop(store.get_many(0, &[0]).unwrap());
+        assert!(
+            store
+                .inner
+                .cache
+                .lock()
+                .unwrap()
+                .evicted_pending
+                .iter()
+                .any(|p| Arc::ptr_eq(p, &held)),
+            "the held expert was evicted into evicted_pending"
+        );
+        let bytes_read_before = store.stats().bytes_read;
+
+        let mut claims = claim_inflight(&store, (0, 1));
+        std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| store.get_many(0, &[1]));
+            wait_for_waiters(&store, (0, 1), 1);
+            claims.resolve((0, 1), &Ok(Arc::clone(&held)));
+            let got = waiter.join().unwrap().unwrap();
+            assert!(Arc::ptr_eq(&got[0], &held));
+        });
+        let s = store.stats();
+        assert_eq!(s.inflight_waits, 1);
+        assert_eq!(s.bytes_read, bytes_read_before, "the waiter read nothing");
+        {
+            let cache = store.inner.cache.lock().unwrap();
+            assert!(
+                !cache.evicted_pending.iter().any(|p| Arc::ptr_eq(p, &held)),
+                "transferred out of evicted_pending"
+            );
+            assert!(
+                !cache.entries[&(0, 1)].protected,
+                "a wait is not a repeat use"
+            );
+        }
+        // Nothing held: every byte is reclaimable and the cache settles at
+        // its budget.
+        drop(held);
+        drop(store.get_many(0, &[2]).unwrap());
+        assert!(store.stats().resident_bytes <= per_expert as u64);
+    }
+
+    /// Waiting on another fetch's read of a cold expert is one disk read, not
+    /// a repeat use: when the owner has already inserted the expert, the
+    /// waiter counts an `inflight_waits` hit but does not promote it into the
+    /// protected segment.
+    #[test]
+    fn waiting_on_an_inserted_read_does_not_promote() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs.clone());
+        let entry = store.inner.materialize_owned(&specs[2]).unwrap();
+        let mut claims = claim_inflight(&store, (0, 2));
+        std::thread::scope(|sc| {
+            let waiter = sc.spawn(|| store.get_many(0, &[2]));
+            wait_for_waiters(&store, (0, 2), 1);
+            {
+                // The owner inserts before publishing, as a prefetch does.
+                let mut cache = store.inner.cache.lock().unwrap();
+                cache.stats.resident_bytes += entry.bytes as u64;
+                cache.insert_entry((0, 2), Arc::clone(&entry));
+            }
+            claims.resolve((0, 2), &Ok(Arc::clone(&entry)));
+            waiter.join().unwrap().unwrap();
+        });
+        let s = store.stats();
+        assert_eq!((s.hits, s.misses, s.inflight_waits), (1, 0, 1), "{s:?}");
+        assert!(!store.inner.cache.lock().unwrap().entries[&(0, 2)].protected);
     }
 
     /// The pread outcome decides the bytes: a successful read is the buffer,

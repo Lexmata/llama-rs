@@ -1391,50 +1391,44 @@ unsafe fn dot_q6_k_avx2(weights: &[BlockQ6K], x: &[f32]) -> f32 {
 #[cfg(target_arch = "aarch64")]
 unsafe fn dot_q6_k_neon(weights: &[BlockQ6K], x: &[f32]) -> f32 {
     let mut total = vdupq_n_f32(0.0);
-    let m4 = vdupq_n_u32(0x0F);
-    let m2 = vdupq_n_u32(0x03);
-    let bias = vdupq_n_s32(32);
+    let m4 = vdup_n_u8(0x0F);
+    let m2 = vdup_n_u8(0x03);
+    let bias = vdupq_n_s16(32);
     for (b, block) in weights.iter().enumerate() {
         let d = block.d.to_f32();
         let xb = x.as_ptr().add(b * 256);
         for n in 0..2 {
+            let ql = block.ql.as_ptr().add(n * 64);
+            let qh = block.qh.as_ptr().add(n * 32);
             let sc = n * 8;
             let xo = xb.add(n * 128);
-            for c in 0..8 {
-                let l0 = c * 4;
+            for c in 0..4 {
+                let l0 = c * 8;
                 let is = l0 / 16;
-                // Four lanes: widen 4 bytes each of ql[l0..], ql[l0+32..],
-                // qh[l0..] to u32. All indices stay inside `ql`/`qh`.
-                let ld4 = |p: *const u8| -> uint32x4_t {
-                    let v = [
-                        *p as u32,
-                        *p.add(1) as u32,
-                        *p.add(2) as u32,
-                        *p.add(3) as u32,
-                    ];
-                    vld1q_u32(v.as_ptr())
-                };
-                let a = ld4(block.ql.as_ptr().add(n * 64 + l0));
-                let bq = ld4(block.ql.as_ptr().add(n * 64 + l0 + 32));
-                let h = ld4(block.qh.as_ptr().add(n * 32 + l0));
-                let q1 = vorrq_u32(vandq_u32(a, m4), vshlq_n_u32::<4>(vandq_u32(h, m2)));
-                let q2 = vorrq_u32(
-                    vandq_u32(bq, m4),
-                    vshlq_n_u32::<4>(vandq_u32(vshrq_n_u32::<2>(h), m2)),
+                // SAFETY (all loads): 8-byte loads at `ql + l0 (+32)` and
+                // `qh + l0` stay inside `ql` (128 B) / `qh` (64 B); `x`
+                // reads stay inside this block's 256 floats.
+                let a = vld1_u8(ql.add(l0));
+                let bq = vld1_u8(ql.add(l0 + 32));
+                let h = vld1_u8(qh.add(l0));
+                let q1 = vorr_u8(vand_u8(a, m4), vshl_n_u8::<4>(vand_u8(h, m2)));
+                let q2 = vorr_u8(
+                    vand_u8(bq, m4),
+                    vshl_n_u8::<4>(vand_u8(vshr_n_u8::<2>(h), m2)),
                 );
-                let q3 = vorrq_u32(
-                    vshrq_n_u32::<4>(a),
-                    vshlq_n_u32::<4>(vandq_u32(vshrq_n_u32::<4>(h), m2)),
+                let q3 = vorr_u8(
+                    vshr_n_u8::<4>(a),
+                    vshl_n_u8::<4>(vand_u8(vshr_n_u8::<4>(h), m2)),
                 );
-                let q4 = vorrq_u32(
-                    vshrq_n_u32::<4>(bq),
-                    vshlq_n_u32::<4>(vandq_u32(vshrq_n_u32::<6>(h), m2)),
-                );
+                let q4 = vorr_u8(vshr_n_u8::<4>(bq), vshl_n_u8::<4>(vshr_n_u8::<6>(h)));
                 for (k, q) in [q1, q2, q3, q4].into_iter().enumerate() {
-                    let qf = vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(q), bias));
+                    let w = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(q)), bias);
                     let s = d * block.scales[sc + is + 2 * k] as f32;
-                    let xv = vld1q_f32(xo.add(l0 + 32 * k));
-                    total = vfmaq_f32(total, vmulq_n_f32(qf, s), xv);
+                    let xs = xo.add(l0 + 32 * k);
+                    let lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w)));
+                    let hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w)));
+                    total = vfmaq_f32(total, vmulq_n_f32(lo, s), vld1q_f32(xs));
+                    total = vfmaq_f32(total, vmulq_n_f32(hi, s), vld1q_f32(xs.add(4)));
                 }
             }
         }

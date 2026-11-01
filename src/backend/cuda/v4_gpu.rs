@@ -1568,9 +1568,9 @@ impl<'a> LayerView<'a> {
     ) -> BackendResult<()> {
         let (g_data, g_shape, g_dt) =
             LayerView::upload_temp_proj(self.stream, &ex.expert.gate_proj, "gate")?;
-        let (u_data, u_shape, _) =
+        let (u_data, u_shape, u_dt) =
             LayerView::upload_temp_proj(self.stream, &ex.expert.up_proj, "up")?;
-        let (d_data, d_shape, _) =
+        let (d_data, d_shape, d_dt) =
             LayerView::upload_temp_proj(self.stream, &ex.expert.down_proj, "down")?;
         let gk = g_shape[0];
         let gn = g_shape[1];
@@ -1603,7 +1603,7 @@ impl<'a> LayerView<'a> {
             self.kernels,
             self.stream,
             &u_data.slice(..),
-            g_dt,
+            u_dt,
             &self.s.fnorm.slice(..hidden),
             &mut self.s.eout.slice_mut(..inter),
             gk,
@@ -1624,7 +1624,7 @@ impl<'a> LayerView<'a> {
             self.kernels,
             self.stream,
             &d_data.slice(..),
-            g_dt,
+            d_dt,
             &self.s.sw.slice(..inter),
             &mut self.s.tmp.slice_mut(..hidden),
             inter,

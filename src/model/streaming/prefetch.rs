@@ -228,6 +228,9 @@ impl LoaderPool {
     pub(crate) fn drop_speculative_for_layer(&self, layer: usize) -> usize {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let before = guard.speculative.len();
+        if before == 0 {
+            return 0;
+        }
         let PoolState {
             speculative,
             queued,
