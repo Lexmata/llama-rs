@@ -227,6 +227,35 @@ fn is_quantized_kernel_eligible(tensor: &Tensor) -> bool {
     tensor.shape().len() >= 2 && dtype.is_quantized() && has_quantized_kernel(dtype)
 }
 
+/// Whether [`upload_weight`] can upload `tensor` at all: kept quantized
+/// for a GPU matmul kernel, uploaded as f32, or dequantized to f32 by the
+/// CPU `dequantize` (which covers every other dtype it knows). A dtype
+/// outside all three always fails, so the VRAM cache rejects it up front
+/// rather than treating the failure as memory pressure.
+pub(crate) fn upload_supported(tensor: &Tensor) -> bool {
+    is_quantized_kernel_eligible(tensor)
+        || matches!(
+            tensor.dtype(),
+            DType::F32
+                | DType::F16
+                | DType::BF16
+                | DType::Q4_0
+                | DType::Q4_1
+                | DType::Q5_0
+                | DType::Q5_1
+                | DType::Q8_0
+                | DType::Q8_1
+                | DType::MXFP4
+                | DType::Q2K
+                | DType::Q3K
+                | DType::Q4K
+                | DType::Q5K
+                | DType::Q6K
+                | DType::Q8K
+                | DType::IQ2XXS
+        )
+}
+
 /// Device bytes [`upload_weight`] (and the staging-ring path) allocate for
 /// `tensor`: its own bytes when it stays quantized, `numel * 4` when it is
 /// dequantized to f32 (BF16/F16, and quantized types without a GPU kernel —
@@ -1239,7 +1268,44 @@ pub fn upload_expert_weight_to_store(
 mod tests {
     use super::*;
 
-    /// The straightforward block transpose the parallel one must match.
+    /// `upload_required` is the seam that turns "a matmul weight has no name"
+    /// from a silent per-token CPU fallback into an upload failure. The named
+    /// path is exercised by every `upload_qwen4exp_weights` call; the no-name
+    /// branch needs its own pin, so this drives the helper directly.
+    #[test]
+    fn upload_required_rejects_an_unnamed_matmul_weight() {
+        let ctx = match cudarc::driver::CudaContext::new(0) {
+            Ok(ctx) => ctx,
+            Err(e) => {
+                assert!(
+                    std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
+                    "LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device: {e}"
+                );
+                eprintln!("Skipping: no CUDA device available ({e})");
+                return;
+            }
+        };
+        let mut store = GpuWeightStore::new(ctx.default_stream());
+
+        let unnamed = Tensor::zeros(vec![4], DType::F32);
+        assert!(unnamed.name().is_none(), "fixture tensor must be unnamed");
+        let err = upload_required(&mut store, &unnamed)
+            .expect_err("an unnamed matmul weight must fail the upload");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("no tensor name"),
+            "the error must name the cause, got: {msg}"
+        );
+
+        let named = Tensor::zeros(vec![4], DType::F32).with_name("blk.0.test.weight");
+        upload_required(&mut store, &named).expect("a named weight must upload");
+        assert!(
+            store.get("blk.0.test.weight").is_some(),
+            "the weight must land under the name the forward dispatches on"
+        );
+    }
+
+    /// The straightforward block transpose the production one must match.
     fn reference_transpose(tensor: &Tensor) -> Vec<u8> {
         let (raw, dtype) = (tensor.data(), tensor.dtype());
         let (bb, k, n) = (dtype.block_bytes(), tensor.shape()[0], tensor.shape()[1]);
@@ -1252,6 +1318,28 @@ mod tests {
             }
         }
         out
+    }
+
+    /// `upload_supported` accepts what `upload_weight` can upload (the CPU
+    /// `dequantize`'s dtypes plus the kernel-eligible ones) and nothing else.
+    #[test]
+    fn upload_supported_matches_what_dequantize_handles() {
+        let q2 = Tensor::new(
+            vec![0u8; DType::Q2K.size_for_elements(256)],
+            vec![256, 1],
+            DType::Q2K,
+        )
+        .unwrap();
+        assert!(upload_supported(&q2));
+        let mut out = Tensor::zeros(vec![256], DType::F32);
+        assert!(crate::backend::cpu::ops::dequantize(&q2, &mut out).is_ok());
+        let i8t = Tensor::new(vec![0u8; 64], vec![64], DType::I8).unwrap();
+        assert!(!upload_supported(&i8t));
+        let mut out = Tensor::zeros(vec![64], DType::F32);
+        assert!(
+            crate::backend::cpu::ops::dequantize(&i8t, &mut out).is_err(),
+            "a dtype upload_supported rejects must be one dequantize rejects"
+        );
     }
 
     /// Device bytes follow the upload rule: kernel-eligible quantized
@@ -1282,8 +1370,8 @@ mod tests {
         assert_eq!(uploaded_device_bytes(&f), 256);
     }
 
-    /// The parallel, write-once transpose produces exactly the kernel layout
-    /// the serial one did, for block sizes 32 and 256 and odd column counts.
+    /// The write-once transpose (into an uninitialized buffer) produces
+    /// exactly the kernel layout the reference one does, for block sizes 32 and 256 and odd column counts.
     #[test]
     fn transpose_quantized_bytes_matches_the_reference_layout() {
         for (dtype, k, n) in [

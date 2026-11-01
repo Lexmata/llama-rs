@@ -1013,9 +1013,21 @@ pub fn vec_mat_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> 
 // =============================================================================
 
 /// Output rows per rayon task for a fused quantized matvec over `raw_len`
-/// bytes of weights producing `rows` outputs: enough rows for ~64 KiB of
-/// weights per task.
+/// bytes of weights producing `rows` outputs.
+///
+/// Called from a rayon worker — the matvec is nested inside an outer
+/// parallel loop, as when a MoE layer runs its routed experts in parallel —
+/// it batches rows so each task covers ~64 KiB of weights: there, one task
+/// per ~0.5 µs row from several experts' matvecs at once made rayon's
+/// work-stealing a third of compute time. Called from outside the pool (a
+/// dense projection on the forward thread) it returns 1, leaving rayon's
+/// adaptive split alone: measured on the same box, batching an isolated
+/// 512x2048 Q4_K/Q8_0 matvec made it 1.25-2.3x slower. Each output is one
+/// dot product either way, so results never depend on this.
 fn min_rows_per_task(raw_len: usize, rows: usize) -> usize {
+    if rayon::current_thread_index().is_none() {
+        return 1;
+    }
     const BYTES_PER_TASK: usize = 64 * 1024;
     let row_bytes = (raw_len / rows.max(1)).max(1);
     (BYTES_PER_TASK / row_bytes).clamp(1, 256)
@@ -1026,27 +1038,21 @@ fn min_rows_per_task(raw_len: usize, rows: usize) -> usize {
 /// when `dtype` has no row decoder here, or the bytes are misaligned or
 /// mis-sized for its blocks — the caller then takes the whole-matrix path.
 fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) -> bool {
+    if !row_decodable(dtype, row, out.len()) {
+        return false;
+    }
     fn blocks<B: bytemuck::Pod, const N: usize>(
         row: &[u8],
         out: &mut [f32],
         f: fn(&B, &mut [f32; N]),
-    ) -> bool {
-        let Ok(bs) = bytemuck::try_cast_slice::<u8, B>(row) else {
-            return false;
-        };
-        if bs.len() * N != out.len() {
-            return false;
-        }
+    ) {
+        let bs: &[B] = bytemuck::cast_slice(row);
         for (b, o) in bs.iter().zip(out.as_chunks_mut::<N>().0) {
             f(b, o);
         }
-        true
     }
     match dtype {
         DType::F16 | DType::BF16 => {
-            if row.len() != out.len() * 2 {
-                return false;
-            }
             for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0) {
                 let bits = u16::from_le_bytes(*c);
                 *o = if dtype == DType::F16 {
@@ -1055,7 +1061,6 @@ fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) -> bool {
                     half::bf16::from_bits(bits).to_f32()
                 };
             }
-            true
         }
         DType::Q4_1 => blocks::<BlockQ4_1, 32>(row, out, dequantize_q4_1),
         DType::Q5_0 => blocks::<BlockQ5_0, 32>(row, out, dequantize_q5_0),
@@ -1065,6 +1070,28 @@ fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) -> bool {
         DType::Q2K => blocks::<BlockQ2K, 256>(row, out, dequantize_q2_k),
         DType::Q3K => blocks::<BlockQ3K, 256>(row, out, dequantize_q3_k),
         DType::IQ2XXS => blocks::<BlockIQ2XXS, 256>(row, out, dequantize_iq2_xxs),
+        _ => unreachable!("row_decodable accepts only the dtypes decoded above"),
+    }
+    true
+}
+
+/// Whether [`decode_row`] accepts a `row` of `len` elements of `dtype`: a
+/// dtype it decodes, bytes aligned for and exactly filling that dtype's
+/// blocks. Validation only — nothing is decoded.
+fn row_decodable(dtype: DType, row: &[u8], len: usize) -> bool {
+    fn fits<B: bytemuck::Pod, const N: usize>(row: &[u8], len: usize) -> bool {
+        bytemuck::try_cast_slice::<u8, B>(row).is_ok_and(|bs| bs.len() * N == len)
+    }
+    match dtype {
+        DType::F16 | DType::BF16 => row.len() == len * 2,
+        DType::Q4_1 => fits::<BlockQ4_1, 32>(row, len),
+        DType::Q5_0 => fits::<BlockQ5_0, 32>(row, len),
+        DType::Q5_1 => fits::<BlockQ5_1, 32>(row, len),
+        DType::Q8_1 => fits::<BlockQ8_1, 32>(row, len),
+        DType::MXFP4 => fits::<BlockMxfp4, 32>(row, len),
+        DType::Q2K => fits::<BlockQ2K, 256>(row, len),
+        DType::Q3K => fits::<BlockQ3K, 256>(row, len),
+        DType::IQ2XXS => fits::<BlockIQ2XXS, 256>(row, len),
         _ => false,
     }
 }
@@ -1093,10 +1120,11 @@ fn dot_decoded_rows(
         return None;
     }
     let row_bytes = raw.len() / rows;
-    // Probe the first row so an unsupported dtype or a layout mismatch is
-    // refused before any output is touched.
-    let mut probe = vec![0.0f32; k];
-    if !decode_row(dtype, &raw[..row_bytes], &mut probe) {
+    // Validate the first row (no decode) so an unsupported dtype or a layout
+    // mismatch is refused before any output is touched. Sizes are multiples
+    // of alignment and `row_bytes` is a whole number of blocks, so if row 0
+    // passes, every row does.
+    if !row_decodable(dtype, &raw[..row_bytes], k) {
         return None;
     }
     let rows_per_task = min_rows_per_task(raw.len(), rows);
@@ -1106,7 +1134,9 @@ fn dot_decoded_rows(
             for (r, o) in chunk.iter_mut().enumerate() {
                 let j = c * rows_per_task + r;
                 let ok = decode_row(dtype, &raw[j * row_bytes..][..row_bytes], scratch);
-                debug_assert!(ok, "every row decodes once the first one does");
+                // Never stale scratch in an output: row 0's validation
+                // implies this, but it is checked, not assumed.
+                assert!(ok, "every row decodes once the first one does");
                 *o = if x_first {
                     simd::dot_f32(x, scratch)
                 } else {
@@ -1130,11 +1160,8 @@ fn fused_matvec_dispatch(
 ) -> BackendResult<()> {
     use super::simd;
 
-    // One rayon task per output row is ~0.3-1 µs of work, the same order as
-    // rayon's own per-task cost; with several experts' matvecs in flight at
-    // once (MoE) work-stealing overhead reached a third of compute time.
-    // Batch rows so each task covers ~64 KiB of weights. Each output is
-    // still exactly one dot product, so results are unchanged.
+    // Coarser tasks only when nested inside another parallel loop (MoE
+    // experts); see `min_rows_per_task`. Results never depend on it.
     let rows_per_task = min_rows_per_task(raw.len(), out.len());
 
     match dtype {
@@ -1237,11 +1264,8 @@ fn fused_vecmat_dispatch(
 ) -> BackendResult<()> {
     use super::simd;
 
-    // One rayon task per output row is ~0.3-1 µs of work, the same order as
-    // rayon's own per-task cost; with several experts' matvecs in flight at
-    // once (MoE) work-stealing overhead reached a third of compute time.
-    // Batch rows so each task covers ~64 KiB of weights. Each output is
-    // still exactly one dot product, so results are unchanged.
+    // Coarser tasks only when nested inside another parallel loop (MoE
+    // experts); see `min_rows_per_task`. Results never depend on it.
     let rows_per_task = min_rows_per_task(raw.len(), out.len());
 
     match dtype {

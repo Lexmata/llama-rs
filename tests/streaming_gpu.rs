@@ -19,6 +19,8 @@ struct Run {
     logits: Vec<Vec<f32>>,
     store: Option<StoreStats>,
     vram: VramCacheStats,
+    /// Sum of the store's routing heat after the decode.
+    heat: f32,
 }
 
 /// Greedy-decode the fixture on the fused GPU engine. `None` = no CUDA device
@@ -63,6 +65,9 @@ fn run(
     Some(Run {
         tokens,
         logits,
+        heat: store
+            .as_ref()
+            .map_or(0.0, |s| s.heat_snapshot().iter().map(|(_, h)| h).sum()),
         store: store.map(|s| s.stats()),
         vram: engine.vram_cache_stats(),
     })
@@ -120,6 +125,34 @@ fn vram_resident_experts_skip_the_ram_store() {
         store.hits + store.misses,
         r.vram.misses,
         "store accesses must equal VRAM misses (store {store:?}, vram {:?})",
+        r.vram
+    );
+}
+
+/// Routing heat still sees every routed access when experts are served from
+/// VRAM (they never reach the store's `get_many`): with learning on, the
+/// heat recorded equals the number of routed expert accesses, VRAM hits
+/// included. Losing the VRAM-hit `record_routed` call would leave the heat at
+/// the VRAM-miss count only, starving the hot-pinned tier fed from it.
+#[test]
+fn vram_hits_still_record_routing_heat() {
+    let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);
+    let cfg = StreamingConfig {
+        repin: 1, // makes the store record heat
+        ..streaming()
+    };
+    let Some(r) = run(&path, Some(cfg), Some(64 << 20)) else {
+        return;
+    };
+    assert!(
+        r.vram.hits > 0,
+        "the decode never reused a VRAM expert: {:?}",
+        r.vram
+    );
+    assert_eq!(
+        r.heat,
+        (r.vram.hits + r.vram.misses) as f32,
+        "heat must count VRAM hits as well as misses ({:?})",
         r.vram
     );
 }

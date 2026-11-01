@@ -219,13 +219,16 @@ impl LoaderPool {
         guard.epoch
     }
 
-    /// Drop every still-QUEUED speculative request for `layer` (in-flight
-    /// ones finish). Called when a demand fetch for `layer` starts: from that
-    /// point a queued lookahead guess for the layer is either something the
-    /// demand fetch reads itself right now, or a misprediction whose read
+    /// Drop every still-QUEUED speculative request for a layer BEFORE
+    /// `layer` (in-flight ones finish). Called when a demand fetch for
+    /// `layer` starts: the forward pass has moved past those layers for this
+    /// step, so a guess for one of them can no longer be used and its read
     /// would only steal device bandwidth from the layers still to come.
-    /// Returns how many were dropped.
-    pub(crate) fn drop_speculative_for_layer(&self, layer: usize) -> usize {
+    /// Guesses for `layer` itself and later layers are kept — a later chunk
+    /// or token of the same layer may still need them. (A new forward step
+    /// cancels everything left over through the epoch.) Returns how many
+    /// were dropped.
+    pub(crate) fn drop_speculative_before_layer(&self, layer: usize) -> usize {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let before = guard.speculative.len();
         if before == 0 {
@@ -237,7 +240,7 @@ impl LoaderPool {
             ..
         } = &mut *guard;
         speculative.retain(|r| {
-            if r.layer == layer {
+            if r.layer < layer {
                 queued.remove(&(r.layer, r.expert));
                 false
             } else {
@@ -274,7 +277,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drop_speculative_for_layer_only_drops_that_layers_queued_guesses() {
+    fn drop_speculative_before_layer_drops_only_earlier_layers_queued_guesses() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
         let gate = Arc::new(AtomicBool::new(false));
@@ -301,21 +304,24 @@ mod tests {
         while !started.load(Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
+        pool.submit(req(2, 1, Priority::Speculative));
         pool.submit(req(3, 1, Priority::Speculative));
         pool.submit(req(4, 1, Priority::Speculative));
-        pool.submit(req(3, 2, Priority::Speculative));
-        pool.submit(req(3, 5, Priority::Demand));
-        assert_eq!(pool.drop_speculative_for_layer(3), 2);
+        pool.submit(req(2, 2, Priority::Speculative));
+        pool.submit(req(1, 5, Priority::Demand));
+        // Layer 3's demand fetch starts: layers 1-2's queued guesses are
+        // stale and dropped; layer 3's and 4's stay; demand work is untouched.
+        assert_eq!(pool.drop_speculative_before_layer(3), 2);
         // A dropped key can be submitted again (its dedup entry is gone).
-        pool.submit(req(3, 2, Priority::Speculative));
+        pool.submit(req(2, 2, Priority::Speculative));
         gate.store(true, Ordering::Release);
         let t0 = std::time::Instant::now();
-        while ran.lock().unwrap().len() < 4 && t0.elapsed().as_secs() < 10 {
+        while ran.lock().unwrap().len() < 5 && t0.elapsed().as_secs() < 10 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let mut got = ran.lock().unwrap().clone();
         got.sort_unstable();
-        assert_eq!(got, vec![(3, 2), (3, 5), (4, 1), (9, 9)]);
+        assert_eq!(got, vec![(1, 5), (2, 2), (3, 1), (4, 1), (9, 9)]);
     }
 
     #[test]

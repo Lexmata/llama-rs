@@ -342,16 +342,19 @@ pub struct StoreStats {
     /// submission that did happen. A test that wants to assert "prefetch
     /// engaged" should assert on this counter, not on `prefetch_loads`.
     pub prefetch_submitted: u64,
-    /// Queued (not yet started) lookahead guesses dropped because a demand
-    /// fetch for their layer started first (see `ExpertStore::get_many`).
+    /// Queued (not yet started) lookahead guesses dropped because the
+    /// forward pass had moved past their layer (a demand fetch for a later
+    /// layer started first; see `ExpertStore::get_many`).
     /// `prefetch_submitted - prefetch_dropped` is what the pool actually
     /// got to attempt.
     pub prefetch_dropped: u64,
-    /// Accounting overlay on `hits`/`misses`: demand accesses served by
-    /// waiting on a read another fetch (the prefetch pool, or a concurrent
-    /// demand fetch) already had in flight, instead of reading the bytes
-    /// again. Such an access never promotes the expert into the protected
-    /// cache segment — it is one disk read, not a repeat use.
+    /// Subset of `hits`: demand accesses served by waiting on a read another
+    /// fetch (the prefetch pool, or a concurrent demand fetch) already had
+    /// in flight, instead of reading the bytes again. The fetch that did the
+    /// read counts the miss (or, for the prefetch pool, `prefetch_loads`),
+    /// whichever of the two re-locks first. Such an access never promotes
+    /// the expert into the protected cache segment — it is one disk read,
+    /// not a repeat use.
     pub inflight_waits: u64,
 }
 
@@ -430,12 +433,13 @@ struct CacheState {
     /// counted, which is harmless; it's re-added if prefetched again).
     prefetched: HashSet<(usize, usize)>,
     /// Keys whose bytes are being read right now, by a demand `get_many` or
-    /// a background prefetch, mapped to the demand fetches waiting on that
-    /// read. A demand miss on an in-flight key subscribes here instead of
-    /// issuing a second read of the same bytes, and a prefetch skips it.
-    /// The owner of a read always publishes its outcome (see
-    /// [`InflightClaims`]), which removes the key and wakes every waiter.
-    inflight: HashMap<(usize, usize), Vec<std::sync::mpsc::Sender<Landed>>>,
+    /// a background prefetch, or that a demand fetch has read but not yet
+    /// inserted (see [`Inflight`]). A demand miss on such a key waits for
+    /// (or takes) that read instead of issuing a second read of the same
+    /// bytes, and a prefetch skips it. The owner of a read always publishes
+    /// its outcome (see [`InflightClaims`]) and removes a `Landed` marker
+    /// once it has inserted the expert.
+    inflight: HashMap<(usize, usize), Inflight>,
     /// Bytes of `entries` currently in the protected segment (a subset of
     /// `stats.resident_bytes`'s live entries).
     protected_bytes: u64,
@@ -472,19 +476,38 @@ enum Ready<'a> {
 /// prefetch pool) and this fetch only subscribed to it.
 type Landed = ((usize, usize), Result<Arc<CachedExpert>, String>, bool);
 
-/// Remove `key` from the in-flight map and hand `res` to everyone waiting
-/// on it.
+/// The state of one key in `CacheState::inflight`.
+#[derive(Debug)]
+enum Inflight {
+    /// Being read; these demand fetches are waiting for the outcome.
+    Reading(Vec<std::sync::mpsc::Sender<Landed>>),
+    /// A demand fetch's read has landed and been handed to its waiters, but
+    /// that fetch has not yet inserted the expert (it does so when it
+    /// re-locks). Without this marker a fetch classifying in that window
+    /// would find the key neither in flight nor resident and read it again.
+    Landed(Arc<CachedExpert>),
+}
+
+/// Hand `res` to everyone waiting on `key`'s read. With `keep_landed` (a
+/// demand owner, which inserts only later) a successful read leaves a
+/// `Landed` marker; otherwise — or on an error — the key leaves the map.
 fn publish_inflight(
     cache: &mut CacheState,
     key: (usize, usize),
     res: &Result<Arc<CachedExpert>, String>,
+    keep_landed: bool,
 ) {
-    if let Some(waiters) = cache.inflight.remove(&key) {
+    if let Some(Inflight::Reading(waiters)) = cache.inflight.remove(&key) {
         for w in waiters {
             // A waiter that has gone away (its fetch errored out) no longer
             // needs the result.
             let _ = w.send((key, res.clone(), true));
         }
+    }
+    if let (true, Ok(entry)) = (keep_landed, res) {
+        cache
+            .inflight
+            .insert(key, Inflight::Landed(Arc::clone(entry)));
     }
 }
 
@@ -506,7 +529,9 @@ impl<'a> InflightClaims<'a> {
         }
     }
 
-    /// Publish `key`'s outcome, with the cache lock already held.
+    /// Publish `key`'s outcome, with the cache lock already held, for an
+    /// owner that has ALREADY inserted the expert (the prefetch path): the
+    /// key leaves the in-flight map.
     fn resolve_locked(
         &mut self,
         cache: &mut CacheState,
@@ -515,15 +540,18 @@ impl<'a> InflightClaims<'a> {
     ) {
         if let Some(pos) = self.keys.iter().position(|k| *k == key) {
             self.keys.swap_remove(pos);
-            publish_inflight(cache, key, res);
+            publish_inflight(cache, key, res, false);
         }
     }
 
-    /// Publish `key`'s outcome, taking the cache lock.
+    /// Publish `key`'s outcome, taking the cache lock, for a demand owner
+    /// that inserts the expert later: a successful read leaves a `Landed`
+    /// marker until then (the owner removes it at insertion).
     fn resolve(&mut self, key: (usize, usize), res: &Result<Arc<CachedExpert>, String>) {
-        if self.keys.contains(&key) {
+        if let Some(pos) = self.keys.iter().position(|k| *k == key) {
+            self.keys.swap_remove(pos);
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            self.resolve_locked(&mut cache, key, res);
+            publish_inflight(&mut cache, key, res, true);
         }
     }
 }
@@ -537,7 +565,7 @@ impl Drop for InflightClaims<'_> {
             Err("expert read abandoned before completing".to_string());
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         for key in std::mem::take(&mut self.keys) {
-            publish_inflight(&mut cache, key, &abandoned);
+            publish_inflight(&mut cache, key, &abandoned, false);
         }
     }
 }
@@ -970,14 +998,16 @@ impl ExpertStore {
         self.inner.get_many(layer_idx, expert_ids)
     }
 
-    /// A demand fetch for `layer_idx` is starting: its queued (not yet
-    /// started) lookahead guesses are now either read by this fetch itself
-    /// or mispredictions, so drop them before they steal bandwidth from the
-    /// next layers. In-flight guesses keep running — the demand fetch
-    /// subscribes to those it needs instead of re-reading them.
+    /// A demand fetch for `layer_idx` is starting: the forward pass is past
+    /// every earlier layer for this step, so their still-queued lookahead
+    /// guesses can no longer be used — drop them before they steal bandwidth
+    /// from the layers still to come. Guesses for this layer and later ones
+    /// are kept (a later chunk or token of this layer may need them), and
+    /// in-flight guesses keep running: a demand fetch subscribes to those it
+    /// needs instead of re-reading them.
     fn drop_queued_speculative(&self, layer_idx: usize) {
         if let Some(pool) = &self.pool {
-            let dropped = pool.drop_speculative_for_layer(layer_idx);
+            let dropped = pool.drop_speculative_before_layer(layer_idx);
             if dropped > 0 {
                 let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
                 cache.stats.prefetch_dropped += dropped as u64;
@@ -2020,14 +2050,30 @@ impl ExpertStoreInner {
                     results[i] = Some(entry);
                 } else if miss_keys.contains(&key) || awaited.contains(&key) {
                     // Duplicate id in this request: served by the one fetch.
-                } else if let Some(waiters) = cache.inflight.get_mut(&key) {
-                    let tx = &chan.get_or_insert_with(std::sync::mpsc::channel).0;
-                    waiters.push(tx.clone());
-                    awaited.push(key);
                 } else {
-                    cache.inflight.insert(key, Vec::new());
-                    claims.keys.push(key);
-                    miss_keys.push(key);
+                    match cache.inflight.get_mut(&key) {
+                        Some(Inflight::Reading(waiters)) => {
+                            // Someone is reading it: wait for that read.
+                            let tx = &chan.get_or_insert_with(std::sync::mpsc::channel).0;
+                            waiters.push(tx.clone());
+                            awaited.push(key);
+                        }
+                        Some(Inflight::Landed(entry)) => {
+                            // Read and handed out, not yet inserted: take
+                            // that copy as a wait (no second read).
+                            let entry = Arc::clone(entry);
+                            let tx = &chan.get_or_insert_with(std::sync::mpsc::channel).0;
+                            // Our own receiver is alive (we hold it), so
+                            // this cannot fail.
+                            let _ = tx.send((key, Ok(entry), true));
+                            awaited.push(key);
+                        }
+                        None => {
+                            cache.inflight.insert(key, Inflight::Reading(Vec::new()));
+                            claims.keys.push(key);
+                            miss_keys.push(key);
+                        }
+                    }
                 }
             }
         }
@@ -2073,8 +2119,11 @@ impl ExpertStoreInner {
         let mut serial_err: Option<String> = None;
         let mut fetch_err: Option<String> = None;
         let (tx, rx) = chan.unwrap_or_else(std::sync::mpsc::channel);
-        let fetched: Vec<FetchResult> = catch_fetch_panic(|| {
-            let mut fetched = Vec::with_capacity(miss_keys.len() + awaited.len());
+        // Collected OUTSIDE the panic boundary: if a caller's `on_ready`
+        // panics, the reads that already landed are still inserted and
+        // accounted below before the panic is returned as an error.
+        let mut fetched: Vec<FetchResult> = Vec::with_capacity(miss_keys.len() + awaited.len());
+        let run = catch_fetch_panic(|| {
             let expected = miss_keys.len() + awaited.len();
             // Two in-place scopes, neither of which moves this body to
             // another thread: `cs` (global pool) for parallel compute
@@ -2117,9 +2166,25 @@ impl ExpertStoreInner {
                         remaining -= 1;
                         if was_awaited && res.is_err() {
                             // The read we subscribed to failed or was
-                            // abandoned: read it ourselves.
+                            // abandoned: read it ourselves — claiming it
+                            // first, so a third fetch arriving meanwhile
+                            // waits on our read instead of reading the same
+                            // bytes again (or, if one already claimed it,
+                            // wait on that read instead).
                             remaining += 1;
-                            spawn_read(key);
+                            let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                            match cache.inflight.get_mut(&key) {
+                                Some(Inflight::Reading(waiters)) => waiters.push(tx.clone()),
+                                Some(Inflight::Landed(entry)) => {
+                                    let _ = tx.send((key, Ok(Arc::clone(entry)), true));
+                                }
+                                None => {
+                                    cache.inflight.insert(key, Inflight::Reading(Vec::new()));
+                                    claims.keys.push(key);
+                                    drop(cache);
+                                    spawn_read(key);
+                                }
+                            }
                             continue;
                         }
                         if !was_awaited {
@@ -2138,8 +2203,7 @@ impl ExpertStoreInner {
                     }
                 });
             });
-            fetched
-        })?;
+        });
         drop(claims);
 
         // Re-lock, insert fetched entries (first inserter wins on a race),
@@ -2154,12 +2218,22 @@ impl ExpertStoreInner {
                 let entry = match res {
                     Ok(entry) => entry,
                     Err(e) => {
+                        // Still a demand access that missed: keep
+                        // `hits + misses` equal to the accesses made.
+                        cache.stats.misses += 1;
                         fetch_err.get_or_insert(e);
                         continue;
                     }
                 };
                 if awaited {
                     cache.stats.inflight_waits += 1;
+                } else if matches!(cache.inflight.get(&key),
+                    Some(Inflight::Landed(e)) if Arc::ptr_eq(e, &entry))
+                {
+                    // Our read is about to be inserted (below): retire its
+                    // `Landed` marker. (A marker for a different copy, or a
+                    // newer `Reading` claim, is someone else's.)
+                    cache.inflight.remove(&key);
                 }
                 if !awaited {
                     // `bytes_read` accounts disk I/O, not resident footprint,
@@ -2197,19 +2271,32 @@ impl ExpertStoreInner {
                 } else if let Some(existing) =
                     cache.entries.get(&key).map(|ce| Arc::clone(&ce.expert))
                 {
-                    // Racing get_many OR a background prefetch already
-                    // inserted this expert first: keep it, count our fetch as
-                    // a hit, don't double-account. If it was a prefetch
-                    // insert, overlay a prefetch_hit the same as the
-                    // classify-loop branch.
-                    cache.stats.hits += 1;
-                    let first_use_of_prefetch = cache.prefetched.remove(&key);
+                    // Already resident. Three cases:
+                    // - `own_read`: this IS the buffer we read, inserted by
+                    //   a demand fetch that waited on our read and re-locked
+                    //   first. We still did the disk read, so it is our
+                    //   miss — attribution must not depend on which of the
+                    //   two re-locks first.
+                    // - `awaited`: someone else's read we waited on (they
+                    //   inserted first, e.g. the prefetch pool) — a hit.
+                    // - neither: a racing fetch or prefetch read and inserted
+                    //   the same expert independently — a hit; our copy is
+                    //   dropped, nothing double-accounted.
+                    // Only the last is a repeat use that may promote: the
+                    // first two are one disk read of a cold expert. A
+                    // prefetched entry's first demand use overlays a
+                    // prefetch_hit, as in the classify loop.
+                    let own_read = !awaited && Arc::ptr_eq(&existing, &entry);
+                    let first_use_of_prefetch = !own_read && cache.prefetched.remove(&key);
+                    if own_read {
+                        cache.stats.misses += 1;
+                    } else {
+                        cache.stats.hits += 1;
+                    }
                     if first_use_of_prefetch {
                         cache.stats.prefetch_hits += 1;
                     }
-                    // Waiting on someone else's read of a cold expert is not a
-                    // repeat use: only promote a genuinely resident entry.
-                    cache.touch(key, !first_use_of_prefetch && !awaited);
+                    cache.touch(key, !first_use_of_prefetch && !awaited && !own_read);
                     if self.learning_active && record_heat {
                         *cache.heats.entry(key).or_insert(0.0) += 1.0;
                     }
@@ -2219,7 +2306,14 @@ impl ExpertStoreInner {
                         }
                     }
                 } else {
-                    cache.stats.misses += 1;
+                    // Not resident. Our own read is our miss; a read we only
+                    // waited on is a hit (its owner counts the miss, or the
+                    // prefetch pool its load), whichever of us inserts.
+                    if awaited {
+                        cache.stats.hits += 1;
+                    } else {
+                        cache.stats.misses += 1;
+                    }
                     // An awaited read may hand us an `Arc` its owner already
                     // inserted AND evicted (it then sits in `evicted_pending`
                     // because we hold a clone, its bytes still counted).
@@ -2251,6 +2345,9 @@ impl ExpertStoreInner {
                 cache.evict_to_budget(budget);
             }
         }
+        // A panicking `on_ready` is reported only now, after every read
+        // that landed was inserted and accounted.
+        run?;
         if let Some(e) = fetch_err {
             return Err(e);
         }
@@ -2479,7 +2576,7 @@ impl ExpertStoreInner {
             {
                 return;
             }
-            cache.inflight.insert(key, Vec::new());
+            cache.inflight.insert(key, Inflight::Reading(Vec::new()));
             claims.keys.push(key);
         }
 
@@ -3309,7 +3406,7 @@ mod tests {
             .lock()
             .unwrap()
             .inflight
-            .insert(key, Vec::new());
+            .insert(key, Inflight::Reading(Vec::new()));
         claims.keys.push(key);
         claims
     }
@@ -3317,14 +3414,14 @@ mod tests {
     fn wait_for_waiters(store: &ExpertStore, key: (usize, usize), n: usize) {
         let t0 = std::time::Instant::now();
         loop {
-            let waiting = store
-                .inner
-                .cache
-                .lock()
-                .unwrap()
-                .inflight
-                .get(&key)
-                .map_or(0, Vec::len);
+            let waiting =
+                store.inner.cache.lock().unwrap().inflight.get(&key).map_or(
+                    0,
+                    |state| match state {
+                        Inflight::Reading(waiters) => waiters.len(),
+                        Inflight::Landed(_) => 0,
+                    },
+                );
             if waiting >= n {
                 return;
             }
@@ -3426,6 +3523,41 @@ mod tests {
         drop(held);
         drop(store.get_many(0, &[2]).unwrap());
         assert!(store.stats().resident_bytes <= per_expert as u64);
+    }
+
+    /// Two demand fetches racing for one cold expert: however they
+    /// interleave (one waits on the other's read, or they run one after the
+    /// other), the expert is read once and attributed once — one miss for
+    /// the read, one hit for the other access — never two misses or a miss
+    /// credited to the fetch that only waited.
+    #[test]
+    fn racing_demand_fetches_read_once_and_attribute_one_miss() {
+        for _ in 0..100 {
+            let (_dir, f, specs) = test_fixture_n(2);
+            let per_expert = (specs[1].gate.len + specs[1].up.len + specs[1].down.len) as u64;
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(f)),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(1 << 20),
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs);
+            std::thread::scope(|sc| {
+                let a = sc.spawn(|| store.get_many(0, &[1]).unwrap());
+                let b = sc.spawn(|| store.get_many(0, &[1]).unwrap());
+                let (a, b) = (a.join().unwrap(), b.join().unwrap());
+                assert!(Arc::ptr_eq(&a[0], &b[0]), "both got the one cached copy");
+            });
+            let s = store.stats();
+            assert_eq!(
+                (s.misses, s.hits, s.bytes_read),
+                (1, 1, per_expert),
+                "{s:?}"
+            );
+        }
     }
 
     /// Waiting on another fetch's read of a cold expert is one disk read, not

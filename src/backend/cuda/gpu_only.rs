@@ -853,6 +853,18 @@ fn scaled_add_gpu(
 
 impl GpuOnlyInference {
     pub fn from_model(model: LlamaModel, max_seq_len: usize) -> BackendResult<Self> {
+        Self::from_model_with_expert_vram_budget(model, max_seq_len, None)
+    }
+
+    /// [`Self::from_model`] with an explicit byte cap for the routed-expert
+    /// VRAM cache (`--streaming-vram-budget`). `None` sizes it from the VRAM
+    /// free once the model is resident (three quarters of it, after 1 GiB of
+    /// headroom).
+    pub fn from_model_with_expert_vram_budget(
+        model: LlamaModel,
+        max_seq_len: usize,
+        expert_vram_budget: Option<u64>,
+    ) -> BackendResult<Self> {
         let (
             model_config,
             token_embedding,
@@ -1202,16 +1214,18 @@ impl GpuOnlyInference {
             moe_count,
         );
 
-        // VRAM for routed experts kept between tokens: three quarters of
-        // what is still free once every resident weight, cache and scratch
-        // buffer above is allocated, after 1 GiB of headroom for per-token
-        // allocations. If the query fails the budget is 0, which degrades to
-        // the old upload-per-token behaviour (the cache always keeps the
-        // expert it just uploaded until the next upload).
-        let expert_vram_budget = ctx
-            .mem_get_info()
-            .map(|(free, _total)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
-            .unwrap_or(0);
+        // VRAM for routed experts kept between tokens: the caller's cap if
+        // given, else three quarters of what is still free once every
+        // resident weight, cache and scratch buffer above is allocated, after
+        // 1 GiB of headroom for per-token allocations. If the query fails the
+        // budget is 0, which degrades to the old upload-per-token behaviour
+        // (the cache always keeps the expert it just uploaded until the next
+        // upload).
+        let expert_vram_budget = expert_vram_budget.unwrap_or_else(|| {
+            ctx.mem_get_info()
+                .map(|(free, _total)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
+                .unwrap_or(0)
+        });
         let has_moe = layers.iter().any(|l| l.moe().is_some());
         if has_moe {
             tracing::info!(

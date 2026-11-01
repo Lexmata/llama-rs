@@ -151,7 +151,6 @@ struct Scratch {
     logits: CudaSlice<f32>,
 }
 
-/// Fused V4 inference engine. See the module docs for the kernel map.
 /// One streamed routed expert's projections resident on the device, in the
 /// kernels' quantized layout: `(data, shape, dtype)` per projection.
 ///
@@ -216,6 +215,7 @@ impl DeviceUploader for V4ExpertUploader<'_> {
 /// the engine is built (see `from_v4_model`).
 const DEFAULT_V4_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
 
+/// Fused V4 inference engine. See the module docs for the kernel map.
 pub struct V4GpuInference {
     // CudaContext owns the driver context; `stream`/`kernels` borrow it.
     #[allow(dead_code)]
@@ -1661,9 +1661,9 @@ impl<'a> LayerView<'a> {
         Ok(())
     }
 
-    /// One streamed routed expert `e` for the current token: upload its
-    /// three MXFP4 projections as temporaries, run gate/up/SwiGLU/down on
-    /// the device, and fold the result into `accum` with weight `w`.
+    /// One streamed routed expert `e` for the current token, already
+    /// resident on the device (from the VRAM expert cache): run
+    /// gate/up/SwiGLU/down and fold the result into `accum` with weight `w`.
     fn streamed_routed_expert(
         &mut self,
         e: usize,
@@ -2506,6 +2506,7 @@ mod tests {
         logits: Vec<Vec<f32>>,
         store: crate::model::streaming::StoreStats,
         vram: crate::model::streaming::VramCacheStats,
+        heat: f32,
     }
 
     /// Greedy-decode the MXFP4-expert V4 fixture on the fused engine. `None` = no CUDA
@@ -2517,6 +2518,7 @@ mod tests {
                 enabled: true,
                 cache: CacheMode::Lru,
                 budget_bytes: Some(1 << 20),
+                repin: 1, // record routing heat
                 ..Default::default()
             });
         }
@@ -2549,6 +2551,9 @@ mod tests {
         Some(Decoded {
             tokens,
             logits,
+            heat: store
+                .as_ref()
+                .map_or(0.0, |s| s.heat_snapshot().iter().map(|(_, h)| h).sum()),
             store: store.map(|s| s.stats()).unwrap_or_default(),
             vram: engine.vram_cache_stats().unwrap_or_default(),
         })
@@ -2576,6 +2581,13 @@ mod tests {
         for vram in [64 << 20, 1] {
             let streamed = decode(&path, true, Some(vram)).unwrap();
             assert!(streamed.vram.uploads > 0, "streaming never engaged");
+            if vram == 1 {
+                assert!(
+                    streamed.vram.evictions > 0,
+                    "the 1-byte budget never evicted: {:?}",
+                    streamed.vram
+                );
+            }
             assert_eq!(resident.tokens, streamed.tokens, "vram budget {vram}");
             let d = max_rel_diff(&resident.logits, &streamed.logits);
             assert!(d < 1e-4, "vram budget {vram}: logits differ by {d}");
@@ -2604,5 +2616,8 @@ mod tests {
             r.store,
             r.vram
         );
+        // VRAM hits still feed routing heat (`record_routed`): heat counts
+        // every routed access, not only the store-served misses.
+        assert_eq!(r.heat, (r.vram.hits + r.vram.misses) as f32, "{:?}", r.vram);
     }
 }

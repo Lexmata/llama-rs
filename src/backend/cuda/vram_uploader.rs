@@ -184,7 +184,7 @@ impl StagingRing {
     ) -> Result<CudaSlice<u8>, String> {
         if len > self.slot_bytes {
             return Err(format!(
-                "upload_bytes: {} bytes exceeds ring slot size {}",
+                "staging-ring upload: {} bytes exceeds ring slot size {}",
                 len, self.slot_bytes
             ));
         }
@@ -326,6 +326,26 @@ impl DeviceUploader for GpuExpertUploader<'_> {
         )
         .map_err(|e| format!("vram upload {e} {key:?}"))?;
         Ok(names)
+    }
+
+    /// Refuse an expert with a projection no upload path can take (see
+    /// `upload_supported`) before the cache mistakes the failure for VRAM
+    /// pressure and flushes its LRU tier to retry.
+    fn validate(&self, expert: &crate::model::moe::MoeExpert) -> Result<(), String> {
+        use super::dequant_weights::upload_supported;
+        for (what, t) in [
+            ("gate", &expert.gate_proj),
+            ("up", &expert.up_proj),
+            ("down", &expert.down_proj),
+        ] {
+            if !upload_supported(t) {
+                return Err(format!(
+                    "expert {what} projection has dtype {:?}, which no GPU upload path supports",
+                    t.dtype()
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// What the upload really allocates: projections without a quantized

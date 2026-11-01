@@ -82,10 +82,12 @@ pub struct StreamingArgs {
     #[arg(long, default_value = "off")]
     pub streaming_prefetch: String,
 
-    /// VRAM budget for the CUDA hybrid expert cache: "18G", "512M", or
-    /// bytes. Only used with --gpu + --streaming on a DeepSeek model.
-    /// Default: 12 GiB, capped at three quarters of the VRAM still free once
-    /// the model is loaded (after 1 GiB of headroom).
+    /// VRAM budget for the CUDA expert cache: "18G", "512M", or bytes. Used
+    /// with --gpu: by the DeepSeek/V4 fused paths with --streaming, and as
+    /// the cap on the general CUDA engine's (Qwen3-MoE/Qwen3Next) routed-
+    /// expert cache with or without --streaming. Default: three quarters of
+    /// the VRAM still free once the model is loaded (after 1 GiB of
+    /// headroom), at most 12 GiB on the DeepSeek/V4 paths.
     #[arg(long, value_name = "SIZE")]
     pub streaming_vram_budget: Option<String>,
 }

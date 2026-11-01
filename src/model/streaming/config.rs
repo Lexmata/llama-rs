@@ -72,10 +72,11 @@ pub struct StreamingConfig {
     /// behavior (no background loader pool).
     pub prefetch: PrefetchMode,
     /// VRAM cap for the CUDA hybrid expert cache (`--streaming-vram-budget`),
-    /// in bytes. `None` = the CUDA fused paths' default: 12 GiB, capped at
-    /// three quarters of the VRAM still free once the model is loaded (after
-    /// 1 GiB of headroom). Ignored entirely on non-CUDA builds and on the CPU
-    /// streaming path.
+    /// in bytes. Also caps the general CUDA engine's routed-expert cache,
+    /// whether or not streaming is `enabled`. `None` = the default: three
+    /// quarters of the VRAM still free once the model is loaded (after 1 GiB
+    /// of headroom), at most 12 GiB on the DeepSeek/V4 fused paths. Ignored
+    /// on non-CUDA builds and on the CPU path.
     pub vram_budget: Option<u64>,
 }
 

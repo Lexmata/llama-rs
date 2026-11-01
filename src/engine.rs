@@ -2069,9 +2069,15 @@ impl Engine {
         {
             if cudarc::driver::CudaContext::new(0).is_ok() {
                 let architecture = model.architecture();
-                match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
+                // `--streaming-vram-budget` also caps this engine's routed-expert
+                // VRAM cache, with or without `--streaming` (the CLI always
+                // resolves a `StreamingConfig`, `enabled` or not).
+                let expert_vram_budget =
+                    engine_config.streaming.as_ref().and_then(|s| s.vram_budget);
+                match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model_with_expert_vram_budget(
                     model,
                     gpu_seq_len,
+                    expert_vram_budget,
                 ) {
                     Ok(gpu) => {
                         tracing::info!(

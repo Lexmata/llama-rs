@@ -244,9 +244,11 @@ impl<H: Clone> VramExpertCache<H> {
         }
     }
 
-    /// Drop every LRU entry (used by the degradation retry path). Pinned tier
-    /// untouched.
-    fn evict_all_lru<U: DeviceUploader<Handle = H>>(&mut self, uploader: &mut U) {
+    /// Drop every LRU entry, freeing their device memory. Pinned tier
+    /// untouched. Used by the upload degradation retry, and by an engine
+    /// that needs VRAM back for an allocation of its own (e.g. a new
+    /// sequence's KV cache) before failing it.
+    pub fn evict_all_lru<U: DeviceUploader<Handle = H>>(&mut self, uploader: &mut U) {
         for (_, entry) in self.entries.drain() {
             uploader.free(&entry.handle);
             self.stats.frees += 1;
@@ -255,6 +257,13 @@ impl<H: Clone> VramExpertCache<H> {
             self.stats.evictions += 1;
         }
         self.stats.resident_bytes = 0;
+    }
+
+    /// Change the byte budget. Takes effect at the next upload, which evicts
+    /// down to it. (Used to exercise eviction on tiny test models.)
+    pub fn set_budget(&mut self, budget_bytes: u64) {
+        self.budget_bytes = budget_bytes;
+        self.pin_budget_bytes = self.pin_budget_bytes.min(budget_bytes);
     }
 
     /// Designate `keys` as the hot set (spec §3: pinned-hot sub-tier fed by
@@ -273,13 +282,6 @@ impl<H: Clone> VramExpertCache<H> {
     /// the LRU tier, since it is no longer in `self.hot` — but an
     /// already-pinned key is never demoted back to LRU by this function. A
     /// future wave may add explicit demotion for cold pinned entries.
-    /// Change the byte budget. Takes effect at the next upload, which evicts
-    /// down to it. (Used to exercise eviction on tiny test models.)
-    pub fn set_budget(&mut self, budget_bytes: u64) {
-        self.budget_bytes = budget_bytes;
-        self.pin_budget_bytes = self.pin_budget_bytes.min(budget_bytes);
-    }
-
     pub fn mark_hot(&mut self, keys: &[(usize, usize)]) {
         self.hot = keys.iter().copied().collect();
     }

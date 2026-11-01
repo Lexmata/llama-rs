@@ -116,15 +116,28 @@ pub fn read_exact_at_uninit(
         let mut done = 0usize;
         while done < buf.len() {
             let rest = &mut buf[done..];
-            let Ok(off) = libc::off_t::try_from(offset + done as u64) else {
-                return Some(Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)));
-            };
             // Linux caps one read at 0x7ffff000 bytes; ask for no more.
             let want = rest.len().min(0x7fff_f000);
-            // SAFETY: `rest` is a valid, writable region of `want` bytes;
-            // pread only writes into it and never reads it, so its being
-            // uninitialized is fine.
-            let n = unsafe { libc::pread(fd, rest.as_mut_ptr().cast(), want, off) };
+            // `pread64` on Linux so offsets past 2 GiB work even where
+            // `off_t` is 32-bit (32-bit glibc without large-file support).
+            #[cfg(target_os = "linux")]
+            let n = {
+                let Ok(off) = libc::off64_t::try_from(offset + done as u64) else {
+                    return Some(Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)));
+                };
+                // SAFETY: `rest` is a valid, writable region of `want` bytes;
+                // pread64 only writes into it and never reads it, so its
+                // being uninitialized is fine.
+                unsafe { libc::pread64(fd, rest.as_mut_ptr().cast(), want, off) }
+            };
+            #[cfg(not(target_os = "linux"))]
+            let n = {
+                let Ok(off) = libc::off_t::try_from(offset + done as u64) else {
+                    return Some(Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)));
+                };
+                // SAFETY: as above, for `pread`.
+                unsafe { libc::pread(fd, rest.as_mut_ptr().cast(), want, off) }
+            };
             match n {
                 0 => return Some(Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof))),
                 n if n < 0 => {

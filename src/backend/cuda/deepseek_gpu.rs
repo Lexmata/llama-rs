@@ -3022,6 +3022,23 @@ impl DeepSeekGpuInference {
                 poisoned: false,
             });
         }
+        match self.alloc_sequence_cache() {
+            Ok(cache) => Ok(cache),
+            // The VRAM expert cache may have grown into the memory a new
+            // sequence's caches need (its budget is sized once, at build).
+            // Give its LRU tier back — its experts are re-uploaded on demand
+            // — and retry once before failing the sequence.
+            Err(_) if self.expert_store.is_some() => {
+                let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+                self.vram_cache.evict_all_lru(&mut uploader);
+                self.alloc_sequence_cache()
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Allocate a fresh, zeroed K/V (+ DSA key) cache set for one sequence.
+    fn alloc_sequence_cache(&self) -> BackendResult<GpuSequenceCache> {
         let alloc = |n: usize| -> BackendResult<CudaSlice<f32>> {
             self.stream
                 .alloc_zeros::<f32>(n.max(1))
@@ -3263,12 +3280,6 @@ impl DeepSeekGpuInference {
         .map_err(|e| BackendError::OperationFailed(format!("scale_add: {e}")))
     }
 
-    /// `ffn_accum[row] += w * expert_slots[slot]`.
-    ///
-    /// The streamed MoE path's reduce (see [`Self::expert_slots`]): the
-    /// destination row and the source slot are addressed independently so
-    /// that a row's positions can be summed in ITS OWN selection order
-    /// regardless of the chunk order the fetch happened to produce.
     /// Apply streamed routed expert `e` (resident on the device as
     /// `handle`) to EVERY `(row, position)` of `routes` that routes to it,
     /// writing each result into that pair's own indexed slot
@@ -3318,6 +3329,12 @@ impl DeepSeekGpuInference {
         Ok(())
     }
 
+    /// `ffn_accum[row] += w * expert_slots[slot]`.
+    ///
+    /// The streamed MoE path's reduce (see [`Self::expert_slots`]): the
+    /// destination row and the source slot are addressed independently so
+    /// that a row's positions can be summed in ITS OWN selection order
+    /// regardless of the chunk order the fetch happened to produce.
     fn scale_add_slot(&mut self, w: f32, row: usize, slot: usize, n: usize) -> BackendResult<()> {
         let dst = row * n;
         let src = slot * n;
