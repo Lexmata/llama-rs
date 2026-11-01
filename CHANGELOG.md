@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster MoE expert streaming.** Measured with the new `examples/moe_streaming_bench.rs` (synthetic 8-layer × 64-expert model, top-8 Zipf routing, 1 GiB budget, page cache dropped before every token; a WSL2 laptop whose device peaks at ~3.5 GB/s): fetch-only cold decode 14.7 → 18.8 tok/s, cold decode with Q8_0 expert compute 9.9 → 13.8 tok/s, page-cache-warm decode with compute 16 → 24 tok/s. Results are unchanged except where noted below.
+  - Expert reads go straight into uninitialized buffers (`io::read_vec_at`) instead of zero-filled ones, are split into parallel 1 MiB positional reads (`io::read_vec_at_parallel`), and run on a dedicated per-store I/O pool, so a read is issued immediately instead of queueing behind expert compute on the global rayon pool.
+  - `ExpertStore::get_many_with` (parallel callback) and `get_many_each` (callback on the calling thread) hand each expert over the moment it is available, so expert compute — or, on the CUDA path, its upload and kernels — overlaps the remaining reads. `ExpertBank::forward_routed` uses this for the CPU MoE layers (DeepSeek's routed experts now also run in parallel); per-position outputs are still reduced in selection order, so outputs stay bit-identical.
+  - A demand fetch that misses on an expert the prefetch pool (or another fetch) is already reading now waits for that read instead of reading it again, and prefetch skips in-flight experts. Prefetch reads run on their own pool and a demand fetch drops that layer's queued lookahead guesses.
+  - The LRU tier is now a segmented LRU (probation/protected, 80% protected cap): +5–6 points of hit rate on skewed routing. Recency bookkeeping is O(1) amortized instead of an O(n) scan per eviction under the cache lock, and an all-hit lookup no longer pays for the I/O machinery.
+  - DeepSeek fused CUDA path: VRAM-resident experts are used straight from VRAM instead of first being fetched through the RAM store (which re-read from disk any expert the RAM LRU had evicted while it stayed in VRAM); their routing heat is still recorded (`ExpertStore::record_routed`). The DeepSeek V4 fused path reads a token's routed experts in parallel instead of one at a time.
+- **Faster CPU quantized matvecs**, which bound streamed-expert compute: runtime-detected AVX2+FMA and NEON kernels for the Q8_0, Q4_0, Q4_K, Q5_K and Q6_K fused dots (previously scalar; only the summation order changes); matvec work is split into ~64 KiB tasks instead of one rayon task per output row; and BF16, F16, MXFP4, Q4_1, Q5_0, Q5_1, Q8_1, Q2_K, Q3_K and IQ2_XXS weights are decoded row by row into a scratch buffer instead of dequantizing the whole matrix on every call (bit-identical to before). On the benchmark, all-hit expert compute: Q8_0 26.4 → 38.2 tok/s, Q4_K 33.9 → 70.0, BF16 7.5 → 43.6.
+
 ## [0.23.1] - 2026-09-21
 
 ### Fixed
