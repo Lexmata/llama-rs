@@ -1012,6 +1012,15 @@ pub fn vec_mat_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> 
 // Fused Quantized Dispatch Helpers
 // =============================================================================
 
+/// Output rows per rayon task for a fused quantized matvec over `raw_len`
+/// bytes of weights producing `rows` outputs: enough rows for ~64 KiB of
+/// weights per task.
+fn min_rows_per_task(raw_len: usize, rows: usize) -> usize {
+    const BYTES_PER_TASK: usize = 64 * 1024;
+    let row_bytes = (raw_len / rows.max(1)).max(1);
+    (BYTES_PER_TASK / row_bytes).clamp(1, 256)
+}
+
 /// Dispatch fused matvec (A @ x) over quantized row data.
 /// Each of the `m` rows consists of `k/block_size` contiguous blocks.
 fn fused_matvec_dispatch(
@@ -1024,53 +1033,78 @@ fn fused_matvec_dispatch(
 ) -> BackendResult<()> {
     use super::simd;
 
+    // One rayon task per output row is ~0.3-1 µs of work, the same order as
+    // rayon's own per-task cost; with several experts' matvecs in flight at
+    // once (MoE) work-stealing overhead reached a third of compute time.
+    // Batch rows so each task covers ~64 KiB of weights. Each output is
+    // still exactly one dot product, so results are unchanged.
+    let rows_per_task = min_rows_per_task(raw.len(), out.len());
+
     match dtype {
         DType::Q4_0 => {
             let all: &[BlockQ4_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q4_0(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q4_0(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8_0 => {
             let all: &[BlockQ8_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q8_0(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q8_0(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q4K => {
             let all: &[BlockQ4K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q4_k(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q4_k(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q5K => {
             let all: &[BlockQ5K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q5_k(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q5_k(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q6K => {
             let all: &[BlockQ6K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q6_k(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q6_k(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8K => {
             let all: &[BlockQ8K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q8_k(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q8_k(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         _ => {
@@ -1079,9 +1113,12 @@ fn fused_matvec_dispatch(
                 .map_err(|e| BackendError::InvalidArgument(format!("tensor rebuild: {e}")))?;
             dequantize(&a_tensor, &mut a_f32)?;
             let a_data = a_f32.as_f32()?;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_f32(&a_data[i * k..(i + 1) * k], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_f32(&a_data[i * k..(i + 1) * k], x);
+                });
             Ok(())
         }
     }
@@ -1100,53 +1137,78 @@ fn fused_vecmat_dispatch(
 ) -> BackendResult<()> {
     use super::simd;
 
+    // One rayon task per output row is ~0.3-1 µs of work, the same order as
+    // rayon's own per-task cost; with several experts' matvecs in flight at
+    // once (MoE) work-stealing overhead reached a third of compute time.
+    // Batch rows so each task covers ~64 KiB of weights. Each output is
+    // still exactly one dot product, so results are unchanged.
+    let rows_per_task = min_rows_per_task(raw.len(), out.len());
+
     match dtype {
         DType::Q4_0 => {
             let all: &[BlockQ4_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q4_0(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q4_0(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8_0 => {
             let all: &[BlockQ8_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q8_0(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q8_0(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q4K => {
             let all: &[BlockQ4K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q4_k(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q4_k(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q5K => {
             let all: &[BlockQ5K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q5_k(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q5_k(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q6K => {
             let all: &[BlockQ6K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q6_k(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q6_k(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8K => {
             let all: &[BlockQ8K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q8_k(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q8_k(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         _ => {

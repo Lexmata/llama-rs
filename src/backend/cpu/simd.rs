@@ -1047,6 +1047,32 @@ pub fn dot_q4_0(weights: &[BlockQ4_0], x: &[f32]) -> f32 {
 
 /// Fused dot product: Q8_0 blocks against f32 vector (32 elements/block)
 pub fn dot_q8_0(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
+    debug_assert!(x.len() >= weights.len() * 32);
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() && x.len() >= weights.len() * 32 {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support before this
+            // #[target_feature(enable = "avx2,fma")] call, and `x` holds at
+            // least 32 floats per block (checked just above), which is every
+            // element the kernel reads.
+            return unsafe { dot_q8_0_avx2(weights, x) };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if x.len() >= weights.len() * 32 {
+            // SAFETY: NEON is baseline on aarch64; `x` holds at least 32
+            // floats per block, every element the kernel reads.
+            return unsafe { dot_q8_0_neon(weights, x) };
+        }
+    }
+    #[cfg_attr(target_arch = "aarch64", allow(unreachable_code))]
+    dot_q8_0_scalar(weights, x)
+}
+
+/// Scalar Q8_0 dot (fallback, and the reference the SIMD kernels are
+/// tested against).
+fn dot_q8_0_scalar(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     let mut offset = 0;
 
@@ -1063,6 +1089,85 @@ pub fn dot_q8_0(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
     }
 
     sum
+}
+
+/// AVX2+FMA Q8_0 dot: each block's 32 int8 quants are widened to f32 eight
+/// at a time and FMA'd against `x` in two independent accumulator chains;
+/// the block sum is then folded into the running total scaled by the
+/// block's `d` with one more FMA. Same math as the scalar kernel, different
+/// summation order (so ULP-level differences).
+///
+/// # Safety
+/// Requires AVX2 and FMA, and `x.len() >= weights.len() * 32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q8_0_avx2(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
+    let mut total = _mm256_setzero_ps();
+    let xp = x.as_ptr();
+    for (b, block) in weights.iter().enumerate() {
+        let q = block.qs.as_ptr() as *const __m128i;
+        let xb = xp.add(b * 32);
+        // SAFETY (all loads): `qs` is 32 bytes (two unaligned 16-byte
+        // loads); `xb..xb+32` is in bounds per the function contract.
+        let q_lo = _mm_loadu_si128(q);
+        let q_hi = _mm_loadu_si128(q.add(1));
+        let f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_lo));
+        let f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_lo, 8)));
+        let f2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi));
+        let f3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q_hi, 8)));
+        let a = _mm256_mul_ps(f0, _mm256_loadu_ps(xb));
+        let c = _mm256_mul_ps(f1, _mm256_loadu_ps(xb.add(8)));
+        let a = _mm256_fmadd_ps(f2, _mm256_loadu_ps(xb.add(16)), a);
+        let c = _mm256_fmadd_ps(f3, _mm256_loadu_ps(xb.add(24)), c);
+        let d = _mm256_set1_ps(block.d.to_f32());
+        total = _mm256_fmadd_ps(d, _mm256_add_ps(a, c), total);
+    }
+    hsum_avx2(total)
+}
+
+/// NEON Q8_0 dot: as `dot_q8_0_avx2`, four lanes at a time.
+///
+/// # Safety
+/// `x.len() >= weights.len() * 32`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_q8_0_neon(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
+    let mut total = vdupq_n_f32(0.0);
+    let xp = x.as_ptr();
+    for (b, block) in weights.iter().enumerate() {
+        let xb = xp.add(b * 32);
+        // SAFETY (all loads): `qs` is 32 bytes; `xb..xb+32` is in bounds per
+        // the function contract.
+        let q0 = vld1q_s8(block.qs.as_ptr());
+        let q1 = vld1q_s8(block.qs.as_ptr().add(16));
+        let mut acc = vdupq_n_f32(0.0);
+        for (i, q) in [q0, q1].into_iter().enumerate() {
+            let lo = vmovl_s8(vget_low_s8(q));
+            let hi = vmovl_s8(vget_high_s8(q));
+            let base = xb.add(i * 16);
+            acc = vfmaq_f32(
+                acc,
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo))),
+                vld1q_f32(base),
+            );
+            acc = vfmaq_f32(
+                acc,
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo))),
+                vld1q_f32(base.add(4)),
+            );
+            acc = vfmaq_f32(
+                acc,
+                vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi))),
+                vld1q_f32(base.add(8)),
+            );
+            acc = vfmaq_f32(
+                acc,
+                vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi))),
+                vld1q_f32(base.add(12)),
+            );
+        }
+        total = vfmaq_n_f32(total, acc, block.d.to_f32());
+    }
+    vaddvq_f32(total)
 }
 
 /// Fused dot product: Q4_K blocks against f32 vector (256 elements/block)
@@ -1438,6 +1543,49 @@ unsafe fn dot_sign_bits_neon(values: &[f32], bits: &[u64], count: usize) -> f32 
 
 #[cfg(test)]
 mod tests {
+    /// The dispatched Q8_0 dot (AVX2/NEON where available) matches the
+    /// scalar kernel to float rounding: the SIMD kernels only reorder the
+    /// summation, so the difference is bounded by a few ULPs of the
+    /// magnitude sum, never a real deviation.
+    #[test]
+    fn dot_q8_0_simd_matches_scalar() {
+        use crate::tensor::quant::BlockQ8_0;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for n_blocks in [1usize, 2, 7, 64, 129] {
+            let blocks: Vec<BlockQ8_0> = (0..n_blocks)
+                .map(|_| BlockQ8_0 {
+                    d: half::f16::from_f32((rnd() as f32 - 0.5) * 0.1),
+                    qs: std::array::from_fn(|_| ((rnd() * 255.0) as i32 - 128) as i8),
+                })
+                .collect();
+            let x: Vec<f32> = (0..n_blocks * 32)
+                .map(|_| (rnd() as f32 - 0.5) * 4.0)
+                .collect();
+            let fast = super::dot_q8_0(&blocks, &x);
+            let slow = super::dot_q8_0_scalar(&blocks, &x);
+            let mag: f32 = blocks
+                .iter()
+                .enumerate()
+                .map(|(b, blk)| {
+                    let d = blk.d.to_f32().abs();
+                    (0..32)
+                        .map(|i| d * (blk.qs[i] as f32).abs() * x[b * 32 + i].abs())
+                        .sum::<f32>()
+                })
+                .sum();
+            assert!(
+                (fast - slow).abs() <= mag * 1e-6 + 1e-6,
+                "n_blocks={n_blocks}: simd {fast} vs scalar {slow} (magnitude {mag})"
+            );
+        }
+    }
+
     /// Deterministic pseudo-random test vector, long enough to cover several
     /// SIMD chunks plus a non-zero remainder.
     fn probe(n: usize) -> Vec<f32> {
