@@ -706,15 +706,34 @@ impl ExpertBank {
         speculative: bool,
     ) -> Result<Vec<Vec<f32>>, crate::backend::BackendError> {
         use crate::backend::BackendError;
-        type Slot = std::sync::Mutex<Option<Result<Vec<f32>, BackendError>>>;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        type Slot = std::sync::Mutex<Option<Vec<f32>>>;
         let slots: Vec<Slot> = (0..ids.len())
             .map(|_| std::sync::Mutex::new(None))
             .collect();
+        // The first expert error is the result; once one is recorded the
+        // remaining experts skip their compute (it would be discarded).
+        let first_err: std::sync::Mutex<Option<BackendError>> = std::sync::Mutex::new(None);
+        let failed = AtomicBool::new(false);
         let run = |position: usize, expert: &MoeExpert| {
-            let out = expert
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            match expert
                 .forward(x, backend)
-                .and_then(|t| Ok(t.as_f32()?.to_vec()));
-            *slots[position].lock().unwrap_or_else(|p| p.into_inner()) = Some(out);
+                .and_then(|t| Ok(t.as_f32()?.to_vec()))
+            {
+                Ok(v) => {
+                    *slots[position].lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+                }
+                Err(e) => {
+                    first_err
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert(e);
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
         };
         match self {
             Self::Resident(v) => {
@@ -738,16 +757,19 @@ impl ExpertBank {
                     .map_err(BackendError::Streaming)?;
             }
         }
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
         slots
             .into_iter()
             .enumerate()
             .map(|(position, slot)| {
                 slot.into_inner()
                     .unwrap_or_else(|p| p.into_inner())
-                    .unwrap_or_else(|| {
-                        Err(BackendError::Streaming(format!(
+                    .ok_or_else(|| {
+                        BackendError::Streaming(format!(
                             "routed expert at position {position} was never computed"
-                        )))
+                        ))
                     })
             })
             .collect()
@@ -2632,6 +2654,98 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The clamped SwiGLU on the paired path — gate and up both quantized, so
+    /// `vec_mat_q_pair` runs them together (the DeepSeek V4/V4.1 expert
+    /// path) — clamps `up` to `[-limit, limit]` and `gate` to at most
+    /// `limit`, matching an f64 reference over the dequantized weights.
+    #[test]
+    fn expert_forward_paired_quantized_swiglu_clamp_matches_reference() {
+        let (hidden, inter) = (64usize, 32usize);
+        let limit = 0.05f32;
+        let wave = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((seed * 131 + i * 7) % 97) as f32 - 48.0) * 0.004)
+                .collect()
+        };
+        let (gate_q, gate_deq) = q8_0_matrix(&wave(1, hidden * inter), hidden, inter);
+        let (up_q, up_deq) = q8_0_matrix(&wave(2, hidden * inter), hidden, inter);
+        let (down_q, down_deq) = q8_0_matrix(&wave(3, inter * hidden), inter, hidden);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.21).sin()).collect();
+        let expert = MoeExpert {
+            gate_proj: gate_q,
+            up_proj: up_q,
+            down_proj: down_q,
+            use_gelu: false,
+            swiglu_limit: limit,
+        };
+        let backend = CpuBackend::new();
+        let got = expert
+            .forward(&Tensor::from_f32(&x, vec![hidden]).unwrap(), &backend)
+            .unwrap();
+        let got = got.as_f32().unwrap();
+
+        let x64: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        let l = f64::from(limit);
+        let g = vec_mat_f64(&x64, &gate_deq, hidden, inter);
+        let u = vec_mat_f64(&x64, &up_deq, hidden, inter);
+        assert!(
+            g.iter().any(|&v| v > l) && u.iter().any(|&v| v.abs() > l),
+            "the inputs must exercise both clamps"
+        );
+        let h: Vec<f64> = g
+            .iter()
+            .zip(&u)
+            .map(|(&g, &u)| {
+                let g = g.min(l);
+                let u = u.clamp(-l, l);
+                g / (1.0 + (-g).exp()) * u
+            })
+            .collect();
+        let want = vec_mat_f64(&h, &down_deq, inter, hidden);
+        for (j, (&o, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (f64::from(o) - w).abs() <= 1e-6 + w.abs() * 1e-4,
+                "out[{j}]: got {o}, want {w}"
+            );
+        }
+    }
+
+    /// On a streamed bank, an expert's own forward error comes back from
+    /// `forward_routed` as that error (not the "never computed" fallback).
+    #[test]
+    fn forward_routed_streamed_expert_error_is_returned() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs);
+        let bank = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: 4,
+        };
+        // The fixture's experts are hidden = 4; a 3-wide input fails them.
+        let x = Tensor::from_f32(&[0.1f32, 0.2, 0.3], vec![3]).unwrap();
+        let err = bank
+            .forward_routed(&[0, 1, 2], &x, &CpuBackend::new(), false)
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("never computed"),
+            "the expert's own error is returned: {err}"
+        );
     }
 
     /// `forward_routed` refuses an out-of-range id on a resident bank with

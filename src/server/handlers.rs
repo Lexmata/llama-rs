@@ -88,11 +88,12 @@ pub struct AppState {
     pub reload_lock: tokio::sync::Mutex<()>,
     /// Makes a reload's swap atomic for requests: the reload holds it for
     /// writing while it replaces the model, tokenizer, config, template and
-    /// the rest; a request holds it for reading while it reads them (for the
-    /// non-streaming paths, through the generation that uses them), so it
-    /// never pairs the new model with the old tokenizer or template. Taken
-    /// before any of the fields' own locks, never while holding one, and
-    /// never twice by one task (a queued writer would block the second read).
+    /// the rest; a request holds it for reading only while it copies their
+    /// handles out (`ModelSnapshot::take` and the like), so it never pairs
+    /// the new model with the old tokenizer or template — and a reload's
+    /// swap (with the requests queued behind it) waits for those brief
+    /// copies, never for a generation. Taken before any of the fields' own
+    /// locks, never while holding one, and never twice by one task.
     pub swap_lock: RwLock<()>,
     /// `--max-context-len` (0 = each model's native length), applied to a
     /// reloaded model exactly as to the one loaded at startup.
@@ -421,13 +422,17 @@ pub(super) async fn acquire_inference_slot_owned(
 // =============================================================================
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    let _swap = state.swap_lock.read().await;
-    let config = state.config.read().await;
-    let model_name = state.model_name.read().await;
+    let (max_seq_len, model_name) = {
+        let _swap = state.swap_lock.read().await;
+        (
+            state.config.read().await.max_seq_len,
+            state.model_name.read().await.clone(),
+        )
+    };
     Json(HealthResponse {
         status: "ok".to_string(),
-        model: model_name.clone(),
-        context_size: config.max_seq_len,
+        model: model_name,
+        context_size: max_seq_len,
     })
 }
 
@@ -488,12 +493,14 @@ pub async fn embeddings(
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
     };
 
-    let _swap = state.swap_lock.read().await;
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let model_name = state.model_name.read().await;
+    let ModelSnapshot {
+        model,
+        tokenizer,
+        config,
+        backend,
+        model_name,
+        ..
+    } = ModelSnapshot::take(&state).await;
 
     let embed_config = EmbeddingConfig::default();
     let extractor = EmbeddingExtractor::new(embed_config, &config);
@@ -630,12 +637,14 @@ pub async fn chat_completions(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    // Held through `generate_response`, which reads the model's other parts.
-    let _swap = state.swap_lock.read().await;
-    let chat_template = state.chat_template.read().await;
-    let model_name = state.model_name.read().await;
+    let snap = ModelSnapshot::take(&state).await;
+    let model_name = &snap.model_name;
 
-    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
+    let prompt = render_chat_prompt(
+        &request.messages,
+        &snap.chat_template,
+        request.tools.as_deref(),
+    );
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -649,7 +658,7 @@ pub async fn chat_completions(
     let forced_function = forced_function(&request.tool_choice);
 
     match generate_response(
-        &state,
+        &snap,
         &prompt,
         request.max_tokens,
         sampler_config,
@@ -746,9 +755,8 @@ pub async fn completions(
 
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
-    // Held through `generate_response`, which reads the model's other parts.
-    let _swap = state.swap_lock.read().await;
-    let model_name = state.model_name.read().await;
+    let snap = ModelSnapshot::take(&state).await;
+    let model_name = &snap.model_name;
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -757,7 +765,7 @@ pub async fn completions(
     };
 
     match generate_response(
-        &state,
+        &snap,
         &request.prompt,
         request.max_tokens,
         sampler_config,
@@ -985,6 +993,8 @@ async fn reload_model_locked(
 
     // Swap atomically: requests read these under `swap_lock` (read), so
     // none sees a mix of the old and new model's parts.
+    #[cfg(test)]
+    state.reload_events.lock().unwrap().push("swap_wait");
     let swap = state.swap_lock.write().await;
     let old_model = std::mem::replace(&mut *state.model.write().await, loaded.model);
     *state.tokenizer.write().await = Arc::new(loaded.tokenizer);
@@ -1228,30 +1238,61 @@ fn extract_json_from_text(text: &str) -> Option<String> {
     None
 }
 
-/// Generate text response using the model
-/// The caller holds `AppState::swap_lock` for reading (it must not be
-/// taken again here: a reload queued for writing would deadlock it).
+/// The parts of the served model one request uses, read together under a
+/// brief `AppState::swap_lock` read: handles and clones only, so the lock is
+/// released before any work — a reload waiting to swap (and the requests
+/// queued behind it, `/health` included) waits for snapshots, never for a
+/// generation.
+struct ModelSnapshot {
+    model: Arc<dyn Model>,
+    tokenizer: Arc<Tokenizer>,
+    config: ModelConfig,
+    backend: Arc<dyn Backend>,
+    chat_template: ChatTemplate,
+    eog_ids: Vec<u32>,
+    model_name: String,
+}
+
+impl ModelSnapshot {
+    async fn take(state: &AppState) -> Self {
+        let _swap = state.swap_lock.read().await;
+        Self {
+            model: state.model.read().await.clone(),
+            tokenizer: state.tokenizer.read().await.clone(),
+            config: state.config.read().await.clone(),
+            backend: state.backend.read().await.clone(),
+            chat_template: state.chat_template.read().await.clone(),
+            eog_ids: state.eog_ids.read().await.clone(),
+            model_name: state.model_name.read().await.clone(),
+        }
+    }
+}
+
+/// Generate text response using the model parts in `snap`.
 async fn generate_response(
-    state: &AppState,
+    snap: &ModelSnapshot,
     prompt: &str,
     max_tokens: usize,
     sampler_config: SamplerConfig,
     stop_sequences: Option<&[String]>,
     use_json_grammar: bool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let chat_template = state.chat_template.read().await;
-    let eog_ids = state.eog_ids.read().await;
+    let ModelSnapshot {
+        model,
+        tokenizer,
+        config,
+        backend,
+        chat_template,
+        eog_ids,
+        ..
+    } = snap;
 
     let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
     let mut sampler = Sampler::new(sampler_config, config.vocab_size);
 
     // Optional grammar sampler for structured JSON output
     let mut grammar_sampler = if use_json_grammar {
-        Some(json_grammar_sampler(&tokenizer, config.vocab_size))
+        Some(json_grammar_sampler(tokenizer, config.vocab_size))
     } else {
         None
     };
@@ -2094,9 +2135,9 @@ pub async fn retrieve_and_generate(
         ..Default::default()
     };
 
-    let _swap = app_state.swap_lock.read().await;
+    let snap = ModelSnapshot::take(&app_state).await;
     let generated_text = match generate_response(
-        &app_state,
+        &snap,
         &rag_response.output,
         max_tokens,
         sampler_config,
@@ -3530,8 +3571,16 @@ pub(in crate::server) mod tests {
             for r in reloads {
                 assert!(r.await.unwrap());
             }
+            let events: Vec<&str> = state
+                .reload_events
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|e| *e != "swap_wait")
+                .collect();
             assert_eq!(
-                *state.reload_events.lock().unwrap(),
+                events,
                 [
                     "enter", "exit", "enter", "exit", "enter", "exit", "enter", "exit"
                 ]
@@ -3576,15 +3625,16 @@ pub(in crate::server) mod tests {
                 async move { reload_model_from_path(&state, &path).await.is_ok() }
             });
             // Wait (bounded) until the reload has loaded the replacement and
-            // is about to swap: it released the current model's caches first.
+            // reached the swap (the `swap_wait` test event, recorded just
+            // before it takes `swap_lock` for writing).
             let t0 = std::time::Instant::now();
-            while calls.lock().unwrap().is_empty() {
+            while !state.reload_events.lock().unwrap().contains(&"swap_wait") {
                 assert!(t0.elapsed() < std::time::Duration::from_secs(30));
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            // The load itself takes milliseconds; give it ample time to reach
-            // the swap, which must not happen while the snapshot is held.
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert_eq!(*calls.lock().unwrap(), ["release"]);
+            // Give a swap that ignored the lock ample time to happen.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert!(
                 Arc::ptr_eq(&*state.model.read().await, &recorder),
                 "the model was swapped under a request's snapshot"

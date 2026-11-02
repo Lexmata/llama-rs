@@ -2076,8 +2076,10 @@ impl DeepSeekV41Layer {
     /// `config.num_experts_per_token` from the `expert_used_count`
     /// metadata — never a hardcoded 6). The router and bias are
     /// dequantized per call; resident experts split per call (cloned
-    /// tensors) while streamed experts resolve through the layer's
-    /// [`ExpertBank`] via `get_many` — both accumulate identically.
+    /// tensors) while streamed experts run through the layer's
+    /// [`ExpertBank::forward_routed`] (in parallel, each expert's compute
+    /// overlapping the fetch of the others) — both accumulate identically,
+    /// in selection order.
     /// `layer_idx` names the split experts
     /// (`blk.{i}.ffn_*_exps.{e}.weight`) so a future GPU weight store can
     /// dispatch them per layer.
@@ -3847,8 +3849,9 @@ impl DeepSeekV41Model {
     /// hoisted router/bias, run the selected experts plus the shared
     /// expert through the stock [`LocalExpertExecutor`]. Resident layers
     /// union-split the newly selected experts from the fused tensors;
-    /// streamed layers resolve them through the [`ExpertBank`] (`get_many`
-    /// fetch) — both accumulate in selection order, identically.
+    /// streamed layers run them through [`ExpertBank::forward_routed`] (in
+    /// parallel, compute overlapping the fetch) — both accumulate in
+    /// selection order, identically.
     /// `top_k` rides the config (`expert_used_count`), never a constant.
     ///
     /// `n_exp`/`inter` ride the caller rather than the config so the DSpark

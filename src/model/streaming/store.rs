@@ -453,9 +453,11 @@ pub struct StoreStats {
     /// callers in the forward loop go through). Bumped once per key that is
     /// neither resident (LRU or pinned) nor already in flight (in
     /// `CacheState::inflight`, whether still `Reading` or `Landed` awaiting
-    /// insertion) and therefore results in a real `LoaderPool::submit` call —
-    /// a key skipped for either reason never reaches the pool and never
-    /// bumps this.
+    /// insertion), and that the pool actually queues — `LoaderPool::submit`
+    /// drops a duplicate of a job already queued or running (e.g. the same
+    /// lookahead guess for a layer made on two consecutive tokens before a
+    /// worker picked up the first), and that submission is not counted
+    /// either.
     ///
     /// This is deliberately distinct from `prefetch_loads`: `prefetch_
     /// submitted` increments synchronously, on the calling thread, the
@@ -477,8 +479,8 @@ pub struct StoreStats {
     ///
     /// `prefetch_submitted - prefetch_dropped` is therefore an upper bound
     /// on the reads the pool attempted: requests the pool itself drops as
-    /// stale after an epoch bump (and submissions it deduped against a
-    /// queued or running job) are not subtracted.
+    /// stale after an epoch bump are not subtracted (pool-deduped
+    /// submissions are in neither counter).
     ///
     /// When several sequences share one store, a drop is triggered by any
     /// sequence's demand fetch and can remove guesses another sequence made
@@ -1196,18 +1198,20 @@ impl ExpertStore {
                 {
                     continue;
                 }
-                pool.submit(PrefetchRequest {
+                // This IS the submission point (finding CAI-34): count a job
+                // that just crossed from this calling thread into the
+                // background pool's queue here, synchronously, rather than
+                // when a pool worker lands it — see the field doc on
+                // `prefetch_submitted`. A submission the pool drops as a
+                // duplicate of a job already queued is not one.
+                if pool.submit(PrefetchRequest {
                     layer: layer_idx,
                     expert: e,
                     epoch,
                     priority,
-                });
-                // This IS the submission point (finding CAI-34): a real job
-                // just crossed from this calling thread into the background
-                // pool's queue. Count it here, synchronously, rather than
-                // waiting for a pool worker to land it — see the field doc
-                // on `prefetch_submitted` for why that distinction matters.
-                cache.stats.prefetch_submitted += 1;
+                }) {
+                    cache.stats.prefetch_submitted += 1;
+                }
             }
         }
     }
@@ -2778,16 +2782,20 @@ impl ExpertStoreInner {
                     //   two re-locks first.
                     // - `awaited`: someone else's read we waited on (they
                     //   inserted first, e.g. the prefetch pool) — a hit.
-                    // - neither: a racing fetch or prefetch read and inserted
-                    //   the same expert independently — a hit; our copy is
-                    //   dropped, nothing double-accounted.
-                    // Only the last is a repeat use that may promote: the
-                    // first two are one disk read of a cold expert. A
-                    // prefetched entry's first demand use overlays a
-                    // prefetch_hit, as in the classify loop.
+                    // - neither: we read our own copy, but a different copy of
+                    //   the same expert got in first (a racing fetch or
+                    //   prefetch read it independently, or a held copy came
+                    //   back from `evicted_pending`). Our copy is dropped,
+                    //   nothing double-accounted — and we still did a disk
+                    //   read (charged above), so it is still our miss, as in
+                    //   the pinned branch.
+                    // Only the last may promote (the resident copy is being
+                    // used again); the first two are one disk read of a cold
+                    // expert. A prefetched entry's first demand use overlays
+                    // a prefetch_hit, as in the classify loop.
                     let own_read = !awaited && Arc::ptr_eq(&existing, &entry);
                     let first_use_of_prefetch = !own_read && cache.prefetched.remove(&key);
-                    let (misses, hits) = if own_read { own_counts } else { (0, n) };
+                    let (misses, hits) = if awaited { (0, n) } else { own_counts };
                     cache.stats.misses += misses;
                     cache.stats.hits += hits;
                     if first_use_of_prefetch {
@@ -2802,9 +2810,11 @@ impl ExpertStoreInner {
                     let (misses, hits) = if awaited { (0, n) } else { own_counts };
                     cache.stats.misses += misses;
                     cache.stats.hits += hits;
-                    // An awaited read may hand us an `Arc` its owner already
-                    // inserted AND evicted (it then sits in `evicted_pending`
-                    // because we hold a clone, its bytes still counted).
+                    // An awaited read may hand us an `Arc` that already left
+                    // the cache while held — unpinned by a repin swap, or
+                    // moved out by a pin transfer — and so sits in
+                    // `evicted_pending` with its bytes still counted
+                    // (`evict_to_budget` never evicts a held entry).
                     // Re-inserting it transfers that accounting back instead
                     // of counting the same buffer twice — which would also
                     // keep its strong count above 1 forever and leak the

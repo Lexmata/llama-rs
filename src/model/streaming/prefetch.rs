@@ -216,7 +216,10 @@ impl LoaderPool {
     /// popped it and is running the callback) is a true no-op — the fetch is
     /// already happening and can't be reordered or un-cancelled after the
     /// fact.
-    pub(crate) fn submit(&self, req: PrefetchRequest) {
+    /// Returns whether the request was queued (a new key, or a speculative
+    /// one upgraded to demand) — `false` when it duplicated a job already
+    /// queued or running, which is dropped.
+    pub(crate) fn submit(&self, req: PrefetchRequest) -> bool {
         let key = (req.layer, req.expert);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
 
@@ -258,6 +261,7 @@ impl LoaderPool {
         if should_notify {
             self.cond.notify_one();
         }
+        should_notify
     }
 
     /// Advance the pool's epoch. Speculative requests still queued whose
@@ -383,7 +387,14 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
-        pool.submit(req(2, 1, Priority::Speculative));
+        assert!(
+            pool.submit(req(2, 1, Priority::Speculative)),
+            "a new key is queued"
+        );
+        assert!(
+            !pool.submit(req(2, 1, Priority::Speculative)),
+            "a duplicate of a queued job is dropped (and reported so)"
+        );
         pool.submit(req(3, 1, Priority::Speculative));
         pool.submit(req(4, 1, Priority::Speculative));
         pool.submit(req(2, 2, Priority::Speculative));
@@ -392,7 +403,7 @@ mod tests {
         // stale and dropped; layer 3's and 4's stay; demand work is untouched.
         assert_eq!(pool.drop_speculative_before_layer(3), 2);
         // A dropped key can be submitted again (its dedup entry is gone).
-        pool.submit(req(2, 2, Priority::Speculative));
+        assert!(pool.submit(req(2, 2, Priority::Speculative)));
         gate.store(true, Ordering::Release);
         let t0 = std::time::Instant::now();
         while ran.lock().unwrap().len() < 5 && t0.elapsed().as_secs() < 10 {
