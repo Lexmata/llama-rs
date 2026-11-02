@@ -1262,11 +1262,20 @@ struct ModelSnapshot {
     model_name: String,
 }
 
-/// A model handle whose drop, when it is the last one, runs on tokio's
-/// blocking pool: a request that outlives a reload holds the last handle to
-/// the model the reload replaced, and dropping that frees the whole engine
-/// (device buffers, host weights) — blocking work, kept off the executor.
-struct BlockingDrop(Option<Arc<dyn Model>>);
+/// A model handle whose drop runs on tokio's blocking pool: a request that
+/// outlives a reload may hold the last handle to the model the reload
+/// replaced, and dropping that frees the whole engine (device buffers, host
+/// weights) — blocking work, kept off the executor. Every drop is handed
+/// off (a non-last one is just a cheap decrement there): checking for the
+/// last handle first would race with another holder dropping at the same
+/// time, leaving the real last drop on the executor.
+pub(super) struct BlockingDrop(Option<Arc<dyn Model>>);
+
+impl BlockingDrop {
+    pub(super) fn new(model: Arc<dyn Model>) -> Self {
+        Self(Some(model))
+    }
+}
 
 impl std::ops::Deref for BlockingDrop {
     type Target = Arc<dyn Model>;
@@ -1280,7 +1289,6 @@ impl std::ops::Deref for BlockingDrop {
 impl Drop for BlockingDrop {
     fn drop(&mut self) {
         if let Some(model) = self.0.take()
-            && Arc::strong_count(&model) == 1
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             handle.spawn_blocking(move || drop(model));
@@ -1292,7 +1300,7 @@ impl ModelSnapshot {
     async fn take(state: &AppState) -> Self {
         let _swap = state.swap_lock.read().await;
         Self {
-            model: BlockingDrop(Some(state.model.read().await.clone())),
+            model: BlockingDrop::new(state.model.read().await.clone()),
             tokenizer: state.tokenizer.read().await.clone(),
             config: state.config.read().await.clone(),
             backend: state.backend.read().await.clone(),

@@ -265,10 +265,23 @@ impl LoaderPool {
                     outcome = SubmitOutcome::Upgraded;
                 }
             }
+            Some(Priority::Speculative) if req.priority == Priority::Speculative => {
+                // The same guess again. Still a duplicate — but if the queued
+                // job is from an older epoch, carry the newer epoch over to
+                // it: a worker would otherwise drop the old job as stale and
+                // the fresh guess, deduplicated against it, would be lost.
+                if let Some(queued) = guard
+                    .speculative
+                    .iter_mut()
+                    .find(|r| (r.layer, r.expert) == key)
+                {
+                    queued.epoch = queued.epoch.max(req.epoch);
+                }
+            }
             Some(_) => {
                 // True duplicate: already queued/in-flight as Demand (any
-                // resubmission is a no-op), or already queued/in-flight as
-                // Speculative and resubmitted as Speculative again.
+                // resubmission is a no-op), or a speculative job already
+                // running.
             }
         }
 
@@ -805,5 +818,68 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert_eq!(ran.load(Ordering::SeqCst), 4);
+    }
+
+    /// A speculative guess re-made in a newer epoch while the old job is
+    /// still queued is not lost: the queued job takes the newer epoch, so a
+    /// worker runs it instead of dropping it as stale.
+    #[test]
+    fn a_requeued_guess_from_a_newer_epoch_survives_the_epoch_bump() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let gate = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (g, st, r) = (Arc::clone(&gate), Arc::clone(&started), Arc::clone(&ran));
+        let pool = LoaderPool::new(1, move |layer, expert| {
+            if (layer, expert) == (9, 9) {
+                st.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !g.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+            r.lock().unwrap().push((layer, expert));
+        })
+        .expect("one worker spawns");
+        struct OpenOnDrop(Arc<AtomicBool>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _open_gate = OpenOnDrop(Arc::clone(&gate));
+        let req = |layer, expert, epoch, priority| PrefetchRequest {
+            layer,
+            expert,
+            epoch,
+            priority,
+        };
+        // Park the only worker so the guess below stays queued.
+        pool.submit(req(9, 9, 0, Priority::Demand));
+        let t0 = std::time::Instant::now();
+        while !started.load(Ordering::Acquire) {
+            assert!(t0.elapsed().as_secs() < 10, "the worker never parked");
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        assert_eq!(
+            pool.submit(req(2, 1, 0, Priority::Speculative)),
+            SubmitOutcome::Queued
+        );
+        let epoch = pool.bump_epoch();
+        assert_eq!(
+            pool.submit(req(2, 1, epoch, Priority::Speculative)),
+            SubmitOutcome::Duplicate
+        );
+        gate.store(true, Ordering::Release);
+        let t0 = std::time::Instant::now();
+        while !ran.lock().unwrap().contains(&(2, 1)) {
+            assert!(
+                t0.elapsed().as_secs() < 10,
+                "the re-made guess was dropped as stale: {:?}",
+                ran.lock().unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }

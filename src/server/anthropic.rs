@@ -375,7 +375,8 @@ fn render_options(req: &MessagesRequest, special: SpecialTokenText) -> RenderOpt
 /// Everything from `AppState` a request needs, read in one go so a concurrent
 /// model hot-swap cannot hand us model A's token ids with model B's decoder.
 struct Snapshot {
-    model: Arc<dyn crate::Model>,
+    /// Dropped on the blocking pool (see `handlers::BlockingDrop`).
+    model: super::handlers::BlockingDrop,
     backend: Arc<dyn crate::Backend>,
     tokenizer: Arc<crate::tokenizer::Tokenizer>,
     renderer: Option<Arc<PromptRenderer>>,
@@ -402,7 +403,7 @@ impl Snapshot {
         Self {
             special_tokens: SpecialTokenText::from_tokenizer(&tokenizer),
             tokenizer,
-            model: state.model.read().await.clone(),
+            model: super::handlers::BlockingDrop::new(state.model.read().await.clone()),
             backend: state.backend.read().await.clone(),
             renderer: state.renderer.read().await.clone(),
             template: state.chat_template.read().await.clone(),
@@ -789,7 +790,7 @@ fn decoded_piece(piece: String, token_text: Option<&str>, parser: &ToolCallParse
 }
 
 struct Worker {
-    model: Arc<dyn crate::Model>,
+    model: super::handlers::BlockingDrop,
     backend: Arc<dyn crate::Backend>,
     tokenizer: Arc<crate::tokenizer::Tokenizer>,
     eog_ids: Vec<u32>,

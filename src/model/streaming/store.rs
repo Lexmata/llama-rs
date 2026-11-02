@@ -146,8 +146,9 @@ fn build_io_pool(threads: usize, name: &'static str) -> Option<rayon::ThreadPool
 /// Build a `threads`-worker pool with `build`, degrading instead of
 /// panicking when the OS refuses the threads: warn and retry with a single
 /// worker, and if that fails too, return `None` so the store's reads run
-/// without a dedicated pool (on the calling thread / global rayon pool —
-/// slower, since reads then compete with compute, but still correct).
+/// without a dedicated pool: whole, on the calling thread, with no rayon
+/// work at all (slower — one positional read per projection, competing
+/// with compute — but still correct, from any thread).
 fn select_io_pool<P, E: std::fmt::Display>(
     threads: usize,
     name: &str,
@@ -243,7 +244,9 @@ fn retire_landed(cache: &mut CacheState, key: (usize, usize), entry: &Arc<Cached
 /// Run `op` in an in-place scope of `pool`, handing it that scope to spawn
 /// reads into. When the store has no dedicated I/O pool (see
 /// [`select_io_pool`]) `op` gets `None` and must run its reads inline on
-/// the calling thread: spawning them onto the GLOBAL rayon pool instead
+/// the calling thread, without rayon (see `materialize_owned_on`, which
+/// then does not split a read into parallel pieces): spawning them onto the
+/// GLOBAL rayon pool instead
 /// could hang a `get_many*` called from a global worker, which then blocks
 /// in a plain channel receive (no work stealing) while the reads it is
 /// waiting for sit queued behind it — forever on a one-thread pool, or
@@ -1079,8 +1082,8 @@ struct ExpertStoreInner {
     /// in syscalls, so the extra threads do not compete for cores.
     ///
     /// `None` only if the OS refused to spawn even one I/O thread (see
-    /// [`select_io_pool`]): reads then run on the global rayon pool / the
-    /// calling thread instead of failing the store's construction.
+    /// [`select_io_pool`]): reads then run whole on the calling thread, with
+    /// no rayon work, instead of failing the store's construction.
     io_pool: Option<rayon::ThreadPool>,
     /// Separate split-read pool for background prefetch (present only when
     /// prefetch is enabled and its threads could be spawned). Speculative
@@ -2951,7 +2954,15 @@ impl ExpertStoreInner {
         spec: &ExpertSpec,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<Arc<CachedExpert>, String> {
-        let piece = crate::io::PARALLEL_READ_PIECE;
+        // Without a pool, read each projection whole on this thread: a
+        // split read is a rayon `par_chunks` job, and a `get_many` called
+        // from a rayon worker that waits inside it can steal another task
+        // that subscribes to a key this frame has claimed but not yet read —
+        // a wait only this (now buried) frame could end.
+        let piece = match pool {
+            Some(_) => crate::io::PARALLEL_READ_PIECE,
+            None => usize::MAX,
+        };
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
             let bytes = self.source.read_owned_split(ts, piece)?;
             let bytes = self.dequantize_nvfp4(ts, bytes)?;
@@ -3237,11 +3248,25 @@ pub(crate) fn test_fixture_n(
     Arc<GgufFile>,
     Vec<super::spec::ExpertSpec>,
 ) {
+    test_fixture_sized(n_exp, 4, 8)
+}
+
+/// [`test_fixture_n`] with a chosen `hidden` × `ffn` projection shape (each
+/// projection is `hidden * ffn` f32s), e.g. to make reads large enough to be
+/// split into parallel pieces.
+#[cfg(test)]
+pub(crate) fn test_fixture_sized(
+    n_exp: usize,
+    hidden: usize,
+    ffn: usize,
+) -> (
+    tempfile::TempDir,
+    Arc<GgufFile>,
+    Vec<super::spec::ExpertSpec>,
+) {
     use crate::gguf::{GgmlType, GgufBuilder, TensorToWrite};
 
     let dir = tempfile::TempDir::new().unwrap();
-    let hidden = 4usize;
-    let ffn = 8usize;
     // Distinct recognizable values per expert.
     let expert_vals: Vec<Vec<f32>> = (0..n_exp)
         .map(|e| (0..hidden * ffn).map(|i| (e * 1000 + i) as f32).collect())
@@ -6674,6 +6699,59 @@ mod tests {
         assert_eq!(first, 1000.0);
         assert_eq!(second, 3000.0);
         assert_eq!((s.hits, s.misses), (1, 4), "{s:?}");
+    }
+
+    /// Without an I/O pool, concurrent `get_many`s from the workers of a
+    /// multi-thread rayon pool, on experts large enough that a pooled read
+    /// would be split into parallel pieces, all complete: the inline reads
+    /// do no rayon work, so a worker waiting inside one cannot steal a task
+    /// that waits on a key the frame beneath it has claimed.
+    #[test]
+    fn a_store_without_an_io_pool_serves_concurrent_rayon_workers_with_large_experts() {
+        // 1024 × 2048 f32 = 8 MiB per projection: eight read pieces each,
+        // plenty of split work for a waiting worker to steal around.
+        let (hidden, ffn) = (1024usize, 2048usize);
+        assert!(hidden * ffn * 4 > crate::io::PARALLEL_READ_PIECE);
+        let (_dir, f, specs) = test_fixture_sized(4, hidden, ffn);
+        let per_expert = (3 * hidden * ffn * 4) as u64;
+        // Room for all four within a round; each round starts cold (below).
+        let mut store = lru_store(f, 8 * per_expert);
+        Arc::get_mut(&mut store.inner)
+            .expect("no prefetch pool holds the inner")
+            .io_pool = None;
+        store.register_layer(0, specs);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(8)
+                .build()
+                .expect("an eight-thread pool");
+            let res = pool.install(|| {
+                use rayon::prelude::*;
+                (0..60).try_for_each(|round| {
+                    // Start every round cold, so its 256 concurrent fetches
+                    // race to claim, read and wait on the same four keys.
+                    {
+                        let mut cache = store.inner.cache.lock().unwrap();
+                        cache.evict_to_budget(0);
+                        cache.drain_reclaimed();
+                    }
+                    let ids = [round % 4, (round + 1) % 4, (round + 2) % 4, (round + 3) % 4];
+                    (0..256).into_par_iter().try_for_each(|_| {
+                        let got = store.get_many(0, &ids)?;
+                        for (id, g) in ids.iter().zip(&got) {
+                            assert_eq!(g.expert.gate_proj.as_f32().unwrap()[0], (id * 1000) as f32);
+                        }
+                        Ok::<_, String>(())
+                    })
+                })
+            });
+            let _ = done_tx.send(res);
+        });
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("concurrent get_many from rayon workers without an I/O pool hung")
+            .expect("the fetches succeed");
     }
 
     /// A speculative prefetch then a demand prefetch of the same still-
