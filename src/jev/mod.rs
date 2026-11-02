@@ -4,6 +4,7 @@ pub mod answer;
 pub mod head;
 pub mod prompt;
 pub mod protocol;
+pub mod runtime;
 
 use protocol::RequestError;
 

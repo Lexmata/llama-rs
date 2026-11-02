@@ -441,8 +441,9 @@ impl HfClient {
 
     /// Download a SafeTensors model bundle (weights + config + tokenizer).
     ///
-    /// Downloads all `.safetensors` files, `config.json`, `tokenizer.json`,
-    /// `tokenizer_config.json`, and the sharding index if present.
+    /// Downloads the root-level `.safetensors` files, `config.json`,
+    /// `tokenizer.json`, `tokenizer_config.json`, and the sharding index if
+    /// present (see [`is_safetensors_bundle_file`]).
     /// Returns the local directory path containing the downloaded files.
     pub fn download_safetensors_bundle(
         &self,
@@ -458,13 +459,7 @@ impl HfClient {
         let bundle_files: Vec<(&str, FileIntegrity)> = files
             .iter()
             .filter(|f| f.is_file())
-            .filter(|f| {
-                f.path.ends_with(".safetensors")
-                    || f.path == "config.json"
-                    || f.path == "tokenizer.json"
-                    || f.path == "tokenizer_config.json"
-                    || f.path == "model.safetensors.index.json"
-            })
+            .filter(|f| is_safetensors_bundle_file(&f.path))
             .map(|f| (f.path.as_str(), f.integrity()))
             .collect();
 
@@ -546,10 +541,9 @@ impl HfClient {
             return Ok(cached_path);
         }
 
-        // Create cache directory
-        if let Some(parent) = cached_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        // Create the cache directory, including any nested subdirectory of
+        // the filename (e.g. `adapter/adapter_config.json`).
+        ensure_parent_dir(&cached_path)?;
 
         // Build download URL
         let url = format!(
@@ -826,6 +820,31 @@ fn walkdir(path: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 /// Fallback for getting home directory
+/// Whether a repository file belongs to a SafeTensors model bundle.
+///
+/// Only root-level files are taken: the `*.safetensors` weights, `config.json`,
+/// the tokenizer files and the sharding index. Files in subdirectories (LoRA
+/// adapters, vision towers, alternate exports) are skipped, since the loader
+/// never reads them and they can add gigabytes to the download.
+pub fn is_safetensors_bundle_file(path: &str) -> bool {
+    if path.contains('/') {
+        return false;
+    }
+    path.ends_with(".safetensors")
+        || path == "config.json"
+        || path == "tokenizer.json"
+        || path == "tokenizer_config.json"
+        || path == "model.safetensors.index.json"
+}
+
+/// Create the parent directory of `path` (and any missing ancestors).
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
 fn dirs_fallback() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)
@@ -852,6 +871,61 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundle_selection_skips_nested_safetensors() {
+        let listing = [
+            "model-00001-of-00004.safetensors",
+            "model-00004-of-00004.safetensors",
+            "model.safetensors.index.json",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "head.safetensors",
+            "README.md",
+            "calibration.json",
+            "adapter/adapter_model.safetensors",
+            "adapter/adapter_config.json",
+            "adapter_vllm/adapter_model.safetensors",
+            "vl/adapter_vllm/adapter_model.safetensors",
+            "vl/model-00001-of-00002.safetensors",
+        ];
+        let picked: Vec<&str> = listing
+            .iter()
+            .copied()
+            .filter(|p| is_safetensors_bundle_file(p))
+            .collect();
+        assert_eq!(
+            picked,
+            [
+                "model-00001-of-00004.safetensors",
+                "model-00004-of-00004.safetensors",
+                "model.safetensors.index.json",
+                "config.json",
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "head.safetensors",
+            ]
+        );
+    }
+
+    #[test]
+    fn cached_path_supports_nested_filenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let client = HfClient::with_cache_dir(tmp.path().to_path_buf());
+        let path = client.get_cached_path("autotrust/JEV-9B", "adapter/adapter_config.json");
+        assert_eq!(
+            path,
+            tmp.path()
+                .join("autotrust--JEV-9B")
+                .join("adapter")
+                .join("adapter_config.json")
+        );
+        ensure_parent_dir(&path).unwrap();
+        assert!(tmp.path().join("autotrust--JEV-9B/adapter").is_dir());
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(client.is_cached("autotrust/JEV-9B", "adapter/adapter_config.json"));
+    }
 
     #[test]
     fn test_parse_repo_id() {
