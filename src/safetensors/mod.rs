@@ -12,7 +12,7 @@ pub(crate) mod reader;
 
 pub use loader::SafeTensorsLoader;
 
-pub use names::TensorNameMapper;
+pub use names::{TensorNameMapper, hf_to_internal};
 pub use reader::{SafeTensorInfo, SafeTensorsDtype, SafeTensorsFile, ShardedSafeTensors};
 
 /// Whether `hf_name` is a quantization scale companion rather than a

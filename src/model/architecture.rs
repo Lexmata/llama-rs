@@ -247,7 +247,7 @@ impl Architecture {
             "qwen2moe" => Self::Qwen2Moe,
             "qwen2vl" => Self::Qwen2VL,
             "qwen3" => Self::Qwen3,
-            "qwen35" | "qwen3_5" | "qwen3.5" => Self::Qwen35,
+            "qwen35" | "qwen3_5" | "qwen3_5_text" | "qwen3.5" => Self::Qwen35,
             "qwen35moe" => Self::Qwen35Moe,
             "qwen3moe" => Self::Qwen3Moe,
             "qwen3next" => Self::Qwen3Next,

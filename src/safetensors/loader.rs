@@ -675,6 +675,13 @@ impl ModelSource for SafeTensorsLoader {
         if self.architecture == Architecture::Qwen4Exp {
             return self.load_qwen4exp_tensor(name);
         }
+        // Qwen3.5 shares the generic naming but needs element transforms
+        // (zero-centred norms, `A_log`) and the depthwise-conv reshape.
+        if self.architecture == Architecture::Qwen35
+            && let Some(t) = self.load_qwen35_special(name)?
+        {
+            return Ok(t);
+        }
         // Check if this is a batched MoE expert tensor (DeepSeek V2/V3)
         if self.is_batched_expert_tensor(name) {
             return self.load_batched_expert_tensor(name);
@@ -1005,6 +1012,31 @@ impl SafeTensorsLoader {
                 Ok(t)
             }
         }
+    }
+
+    /// Load a Qwen3.5 tensor that needs more than the generic path: the
+    /// `1 + w` norms, `A_log -> -exp(A_log)`, and the depthwise conv
+    /// `(C, 1, K)` -> GGUF `[K, C]`. `None` for every other tensor, which
+    /// then takes the generic path unchanged.
+    fn load_qwen35_special(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        use super::qwen4exp::Transform;
+
+        let transform = super::names::qwen35_transform_for(name);
+        let is_conv = name.ends_with(".ssm_conv1d.weight");
+        if transform == Transform::Copy && !is_conv {
+            return Ok(None);
+        }
+        let hf = self.qwen4exp_hf_name(name)?;
+        let (dtype, shape, data) = self.qwen4exp_source(&hf)?;
+        let f32s = qwen4exp_to_f32(data, dtype)?;
+        let (out, out_shape): (Vec<f32>, Vec<usize>) = match transform {
+            Transform::AddOne => (f32s.iter().map(|v| v + 1.0).collect(), shape),
+            Transform::NegExp => (f32s.iter().map(|v| -v.exp()).collect(), shape),
+            Transform::Copy => (f32s, qwen4exp_gguf_dims(name, &shape)?),
+        };
+        let mut t = Tensor::from_f32(&out, out_shape)?;
+        t.set_name(name);
+        Ok(Some(t))
     }
 
     fn qwen4exp_hf_name(&self, internal: &str) -> ModelResult<String> {

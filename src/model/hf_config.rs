@@ -960,6 +960,10 @@ impl HfConfig {
             // `qwen4_exp_text`; a multimodal wrapper reports `qwen4_exp`, so
             // accept both.
             Some("qwen4_exp") | Some("qwen4_exp_text") => Architecture::Qwen4Exp,
+            // Qwen3.5 dense hybrid (Gated DeltaNet + gated full attention).
+            // The text config reports `qwen3_5_text`; the multimodal wrapper
+            // reports `qwen3_5` (`from_json` keeps the outer model_type).
+            Some("qwen3_5") | Some("qwen3_5_text") => Architecture::Qwen35,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
@@ -1039,7 +1043,7 @@ impl HfConfig {
         // Determine RoPE type from architecture
         let architecture = self.architecture();
         let rope_type = match architecture {
-            Architecture::Qwen2 => RopeType::NeoX,
+            Architecture::Qwen2 | Architecture::Qwen35 => RopeType::NeoX,
             _ => RopeType::Normal,
         };
 
@@ -1215,8 +1219,13 @@ impl HfConfig {
             num_nextn_predict_layers: 0,
         };
 
-        if self.architecture() == Architecture::Qwen4Exp {
-            // The canonical ssm.* keys come from these generic fields.
+        if matches!(
+            self.architecture(),
+            Architecture::Qwen4Exp | Architecture::Qwen35
+        ) {
+            // The canonical ssm.* keys come from these generic fields
+            // (GGUF semantics: inner_size = v_heads * v_dim, state_size =
+            // head_k_dim, group_count = k_heads, time_step_rank = v_heads).
             let v_heads = self.linear_num_value_heads.unwrap_or(0);
             config.ssm_conv_kernel = self.linear_conv_kernel_dim.unwrap_or(0);
             config.ssm_d_inner = v_heads.saturating_mul(self.linear_value_head_dim.unwrap_or(0));
@@ -1226,7 +1235,9 @@ impl HfConfig {
             // The generic MoE emitter sources `expert_weights_norm` from
             // `deepseek_moe.norm_topk_prob`; Qwen4Exp renormalizes top-k
             // (HF's router does), so carry the flag there.
-            config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+            if self.architecture() == Architecture::Qwen4Exp {
+                config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+            }
             // Partial RoPE: the runtime reads `rope.dimension_count` into
             // `n_dims`, so it must carry the rotated dims, not the head dim.
             config.rope_config.n_dims =
