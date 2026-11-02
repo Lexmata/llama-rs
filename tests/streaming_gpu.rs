@@ -151,9 +151,21 @@ fn releasing_device_caches_frees_experts_and_keeps_decoding() {
         tokens, reference.tokens,
         "decoding is unchanged after the release"
     );
-    assert!(
-        engine.vram_cache_stats().uploads > s.uploads,
-        "experts were re-uploaded"
+    let held = engine.vram_cache_stats();
+    assert!(held.uploads > s.uploads, "experts were re-uploaded");
+    assert_eq!(
+        engine.expert_vram_budget(),
+        0,
+        "a released cache is held at zero (keeps only the expert in use)"
+    );
+    // Starting a new sequence does not re-grow a released cache.
+    GpuInference::reset(&mut engine);
+    assert_eq!(engine.expert_vram_budget(), 0);
+    GpuInference::restore_device_caches(&mut engine).unwrap();
+    assert_eq!(
+        engine.expert_vram_budget(),
+        64 << 20,
+        "restoring brings the explicit budget back"
     );
 }
 
@@ -209,9 +221,10 @@ fn vram_hits_still_record_routing_heat() {
 
 /// A pipeline shard's later sequence needs its own K/V set. If that
 /// allocation fails while experts fill the VRAM cache, the engine gives the
-/// cache's LRU tier back and retries instead of failing the sequence, and a
-/// default budget is then re-derived (never above what it was) so the cache
-/// does not refill into the memory the new set now occupies.
+/// cache's LRU tier back and retries instead of failing the sequence. A
+/// default budget is then re-derived from free VRAM plus what the cache
+/// holds; the new set now occupies memory that was free, so it comes out no
+/// higher than before and the cache does not refill into that memory.
 #[test]
 fn a_failed_sequence_cache_allocation_evicts_experts_and_retries() {
     let (_dir, path) = common::write_tiny_glm_dsa_gguf_full(2);

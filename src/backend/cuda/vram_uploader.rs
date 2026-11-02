@@ -71,6 +71,13 @@ use super::dequant_weights::{
     GpuWeightStore, upload_expert_weight_to_store, upload_expert_weight_via_ring,
 };
 
+/// Device memory free right now, or `None` if the driver cannot say. What
+/// the expert caches' derived budgets are sized from (see
+/// `streaming::derived_expert_budget`).
+pub(crate) fn free_device_memory(ctx: &CudaContext) -> Option<u64> {
+    ctx.mem_get_info().ok().map(|(free, _)| free as u64)
+}
+
 /// A bounded ring of pinned-host staging buffers feeding a dedicated copy
 /// stream, so cache entries stay pageable and are memcpy'd into a staging
 /// slot for async H2D that overlaps GPU compute (spec §3). Constant footprint

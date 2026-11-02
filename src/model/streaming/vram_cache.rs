@@ -68,6 +68,40 @@ pub struct VramCacheStats {
     pub degrade_retries: u64,
 }
 
+/// How a [`VramExpertCache`]'s budget is chosen.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetPolicy {
+    /// Given by the caller (`--streaming-vram-budget`, a test): kept as is.
+    Explicit,
+    /// Derived from free device memory by [`derived_expert_budget`] and
+    /// re-derived by [`VramExpertCache::rederive_budget`]. The pinned
+    /// sub-tier gets `budget / pin_divisor` (`0` = no pinned tier).
+    Derived { cap: u64, pin_divisor: u64 },
+}
+
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+/// Headroom left free for per-token allocations when a budget is derived.
+const DERIVED_BUDGET_HEADROOM: u64 = 1 << 30;
+
+/// The default expert-cache budget: three quarters of the device memory
+/// the cache may use — what is free plus what the cache itself already
+/// holds (`cached`) — after [`DERIVED_BUDGET_HEADROOM`], capped at `cap`.
+///
+/// Counting the cache's own bytes as available makes this a fixed point: a
+/// cache that filled up to the budget re-derives the same budget (with
+/// nothing else changing), instead of creeping up toward all of free VRAM
+/// as `cached + ¾·free` would.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn derived_expert_budget(free: u64, cached: u64, cap: u64) -> u64 {
+    cap.min(
+        free.saturating_add(cached)
+            .saturating_sub(DERIVED_BUDGET_HEADROOM)
+            / 4
+            * 3,
+    )
+}
+
 /// One resident entry: the device handle, its accounted byte size, and its
 /// LRU recency stamp (a plain `u64` from `clock`, same trick as
 /// `store::CacheEntry`).
@@ -97,6 +131,10 @@ pub struct VramExpertCache<H> {
     /// `pin_budget_bytes`, otherwise into the LRU tier.
     hot: HashSet<(usize, usize)>,
     stats: VramCacheStats,
+    policy: BudgetPolicy,
+    /// `Some((budget, pin_budget))` while [`Self::release`] holds the cache
+    /// at a zero budget: the budgets to go back to on [`Self::restore`].
+    released: Option<(u64, u64)>,
 }
 
 #[allow(dead_code)]
@@ -110,6 +148,84 @@ impl<H: Clone> VramExpertCache<H> {
             pinned: HashMap::new(),
             hot: HashSet::new(),
             stats: VramCacheStats::default(),
+            policy: BudgetPolicy::Explicit,
+            released: None,
+        }
+    }
+
+    /// A cache whose budget is derived from `free` device memory (see
+    /// [`derived_expert_budget`]) and re-derived on
+    /// [`Self::rederive_budget`]. `free == None` (the device could not
+    /// report it) starts at 0, which degrades to keeping only the expert in
+    /// use.
+    pub fn new_derived(free: Option<u64>, cap: u64, pin_divisor: u64) -> Self {
+        let budget = free.map_or(0, |f| derived_expert_budget(f, 0, cap));
+        let pin = budget.checked_div(pin_divisor).unwrap_or(0);
+        let mut cache = Self::new(budget, pin);
+        cache.policy = BudgetPolicy::Derived { cap, pin_divisor };
+        cache
+    }
+
+    /// How the budget is chosen.
+    pub fn policy(&self) -> BudgetPolicy {
+        self.policy
+    }
+
+    /// Re-derive a [`BudgetPolicy::Derived`] budget from the device memory
+    /// free right now (`free`), counting what the cache holds as its own.
+    /// No-op for an explicit budget, while [`Self::release`]d, or when the
+    /// device could not report free memory (`None`). A lower budget takes
+    /// effect at the next upload, which evicts down to it.
+    pub fn rederive_budget(&mut self, free: Option<u64>) {
+        let (BudgetPolicy::Derived { cap, pin_divisor }, None, Some(free)) =
+            (self.policy, self.released, free)
+        else {
+            return;
+        };
+        let cached = self.stats.resident_bytes + self.stats.pinned_bytes;
+        let budget = derived_expert_budget(free, cached, cap);
+        let pin = budget.checked_div(pin_divisor).unwrap_or(0);
+        self.set_budgets(budget, pin);
+    }
+
+    /// Give back the LRU tier and hold the cache at a zero budget — so it
+    /// keeps only the expert in use, and does not refill while something
+    /// else needs the memory — until [`Self::restore`]. The pinned tier is
+    /// kept. Repeated calls keep the budgets from before the first.
+    pub fn release<U: DeviceUploader<Handle = H>>(&mut self, uploader: &mut U) {
+        self.evict_all_lru(uploader);
+        if self.released.is_none() {
+            self.released = Some((self.budget_bytes, self.pin_budget_bytes));
+        }
+        self.budget_bytes = 0;
+        self.pin_budget_bytes = 0;
+    }
+
+    /// Undo [`Self::release`]: go back to the budgets from before it (the
+    /// caller re-derives a derived one afterwards). No-op if not released.
+    pub fn restore(&mut self) {
+        if let Some((budget, pin)) = self.released.take() {
+            self.set_budgets(budget, pin);
+        }
+    }
+
+    /// Whether [`Self::release`] currently holds the cache at zero.
+    pub fn is_released(&self) -> bool {
+        self.released.is_some()
+    }
+
+    /// Set the budget and make it [`BudgetPolicy::Explicit`] (never
+    /// re-derived). While released, it becomes the budget to restore.
+    pub fn set_explicit_budget(&mut self, budget_bytes: u64) {
+        self.policy = BudgetPolicy::Explicit;
+        match self.released.as_mut() {
+            Some((budget, pin)) => {
+                *budget = budget_bytes;
+                *pin = (*pin).min(budget_bytes);
+            }
+            None => {
+                self.set_budget(budget_bytes);
+            }
         }
     }
 
@@ -452,6 +568,83 @@ mod tests {
             "the 4x-sized second expert must evict the first"
         );
         assert_eq!(s.resident_bytes, 4 * host);
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    /// The derived budget is ¾ of (free + already cached − 1 GiB), capped —
+    /// and a cache filled to it re-derives the same figure, so repeated
+    /// re-derivation does not creep toward all of free memory.
+    #[test]
+    fn a_derived_budget_is_a_fixed_point_of_its_own_fill() {
+        assert_eq!(derived_expert_budget(9 * GIB, 0, u64::MAX), 6 * GIB);
+        assert_eq!(derived_expert_budget(9 * GIB, 0, 4 * GIB), 4 * GIB);
+        assert_eq!(derived_expert_budget(GIB / 2, 0, u64::MAX), 0);
+        // Fill to the budget (free shrinks by what was cached): unchanged.
+        let b = derived_expert_budget(9 * GIB, 0, u64::MAX);
+        assert_eq!(derived_expert_budget(9 * GIB - b, b, u64::MAX), b);
+    }
+
+    /// `rederive_budget` re-sizes a derived budget (pinned share included)
+    /// from the memory free now plus what the cache holds, and leaves an
+    /// explicit one, or an unreported free figure, alone.
+    #[test]
+    fn rederive_budget_follows_free_memory_only_for_a_derived_budget() {
+        let ex = real_experts(1);
+        let mut up = MockUploader::default();
+        let mut c: VramExpertCache<u64> = VramExpertCache::new_derived(Some(5 * GIB), u64::MAX, 4);
+        assert_eq!((c.budget(), c.pin_budget()), (3 * GIB, 3 * GIB / 4));
+        c.get_or_upload((0, 0), &ex[0].expert, &mut up).unwrap();
+        let held = c.stats().resident_bytes;
+        // Another allocation took 4 GiB of what was free.
+        c.rederive_budget(Some(GIB - held));
+        assert_eq!(c.budget(), 0, "¾·(free + held − 1 GiB) = 0");
+        c.rederive_budget(Some(9 * GIB - held));
+        assert_eq!((c.budget(), c.pin_budget()), (6 * GIB, 6 * GIB / 4));
+        c.rederive_budget(None);
+        assert_eq!(c.budget(), 6 * GIB, "an unknown free figure keeps it");
+
+        let mut e: VramExpertCache<u64> = VramExpertCache::new(123, 0);
+        e.rederive_budget(Some(9 * GIB));
+        assert_eq!(e.budget(), 123, "an explicit budget is kept");
+        let mut d: VramExpertCache<u64> = VramExpertCache::new_derived(Some(9 * GIB), u64::MAX, 0);
+        d.set_explicit_budget(77);
+        d.rederive_budget(Some(9 * GIB));
+        assert_eq!((d.budget(), d.policy()), (77, BudgetPolicy::Explicit));
+        assert_eq!(
+            VramExpertCache::<u64>::new_derived(None, u64::MAX, 4).budget(),
+            0
+        );
+    }
+
+    /// `release` frees the LRU tier and holds the budget at zero — it is
+    /// not re-derived, so the cache keeps only the expert in use — until
+    /// `restore` brings back the budgets from before it.
+    #[test]
+    fn a_released_cache_stays_empty_until_restored() {
+        let ex = real_experts(2);
+        let mut up = MockUploader::default();
+        let mut c: VramExpertCache<u64> = VramExpertCache::new_derived(Some(9 * GIB), u64::MAX, 4);
+        c.get_or_upload((0, 0), &ex[0].expert, &mut up).unwrap();
+        c.release(&mut up);
+        assert!(c.is_released());
+        assert_eq!(
+            (c.stats().resident_bytes, c.budget(), c.pin_budget()),
+            (0, 0, 0)
+        );
+        assert!(up.live.is_empty(), "the LRU tier was freed");
+        c.rederive_budget(Some(9 * GIB));
+        assert_eq!(c.budget(), 0, "a released cache is not re-derived");
+        c.release(&mut up);
+        // Still usable, holding only the expert just used.
+        c.get_or_upload((0, 0), &ex[0].expert, &mut up).unwrap();
+        c.get_or_upload((0, 1), &ex[1].expert, &mut up).unwrap();
+        assert_eq!(up.live.len(), 1, "only the expert in use is kept");
+        c.restore();
+        assert!(!c.is_released());
+        assert_eq!((c.budget(), c.pin_budget()), (6 * GIB, 6 * GIB / 4));
+        c.restore();
+        assert_eq!(c.budget(), 6 * GIB, "restoring twice is a no-op");
     }
 
     /// A deterministic refusal is returned as-is: it is not treated as VRAM

@@ -1227,16 +1227,22 @@ impl GpuOnlyInference {
         // budget is 0, which degrades to the old upload-per-token behaviour
         // (the cache always keeps the expert it just uploaded until the next
         // upload).
-        let expert_vram_budget = expert_vram_budget.unwrap_or_else(|| {
-            ctx.mem_get_info()
-                .map(|(free, _total)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
-                .unwrap_or(0)
-        });
+        // A derived budget is re-derived at every sequence start (`reset`)
+        // and on `restore_device_caches`, so memory freed later (e.g. by a
+        // model this one replaced) is picked up.
+        let expert_vram = match expert_vram_budget {
+            Some(b) => crate::model::streaming::VramExpertCache::new(b, 0),
+            None => crate::model::streaming::VramExpertCache::new_derived(
+                super::vram_uploader::free_device_memory(&ctx),
+                u64::MAX,
+                0,
+            ),
+        };
         let has_moe = layers.iter().any(|l| l.moe().is_some());
         if has_moe {
             tracing::info!(
                 "MoE expert VRAM cache: {:.1} GiB",
-                expert_vram_budget as f64 / (1u64 << 30) as f64
+                expert_vram.budget() as f64 / (1u64 << 30) as f64
             );
         }
 
@@ -1286,7 +1292,7 @@ impl GpuOnlyInference {
             moe_expert_gate,
             moe_expert_up,
             moe_expert_down,
-            expert_vram: crate::model::streaming::VramExpertCache::new(expert_vram_budget, 0),
+            expert_vram,
             has_moe,
             has_gpu_attention,
             is_deltanet,
@@ -1305,11 +1311,27 @@ impl GpuOnlyInference {
     }
 
     /// Override the routed-expert VRAM budget (sized from free VRAM at
-    /// load). Takes effect at the next upload. Exists so tests can exercise
-    /// eviction on models far smaller than any real VRAM.
+    /// load) with an explicit one, never re-derived. Takes effect at the
+    /// next upload. Exists so tests can exercise eviction on models far
+    /// smaller than any real VRAM.
     #[doc(hidden)]
     pub fn set_expert_vram_budget(&mut self, bytes: u64) {
-        self.expert_vram.set_budget(bytes);
+        self.expert_vram.set_explicit_budget(bytes);
+    }
+
+    /// Current byte budget of the routed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_budget(&self) -> u64 {
+        self.expert_vram.budget()
+    }
+
+    /// Re-derive a default (free-VRAM-derived) expert budget from what is
+    /// free now. A no-op for an explicit budget or while released.
+    fn rederive_expert_vram_budget(&mut self) {
+        if self.has_moe {
+            self.expert_vram
+                .rederive_budget(super::vram_uploader::free_device_memory(&self.ctx));
+        }
     }
 
     pub fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
@@ -1394,6 +1416,8 @@ impl GpuOnlyInference {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        // A new sequence: size a default expert budget to the VRAM free now.
+        self.rederive_expert_vram_budget();
         // Zero DeltaNet states
         for cs in self.dn_conv_states.iter_mut().flatten() {
             let len = cs.len();
@@ -2904,10 +2928,16 @@ impl GpuOnlyInference {
 impl crate::backend::GpuInference for GpuOnlyInference {
     fn release_device_caches(&mut self) -> BackendResult<()> {
         let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
-        self.expert_vram.evict_all_lru(&mut uploader);
+        self.expert_vram.release(&mut uploader);
         self.stream
             .synchronize()
             .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+    }
+
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
+        self.expert_vram.restore();
+        self.rederive_expert_vram_budget();
+        Ok(())
     }
 
     /// The routed-expert VRAM cache's counters (`None` for a model without

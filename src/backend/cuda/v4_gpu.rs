@@ -211,8 +211,9 @@ impl DeviceUploader for V4ExpertUploader<'_> {
 
 /// Cap on the VRAM budget for streamed V4 experts when
 /// `--streaming-vram-budget` is not given (the DeepSeek fused path's
-/// default); the default is further limited by the VRAM actually free once
-/// the engine is built (see `from_v4_model`).
+/// default); below it the default is `streaming::derived_expert_budget` of
+/// the VRAM actually free once the engine is built (see `from_v4_model`),
+/// re-derived at every sequence start and on `restore_device_caches`.
 const DEFAULT_V4_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
 
 /// Fused V4 inference engine. See the module docs for the kernel map.
@@ -488,13 +489,15 @@ impl V4GpuInference {
         // quarters of what is still free now that weights, caches and scratch
         // are allocated (less 1 GiB for per-token allocations) — a fixed
         // 12 GiB on a smaller card would starve the forward's own buffers.
-        let expert_vram_budget = vram_budget.unwrap_or_else(|| {
-            let free = ctx
-                .mem_get_info()
-                .map(|(free, _)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
-                .unwrap_or(0);
-            DEFAULT_V4_VRAM_BUDGET.min(free)
-        });
+        // No heat-pinned sub-tier: nothing feeds `mark_hot` on this path.
+        let vram_cache = match vram_budget {
+            Some(budget) => VramExpertCache::new(budget, 0),
+            None => VramExpertCache::new_derived(
+                super::vram_uploader::free_device_memory(&ctx),
+                DEFAULT_V4_VRAM_BUDGET,
+                0,
+            ),
+        };
 
         Ok(Self {
             ctx,
@@ -510,8 +513,7 @@ impl V4GpuInference {
             pos: 0,
             reset_error: None,
             expert_store,
-            // No heat-pinned sub-tier: nothing feeds `mark_hot` on this path.
-            vram_cache: VramExpertCache::new(expert_vram_budget, 0),
+            vram_cache,
             token_embd,
             hc_head,
             scratch,
@@ -2458,6 +2460,24 @@ impl V4GpuInference {
     }
 }
 
+impl V4GpuInference {
+    /// Re-derive a default expert budget from the VRAM free now (counting
+    /// what the cache holds as its own). A no-op without streaming, for an
+    /// explicit budget, or while released.
+    fn rederive_expert_vram_budget(&mut self) {
+        if self.expert_store.is_some() {
+            self.vram_cache
+                .rederive_budget(super::vram_uploader::free_device_memory(&self.ctx));
+        }
+    }
+
+    /// Current byte budget of the streamed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_budget(&self) -> u64 {
+        self.vram_cache.budget()
+    }
+}
+
 impl GpuInference for V4GpuInference {
     /// The streamed-expert VRAM cache's counters (`None` when not
     /// streaming: there is no cache traffic to report).
@@ -2465,11 +2485,17 @@ impl GpuInference for V4GpuInference {
         self.expert_store.as_ref().map(|_| self.vram_cache.stats())
     }
 
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
+        self.vram_cache.restore();
+        self.rederive_expert_vram_budget();
+        Ok(())
+    }
+
     fn release_device_caches(&mut self) -> BackendResult<()> {
         let mut uploader = V4ExpertUploader {
             stream: &self.stream,
         };
-        self.vram_cache.evict_all_lru(&mut uploader);
+        self.vram_cache.release(&mut uploader);
         self.stream
             .synchronize()
             .map_err(|e| BackendError::OperationFailed(format!("V4 sync: {e}")))
@@ -2497,6 +2523,8 @@ impl GpuInference for V4GpuInference {
             self.reset_error = Some(format!("V4 reset failed: {e}"));
             self.pos = self.max_seq;
         }
+        // A new sequence: size a default expert budget to the VRAM free now.
+        self.rederive_expert_vram_budget();
     }
 
     fn position(&self) -> usize {
@@ -2517,6 +2545,25 @@ mod tests {
         store: crate::model::streaming::StoreStats,
         vram: crate::model::streaming::VramCacheStats,
         heat: f32,
+        engine: V4GpuInference,
+    }
+
+    /// Greedy-decode 8 tokens from token 1 on `engine` as it stands.
+    fn greedy(engine: &mut V4GpuInference) -> (Vec<u32>, Vec<Vec<f32>>) {
+        let (mut tokens, mut logits) = (Vec::new(), Vec::new());
+        let mut next = 1u32;
+        for _ in 0..8 {
+            let l = engine.forward(next).unwrap();
+            next = l
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            tokens.push(next);
+            logits.push(l);
+        }
+        (tokens, logits)
     }
 
     /// Greedy-decode the MXFP4-expert V4 fixture on the fused engine. `None` = no CUDA
@@ -2545,19 +2592,7 @@ mod tests {
                 return None;
             }
         };
-        let (mut tokens, mut logits) = (Vec::new(), Vec::new());
-        let mut next = 1u32;
-        for _ in 0..8 {
-            let l = engine.forward(next).unwrap();
-            next = l
-                .iter()
-                .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .unwrap()
-                .0 as u32;
-            tokens.push(next);
-            logits.push(l);
-        }
+        let (tokens, logits) = greedy(&mut engine);
         Some(Decoded {
             tokens,
             logits,
@@ -2566,6 +2601,7 @@ mod tests {
                 .map_or(0.0, |s| s.heat_snapshot().iter().map(|(_, h)| h).sum()),
             store: store.map(|s| s.stats()).unwrap_or_default(),
             vram: engine.vram_cache_stats().unwrap_or_default(),
+            engine,
         })
     }
 
@@ -2629,5 +2665,35 @@ mod tests {
         // VRAM hits still feed routing heat (`record_routed`): heat counts
         // every routed access, not only the store-served misses.
         assert_eq!(r.heat, (r.vram.hits + r.vram.misses) as f32, "{:?}", r.vram);
+    }
+
+    /// `release_device_caches` frees the streamed-expert cache and holds it
+    /// at a zero budget — a new sequence does not re-grow it — while decoding
+    /// is unchanged; `restore_device_caches` re-derives the default budget.
+    #[test]
+    fn v4_release_and_restore_device_caches() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4mx.gguf");
+        crate::model::deepseek_v4::test_fixtures::write_tiny_v4_mxfp4_gguf(&path);
+        let Some(mut r) = decode(&path, true, None) else {
+            return;
+        };
+        let engine = &mut r.engine;
+        assert!(r.vram.resident_bytes > 0, "{:?}", r.vram);
+        engine.release_device_caches().unwrap();
+        assert_eq!(engine.vram_cache_stats().unwrap().resident_bytes, 0);
+        engine.reset();
+        assert_eq!(
+            engine.expert_vram_budget(),
+            0,
+            "a new sequence kept it released"
+        );
+        let (tokens, _) = greedy(engine);
+        assert_eq!(tokens, r.tokens, "decoding is unchanged while released");
+        engine.restore_device_caches().unwrap();
+        assert!(
+            engine.expert_vram_budget() > 0,
+            "restoring re-derived the default budget from free VRAM"
+        );
     }
 }

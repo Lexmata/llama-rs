@@ -1136,24 +1136,71 @@ fn dot_decoded_rows(
         return None;
     }
     let rows_per_task = min_rows_per_task(raw.len(), rows);
-    out.par_chunks_mut(rows_per_task).enumerate().for_each_init(
-        || vec![0.0f32; k],
-        |scratch, (c, chunk)| {
-            for (r, o) in chunk.iter_mut().enumerate() {
-                let j = c * rows_per_task + r;
-                let ok = decode_row(dtype, &raw[j * row_bytes..][..row_bytes], scratch);
-                // Never stale scratch in an output: row 0's validation
-                // implies this, but it is checked, not assumed.
-                assert!(ok, "every row decodes once the first one does");
-                *o = if x_first {
-                    simd::dot_f32(x, scratch)
-                } else {
-                    simd::dot_f32(scratch, x)
-                };
-            }
-        },
-    );
+    let decode_chunk = |scratch: &mut [f32], c: usize, chunk: &mut [f32]| {
+        for (r, o) in chunk.iter_mut().enumerate() {
+            let j = c * rows_per_task + r;
+            let ok = decode_row(dtype, &raw[j * row_bytes..][..row_bytes], scratch);
+            // Never stale scratch in an output: row 0's validation implies
+            // this, but it is checked, not assumed.
+            assert!(ok, "every row decodes once the first one does");
+            *o = if x_first {
+                simd::dot_f32(x, scratch)
+            } else {
+                simd::dot_f32(scratch, x)
+            };
+        }
+    };
+    out.par_chunks_mut(rows_per_task)
+        .enumerate()
+        .for_each(|(c, chunk)| {
+            DECODE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut buf) => {
+                    // Every element is overwritten by `decode_row` before it
+                    // is read, so stale contents from a previous call (or a
+                    // previous dtype) never reach an output.
+                    buf.resize(k, 0.0);
+                    decode_chunk(&mut buf[..k], c, chunk);
+                }
+                Err(_) => {
+                    // This thread's scratch is already lent out further up
+                    // its stack (a nested matvec run by work stealing):
+                    // use a private buffer rather than share it.
+                    let mut buf = vec![0.0f32; k];
+                    decode_chunk(&mut buf, c, chunk);
+                }
+            });
+        });
     Some(())
+}
+
+thread_local! {
+    /// Per-thread row-decode buffer for [`dot_decoded_rows`], kept across
+    /// calls (grown to the largest `k` seen) so a streamed BF16 / MXFP4
+    /// expert's projections do not allocate and zero a `k`-float buffer per
+    /// rayon task every token.
+    static DECODE_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `x`'s first `n` K-quant sub-block sums
+/// ([`super::simd::kquant_x_sums`]): computed once per Q4_K/Q5_K matvec and
+/// shared by every row's dot, instead of each row re-summing all of `x`.
+///
+/// The sums live on the stack for any `k` up to 32768 (`n <= 1024`) — no
+/// heap allocation and no shared scratch to guard against re-entrancy;
+/// only a larger input falls back to a heap buffer.
+fn with_kquant_x_sums<R>(x: &[f32], n: usize, f: impl FnOnce(&[f32]) -> R) -> R {
+    use super::simd;
+    const STACK_SUMS: usize = 1024;
+    if n <= STACK_SUMS {
+        let mut buf = [0.0f32; STACK_SUMS];
+        simd::kquant_x_sums(x, &mut buf[..n]);
+        f(&buf[..n])
+    } else {
+        let mut buf = vec![0.0f32; n];
+        simd::kquant_x_sums(x, &mut buf);
+        f(&buf)
+    }
 }
 
 /// Dispatch fused matvec (A @ x) over quantized row data.
@@ -1198,23 +1245,27 @@ fn fused_matvec_dispatch(
         DType::Q4K => {
             let all: &[BlockQ4K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut()
-                .with_min_len(rows_per_task)
-                .enumerate()
-                .for_each(|(i, o)| {
-                    *o = simd::dot_q4_k(&all[i * bpc..(i + 1) * bpc], x);
-                });
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(i, o)| {
+                        *o = simd::dot_q4_k(&all[i * bpc..(i + 1) * bpc], x, sums);
+                    });
+            });
             Ok(())
         }
         DType::Q5K => {
             let all: &[BlockQ5K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut()
-                .with_min_len(rows_per_task)
-                .enumerate()
-                .for_each(|(i, o)| {
-                    *o = simd::dot_q5_k(&all[i * bpc..(i + 1) * bpc], x);
-                });
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(i, o)| {
+                        *o = simd::dot_q5_k(&all[i * bpc..(i + 1) * bpc], x, sums);
+                    });
+            });
             Ok(())
         }
         DType::Q6K => {
@@ -1302,23 +1353,27 @@ fn fused_vecmat_dispatch(
         DType::Q4K => {
             let all: &[BlockQ4K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut()
-                .with_min_len(rows_per_task)
-                .enumerate()
-                .for_each(|(j, o)| {
-                    *o = simd::dot_q4_k(&all[j * bpc..(j + 1) * bpc], x);
-                });
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(j, o)| {
+                        *o = simd::dot_q4_k(&all[j * bpc..(j + 1) * bpc], x, sums);
+                    });
+            });
             Ok(())
         }
         DType::Q5K => {
             let all: &[BlockQ5K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut()
-                .with_min_len(rows_per_task)
-                .enumerate()
-                .for_each(|(j, o)| {
-                    *o = simd::dot_q5_k(&all[j * bpc..(j + 1) * bpc], x);
-                });
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(j, o)| {
+                        *o = simd::dot_q5_k(&all[j * bpc..(j + 1) * bpc], x, sums);
+                    });
+            });
             Ok(())
         }
         DType::Q6K => {

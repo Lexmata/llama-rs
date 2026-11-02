@@ -851,16 +851,27 @@ pub async fn reload_model_from_path(
     let model_config = loader.config().clone();
     let model = loader.build_model()?;
 
-    // The current model stays loaded until the swap below, so the new one is
-    // built next to it. Give back what the current model holds only as a
-    // re-fillable device cache (a GPU engine's VRAM expert cache can occupy
-    // most of the free VRAM) first, so the replacement's upload — and its own
-    // free-VRAM sizing — is not starved by it. The current model keeps
-    // serving; evicted experts are re-uploaded on demand.
-    state.model.read().await.release_device_caches();
+    // The current model stays loaded — and keeps serving — until the swap
+    // below, so the new one is built next to it. First have it give back
+    // what it holds only as a re-fillable device cache (a GPU engine's VRAM
+    // expert cache can occupy most of the free VRAM), and keep it given
+    // back, so requests still decoding on it cannot refill the cache while
+    // the replacement uploads. Blocking work (it waits for a forward in
+    // progress and synchronizes the device), so off the async executor.
+    let current = state.model.read().await.clone();
+    run_blocking_on_model(&current, |m| m.release_device_caches()).await;
 
     let (gpu_model, backend) =
-        super::api::select_model_and_backend(model, &model_config, state.use_gpu);
+        match super::api::select_model_and_backend(model, &model_config, state.use_gpu) {
+            Ok(selected) => selected,
+            Err(e) => {
+                // Keep serving the current model, with its cache back.
+                tracing::error!("model reload failed, keeping the current model: {e}");
+                run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+                return Err(e.into());
+            }
+        };
+    drop(current);
 
     let name = std::path::Path::new(model_path)
         .file_stem()
@@ -882,8 +893,25 @@ pub async fn reload_model_from_path(
     *state.eog_ids.write().await = chat_setup.eog_ids;
     *state.add_bos.write().await = chat_setup.add_bos;
 
+    // The new model's default expert-cache budget was sized while the old
+    // model was still resident. Re-size it now that the swap has dropped
+    // this server's handle to the old one (requests still holding it delay
+    // that; a later sequence start re-sizes again once they finish).
+    let current = state.model.read().await.clone();
+    run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
+}
+
+/// Run a blocking `Model` call (one that may wait on the engine's lock and
+/// synchronize the device) on tokio's blocking pool, not on an executor
+/// thread.
+async fn run_blocking_on_model(model: &Arc<dyn Model>, f: fn(&dyn Model)) {
+    let model = Arc::clone(model);
+    if let Err(e) = tokio::task::spawn_blocking(move || f(model.as_ref())).await {
+        tracing::warn!("device-cache call on the model panicked: {e}");
+    }
 }
 
 // =============================================================================

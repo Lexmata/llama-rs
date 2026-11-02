@@ -341,12 +341,22 @@ pub trait GpuInference: Send {
     }
 
     /// Give back device memory this engine holds only as a re-fillable cache
-    /// (the evictable tier of a VRAM expert cache), and wait until it is
-    /// actually free. The engine stays fully usable: evicted experts are
-    /// re-uploaded on demand. Called before something else needs the memory,
-    /// e.g. a server building a replacement model while this one is still
-    /// loaded. Default: nothing to release.
+    /// (the evictable tier of a VRAM expert cache), wait until it is
+    /// actually free, and keep it given back — the cache holds only the
+    /// expert in use — until [`Self::restore_device_caches`]. The engine
+    /// stays fully usable: experts are uploaded on demand. Called before
+    /// something else needs the memory, e.g. a server building a replacement
+    /// model while this one is still loaded and serving. Default: nothing to
+    /// release.
     fn release_device_caches(&mut self) -> BackendResult<()> {
+        Ok(())
+    }
+
+    /// Undo [`Self::release_device_caches`] (e.g. the replacement model
+    /// failed to load), and re-size a cache budget that is derived from free
+    /// device memory to what is free now — also useful on its own, once
+    /// memory something else held has been freed. Default: nothing to do.
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
         Ok(())
     }
 
@@ -653,11 +663,22 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     }
 
     /// Delegates to the wrapped `GpuInference::release_device_caches`.
+    /// Blocks until a forward in progress on the engine finishes.
     fn release_device_caches(&self) {
         if let Ok(mut gpu) = self.gpu.lock()
             && let Err(e) = gpu.release_device_caches()
         {
             tracing::warn!("releasing device caches failed: {e}");
+        }
+    }
+
+    /// Delegates to the wrapped `GpuInference::restore_device_caches`.
+    /// Blocks until a forward in progress on the engine finishes.
+    fn restore_device_caches(&self) {
+        if let Ok(mut gpu) = self.gpu.lock()
+            && let Err(e) = gpu.restore_device_caches()
+        {
+            tracing::warn!("restoring device caches failed: {e}");
         }
     }
 

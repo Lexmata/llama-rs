@@ -100,7 +100,9 @@ fn moe_gpu_matches_cpu_and_reuses_vram_experts() {
 }
 
 /// `release_device_caches` empties the routed-expert cache's LRU tier and
-/// the engine keeps producing the same logits (experts re-upload on demand).
+/// holds its budget at zero — a new sequence does not re-grow it — while the
+/// engine keeps producing the same logits (experts upload on demand);
+/// `restore_device_caches` re-derives the default budget from free VRAM.
 #[test]
 fn moe_gpu_release_device_caches_keeps_results() {
     let (_dir, path) = common::write_tiny_moe_gguf();
@@ -111,8 +113,44 @@ fn moe_gpu_release_device_caches_keeps_results() {
     engine.release_device_caches().unwrap();
     assert_eq!(engine.vram_cache_stats().unwrap().resident_bytes, 0);
     engine.reset();
+    assert_eq!(engine.expert_vram_budget(), 0, "the release is held");
     let after: Vec<Vec<f32>> = PROMPT.iter().map(|&t| engine.forward(t).unwrap()).collect();
     assert_eq!(after, before, "same logits after releasing the cache");
+    engine.restore_device_caches().unwrap();
+    assert!(
+        engine.expert_vram_budget() > 0,
+        "restoring re-derived the default budget"
+    );
+}
+
+/// An explicit budget passed at construction (`--streaming-vram-budget`,
+/// via `Engine::load`) is the cache's budget and survives new sequences,
+/// which re-derive only a default budget.
+#[test]
+fn moe_gpu_explicit_budget_is_wired_and_kept() {
+    const BUDGET: u64 = 40 << 20;
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let model = load_llama_model(&path).unwrap();
+    let mut gpu =
+        match GpuOnlyInference::from_model_with_expert_vram_budget(model, 64, Some(BUDGET)) {
+            Ok(g) => g,
+            Err(e) => {
+                if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                    panic!("LLAMA_RS_REQUIRE_CUDA=1 but the CUDA engine failed: {e}");
+                }
+                eprintln!("skipping: no usable CUDA device ({e})");
+                return;
+            }
+        };
+    assert_eq!(gpu.expert_vram_budget(), BUDGET);
+    for &t in PROMPT {
+        gpu.forward(t).unwrap();
+    }
+    gpu.reset();
+    assert_eq!(gpu.expert_vram_budget(), BUDGET, "a new sequence kept it");
+    gpu.release_device_caches().unwrap();
+    gpu.restore_device_caches().unwrap();
+    assert_eq!(gpu.expert_vram_budget(), BUDGET, "restore brought it back");
 }
 
 /// With a budget too small to keep anything, every upload evicts the
@@ -131,5 +169,60 @@ fn moe_gpu_matches_cpu_under_eviction_every_upload() {
     assert!(
         s.evictions > 0 && s.frees > 0,
         "the tiny budget never evicted: {s:?}"
+    );
+}
+
+/// `Engine::load` hands `StreamingConfig::vram_budget`
+/// (`--streaming-vram-budget`) to the general CUDA engine even with
+/// streaming off: a 1-byte budget evicts on every upload, the default
+/// budget keeps this tiny model's experts.
+#[test]
+fn engine_load_wires_the_vram_budget_into_the_general_cuda_engine() {
+    let (_dir, path) = common::write_tiny_moe_gguf();
+    let stats = |vram_budget: Option<u64>| {
+        let engine = llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            temperature: 0.0,
+            max_tokens: 4,
+            max_context_len: Some(64),
+            use_gpu: true,
+            streaming: Some(llama_rs::model::streaming::StreamingConfig {
+                vram_budget,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut left = 4;
+        engine
+            .generate_ids(
+                PROMPT,
+                llama_rs::engine::SamplingParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                |_| {
+                    left -= 1;
+                    left > 0
+                },
+            )
+            .unwrap();
+        engine.vram_cache_stats()
+    };
+    let Some(tight) = stats(Some(1)) else {
+        if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+            panic!("LLAMA_RS_REQUIRE_CUDA=1 but the engine did not run on CUDA");
+        }
+        eprintln!("skipping: the engine did not run on CUDA");
+        return;
+    };
+    assert!(
+        tight.uploads > 0 && tight.evictions > 0,
+        "a 1-byte budget must evict: {tight:?}"
+    );
+    let roomy = stats(None).expect("ran on CUDA above");
+    assert_eq!(
+        roomy.evictions, 0,
+        "the default budget kept them: {roomy:?}"
     );
 }

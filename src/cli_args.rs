@@ -87,8 +87,11 @@ pub struct StreamingArgs {
     /// the cap on the general CUDA engine's (Qwen3-MoE/Qwen3Next) routed-
     /// expert cache (those architectures refuse --gpu --streaming, so it
     /// applies without --streaming). Default: three quarters of the VRAM
-    /// still free once the model is loaded (after 1 GiB of headroom), at most
-    /// 12 GiB on the DeepSeek/V4 paths.
+    /// free once the model is loaded plus what the cache holds (after 1 GiB
+    /// of headroom), re-derived at each new sequence, at most 12 GiB on the
+    /// DeepSeek/V4 paths. `llama-rs run` only: a local llama-rs-server
+    /// always uses the default (the server accepts the flag only with
+    /// --distributed, where shards apply it).
     #[arg(long, value_name = "SIZE")]
     pub streaming_vram_budget: Option<String>,
 }

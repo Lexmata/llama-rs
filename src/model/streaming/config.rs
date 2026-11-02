@@ -75,9 +75,11 @@ pub struct StreamingConfig {
     /// in bytes. Also caps the general CUDA engine's routed-expert cache
     /// (read even when streaming is not `enabled`: the architectures that
     /// engine serves refuse GPU streaming). `None` = the default: three
-    /// quarters of the VRAM still free once the model is loaded (after 1 GiB
-    /// of headroom), at most 12 GiB on the DeepSeek/V4 fused paths. Ignored
-    /// on non-CUDA builds and on the CPU path.
+    /// quarters of the VRAM free once the model is loaded plus what the
+    /// cache holds (after 1 GiB of headroom), re-derived at each new
+    /// sequence, at most 12 GiB on the DeepSeek/V4 fused paths. Ignored on
+    /// non-CUDA builds and on the CPU path. A local `llama-rs-server` always
+    /// uses the default.
     pub vram_budget: Option<u64>,
 }
 

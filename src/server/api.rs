@@ -163,7 +163,7 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu);
+    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu)?;
     Ok(LoadedModel {
         model,
         tokenizer,
@@ -529,6 +529,9 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// A served model and the backend it runs with.
+pub(crate) type SelectedModel = (Arc<dyn Model>, Arc<dyn Backend>);
+
 /// Select the model implementation and backend for a locally loaded model.
 ///
 /// When GPU is available and enabled, creates a [`GpuModelWrapper`] that runs
@@ -538,11 +541,15 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 ///
 /// When GPU is disabled (or unavailable), the raw `LlamaModel` is used with
 /// a `CpuBackend` that performs every operation on the host.
+///
+/// `Err` when a GPU engine's init fails: the model was consumed by it, so
+/// there is nothing to fall back to. The caller decides what that means —
+/// a failed startup, or (on a hot reload) keeping the current model.
 pub(crate) fn select_model_and_backend(
     model: crate::model::LlamaModel,
     config: &ModelConfig,
     requested_gpu: bool,
-) -> (Arc<dyn Model>, Arc<dyn Backend>) {
+) -> Result<SelectedModel, String> {
     // `requested_gpu` is `ServerConfig::use_gpu`, which the binary builds
     // from `--gpu` OR `[model] gpu` -- both, because either one alone said
     // "run on the GPU" and honouring only the flag made a config file's
@@ -556,10 +563,10 @@ pub(crate) fn select_model_and_backend(
 
     if !use_gpu {
         tracing::info!("GPU disabled (no --gpu flag and LLAMA_GPU not set or 0)");
-        return (
+        return Ok((
             Arc::new(model),
             Arc::new(crate::backend::cpu::CpuBackend::new()),
-        );
+        ));
     }
 
     #[allow(unused_variables)]
@@ -588,15 +595,16 @@ pub(crate) fn select_model_and_backend(
                     );
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: CUDA GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "CUDA GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         } else {
@@ -615,15 +623,16 @@ pub(crate) fn select_model_and_backend(
                     tracing::info!("Using full GPU inference on Vulkan");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: Vulkan GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "Vulkan GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         }
@@ -638,15 +647,16 @@ pub(crate) fn select_model_and_backend(
                     tracing::info!("Using full GPU inference on Metal");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: Metal GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "Metal GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         }
@@ -660,15 +670,16 @@ pub(crate) fn select_model_and_backend(
                     tracing::info!("Using full GPU inference on DX12");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: DX12 GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "DX12 GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         }
@@ -687,8 +698,8 @@ pub(crate) fn select_model_and_backend(
     }
 
     tracing::warn!("Falling back to CPU");
-    (
+    Ok((
         Arc::new(model),
         Arc::new(crate::backend::cpu::CpuBackend::new()),
-    )
+    ))
 }

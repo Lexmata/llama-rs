@@ -596,26 +596,16 @@ impl GpuSequenceCache {
     }
 }
 
-/// Default VRAM budget for streamed experts when `--streaming-vram-budget` is
-/// not given: 12 GiB (comfortably under a 24 GB card's free VRAM after the
-/// resident dense core, KV and workspace), but never more than three quarters
-/// of what is actually still free once those are allocated, after 1 GiB of
-/// headroom for per-token allocations — so a smaller card is not
-/// over-committed. (The pinned sub-tier, a quarter of the budget, comes out
-/// of the same figure.) 0 if the device cannot report free memory, which
+/// Cap on the default VRAM budget for streamed experts when
+/// `--streaming-vram-budget` is not given: 12 GiB (comfortably under a 24 GB
+/// card's free VRAM after the resident dense core, KV and workspace). Below
+/// the cap the default is `streaming::derived_expert_budget` — three
+/// quarters of what the cache may use (free plus what it already holds)
+/// after 1 GiB of headroom for per-token allocations — so a smaller card is
+/// not over-committed. The pinned sub-tier, a quarter of the budget, comes
+/// out of the same figure. 0 if the device cannot report free memory, which
 /// degrades to holding only the expert in use.
-///
-/// `already_cached` is what the expert cache itself holds right now: those
-/// bytes are not "free" but are the cache's to keep, so a re-derivation
-/// while it is populated (see `take_sequence_cache`) counts them in.
-fn default_expert_vram_budget(ctx: &Arc<cudarc::driver::CudaContext>, already_cached: u64) -> u64 {
-    const CAP: u64 = 12 * 1024 * 1024 * 1024;
-    let free = ctx
-        .mem_get_info()
-        .map(|(free, _)| (free as u64).saturating_sub(1 << 30) / 4 * 3)
-        .unwrap_or(0);
-    CAP.min(already_cached.saturating_add(free))
-}
+const DEFAULT_EXPERT_VRAM_CAP: u64 = 12 * 1024 * 1024 * 1024;
 
 pub struct DeepSeekGpuInference {
     blocks: GpuBlocks,
@@ -632,12 +622,12 @@ pub struct DeepSeekGpuInference {
     /// pre-uploaded resident (unchanged non-streaming behavior).
     expert_store: Option<Arc<ExpertStore>>,
     /// VRAM expert cache (spec §3). Inert when `expert_store` is `None`.
+    /// An explicit `--streaming-vram-budget` is kept as given; a default
+    /// one is re-derived from free VRAM at every sequence start (`reset`),
+    /// whenever a fresh per-sequence cache set is allocated
+    /// (`take_sequence_cache`; not when the engine's own set is handed over
+    /// by the first call), and on `restore_device_caches`.
     vram_cache: VramExpertCache<ExpertVramNames>,
-    /// Whether `--streaming-vram-budget` set the cache's budget. A default
-    /// budget is re-derived from free VRAM whenever a fresh per-sequence
-    /// cache set is allocated (`take_sequence_cache`; not when the engine's
-    /// own set is handed over by the first call); an explicit one is kept.
-    vram_budget_explicit: bool,
     /// Test seam: make the next `alloc_sequence_cache` fail as if out of
     /// VRAM (see `fail_next_sequence_cache_alloc`).
     fail_next_sequence_cache_alloc: bool,
@@ -1385,7 +1375,7 @@ impl DeepSeekGpuInference {
                 .unwrap_or_default(),
         };
 
-        let this = Self {
+        let mut this = Self {
             cfg: cfg.clone(),
             cache_geometry,
             caches_detached: false,
@@ -1395,15 +1385,14 @@ impl DeepSeekGpuInference {
             kernels,
             weights,
             expert_store,
-            // VRAM expert cache, sized only now that the resident dense
-            // core, KV caches and workspace are on the device. An explicit
-            // `--streaming-vram-budget` always wins; the pinned sub-tier gets
-            // up to a quarter of the budget for hot experts.
-            vram_cache: {
-                let budget = vram_budget.unwrap_or_else(|| default_expert_vram_budget(&ctx, 0));
-                VramExpertCache::new(budget, budget / 4)
+            // An explicit `--streaming-vram-budget` always wins; the pinned
+            // sub-tier gets up to a quarter of the budget for hot experts. A
+            // default budget starts at 0 and is derived below, once every
+            // field here (the workspace included) is on the device.
+            vram_cache: match vram_budget {
+                Some(budget) => VramExpertCache::new(budget, budget / 4),
+                None => VramExpertCache::new_derived(None, DEFAULT_EXPERT_VRAM_CAP, 4),
             },
-            vram_budget_explicit: vram_budget.is_some(),
             fail_next_sequence_cache_alloc: false,
             upload_ring,
             max_seq,
@@ -1461,6 +1450,9 @@ impl DeepSeekGpuInference {
             mtp_hidden_in: alloc(mtp_hidden_len)?,
             blocks,
         };
+        // Sized only now that the resident dense core, KV caches and the
+        // whole workspace above are allocated.
+        this.rederive_expert_vram_budget();
         tracing::info!(
             "DeepSeek fused GPU inference ready: {:.1} MB VRAM, {} layers",
             vram_mb,
@@ -3044,7 +3036,9 @@ impl DeepSeekGpuInference {
             // sequence. Frees are stream-ordered (and staging-ring uploads
             // were allocated on the ring's copy stream), so wait for both
             // streams first, or the retry may not see the memory yet.
-            Err(_) if self.expert_store.is_some() => {
+            // Only an allocation failure: any other error (e.g. a sticky
+            // context error) is returned as is, without flushing the cache.
+            Err(BackendError::AllocationFailed(_)) if self.expert_store.is_some() => {
                 let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
                 self.vram_cache.evict_all_lru(&mut uploader);
                 if let Some(ring) = self.upload_ring.as_ref() {
@@ -3061,19 +3055,24 @@ impl DeepSeekGpuInference {
         // when it was derived. Re-derive it now that another sequence's set
         // is resident, so the cache does not refill into memory that no
         // longer exists and then flush itself on every failed upload.
-        // (Released sequences' memory is picked up at the NEXT admission —
-        // nothing re-derives on release.) The pinned sub-tier keeps its
-        // quarter of the budget, so a tight moment does not shrink it for
-        // good.
-        if self.expert_store.is_some() && !self.vram_budget_explicit {
-            let s = self.vram_cache.stats();
-            let budget = default_expert_vram_budget(
-                self.stream.context(),
-                s.resident_bytes + s.pinned_bytes,
-            );
-            self.vram_cache.set_budgets(budget, budget / 4);
-        }
+        // (Released sequences' memory is picked up at the next admission or
+        // sequence start — nothing re-derives on release.) The pinned
+        // sub-tier keeps its quarter of the budget, so a tight moment does
+        // not shrink it for good.
+        self.rederive_expert_vram_budget();
         Ok(cache)
+    }
+
+    /// Re-derive a default expert budget from the VRAM free now (counting
+    /// what the cache holds as its own). A no-op without streaming, for an
+    /// explicit budget, or while released.
+    fn rederive_expert_vram_budget(&mut self) {
+        if self.expert_store.is_some() {
+            self.vram_cache
+                .rederive_budget(super::vram_uploader::free_device_memory(
+                    self.stream.context(),
+                ));
+        }
     }
 
     /// Test seam: the next per-sequence cache allocation fails as if VRAM
@@ -3721,15 +3720,23 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn reset(&mut self) {
         self.pos = 0;
+        // A new sequence: size a default expert budget to the VRAM free now.
+        self.rederive_expert_vram_budget();
     }
 
     fn position(&self) -> usize {
         self.pos
     }
 
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
+        self.vram_cache.restore();
+        self.rederive_expert_vram_budget();
+        Ok(())
+    }
+
     fn release_device_caches(&mut self) -> BackendResult<()> {
         let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
-        self.vram_cache.evict_all_lru(&mut uploader);
+        self.vram_cache.release(&mut uploader);
         if let Some(ring) = self.upload_ring.as_ref() {
             ring.synchronize()?;
         }

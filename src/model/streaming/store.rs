@@ -709,11 +709,17 @@ impl CacheState {
     /// when every resident entry is protected. Before choosing, the protected
     /// segment is held to `PROTECTED_FRACTION` of the LRU tier's share of
     /// the budget by demoting its own LRU entries to probation, so a hot set
-    /// that has gone cold still ages out. Both choices are O(log n) through
-    /// the per-segment recency indices — this runs under the cache lock.
+    /// that has gone cold still ages out. Both choices pop the per-segment
+    /// recency queues (`VecDeque`s with lazy deletion, O(1) amortized), and
+    /// entries skipped because they are held are popped once per call, not
+    /// once per victim — this runs under the cache lock.
     fn evict_to_budget(&mut self, budget: u64) {
         let lru_budget = budget.saturating_sub(self.stats.pinned_bytes);
         let protected_cap = (lru_budget as f64 * PROTECTED_FRACTION) as u64;
+        // Held entries skipped so far, in the order they were popped
+        // (oldest first). Kept out of the queues until the loop ends, so each
+        // victim search does not walk them again.
+        let mut held: Vec<(bool, RecencyItem)> = Vec::new();
         while self.stats.resident_bytes + self.stats.pinned_bytes > budget {
             while self.protected_bytes > protected_cap {
                 // Textbook SLRU demotion: the protected segment's LRU entry
@@ -739,11 +745,10 @@ impl CacheState {
             // (e.g. one this very `get_many` just fetched and is about to
             // return) frees nothing when evicted, so evicting it only throws
             // away a hot expert and lets the loop run on into the rest of
-            // the cache. Held entries are skipped and put back in place; if
-            // ONLY held entries remain, stop: the cache stays over budget
-            // until their holders drop them, and the next access evicts
-            // down (see `get_many_lru`).
-            let mut held: Vec<(bool, RecencyItem)> = Vec::new();
+            // the cache. Held entries are skipped and put back in place
+            // below; if ONLY held entries remain, stop: the cache stays over
+            // budget until their holders drop them, and the next access
+            // evicts down (see `get_many_lru`).
             let victim = loop {
                 let next = self
                     .pop_lru(false)
@@ -762,15 +767,6 @@ impl CacheState {
                     break Some(key);
                 }
             };
-            // Restore skipped items to the front of their queues, in their
-            // original order (they were popped oldest-first).
-            for (protected, item) in held.into_iter().rev() {
-                if protected {
-                    self.protected_order.push_front(item);
-                } else {
-                    self.probation.push_front(item);
-                }
-            }
             let Some(victim_key) = victim else {
                 break;
             };
@@ -796,6 +792,15 @@ impl CacheState {
                 } else {
                     self.evicted_pending.push(victim);
                 }
+            }
+        }
+        // Restore skipped items to the front of their queues, in their
+        // original order (they were popped oldest-first).
+        for (protected, item) in held.into_iter().rev() {
+            if protected {
+                self.protected_order.push_front(item);
+            } else {
+                self.probation.push_front(item);
             }
         }
         #[cfg(debug_assertions)]
@@ -2644,10 +2649,13 @@ impl ExpertStoreInner {
         // skipped too; otherwise we claim it, so a demand miss that arrives
         // while this read is in flight waits for it instead of re-reading.
         //
-        // A demand fetch waiting on this claim never queues behind OTHER
-        // speculative reads: the loader pool and `prefetch_io_pool` both have
-        // `io_threads` workers, so every claimed speculative read has a
-        // prefetch I/O worker of its own the moment it starts.
+        // A demand fetch waiting on this claim never queues behind the
+        // demand pool's own work: speculative reads run on `prefetch_io_pool`
+        // (whose `io_threads` workers match the loader pool's, so a claimed
+        // read starts at once). They do share that pool's bandwidth with each
+        // other — `read_vec_at_parallel` splits every read into pieces spread
+        // over the same workers — so with several lookahead reads in flight,
+        // a demand fetch waiting on one waits for its share of all of them.
         let mut claims = InflightClaims::new(&self.cache);
         {
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -3292,21 +3300,28 @@ mod tests {
         assert_eq!(s.hits + s.misses, 6 * 150 * 2);
         // Let the prefetch pool drain (bump the epoch to cancel stale work).
         store.new_generation_epoch();
-        // In-flight prefetch reads are not cancelled by the epoch bump; wait
-        // (bounded) for them to land rather than for a fixed time.
-        let t0 = std::time::Instant::now();
-        while !store.inner.cache.lock().unwrap().inflight.is_empty()
-            && t0.elapsed() < std::time::Duration::from_secs(10)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        // In-flight prefetch reads are not cancelled by the epoch bump, and a
+        // loader worker that popped a request just before the bump may claim
+        // it only after any one check. So wait (bounded) for in-flight reads
+        // to land rather than for a fixed time, and assert they all resolve
+        // the same way: no read is ever left claimed for good.
+        let inflight_settles = || {
+            let t0 = std::time::Instant::now();
+            loop {
+                if store.inner.cache.lock().unwrap().inflight.is_empty() {
+                    return true;
+                }
+                if t0.elapsed() >= std::time::Duration::from_secs(10) {
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        inflight_settles();
         let _drain = store.get_many(0, &[0]).unwrap();
         let s = store.stats();
         assert!(s.resident_bytes <= (per_expert * 4) as u64, "{s:?}");
-        assert!(
-            store.inner.cache.lock().unwrap().inflight.is_empty(),
-            "every in-flight read was resolved"
-        );
+        assert!(inflight_settles(), "every in-flight read was resolved");
     }
 
     #[test]
