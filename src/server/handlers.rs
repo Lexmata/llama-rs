@@ -83,6 +83,28 @@ pub struct AppState {
     pub eog_ids: RwLock<Vec<u32>>,
     /// Whether prompts get a BOS token prepended (`tokenizer.ggml.add_bos_token`).
     pub add_bos: RwLock<bool>,
+    /// Held for the whole of a model reload, so reloads never overlap (see
+    /// `reload_model_from_path`).
+    pub reload_lock: tokio::sync::Mutex<()>,
+    /// Makes a reload's swap atomic for requests: the reload holds it for
+    /// writing while it replaces the model, tokenizer, config, template and
+    /// the rest; a request holds it for reading only while it copies their
+    /// handles out (`ModelSnapshot::take` and the like), so it never pairs
+    /// the new model with the old tokenizer or template — and a reload's
+    /// swap (with the requests queued behind it) waits for those brief
+    /// copies, never for a generation. Taken before any of the fields' own
+    /// locks, never while holding one, and never twice by one task.
+    pub swap_lock: RwLock<()>,
+    /// `--max-context-len` (0 = each model's native length), applied to a
+    /// reloaded model exactly as to the one loaded at startup.
+    pub max_context_len: usize,
+    /// Test seam: this many of the next reload load attempts fail as if the
+    /// GPU engine's init had.
+    #[cfg(test)]
+    pub(crate) fail_reload_loads: std::sync::atomic::AtomicUsize,
+    /// Test seam: reloads entering/leaving the reload lock, in order.
+    #[cfg(test)]
+    pub(crate) reload_events: std::sync::Mutex<Vec<&'static str>>,
 }
 
 /// An [`InferenceContext`] that releases its sequence when it goes away.
@@ -100,13 +122,13 @@ pub struct AppState {
 /// that hangs up mid-stream drops the worker's channel and returns early, and
 /// a failed forward breaks out of the loop. `Drop` covers all of them,
 /// including a panic.
-struct SequenceGuard {
+pub(super) struct SequenceGuard {
     model: Arc<dyn Model>,
     ctx: crate::model::InferenceContext,
 }
 
 impl SequenceGuard {
-    fn new(model: Arc<dyn Model>, backend: Arc<dyn Backend>) -> Self {
+    pub(super) fn new(model: Arc<dyn Model>, backend: Arc<dyn Backend>) -> Self {
         let ctx = model.create_context(backend);
         Self { model, ctx }
     }
@@ -218,7 +240,7 @@ impl RequestQueue {
     fn release_slot(&self) {
         let _ = self
             .queue_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
     }
 
     fn promote_to_active(&self) {
@@ -228,7 +250,7 @@ impl RequestQueue {
     fn release_active(&self) {
         let _ = self
             .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
     }
 
     /// Try to enqueue a request, returning the guard that owns the slot.
@@ -286,39 +308,10 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Acquire a queue slot, returning 429 if full, then acquire the inference semaphore.
-// `Response` is axum's own type and is genuinely large, but it IS the error
-// here: these helpers return an already-rendered HTTP response for the
-// failure path. Boxing it to satisfy the lint would add an allocation on
-// every rejected request -- the hot path for the 429 this exists to send --
-// and every caller would have to unbox before returning it to axum.
-#[allow(clippy::result_large_err)]
-async fn acquire_inference_slot(
-    state: &AppState,
-) -> Result<(tokio::sync::OwnedSemaphorePermit, QueueGuard<'_>), Response> {
-    let mut guard = state.request_queue.try_enqueue().map_err(|e| {
-        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
-        (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
-    })?;
-
-    // Wait for a semaphore permit (FIFO by tokio Semaphore fairness)
-    let permit = state
-        .inference_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            let error = ErrorResponse::new("Server shutting down", "server_error");
-            (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
-        })?;
-
-    guard.promote();
-    Ok((permit, guard))
-}
-
 /// Owned analogue of [`QueueGuard`] that holds an `Arc<AppState>` instead of
-/// borrowing it. Required by the streaming chat path, where the queue slot must
-/// outlive the handler and travel into the `'static` SSE stream. On drop it
+/// borrowing it, so a request's queue slot can travel with the blocking task
+/// that does its work (see `InferenceSlot`) rather than live and die with the
+/// handler. On drop it
 /// releases both the queue-depth and active-request counters, mirroring
 /// `QueueGuard`'s post-`promote` accounting.
 pub struct OwnedQueueGuard {
@@ -349,10 +342,10 @@ impl Drop for OwnedQueueGuard {
     }
 }
 
-/// Owned counterpart to [`acquire_inference_slot`]: acquires a queue slot and
-/// the inference semaphore, returning an owned permit and an [`OwnedQueueGuard`]
-/// so both can be moved into a `'static` SSE stream that finishes generating
-/// after the handler has returned.
+/// Acquire a queue slot and the inference semaphore, returning an owned
+/// permit and an [`OwnedQueueGuard`] so both can be moved into the `'static`
+/// blocking work that uses them (see `InferenceSlot`), which may keep
+/// running after the handler has returned.
 // `Response` is axum's own type and is genuinely large, but it IS the error
 // here: these helpers return an already-rendered HTTP response for the
 // failure path. Boxing it to satisfy the lint would add an allocation on
@@ -368,7 +361,7 @@ pub(super) async fn acquire_inference_slot_owned(
     // owned by a guard at that moment is leaked for the lifetime of the
     // process. Enough of those and `max_queue_depth` is exhausted by clients
     // that are no longer connected, so the server 429s everything until it is
-    // restarted. This is why the borrowed sibling returns its `QueueGuard`
+    // restarted. This is why `RequestQueue::try_enqueue` returns its guard
     // before awaiting, and the two paths must stay symmetric.
     if let Err(e) = state.request_queue.reserve_slot() {
         let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
@@ -400,12 +393,17 @@ pub(super) async fn acquire_inference_slot_owned(
 // =============================================================================
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
-    let config = state.config.read().await;
-    let model_name = state.model_name.read().await;
+    let (max_seq_len, model_name) = {
+        let _swap = state.swap_lock.read().await;
+        (
+            state.config.read().await.max_seq_len,
+            state.model_name.read().await.clone(),
+        )
+    };
     Json(HealthResponse {
         status: "ok".to_string(),
-        model: model_name.clone(),
-        context_size: config.max_seq_len,
+        model: model_name,
+        context_size: max_seq_len,
     })
 }
 
@@ -443,13 +441,9 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     Json(request): Json<EmbeddingRequest>,
 ) -> Response {
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    // Validate encoding_format up front: "float" (default) returns raw arrays,
-    // "base64" returns little-endian f32 bytes as base64; anything else is a 400.
+    // Validate encoding_format up front, before taking a queue slot: "float"
+    // (default) returns raw arrays, "base64" returns little-endian f32 bytes
+    // as base64; anything else is a 400.
     match request.encoding_format.as_str() {
         "float" | "base64" => {}
         other => {
@@ -461,52 +455,90 @@ pub async fn embeddings(
         }
     }
 
+    let slot = match acquire_inference_slot_owned(Arc::clone(&state)).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
     let texts = match request.input {
         EmbeddingInput::Single(ref s) => vec![s.as_str()],
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
     };
 
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let model_name = state.model_name.read().await;
+    let snap = ModelSnapshot::take(&state).await;
+    let texts: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
+    // Every forward is blocking work: run the batch on tokio's blocking
+    // pool, holding the inference slot for as long as it runs (see
+    // `InferenceSlot`) and stopping between texts if the client goes away.
+    let cancel = CancelOnDrop::new();
+    let cancelled = cancel.flag();
+    let computed = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<EmbeddingData>, usize, String), (StatusCode, ErrorResponse)> {
+            let _slot = slot;
+            let ModelSnapshot {
+                model,
+                tokenizer,
+                config,
+                backend,
+                model_name,
+                ..
+            } = &snap;
+            let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), config);
+            let mut results = Vec::with_capacity(texts.len());
+            let mut total_prompt_tokens = 0usize;
+            for (i, text) in texts.iter().enumerate() {
+                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        ErrorResponse::new(
+                            "the request was cancelled (client disconnected)",
+                            "server_error",
+                        ),
+                    ));
+                }
+                let tokens = tokenizer.encode(text, true).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        ErrorResponse::new(
+                            format!("Tokenization failed: {}", e),
+                            "invalid_request_error",
+                        ),
+                    )
+                })?;
+                total_prompt_tokens += tokens.len();
 
-    let embed_config = EmbeddingConfig::default();
-    let extractor = EmbeddingExtractor::new(embed_config, &config);
-
-    let mut results = Vec::with_capacity(texts.len());
-    let mut total_prompt_tokens = 0usize;
-
-    for (i, text) in texts.iter().enumerate() {
-        let tokens = match tokenizer.encode(text, true) {
-            Ok(t) => t,
-            Err(e) => {
-                let error = ErrorResponse::new(
-                    format!("Tokenization failed: {}", e),
-                    "invalid_request_error",
-                );
-                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-            }
-        };
-        total_prompt_tokens += tokens.len();
-
-        // One sequence per text, released as soon as its embedding is out.
-        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-        match extractor.embed_text(model.as_ref(), &tokenizer, &mut ctx, text) {
-            Ok(embedding) => {
+                // One sequence per text, released as soon as its embedding
+                // is out.
+                let mut ctx = SequenceGuard::new(Arc::clone(model), backend.clone());
+                let embedding = extractor
+                    .embed_text(model.as_ref(), tokenizer, &mut ctx, text)
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ErrorResponse::new(format!("Embedding failed: {}", e), "server_error"),
+                        )
+                    })?;
                 results.push(EmbeddingData {
                     object: "embedding".to_string(),
                     embedding,
                     index: i,
                 });
             }
-            Err(e) => {
-                let error = ErrorResponse::new(format!("Embedding failed: {}", e), "server_error");
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-            }
+            Ok((results, total_prompt_tokens, model_name.clone()))
+        },
+    )
+    .await;
+    drop(cancel);
+    let (results, total_prompt_tokens, model_name) = match computed {
+        Ok(Ok(done)) => done,
+        Ok(Err((status, error))) => {
+            return (status, Json(error)).into_response();
         }
-    }
+        Err(e) => {
+            let error = ErrorResponse::new(format!("embedding task failed: {e}"), "server_error");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+        }
+    };
 
     if request.encoding_format == "base64" {
         // base64 format: the `embedding` field becomes a base64 string of the
@@ -599,7 +631,7 @@ pub async fn chat_completions(
         };
     }
 
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    let slot = match acquire_inference_slot_owned(Arc::clone(&state)).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -607,10 +639,13 @@ pub async fn chat_completions(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    let chat_template = state.chat_template.read().await;
-    let model_name = state.model_name.read().await;
+    let snap = ModelSnapshot::take(&state).await;
 
-    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
+    let prompt = render_chat_prompt(
+        &request.messages,
+        &snap.chat_template,
+        request.tools.as_deref(),
+    );
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -623,12 +658,14 @@ pub async fn chat_completions(
     let has_tools = request.tools.is_some();
     let forced_function = forced_function(&request.tool_choice);
 
+    let model_name = snap.model_name.clone();
     match generate_response(
-        &state,
-        &prompt,
+        snap,
+        slot,
+        prompt,
         request.max_tokens,
         sampler_config,
-        request.stop.as_deref(),
+        request.stop.clone(),
         has_tools,
     )
     .await
@@ -714,14 +751,14 @@ pub async fn completions(
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
 
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    let slot = match acquire_inference_slot_owned(Arc::clone(&state)).await {
         Ok(v) => v,
         Err(r) => return r,
     };
 
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
-    let model_name = state.model_name.read().await;
+    let snap = ModelSnapshot::take(&state).await;
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -729,12 +766,14 @@ pub async fn completions(
         ..Default::default()
     };
 
+    let model_name = snap.model_name.clone();
     match generate_response(
-        &state,
-        &request.prompt,
+        snap,
+        slot,
+        request.prompt.clone(),
         request.max_tokens,
         sampler_config,
-        request.stop.as_deref(),
+        request.stop.clone(),
         false,
     )
     .await
@@ -827,14 +866,34 @@ pub async fn load_model(
 /// would answer with silent garbage, so this says so instead -- an operator
 /// reconfigures a cluster by restarting the server (and the shards) against
 /// a new TOML.
+///
+/// The reload runs as its own task, so it finishes (or fails cleanly) even
+/// if the caller's future is dropped mid-way — e.g. an HTTP client that
+/// times out during the load. Cancelling it part-way would leave the
+/// current model's device caches released for good, or the swap half-done.
+/// Reloads are serialised (`AppState::reload_lock`).
 pub async fn reload_model_from_path(
-    state: &AppState,
+    state: &Arc<AppState>,
     model_path: &str,
 ) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::engine::ChatTemplate;
-    use crate::gguf::GgufFile;
-    use crate::model::ModelLoader;
+    spawn_reload(state, Some(model_path.to_string())).await
+}
 
+/// Reload the checkpoint the server is serving now (SIGHUP). "Now" is read
+/// once this reload holds the reload lock, so a reload already in flight to
+/// another checkpoint is not undone by a stale path read before it.
+pub async fn reload_current_model(
+    state: &Arc<AppState>,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
+    spawn_reload(state, None).await
+}
+
+/// Run a reload of `model_path` (`None` = the current model's path) as its
+/// own task, holding the reload lock throughout.
+async fn spawn_reload(
+    state: &Arc<AppState>,
+    model_path: Option<String>,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(cluster) = &state.distributed_cluster {
         tracing::warn!(
             cluster = %cluster,
@@ -842,40 +901,221 @@ pub async fn reload_model_from_path(
         );
         return Err(distributed_reload_refusal().into());
     }
+    let state = Arc::clone(state);
+    tokio::spawn(async move {
+        // One reload at a time: two overlapping reloads (SIGHUP and
+        // `/v1/models/load`) would each release and restore the current
+        // model's caches, and one's restore could refill the cache while
+        // the other is still building its replacement.
+        let _reload = state.reload_lock.lock().await;
+        #[cfg(test)]
+        let _event = ReloadEvent::enter(&state);
+        let model_path = match model_path {
+            Some(path) => path,
+            None => state.model_path.read().await.clone(),
+        };
+        reload_model_locked(&state, &model_path).await
+    })
+    .await
+    .map_err(|e| format!("model reload task failed: {e}"))?
+}
 
-    let gguf = GgufFile::open(model_path)?;
-    let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    let chat_template = ChatTemplate::detect(&gguf);
-    let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    let loader = ModelLoader::load(model_path)?;
-    let model_config = loader.config().clone();
-    let model = loader.build_model()?;
+/// Test-only record of reloads entering and leaving the reload lock's
+/// critical section, so a test can check they never overlap.
+#[cfg(test)]
+struct ReloadEvent<'a>(&'a AppState);
 
-    let (gpu_model, backend) =
-        super::api::select_model_and_backend(model, &model_config, state.use_gpu);
+#[cfg(test)]
+impl<'a> ReloadEvent<'a> {
+    fn enter(state: &'a AppState) -> Self {
+        state.reload_events.lock().unwrap().push("enter");
+        Self(state)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ReloadEvent<'_> {
+    fn drop(&mut self) {
+        self.0.reload_events.lock().unwrap().push("exit");
+    }
+}
+
+/// The body of a reload; the caller holds `AppState::reload_lock`.
+async fn reload_model_locked(
+    state: &AppState,
+    model_path: &str,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
+    // The current model stays loaded — and keeps serving — until the swap
+    // below, so the new one is built next to it.
+    //
+    // Open and parse the checkpoint first (cheap: header and tensor index):
+    // a reload that fails that — a mistyped path, not a GGUF — fails before
+    // anything else happens.
+    let probe_path = model_path.to_string();
+    let architecture = tokio::task::spawn_blocking(move || {
+        crate::gguf::GgufFile::open(&probe_path).map(|g| {
+            g.data
+                .get_string("general.architecture")
+                .map(crate::model::Architecture::from_gguf_str)
+        })
+    })
+    .await
+    .map_err(|e| format!("model reload check failed: {e}"))??;
+    let current = state.model.read().await.clone();
+    // A qwen4exp checkpoint's GPU load does not fail when VRAM runs short:
+    // its engine tiers degrade (fused → per-op → CPU) and still return a
+    // model. Building it next to a full cache would quietly land it on a
+    // slower tier, so give the cache back up front for it.
+    let release_first = state.use_gpu && architecture == Some(crate::model::Architecture::Qwen4Exp);
+    if release_first {
+        run_blocking_on_model(&current, |m| m.release_device_caches()).await;
+    }
+
+    // Build the replacement while the current model keeps its device
+    // caches, so it serves at full speed meanwhile. Only if its GPU engine
+    // fails to initialise (`GpuInitError` — e.g. it could not allocate
+    // because the current model's VRAM expert cache holds the memory) have
+    // the current model give back what it holds only as a re-fillable
+    // cache, keep it given back (so requests still decoding on it cannot
+    // refill it), and try once more — but only if that freed something: a
+    // model with nothing to give back (a CPU model, a dense GPU engine, an
+    // empty cache) would repeat a long load just to fail the same way, so
+    // its hold is lifted again and the failure returned. Any other failure
+    // would just repeat too, so it is returned as is. If the retry fails,
+    // restore the cache and keep serving. (While the first build runs, the current model's budget
+    // was derived before the replacement allocated; a decode refilling its
+    // cache then may hit its degrade-and-retry once — a brief slowdown, and
+    // the next sequence re-derives it.)
+    let loaded = match load_replacement(state, model_path).await {
+        Ok(loaded) => loaded,
+        Err(first) if release_first || !first.is::<super::api::GpuInitError>() => {
+            if release_first {
+                tracing::error!("model reload failed, keeping the current model: {first}");
+                run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+            }
+            return Err(first);
+        }
+        Err(first) => {
+            let freed = run_blocking_on_model(&current, |m| m.release_device_caches())
+                .await
+                .unwrap_or(0);
+            if freed == 0 {
+                tracing::error!(
+                    "model reload failed, keeping the current model (it had no device \
+                     cache to release, so a retry would fail the same way): {first}"
+                );
+                // The release may still have put an (empty) cache on hold.
+                run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+                return Err(first);
+            }
+            tracing::warn!(
+                "model reload: building the replacement failed ({first}); released {freed} \
+                 bytes of the current model's device caches, retrying once"
+            );
+            match load_replacement(state, model_path).await {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    tracing::error!("model reload failed, keeping the current model: {e}");
+                    run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+                    return Err(e);
+                }
+            }
+        }
+    };
+    drop(current);
 
     let name = std::path::Path::new(model_path)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("llama")
         .to_string();
-    let ctx_size = model_config.max_seq_len;
+    let ctx_size = loaded.config.max_seq_len;
 
-    // Swap atomically
-    *state.model.write().await = gpu_model;
-    *state.tokenizer.write().await = Arc::new(tokenizer);
-    *state.config.write().await = model_config;
+    // Swap atomically: requests read these under `swap_lock` (read), so
+    // none sees a mix of the old and new model's parts.
+    #[cfg(test)]
+    state.reload_events.lock().unwrap().push("swap_wait");
+    let swap = state.swap_lock.write().await;
+    let old_model = std::mem::replace(&mut *state.model.write().await, loaded.model);
+    *state.tokenizer.write().await = Arc::new(loaded.tokenizer);
+    *state.config.write().await = loaded.config;
     *state.model_name.write().await = name.clone();
     *state.model_path.write().await = model_path.to_string();
-    *state.chat_template.write().await = chat_template;
-    *state.backend.write().await = backend;
-    *state.renderer.write().await = chat_setup.renderer;
-    *state.tool_format.write().await = chat_setup.tool_format;
-    *state.eog_ids.write().await = chat_setup.eog_ids;
-    *state.add_bos.write().await = chat_setup.add_bos;
+    *state.chat_template.write().await = loaded.chat_template;
+    *state.backend.write().await = loaded.backend;
+    *state.renderer.write().await = loaded.chat_setup.renderer;
+    *state.tool_format.write().await = loaded.chat_setup.tool_format;
+    *state.eog_ids.write().await = loaded.chat_setup.eog_ids;
+    *state.add_bos.write().await = loaded.chat_setup.add_bos;
+    drop(swap);
+    // Dropping the last handle to the old model frees its whole engine
+    // (device buffers and host weights): blocking work, off the executor.
+    if let Err(e) = tokio::task::spawn_blocking(move || drop(old_model)).await {
+        tracing::warn!("dropping the replaced model panicked: {e}");
+    }
+
+    // The new model's default expert-cache budget was sized while the old
+    // model was still resident. Re-size it now that the swap has dropped
+    // this server's handle to the old one (requests still holding it delay
+    // that; a later sequence start re-sizes again once they finish).
+    let current = state.model.read().await.clone();
+    run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
+}
+
+/// Load `model_path` exactly as startup does (context clamp,
+/// per-architecture builder, GPU engine choice): blocking work, on tokio's
+/// blocking pool.
+async fn load_replacement(
+    state: &AppState,
+    model_path: &str,
+) -> Result<super::api::LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(test)]
+    let injected_failure = state
+        .fail_reload_loads
+        .try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        )
+        .is_ok();
+    #[cfg(not(test))]
+    let injected_failure = false;
+    let (path, max_context_len, use_gpu) =
+        (model_path.to_string(), state.max_context_len, state.use_gpu);
+    tokio::task::spawn_blocking(move || {
+        if injected_failure {
+            let injected: Box<dyn std::error::Error + Send + Sync> = Box::new(
+                super::api::GpuInitError("injected GPU init failure (test seam)".to_string()),
+            );
+            return Err(injected);
+        }
+        super::api::load_local_model_from(&path, max_context_len, use_gpu)
+    })
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("model load task failed: {e}").into()
+    })
+    .and_then(|r| r)
+}
+
+/// Run a blocking `Model` call (one that may wait on the engine's lock and
+/// synchronize the device) on tokio's blocking pool, not on an executor
+/// thread. `None` if the call panicked.
+async fn run_blocking_on_model<T: Send + 'static>(
+    model: &Arc<dyn Model>,
+    f: fn(&dyn Model) -> T,
+) -> Option<T> {
+    let model = Arc::clone(model);
+    match tokio::task::spawn_blocking(move || f(model.as_ref())).await {
+        Ok(v) => Some(v),
+        Err(e) => {
+            tracing::warn!("device-cache call on the model panicked: {e}");
+            None
+        }
+    }
 }
 
 // =============================================================================
@@ -1081,28 +1321,201 @@ fn extract_json_from_text(text: &str) -> Option<String> {
     None
 }
 
-/// Generate text response using the model
+/// The parts of the served model one request uses, read together under a
+/// brief `AppState::swap_lock` read: handles and clones only, so the lock is
+/// released before any work — a reload waiting to swap (and the requests
+/// queued behind it, `/health` included) waits for snapshots, never for a
+/// generation.
+struct ModelSnapshot {
+    model: BlockingDrop,
+    tokenizer: Arc<Tokenizer>,
+    config: ModelConfig,
+    backend: Arc<dyn Backend>,
+    chat_template: ChatTemplate,
+    eog_ids: Vec<u32>,
+    model_name: String,
+}
+
+/// A model handle whose drop runs on tokio's blocking pool: a request that
+/// outlives a reload may hold the last handle to the model the reload
+/// replaced, and dropping that frees the whole engine (device buffers, host
+/// weights) — blocking work, kept off the executor. Every drop is handed
+/// off (a non-last one is just a cheap decrement there): checking for the
+/// last handle first would race with another holder dropping at the same
+/// time, leaving the real last drop on the executor.
+pub(super) struct BlockingDrop(Option<Arc<dyn Model>>);
+
+impl BlockingDrop {
+    pub(super) fn new(model: Arc<dyn Model>) -> Self {
+        Self(Some(model))
+    }
+}
+
+impl std::ops::Deref for BlockingDrop {
+    type Target = Arc<dyn Model>;
+    fn deref(&self) -> &Arc<dyn Model> {
+        self.0
+            .as_ref()
+            .expect("a BlockingDrop holds its model until dropped")
+    }
+}
+
+impl Drop for BlockingDrop {
+    fn drop(&mut self) {
+        if let Some(model) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || drop(model));
+        }
+    }
+}
+
+impl ModelSnapshot {
+    async fn take(state: &AppState) -> Self {
+        let _swap = state.swap_lock.read().await;
+        Self {
+            model: BlockingDrop::new(state.model.read().await.clone()),
+            tokenizer: state.tokenizer.read().await.clone(),
+            config: state.config.read().await.clone(),
+            backend: state.backend.read().await.clone(),
+            chat_template: state.chat_template.read().await.clone(),
+            eog_ids: state.eog_ids.read().await.clone(),
+            model_name: state.model_name.read().await.clone(),
+        }
+    }
+}
+
+/// A request's inference slot: its semaphore permit and queue entry. It is
+/// moved into the blocking task that does the request's work, so the slot is
+/// held for exactly as long as that work runs — not for as long as the
+/// handler future lives. A client that disconnects drops the handler, but a
+/// blocking task cannot be aborted; were the slot released then, the next
+/// request would be admitted while this one still drives the (single, on the
+/// GPU engines) device sequence, and both would decode garbage.
+type InferenceSlot = (OwnedSemaphorePermit, OwnedQueueGuard);
+
+/// A client that keeps its connection open but stops reading fills a
+/// worker's channel and would park the blocking thread -- holding an
+/// inference slot, which on a GPU server is the only one -- for as long as
+/// the socket lives. A streaming worker gives up on a send that stalls this
+/// long.
+pub(super) const SEND_STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// `blocking_send` bounded by [`SEND_STALL_TIMEOUT`]. Returns false when the
+/// client is gone or has stopped consuming, which is the worker's cue to stop.
+pub(super) fn send_bounded<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
+    send_bounded_within(tx, msg, SEND_STALL_TIMEOUT)
+}
+
+/// [`send_bounded`] with an explicit stall limit.
+fn send_bounded_within<T>(tx: &mpsc::Sender<T>, msg: T, stall: std::time::Duration) -> bool {
+    use tokio::sync::mpsc::error::TrySendError;
+    let deadline = std::time::Instant::now() + stall;
+    let mut msg = msg;
+    loop {
+        match tx.try_send(msg) {
+            Ok(()) => {
+                return true;
+            }
+            Err(TrySendError::Closed(_)) => {
+                return false;
+            }
+            Err(TrySendError::Full(returned)) => {
+                if std::time::Instant::now() >= deadline {
+                    tracing::warn!("client stopped reading; abandoning generation");
+                    return false;
+                }
+                msg = returned;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// Set when dropped — held by a handler future, so it fires when the client
+/// disconnects (axum drops the future) — and polled by the request's
+/// blocking work, which then stops early instead of running to `max_tokens`.
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl CancelOnDrop {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicBool::new(false)))
+    }
+
+    fn flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.0)
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Generate a text response with the model parts in `snap`. The prefill and
+/// decode loop are blocking work (every forward), so they run on tokio's
+/// blocking pool — an executor thread stays free for `/health`, other
+/// requests and a reload's own steps while a long generation runs. `slot`
+/// travels with that work; if the caller is dropped, the work stops before
+/// its prefill or at the next token (the prefill itself is one forward call
+/// and is not interrupted once started).
+#[allow(clippy::too_many_arguments)]
 async fn generate_response(
-    state: &AppState,
+    snap: ModelSnapshot,
+    slot: InferenceSlot,
+    prompt: String,
+    max_tokens: usize,
+    sampler_config: SamplerConfig,
+    stop_sequences: Option<Vec<String>>,
+    use_json_grammar: bool,
+) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
+    let cancel = CancelOnDrop::new();
+    let cancelled = cancel.flag();
+    let result = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        generate_response_blocking(
+            &snap,
+            &prompt,
+            max_tokens,
+            sampler_config,
+            stop_sequences.as_deref(),
+            use_json_grammar,
+            &cancelled,
+        )
+    })
+    .await
+    .map_err(|e| format!("generation task failed: {e}"))?;
+    drop(cancel);
+    result
+}
+
+/// The body of [`generate_response`], on a blocking thread.
+fn generate_response_blocking(
+    snap: &ModelSnapshot,
     prompt: &str,
     max_tokens: usize,
     sampler_config: SamplerConfig,
     stop_sequences: Option<&[String]>,
     use_json_grammar: bool,
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let chat_template = state.chat_template.read().await;
-    let eog_ids = state.eog_ids.read().await;
+    let ModelSnapshot {
+        model,
+        tokenizer,
+        config,
+        backend,
+        chat_template,
+        eog_ids,
+        ..
+    } = snap;
 
-    let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
+    let mut ctx = SequenceGuard::new(Arc::clone(model), backend.clone());
     let mut sampler = Sampler::new(sampler_config, config.vocab_size);
 
     // Optional grammar sampler for structured JSON output
     let mut grammar_sampler = if use_json_grammar {
-        Some(json_grammar_sampler(&tokenizer, config.vocab_size))
+        Some(json_grammar_sampler(tokenizer, config.vocab_size))
     } else {
         None
     };
@@ -1110,6 +1523,13 @@ async fn generate_response(
     let prompt_tokens = tokenizer.encode(prompt, true)?;
     let prompt_len = prompt_tokens.len();
     let mut all_tokens = prompt_tokens.clone();
+
+    // A caller that went away while this waited for a blocking thread gets
+    // no prefill: that is one forward over the whole prompt, which cannot be
+    // interrupted once started.
+    if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("the request was cancelled (client disconnected)".into());
+    }
 
     // Prefill: run a single batched forward pass over every prompt token except
     // the last one so the KV cache advances correctly. Errors are propagated
@@ -1144,6 +1564,9 @@ async fn generate_response(
     let mut finish_reason = "length";
 
     for _ in 0..max_tokens {
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("the request was cancelled (client disconnected)".into());
+        }
         let last_token = *all_tokens
             .last()
             .unwrap_or(&tokenizer.special_tokens.bos_token_id);
@@ -1321,9 +1744,13 @@ pub(crate) fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>)
 /// `mpsc` channel. The model/tokenizer/backend are cloned out of the
 /// `RwLock`s as `Arc`s (all `Send + Sync`), so no lock guard crosses into the
 /// blocking thread and a concurrent hot-swap cannot invalidate an in-flight
-/// generation. The owned semaphore permit + queue guard travel inside the SSE
-/// stream state and are released when the stream ends (or is dropped on client
-/// disconnect, which also unblocks the worker via a failed `blocking_send`).
+/// generation. The inference slot (owned semaphore permit + queue guard) is
+/// held by the blocking worker, not the SSE stream, and is released only when
+/// the worker returns: a client that disconnects drops the stream (and the
+/// channel's receiver) at once, and the worker notices before its prefill and
+/// at every decode step (`tx.is_closed()`) or at a failed send, then stops.
+/// A send to a client that keeps its socket open but stops reading gives up
+/// after [`SEND_STALL_TIMEOUT`], so the worker never parks holding the slot.
 // `Response` is axum's own type and is genuinely large, but it IS the error
 // here: these helpers return an already-rendered HTTP response for the
 // failure path. Boxing it to satisfy the lint would add an allocation on
@@ -1340,7 +1767,9 @@ async fn stream_chat_completion(
     let request_id = format!("chatcmpl-{}", created);
 
     // Clone everything the worker needs out of the shared state up front so no
-    // lock guard has to cross into the blocking thread.
+    // lock guard has to cross into the blocking thread — all under one
+    // `swap_lock` read, so a reload cannot swap the model in between.
+    let swap = state.swap_lock.read().await;
     let prompt = {
         let chat_template = state.chat_template.read().await;
         render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
@@ -1367,6 +1796,7 @@ async fn stream_chat_completion(
         let config = state.config.read().await;
         (config.vocab_size, config.max_seq_len)
     };
+    drop(swap);
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -1385,15 +1815,21 @@ async fn stream_chat_completion(
         .map(|o| o.include_usage)
         .unwrap_or(false);
 
-    // Bounded channel applies backpressure: the worker's `blocking_send` parks
-    // when the client is slow, so generation cannot outrun consumption.
+    // Bounded channel applies backpressure: the worker's `send_bounded` waits
+    // when the client is slow, so generation cannot outrun consumption (and
+    // gives up on a client that stopped reading altogether).
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
 
     tokio::task::spawn_blocking(move || {
+        // The inference slot travels with the worker, not the SSE stream: a
+        // client that hangs up drops the stream at once, but this worker
+        // only notices at its next send — the slot must stay held until it
+        // has actually stopped driving the device sequence.
+        let _slot = (permit, guard);
         // The guard releases the shards' sequence on EVERY exit from this
         // worker: a finished answer, a stop sequence, a failed forward, or a
-        // client that hung up (which makes `emit` return false and the worker
-        // return early).
+        // client that hung up (seen as a closed channel or a failed send,
+        // and the worker returns early).
         let mut ctx = SequenceGuard::new(model.clone(), backend);
         let mut sampler = Sampler::new(sampler_config, vocab_size);
 
@@ -1408,6 +1844,13 @@ async fn stream_chat_completion(
         let prompt_len = prompt_tokens.len();
         let mut all_tokens = prompt_tokens.clone();
 
+        // A client that left while the request waited for its slot (or while
+        // the prompt was tokenised) gets no prefill: that is one forward over
+        // the whole prompt, which cannot be interrupted once started.
+        if tx.is_closed() {
+            return;
+        }
+
         // Prefill every prompt token except the last so the KV cache advances.
         if prompt_tokens.len() > 1 {
             let prefill_len = (prompt_tokens.len() - 1).min(max_seq_len);
@@ -1416,12 +1859,15 @@ async fn stream_chat_completion(
                     .forward(&prompt_tokens[..prefill_len], &mut ctx)
                     .is_err()
             {
-                let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
-                    finish_reason: "stop".to_string(),
-                    tool_calls: None,
-                    prompt_tokens: prompt_len,
-                    completion_tokens: 0,
-                }));
+                send_bounded(
+                    &tx,
+                    StreamMsg::Final(StreamFinal {
+                        finish_reason: "stop".to_string(),
+                        tool_calls: None,
+                        prompt_tokens: prompt_len,
+                        completion_tokens: 0,
+                    }),
+                );
                 return;
             }
         }
@@ -1449,10 +1895,17 @@ async fn stream_chat_completion(
             if out.is_empty() {
                 return true;
             }
-            tx.blocking_send(StreamMsg::Delta(out)).is_ok()
+            send_bounded(tx, StreamMsg::Delta(out))
         };
 
         for _ in 0..max_tokens {
+            // A tool-call turn sends nothing until the end, and a stop
+            // sequence's held-back prefix may withhold text for many tokens:
+            // `emit` alone would not see a departed client until then. The
+            // check is an atomic load, so do it every step.
+            if tx.is_closed() {
+                return; // client disconnected
+            }
             let last = *all_tokens.last().unwrap_or(&bos);
             let logits = match model.forward(&[last], &mut ctx) {
                 Ok(l) => l,
@@ -1547,23 +2000,18 @@ async fn stream_chat_completion(
             (None, finish_reason.to_string())
         };
 
-        let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
-            finish_reason: final_reason,
-            tool_calls,
-            prompt_tokens: prompt_len,
-            completion_tokens,
-        }));
+        send_bounded(
+            &tx,
+            StreamMsg::Final(StreamFinal {
+                finish_reason: final_reason,
+                tool_calls,
+                prompt_tokens: prompt_len,
+                completion_tokens,
+            }),
+        );
     });
 
-    let stream = build_sse_stream(
-        request_id,
-        model_name,
-        created,
-        include_usage,
-        rx,
-        permit,
-        guard,
-    );
+    let stream = build_sse_stream(request_id, model_name, created, include_usage, rx);
     Ok(Sse::new(stream).into_response())
 }
 
@@ -1575,12 +2023,12 @@ enum SseStage {
     Body,
     /// Emit the closing `[DONE]` sentinel.
     Sentinel,
-    /// Stream exhausted; yield `None` (dropping the permit + queue guard).
+    /// Stream exhausted; yield `None`.
     Ended,
 }
 
-/// State threaded through the SSE `unfold`. Owns the semaphore permit and queue
-/// guard so the inference slot is held for exactly the lifetime of the stream.
+/// State threaded through the SSE `unfold`. (The inference slot is held by the
+/// generation worker, which outlives a stream its client dropped.)
 struct SseState {
     stage: SseStage,
     rx: mpsc::Receiver<StreamMsg>,
@@ -1590,8 +2038,6 @@ struct SseState {
     include_usage: bool,
     // Any terminal usage chunk queued after the finish chunk.
     pending_usage: Option<Event>,
-    _permit: OwnedSemaphorePermit,
-    _guard: OwnedQueueGuard,
 }
 
 /// Build the OpenAI-compatible SSE stream: a leading role chunk, per-token
@@ -1605,8 +2051,6 @@ fn build_sse_stream(
     created: u64,
     include_usage: bool,
     rx: mpsc::Receiver<StreamMsg>,
-    permit: OwnedSemaphorePermit,
-    guard: OwnedQueueGuard,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     let init = SseState {
         stage: SseStage::Role,
@@ -1616,8 +2060,6 @@ fn build_sse_stream(
         created,
         include_usage,
         pending_usage: None,
-        _permit: permit,
-        _guard: guard,
     };
 
     stream::unfold(init, |mut st| async move {
@@ -1931,7 +2373,7 @@ pub async fn retrieve_and_generate(
         (0.7, 0.9, 256)
     };
 
-    let (_permit, _guard) = match acquire_inference_slot(&app_state).await {
+    let slot = match acquire_inference_slot_owned(Arc::clone(&app_state)).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1942,9 +2384,11 @@ pub async fn retrieve_and_generate(
         ..Default::default()
     };
 
+    let snap = ModelSnapshot::take(&app_state).await;
     let generated_text = match generate_response(
-        &app_state,
-        &rag_response.output,
+        snap,
+        slot,
+        rag_response.output.clone(),
         max_tokens,
         sampler_config,
         None,
@@ -2881,6 +3325,11 @@ pub(in crate::server) mod tests {
             tool_format: RwLock::new(chat_setup.tool_format),
             eog_ids: RwLock::new(chat_setup.eog_ids),
             add_bos: RwLock::new(chat_setup.add_bos),
+            reload_lock: tokio::sync::Mutex::new(()),
+            swap_lock: RwLock::new(()),
+            max_context_len: 0,
+            fail_reload_loads: std::sync::atomic::AtomicUsize::new(0),
+            reload_events: std::sync::Mutex::new(Vec::new()),
         });
         (state, dir)
     }
@@ -3247,6 +3696,880 @@ pub(in crate::server) mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
             assert_eq!(body["data"][0]["id"], "tiny_dense");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Model reload and device caches
+    // -------------------------------------------------------------------------
+
+    mod reload {
+        use super::*;
+        use std::sync::Mutex;
+
+        /// A stand-in current model that records the device-cache calls a
+        /// reload makes on it, and reports `freed` bytes released.
+        struct Recorder {
+            config: ModelConfig,
+            calls: Arc<Mutex<Vec<&'static str>>>,
+            freed: u64,
+        }
+
+        impl Model for Recorder {
+            fn forward(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut crate::model::InferenceContext,
+            ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                Err(crate::model::ModelError::UnsupportedArchitecture(
+                    "recorder".into(),
+                ))
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Llama
+            }
+            fn release_device_caches(&self) -> u64 {
+                self.calls.lock().unwrap().push("release");
+                self.freed
+            }
+            fn restore_device_caches(&self) {
+                self.calls.lock().unwrap().push("restore");
+            }
+        }
+
+        /// The test state's reload pieces: the state, the recorder serving
+        /// in it, the recorder's call log, the path of a loadable
+        /// replacement checkpoint, and the directory backing it.
+        type Recorded = (
+            Arc<AppState>,
+            Arc<dyn Model>,
+            Arc<Mutex<Vec<&'static str>>>,
+            String,
+            tempfile::TempDir,
+        );
+
+        /// A state serving a `Recorder` that has a device cache to give
+        /// back (it reports 1 MiB released).
+        async fn recorded_state() -> Recorded {
+            recorded_state_freeing(1 << 20).await
+        }
+
+        /// A state serving a `Recorder` whose release frees `freed` bytes.
+        async fn recorded_state_freeing(freed: u64) -> Recorded {
+            let (state, dir) = build_state(2, None);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorder: Arc<dyn Model> = Arc::new(Recorder {
+                config: state.config.read().await.clone(),
+                calls: Arc::clone(&calls),
+                freed,
+            });
+            *state.model.write().await = Arc::clone(&recorder);
+            let path = state.model_path.read().await.clone();
+            (state, recorder, calls, path, dir)
+        }
+
+        /// A reload whose replacement builds first time never touches the
+        /// serving model's device caches (it keeps serving at full speed
+        /// while the replacement loads), then swaps it in.
+        #[tokio::test]
+        async fn a_reload_that_builds_first_time_leaves_the_caches_alone() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            reload_model_from_path(&state, &path).await.unwrap();
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// When the replacement fails to build once (e.g. its GPU engine
+        /// could not allocate next to the serving model's VRAM cache), the
+        /// reload releases that cache, retries, and swaps the retry in.
+        #[tokio::test]
+        async fn a_reload_releases_the_caches_and_retries_after_a_failed_build() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            state
+                .fail_reload_loads
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            reload_model_from_path(&state, &path).await.unwrap();
+            assert_eq!(*calls.lock().unwrap(), ["release"]);
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// A failed GPU init on a model with nothing to release (a CPU model,
+        /// a dense GPU engine, an empty cache) is not retried — the same long
+        /// load would fail the same way — and the reload fails, the current
+        /// model keeps serving, and the release's (empty) hold is lifted.
+        #[tokio::test]
+        async fn a_failed_build_with_nothing_to_release_is_not_retried() {
+            let (state, recorder, calls, path, _dir) = recorded_state_freeing(0).await;
+            // One injected failure: a retry would load the replacement.
+            state
+                .fail_reload_loads
+                .store(1, std::sync::atomic::Ordering::SeqCst);
+            let err = reload_model_from_path(&state, &path).await.unwrap_err();
+            assert!(err.is::<super::super::super::api::GpuInitError>(), "{err}");
+            assert_eq!(*calls.lock().unwrap(), ["release", "restore"]);
+            assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// A reload of a checkpoint that cannot even be opened fails before
+        /// touching the serving model: its warm device caches stay as they
+        /// were (no release, nothing to restore).
+        #[tokio::test]
+        async fn a_reload_of_an_unopenable_checkpoint_leaves_the_caches_alone() {
+            let (state, recorder, calls, _path, dir) = recorded_state().await;
+            let missing = dir.path().join("no-such-model.gguf");
+            assert!(
+                reload_model_from_path(&state, &missing.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
+            assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// A replacement that fails to build for a reason freeing device
+        /// memory cannot fix (here: a GGUF that opens but has no tensors)
+        /// fails the reload at once — no release of the serving model's
+        /// cache, no second load.
+        #[tokio::test]
+        async fn a_reload_that_cannot_build_does_not_retry_or_release() {
+            let (state, recorder, calls, _path, dir) = recorded_state().await;
+            let empty = dir.path().join("no-tensors.gguf");
+            crate::gguf::GgufBuilder::new()
+                .version(3)
+                .architecture("llama")
+                .write_to_file(&empty)
+                .unwrap();
+            let err = reload_model_from_path(&state, &empty.to_string_lossy())
+                .await
+                .unwrap_err();
+            assert!(!err.is::<super::super::super::api::GpuInitError>(), "{err}");
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
+            assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// When the replacement's GPU engine fails to initialise even after
+        /// the release, the reload fails, the current model keeps serving,
+        /// and its caches are restored — rather than the process exiting.
+        #[tokio::test]
+        async fn a_failed_reload_keeps_the_current_model_and_restores_its_caches() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            state
+                .fail_reload_loads
+                .store(2, std::sync::atomic::Ordering::SeqCst);
+            let err = reload_model_from_path(&state, &path).await.unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(*calls.lock().unwrap(), ["release", "restore"]);
+            assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// Dropping the caller's future part-way (a client that hangs up)
+        /// does not cancel the reload: it still completes the swap, so the
+        /// current model is never left released without being replaced.
+        #[tokio::test]
+        async fn a_dropped_reload_still_completes() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            let mut reload = Box::pin(reload_model_from_path(&state, &path));
+            assert!(futures::poll!(&mut reload).is_pending());
+            drop(reload);
+            let t0 = std::time::Instant::now();
+            while Arc::ptr_eq(&*state.model.read().await, &recorder) {
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_secs(30),
+                    "the dropped reload never completed"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Wait for the task to release the reload lock (it is done).
+            drop(state.reload_lock.lock().await);
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
+        }
+
+        /// Concurrent reloads never overlap: each enters and leaves the
+        /// reload lock's critical section before the next enters.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn concurrent_reloads_are_serialised() {
+            let (state, _recorder, _calls, path, _dir) = recorded_state().await;
+            let reloads: Vec<_> = (0..4)
+                .map(|_| {
+                    let state = Arc::clone(&state);
+                    let path = path.clone();
+                    tokio::spawn(async move { reload_model_from_path(&state, &path).await.is_ok() })
+                })
+                .collect();
+            for r in reloads {
+                assert!(r.await.unwrap());
+            }
+            let events: Vec<&str> = state
+                .reload_events
+                .lock()
+                .unwrap()
+                .iter()
+                .copied()
+                .filter(|e| *e != "swap_wait")
+                .collect();
+            assert_eq!(
+                events,
+                [
+                    "enter", "exit", "enter", "exit", "enter", "exit", "enter", "exit"
+                ]
+            );
+        }
+
+        /// A SIGHUP reload reloads the path current once it holds the reload
+        /// lock — not one read before a reload in flight changed it.
+        #[tokio::test]
+        async fn a_current_model_reload_reads_the_path_under_the_lock() {
+            let (state, _recorder, _calls, path, dir) = recorded_state().await;
+            let other = dir.path().join("other.gguf");
+            std::fs::copy(&path, &other).unwrap();
+            let held = state.reload_lock.lock().await;
+            let reload = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { reload_current_model(&state).await }
+            });
+            // Let the reload run until it parks on the held lock (this is a
+            // current-thread runtime: a yield runs every ready task to its
+            // next await). A path read before taking the lock would have
+            // happened by now, and would see the old path.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!reload.is_finished(), "the reload waits for the lock");
+            // A reload holding the lock moved the server to `other`.
+            *state.model_path.write().await = other.to_string_lossy().into_owned();
+            drop(held);
+            let (name, _) = reload.await.unwrap().unwrap();
+            assert_eq!(name, "other");
+        }
+
+        /// The swap waits for requests reading the model's parts under
+        /// `swap_lock`, so none of them sees a mix of the old and the new.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_swap_waits_for_a_request_snapshotting_the_model() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            let snapshot = state.swap_lock.read().await;
+            let reload = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { reload_model_from_path(&state, &path).await.is_ok() }
+            });
+            // Wait (bounded) until the reload has loaded the replacement and
+            // reached the swap (the `swap_wait` test event, recorded just
+            // before it takes `swap_lock` for writing).
+            let t0 = std::time::Instant::now();
+            while !state.reload_events.lock().unwrap().contains(&"swap_wait") {
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30));
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            assert!(calls.lock().unwrap().is_empty());
+            // Give a swap that ignored the lock ample time to happen.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(
+                Arc::ptr_eq(&*state.model.read().await, &recorder),
+                "the model was swapped under a request's snapshot"
+            );
+            assert!(!reload.is_finished());
+            drop(snapshot);
+            assert!(reload.await.unwrap());
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// A reload loads exactly as startup does: an architecture with its
+        /// own engine (qwen4exp, no `build_model` arm) reloads, and the
+        /// server's `--max-context-len` clamp applies.
+        #[tokio::test]
+        async fn a_reload_loads_like_startup() {
+            let (mut state, _dir) = build_state(2, None);
+            Arc::get_mut(&mut state).unwrap().max_context_len = 8;
+            let dir = tempfile::TempDir::new().unwrap();
+            let q = dir.path().join("q4e.gguf");
+            crate::model::qwen4exp::tests::write_qwen4exp_model_gguf(&q, 8, 1, 2);
+            let (_, ctx) = reload_model_from_path(&state, &q.to_string_lossy())
+                .await
+                .unwrap();
+            assert_eq!(
+                state.model.read().await.architecture(),
+                crate::model::Architecture::Qwen4Exp
+            );
+            // The fixture's native context is 64.
+            assert_eq!(ctx, 8, "the context clamp applied");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Inference slot lifetime
+    // -------------------------------------------------------------------------
+
+    mod slot {
+        use super::*;
+        use futures::StreamExt;
+        use std::time::Duration;
+
+        /// A test-controlled latch a [`SlowModel`] pass parks at while it is
+        /// closed, so a test can drop its client while the worker is known
+        /// to be inside a forward (it cannot have released its slot yet)
+        /// instead of racing the worker's between-token cancellation check.
+        #[derive(Default)]
+        struct Gate {
+            /// `true` while passes must park.
+            closed: std::sync::Mutex<bool>,
+            changed: std::sync::Condvar,
+            /// Passes parked at the gate right now.
+            parked: AtomicUsize,
+        }
+
+        impl Gate {
+            /// Makes every later pass park until [`Gate::open`].
+            fn close(&self) {
+                *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            }
+
+            /// Lets parked (and later) passes through.
+            fn open(&self) {
+                *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                self.changed.notify_all();
+            }
+
+            /// Called by a pass: parks while the gate is closed (at most
+            /// 30 s, so a failing test cannot wedge a blocking thread).
+            fn pass(&self) {
+                let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+                if !*closed {
+                    return;
+                }
+                self.parked.fetch_add(1, Ordering::SeqCst);
+                let (closed, _) = self
+                    .changed
+                    .wait_timeout_while(closed, Duration::from_secs(30), |closed| *closed)
+                    .unwrap_or_else(|e| e.into_inner());
+                self.parked.fetch_sub(1, Ordering::SeqCst);
+                drop(closed);
+            }
+
+            /// Closes the gate and waits (at most 10 s) until a pass is
+            /// parked at it: the worker is then stuck inside a forward.
+            async fn close_and_wait_parked(&self) {
+                self.close();
+                let t0 = std::time::Instant::now();
+                while self.parked.load(Ordering::SeqCst) == 0 {
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(10),
+                        "the worker never reached a forward"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+
+        /// Opens its gate when dropped, so a failed assertion does not leave
+        /// a blocking thread parked.
+        struct OpenOnDrop(Arc<Gate>);
+
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+
+        /// A model whose every forward (and hidden-state pass) takes 20 ms,
+        /// so a generation is long enough to observe mid-flight. Its logits
+        /// overwhelmingly favour `favour`'s tokens in order (by default only
+        /// token 0, which is not the fixture's EOS, 2), so a generation runs
+        /// to `max_tokens` unless cancelled. With a `gate`, each pass first
+        /// waits at it (see [`Gate`]).
+        struct SlowModel {
+            config: ModelConfig,
+            favour: Vec<(usize, f32)>,
+            gate: Option<Arc<Gate>>,
+        }
+
+        impl SlowModel {
+            fn new(config: ModelConfig) -> Self {
+                Self {
+                    config,
+                    favour: vec![(0, 100.0)],
+                    gate: None,
+                }
+            }
+
+            fn pass(&self) {
+                std::thread::sleep(Duration::from_millis(20));
+                if let Some(gate) = &self.gate {
+                    gate.pass();
+                }
+            }
+        }
+
+        impl Model for SlowModel {
+            fn forward(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut crate::model::InferenceContext,
+            ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                self.pass();
+                let mut logits = vec![-100.0f32; self.config.vocab_size];
+                for &(token, logit) in &self.favour {
+                    logits[token] = logit;
+                }
+                Ok(crate::tensor::Tensor::from_f32(
+                    &logits,
+                    vec![self.config.vocab_size],
+                )?)
+            }
+            fn hidden_states(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut crate::model::InferenceContext,
+            ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                self.pass();
+                let hidden = vec![1.0f32; self.config.hidden_size];
+                Ok(crate::tensor::Tensor::from_f32(
+                    &hidden,
+                    vec![self.config.hidden_size],
+                )?)
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Llama
+            }
+        }
+
+        /// A test state serving a default [`SlowModel`] behind an (open)
+        /// [`Gate`], and a guard that opens the gate when dropped.
+        async fn gated_slow_state() -> (Arc<AppState>, tempfile::TempDir, Arc<Gate>, OpenOnDrop) {
+            let (state, dir) = build_state(2, None);
+            let config = state.config.read().await.clone();
+            let gate = Arc::new(Gate::default());
+            *state.model.write().await = Arc::new(SlowModel {
+                gate: Some(Arc::clone(&gate)),
+                ..SlowModel::new(config)
+            });
+            let guard = OpenOnDrop(Arc::clone(&gate));
+            (state, dir, gate, guard)
+        }
+
+        /// With the worker parked inside a forward, drops `client` (the
+        /// caller, handler or stream), checks the work still holds its slot
+        /// (deterministic: the worker cannot have released it), then lets
+        /// the worker go and checks it gives the slot back promptly.
+        async fn drop_while_parked<T>(state: &AppState, gate: &Gate, client: T) {
+            gate.close_and_wait_parked().await;
+            drop(client);
+            assert_slot_held(state);
+            gate.open();
+            assert_slot_released_promptly(state).await;
+        }
+
+        /// Asserts that the one inference slot is taken right now (the
+        /// permit and its queue entry), by work its caller already dropped.
+        fn assert_slot_held(state: &AppState) {
+            assert_eq!(
+                state.inference_semaphore.available_permits(),
+                0,
+                "the slot was freed while the work still ran"
+            );
+            assert_eq!(state.request_queue.queued_count(), 1);
+        }
+
+        /// Waits (at most 5 s — far less than the work would take to run to
+        /// completion) for the slot to come back in full: the permit, the
+        /// queue entry and the active count.
+        async fn assert_slot_released_promptly(state: &AppState) {
+            let t0 = std::time::Instant::now();
+            while state.inference_semaphore.available_permits() == 0
+                || state.request_queue.queued_count() != 0
+                || state.request_queue.active_count() != 0
+            {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(5),
+                    "the cancelled work kept its slot (permits {}, queued {}, active {})",
+                    state.inference_semaphore.available_permits(),
+                    state.request_queue.queued_count(),
+                    state.request_queue.active_count()
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(state.inference_semaphore.available_permits(), 1);
+            assert_eq!(state.request_queue.queued_count(), 0);
+            assert_eq!(state.request_queue.active_count(), 0);
+        }
+
+        /// Polls `fut` until the request holds the slot (bounded), then lets
+        /// its blocking work run a little.
+        async fn run_until_slot_taken<F: std::future::Future + Unpin>(
+            state: &AppState,
+            fut: &mut F,
+        ) {
+            let t0 = std::time::Instant::now();
+            while state.inference_semaphore.available_permits() != 0 {
+                assert!(
+                    t0.elapsed() < Duration::from_secs(30),
+                    "the request never took the slot"
+                );
+                assert!(futures::poll!(&mut *fut).is_pending());
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(futures::poll!(&mut *fut).is_pending());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        /// A caller (handler) that is dropped mid-generation — a client that
+        /// disconnected — does not free the inference slot while the
+        /// blocking generation still runs (the next request would be
+        /// admitted onto the same device sequence), and the generation stops
+        /// early instead of running to `max_tokens`, releasing the slot.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_generation_keeps_its_slot_until_it_stops() {
+            let (state, _dir, gate, _open) = gated_slow_state().await;
+            let snap = ModelSnapshot::take(&state).await;
+            let slot = acquire_inference_slot_owned(Arc::clone(&state))
+                .await
+                .expect("a free slot");
+            assert_eq!(state.inference_semaphore.available_permits(), 0);
+            let mut generation = Box::pin(generate_response(
+                snap,
+                slot,
+                "hello".to_string(),
+                // ~20 s at 20 ms a token, unless cancelled.
+                1000,
+                SamplerConfig::default(),
+                None,
+                false,
+            ));
+            assert!(futures::poll!(&mut generation).is_pending());
+            // Let the blocking task get going, then hang up.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The generation notices the cancellation at its next token and
+            // gives the slot back — well before `max_tokens` would.
+            drop_while_parked(&state, &gate, generation).await;
+        }
+
+        /// A generation whose caller is gone before its blocking work starts
+        /// does not prefill at all (the prefill is one uninterruptible
+        /// forward, as long as the whole prompt).
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_generation_cancelled_before_it_starts_skips_the_prefill() {
+            let (state, _dir) = build_state(2, None);
+            /// Counts forwards; the first (the prefill) blocks 3 s.
+            struct SlowPrefill {
+                config: ModelConfig,
+                forwards: Arc<AtomicUsize>,
+            }
+            impl Model for SlowPrefill {
+                fn forward(
+                    &self,
+                    tokens: &[u32],
+                    _ctx: &mut crate::model::InferenceContext,
+                ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                    self.forwards.fetch_add(1, Ordering::SeqCst);
+                    if tokens.len() > 1 {
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                    let mut logits = vec![-100.0f32; self.config.vocab_size];
+                    logits[0] = 100.0;
+                    Ok(crate::tensor::Tensor::from_f32(
+                        &logits,
+                        vec![self.config.vocab_size],
+                    )?)
+                }
+                fn config(&self) -> &ModelConfig {
+                    &self.config
+                }
+                fn architecture(&self) -> crate::model::Architecture {
+                    crate::model::Architecture::Llama
+                }
+            }
+            let forwards = Arc::new(AtomicUsize::new(0));
+            let config = state.config.read().await.clone();
+            *state.model.write().await = Arc::new(SlowPrefill {
+                config,
+                forwards: Arc::clone(&forwards),
+            });
+            let snap = ModelSnapshot::take(&state).await;
+            let slot = acquire_inference_slot_owned(Arc::clone(&state))
+                .await
+                .expect("a free slot");
+            let cancelled = std::sync::atomic::AtomicBool::new(true);
+            let r = tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                generate_response_blocking(
+                    &snap,
+                    "A b c d e f",
+                    1000,
+                    SamplerConfig::default(),
+                    None,
+                    false,
+                    &cancelled,
+                )
+            })
+            .await
+            .unwrap();
+            assert!(r.is_err());
+            assert_eq!(forwards.load(Ordering::SeqCst), 0, "it prefilled");
+            assert_slot_released_promptly(&state).await;
+        }
+
+        /// An embeddings batch whose client hangs up keeps its slot while
+        /// its blocking work runs, then stops between texts and gives it
+        /// back — well before the whole batch would have run.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_embeddings_batch_keeps_its_slot_until_it_stops() {
+            let (state, _dir, gate, _open) = gated_slow_state().await;
+            // Hundreds of texts at >= 20 ms each: seconds, unless cancelled.
+            let input: Vec<String> = (0..500).map(|_| "A b c".to_string()).collect();
+            let request: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+                "input": input,
+            }))
+            .unwrap();
+            let mut fut = Box::pin(embeddings(State(Arc::clone(&state)), Json(request)));
+            run_until_slot_taken(&state, &mut fut).await;
+            drop_while_parked(&state, &gate, fut).await;
+        }
+
+        /// The OpenAI streaming worker of a tool-calling request (which
+        /// sends nothing until the end, so a failed send never tells it the
+        /// client left) notices a dropped stream on its next step and gives
+        /// its slot back, instead of decoding all of `max_tokens`.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_tool_call_stream_releases_its_slot_promptly() {
+            let (state, _dir) = build_state(2, None);
+            // A vocabulary in which the JSON grammar can run forever: `{`
+            // opens the document, `"` a key, and inside it `{` again
+            // (allowed in a string), greedily, never closing it.
+            let vocab = [
+                "<unk>", "<s>", "</s>", "{", "\"", "a", "b", "c", "d", "e", "f", "g",
+            ];
+            let config = state.config.read().await.clone();
+            assert_eq!(config.vocab_size, vocab.len());
+            *state.tokenizer.write().await = Arc::new(Tokenizer::for_test(
+                &vocab,
+                vec![crate::tokenizer::TokenType::Normal; vocab.len()],
+            ));
+            let gate = Arc::new(Gate::default());
+            let _open = OpenOnDrop(Arc::clone(&gate));
+            *state.model.write().await = Arc::new(SlowModel {
+                config,
+                favour: vec![(3, 100.0), (4, 50.0)],
+                gate: Some(Arc::clone(&gate)),
+            });
+            let app = Router::new()
+                .route("/v1/chat/completions", post(chat_completions))
+                .with_state(Arc::clone(&state));
+            let resp = app
+                .oneshot(post_json(
+                    "/v1/chat/completions",
+                    serde_json::json!({
+                        "messages": [{"role": "user", "content": "hi"}],
+                        "stream": true,
+                        "temperature": 0.0,
+                        // ~20 s at 20 ms a token, unless the worker stops.
+                        "max_tokens": 1000,
+                        "tools": [{"type": "function", "function": {
+                            "name": "f", "parameters": {"type": "object"}
+                        }}],
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body().into_data_stream();
+            // The leading role chunk: the stream is live.
+            let first = tokio::time::timeout(Duration::from_secs(30), body.next())
+                .await
+                .expect("the stream started")
+                .expect("a first frame")
+                .unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("assistant"));
+            // Let the worker decode a few (silent) tool-call tokens.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop_while_parked(&state, &gate, body).await;
+        }
+
+        /// The Anthropic worker keeps its slot after its non-streaming
+        /// handler is dropped, then notices and releases it promptly.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_anthropic_message_keeps_its_slot_until_it_stops() {
+            let (state, _dir, gate, _open) = gated_slow_state().await;
+            let app = Router::new()
+                .route(
+                    "/v1/messages",
+                    post(super::super::super::anthropic::messages),
+                )
+                .with_state(Arc::clone(&state));
+            let mut fut = Box::pin(app.oneshot(post_json(
+                "/v1/messages",
+                serde_json::json!({
+                    // ~20 s at 20 ms a token, unless the worker stops.
+                    "max_tokens": 1000,
+                    "temperature": 0.0,
+                    "messages": [{"role": "user", "content": "hi"}],
+                }),
+            )));
+            run_until_slot_taken(&state, &mut fut).await;
+            drop_while_parked(&state, &gate, fut).await;
+        }
+
+        /// The Anthropic worker keeps its slot after its SSE stream is
+        /// dropped, then notices and releases it promptly.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_dropped_anthropic_stream_keeps_its_slot_until_it_stops() {
+            let (state, _dir, gate, _open) = gated_slow_state().await;
+            let app = Router::new()
+                .route(
+                    "/v1/messages",
+                    post(super::super::super::anthropic::messages),
+                )
+                .with_state(Arc::clone(&state));
+            let resp = app
+                .oneshot(post_json(
+                    "/v1/messages",
+                    serde_json::json!({
+                        "max_tokens": 1000,
+                        "temperature": 0.0,
+                        "stream": true,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut body = resp.into_body().into_data_stream();
+            let first = tokio::time::timeout(Duration::from_secs(30), body.next())
+                .await
+                .expect("the stream started")
+                .expect("a first frame")
+                .unwrap();
+            assert!(String::from_utf8_lossy(&first).contains("message_start"));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop_while_parked(&state, &gate, body).await;
+        }
+
+        /// A malformed embeddings request is rejected before it takes (or
+        /// waits for) a queue slot: with the only slot busy it still gets
+        /// its 400 at once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_bad_encoding_format_is_rejected_without_a_slot() {
+            let (state, _dir) = build_state(2, None);
+            let busy = acquire_inference_slot_owned(Arc::clone(&state))
+                .await
+                .expect("a free slot");
+            let request: EmbeddingRequest = serde_json::from_value(serde_json::json!({
+                "input": "hi",
+                "encoding_format": "protobuf",
+            }))
+            .unwrap();
+            let resp = tokio::time::timeout(
+                Duration::from_secs(5),
+                embeddings(State(Arc::clone(&state)), Json(request)),
+            )
+            .await
+            .expect("the bad request waited for the busy slot");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(state.request_queue.queued_count(), 1, "only the busy one");
+            drop(busy);
+            assert_slot_released_promptly(&state).await;
+        }
+
+        /// The Anthropic worker hands its sequence back
+        /// (`Model::release_sequence`, which frees a distributed model's
+        /// shard-side KV slot) when it finishes.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_anthropic_message_releases_its_sequence() {
+            /// Records `release_sequence` calls; always samples token 0.
+            struct Releases {
+                config: ModelConfig,
+                released: Arc<AtomicUsize>,
+            }
+            impl Model for Releases {
+                fn forward(
+                    &self,
+                    _tokens: &[u32],
+                    _ctx: &mut crate::model::InferenceContext,
+                ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                    let mut logits = vec![-100.0f32; self.config.vocab_size];
+                    logits[0] = 100.0;
+                    Ok(crate::tensor::Tensor::from_f32(
+                        &logits,
+                        vec![self.config.vocab_size],
+                    )?)
+                }
+                fn release_sequence(
+                    &self,
+                    _ctx: &crate::model::InferenceContext,
+                ) -> crate::model::ModelResult<()> {
+                    self.released.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+                fn config(&self) -> &ModelConfig {
+                    &self.config
+                }
+                fn architecture(&self) -> crate::model::Architecture {
+                    crate::model::Architecture::Llama
+                }
+            }
+            let (state, _dir) = build_state(2, None);
+            let released = Arc::new(AtomicUsize::new(0));
+            let config = state.config.read().await.clone();
+            *state.model.write().await = Arc::new(Releases {
+                config,
+                released: Arc::clone(&released),
+            });
+            let app = Router::new()
+                .route(
+                    "/v1/messages",
+                    post(super::super::super::anthropic::messages),
+                )
+                .with_state(Arc::clone(&state));
+            let resp = app
+                .oneshot(post_json(
+                    "/v1/messages",
+                    serde_json::json!({
+                        "max_tokens": 4,
+                        "temperature": 0.0,
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            // The response is sent before the worker returns; wait for it.
+            assert_slot_released_promptly(&state).await;
+            assert_eq!(released.load(Ordering::SeqCst), 1);
+        }
+
+        /// A send to a client that keeps its channel open but never reads
+        /// gives up after the stall limit instead of parking the worker.
+        #[test]
+        fn a_stalled_send_gives_up() {
+            let (tx, rx) = mpsc::channel::<u32>(1);
+            assert!(send_bounded_within(&tx, 1, Duration::from_millis(50)));
+            let t0 = std::time::Instant::now();
+            assert!(!send_bounded_within(&tx, 2, Duration::from_millis(200)));
+            let waited = t0.elapsed();
+            assert!(waited >= Duration::from_millis(200), "{waited:?}");
+            assert!(waited < Duration::from_secs(10), "{waited:?}");
+            drop(rx);
+            assert!(!send_bounded_within(&tx, 3, Duration::from_secs(10)));
         }
     }
 }

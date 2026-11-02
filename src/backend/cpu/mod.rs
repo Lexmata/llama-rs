@@ -165,6 +165,25 @@ impl Backend for CpuBackend {
         ops::vec_mat_q(a, b, out)
     }
 
+    /// Both matvecs at once on the rayon pool: one fork-join phase instead
+    /// of two per SwiGLU expert, so the gate and up projections share the
+    /// cores rather than each waiting on the other's slowest task. Each
+    /// output is computed exactly as by its own `vec_mat_q`.
+    fn vec_mat_q_pair(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        out_b: &mut Tensor,
+        c: &Tensor,
+        out_c: &mut Tensor,
+    ) -> BackendResult<()> {
+        let (rb, rc) = rayon::join(
+            || ops::vec_mat_q(a, b, out_b),
+            || ops::vec_mat_q(a, c, out_c),
+        );
+        rb.and(rc)
+    }
+
     fn rope(
         &self,
         q: &mut Tensor,
@@ -223,6 +242,79 @@ mod tests {
         assert_eq!(backend.name(), "cpu");
         assert!(backend.is_available());
         assert!(backend.num_threads() > 0);
+    }
+
+    /// A deterministic `[k, n]` column-major quantized matrix.
+    fn quantized_matrix(dtype: DType, k: usize, n: usize, seed: usize) -> Tensor {
+        use crate::tensor::quant::{quantize_q4_k, quantize_q8_0};
+        let w: Vec<f32> = (0..k * n)
+            .map(|i| ((((i + seed * 977) * 37) % 113) as f32 - 56.0) * 0.011)
+            .collect();
+        let mut bytes = Vec::new();
+        match dtype {
+            DType::Q8_0 => {
+                for c in w.as_chunks::<32>().0 {
+                    bytes.extend_from_slice(bytemuck::bytes_of(&quantize_q8_0(c)));
+                }
+            }
+            DType::Q4K => {
+                for c in w.as_chunks::<256>().0 {
+                    bytes.extend_from_slice(bytemuck::bytes_of(&quantize_q4_k(c)));
+                }
+            }
+            other => panic!("no test quantizer for {other:?}"),
+        }
+        Tensor::new(bytes, vec![k, n], dtype).unwrap()
+    }
+
+    /// `vec_mat_q_pair` is exactly two `vec_mat_q` calls run concurrently:
+    /// bit-identical outputs for quantized weights (Q8_0, Q4_K, and one of
+    /// each), and an error from either half fails the pair.
+    #[test]
+    fn vec_mat_q_pair_matches_two_vec_mat_q_calls() {
+        let backend = CpuBackend::new();
+        let (k, n) = (512usize, 24usize);
+        let x: Vec<f32> = (0..k).map(|i| ((i as f32) * 0.173).sin()).collect();
+        let x = Tensor::from_f32(&x, vec![k]).unwrap();
+        for (db, dc) in [
+            (DType::Q8_0, DType::Q8_0),
+            (DType::Q4K, DType::Q4K),
+            (DType::Q8_0, DType::Q4K),
+        ] {
+            let b = quantized_matrix(db, k, n, 1);
+            let c = quantized_matrix(dc, k, n, 2);
+            let mut want_b = Tensor::zeros(vec![n], DType::F32);
+            let mut want_c = Tensor::zeros(vec![n], DType::F32);
+            backend.vec_mat_q(&x, &b, &mut want_b).unwrap();
+            backend.vec_mat_q(&x, &c, &mut want_c).unwrap();
+            let mut got_b = Tensor::zeros(vec![n], DType::F32);
+            let mut got_c = Tensor::zeros(vec![n], DType::F32);
+            backend
+                .vec_mat_q_pair(&x, &b, &mut got_b, &c, &mut got_c)
+                .unwrap();
+            assert_eq!(got_b.data(), want_b.data(), "{db:?} half differs");
+            assert_eq!(got_c.data(), want_c.data(), "{dc:?} half differs");
+        }
+
+        // Either half's error propagates: a mis-shaped output on one side.
+        let b = quantized_matrix(DType::Q8_0, k, n, 1);
+        let c = quantized_matrix(DType::Q4K, k, n, 2);
+        let mut good = Tensor::zeros(vec![n], DType::F32);
+        let mut bad = Tensor::zeros(vec![n + 1], DType::F32);
+        assert!(
+            backend
+                .vec_mat_q_pair(&x, &b, &mut bad, &c, &mut good)
+                .is_err(),
+            "first-half error must propagate"
+        );
+        let mut good = Tensor::zeros(vec![n], DType::F32);
+        let mut bad = Tensor::zeros(vec![n + 1], DType::F32);
+        assert!(
+            backend
+                .vec_mat_q_pair(&x, &b, &mut good, &c, &mut bad)
+                .is_err(),
+            "second-half error must propagate"
+        );
     }
 
     #[test]

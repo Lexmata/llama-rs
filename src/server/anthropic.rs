@@ -35,7 +35,7 @@ use crate::chat::{
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
 
-use super::handlers::{AppState, OwnedQueueGuard, acquire_inference_slot_owned};
+use super::handlers::{AppState, SequenceGuard, acquire_inference_slot_owned, send_bounded};
 
 // =============================================================================
 // Wire types
@@ -375,7 +375,8 @@ fn render_options(req: &MessagesRequest, special: SpecialTokenText) -> RenderOpt
 /// Everything from `AppState` a request needs, read in one go so a concurrent
 /// model hot-swap cannot hand us model A's token ids with model B's decoder.
 struct Snapshot {
-    model: Arc<dyn crate::Model>,
+    /// Dropped on the blocking pool (see `handlers::BlockingDrop`).
+    model: super::handlers::BlockingDrop,
     backend: Arc<dyn crate::Backend>,
     tokenizer: Arc<crate::tokenizer::Tokenizer>,
     renderer: Option<Arc<PromptRenderer>>,
@@ -391,6 +392,9 @@ struct Snapshot {
 
 impl Snapshot {
     async fn take(state: &AppState) -> Self {
+        // One `swap_lock` read across every field, so a reload cannot swap
+        // the model between them.
+        let _swap = state.swap_lock.read().await;
         let (vocab_size, max_seq_len) = {
             let c = state.config.read().await;
             (c.vocab_size, c.max_seq_len)
@@ -399,7 +403,7 @@ impl Snapshot {
         Self {
             special_tokens: SpecialTokenText::from_tokenizer(&tokenizer),
             tokenizer,
-            model: state.model.read().await.clone(),
+            model: super::handlers::BlockingDrop::new(state.model.read().await.clone()),
             backend: state.backend.read().await.clone(),
             renderer: state.renderer.read().await.clone(),
             template: state.chat_template.read().await.clone(),
@@ -466,7 +470,8 @@ fn tokenize_prompt(
 /// hundreds of KB of JSON, and BPE over it is pure CPU for long enough to
 /// stall every reactor thread if done inline.
 // The `Err` is an already-rendered HTTP response; boxing it would only add an
-// allocation on the 400 path (same reasoning as `acquire_inference_slot`).
+// allocation on the 400 path (same reasoning as
+// `handlers::acquire_inference_slot_owned`).
 #[allow(clippy::result_large_err)]
 async fn prompt_tokens(
     snap: &Snapshot,
@@ -659,11 +664,17 @@ pub async fn messages(
         user_stops: req.stop_sequences.clone().unwrap_or_default(),
     };
     let (tx, rx) = mpsc::channel::<WorkerMsg>(64);
-    tokio::task::spawn_blocking(move || worker.run(tx));
+    // The inference slot travels with the worker (see
+    // `handlers::InferenceSlot`): it outlives a stream or response its client
+    // dropped until it has stopped driving the device sequence.
+    tokio::task::spawn_blocking(move || {
+        let _slot = (permit, guard);
+        worker.run(tx)
+    });
 
     if req.stream {
         let emitter = SseEmitter::new(msg_id, model_name, input_tokens);
-        let s = sse_stream(rx, emitter, permit, guard);
+        let s = sse_stream(rx, emitter);
         let ping = Event::default().event("ping").data(r#"{"type":"ping"}"#);
         return Sse::new(s)
             .keep_alive(
@@ -674,9 +685,7 @@ pub async fn messages(
             .into_response();
     }
 
-    // Non-streaming: hold the slot until the worker is done.
-    let _permit = permit;
-    let _guard = guard;
+    // Non-streaming: the worker holds the slot until it is done.
     let (events, finish) = match collect_worker(rx).await {
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
@@ -740,33 +749,6 @@ enum WorkerMsg {
     Error(String),
 }
 
-/// A client that keeps its connection open but stops reading fills the
-/// channel and would park this blocking thread -- holding an inference slot --
-/// for as long as the socket lives. Give up on a send that stalls this long.
-const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// `blocking_send` with [`SEND_STALL_TIMEOUT`]. Returns false when the client
-/// is gone or has stopped consuming, which is the worker's cue to stop.
-fn send_bounded(tx: &mpsc::Sender<WorkerMsg>, msg: WorkerMsg) -> bool {
-    use tokio::sync::mpsc::error::TrySendError;
-    let deadline = std::time::Instant::now() + SEND_STALL_TIMEOUT;
-    let mut msg = msg;
-    loop {
-        match tx.try_send(msg) {
-            Ok(()) => return true,
-            Err(TrySendError::Closed(_)) => return false,
-            Err(TrySendError::Full(returned)) => {
-                if std::time::Instant::now() >= deadline {
-                    tracing::warn!("client stopped reading; abandoning generation");
-                    return false;
-                }
-                msg = returned;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-}
-
 /// How often, in generated tokens, to check for a departed client while the
 /// parser is buffering (inside a tool call, or a Generic reply that may turn
 /// out to be a bare JSON call) and therefore sending nothing.
@@ -786,7 +768,7 @@ fn decoded_piece(piece: String, token_text: Option<&str>, parser: &ToolCallParse
 }
 
 struct Worker {
-    model: Arc<dyn crate::Model>,
+    model: super::handlers::BlockingDrop,
     backend: Arc<dyn crate::Backend>,
     tokenizer: Arc<crate::tokenizer::Tokenizer>,
     eog_ids: Vec<u32>,
@@ -801,9 +783,18 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, tx: mpsc::Sender<WorkerMsg>) {
-        let mut ctx = self.model.create_context(self.backend.clone());
+        // The guard hands the sequence back (`Model::release_sequence`) on
+        // every exit, so a distributed model's shards free its KV slot.
+        let mut ctx = SequenceGuard::new(Arc::clone(&self.model), self.backend.clone());
         let mut sampler = Sampler::new(self.sampler_config.clone(), self.vocab_size);
         let mut all_tokens = std::mem::take(&mut self.prompt_tokens);
+
+        // A client that left while the request waited for its slot gets no
+        // prefill (one forward over the whole prompt, not interruptible once
+        // started).
+        if tx.is_closed() {
+            return;
+        }
 
         // Prefill everything but the last token; the loop below feeds that one.
         if all_tokens.len() > 1 {
@@ -889,7 +880,12 @@ impl Worker {
             }
         }
         if dump_raw {
-            eprintln!("[anthropic raw] stop={stop_reason} tokens={output_tokens} output={raw:?}");
+            tracing::info!(
+                stop_reason,
+                output_tokens,
+                output = ?raw,
+                "anthropic raw output (LLAMA_RS_DUMP_RAW)"
+            );
         }
         send_bounded(
             &tx,
@@ -1178,15 +1174,11 @@ struct SseState {
     emitter: SseEmitter,
     queue: VecDeque<Frame>,
     done: bool,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    _guard: OwnedQueueGuard,
 }
 
 fn sse_stream(
     rx: mpsc::Receiver<WorkerMsg>,
     emitter: SseEmitter,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    guard: OwnedQueueGuard,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     // `message_start` goes out before the first token so the client has the
     // message id immediately and a long prefill shows as pings after it, as
@@ -1199,8 +1191,6 @@ fn sse_stream(
         emitter,
         queue,
         done: false,
-        _permit: permit,
-        _guard: guard,
     };
     stream::unfold(init, |mut st| async move {
         loop {

@@ -143,12 +143,20 @@ Flags:
 - `--streaming-budget <SIZE>` — RAM cap for the expert cache: a percentage
   (`"50%"`), a size (`"24G"`, `"512M"`), or a raw byte count. Defaults to
   50% of available RAM (read from `/proc/meminfo` on Linux) if omitted.
-- `--streaming-io-threads <N>` — number of loader threads used for
-  streaming fetches (default 8).
-- `--streaming-vram-budget <SIZE>` — VRAM cap for the CUDA hybrid expert
-  cache (`18G`, `512M`, or a raw byte count). Only used with `--gpu
-  --streaming` on a DeepSeek model built with `--features cuda`. Defaults to
-  a conservative fixed 12 GiB if unset.
+- `--streaming-io-threads <N>` — threads reading streamed experts (default
+  8): the size of the demand-read I/O pool and, with `--streaming-prefetch`
+  on, of the prefetch loader pool and its I/O pool (up to 3×N threads, which
+  mostly wait on the disk).
+- `--streaming-vram-budget <SIZE>` — VRAM budget for the CUDA expert cache
+  (`18G`, `512M`, or a raw byte count), with `--gpu` on a `--features cuda`
+  build: the DeepSeek/GLM and DeepSeek-V4 fused paths' streamed-expert cache
+  (with `--streaming`), and the general CUDA engine's routed-expert cache
+  (Qwen3-MoE/Qwen3Next, which keep experts in host RAM and cache them in VRAM
+  without `--streaming`); the DeepSeek-V4.1 hybrid engine has no VRAM expert
+  cache and ignores it. Unset, each cache takes three quarters of the VRAM
+  free once the model is loaded plus what it already holds (after 1 GiB of
+  headroom), at most 12 GiB on the DeepSeek/V4 paths, re-derived at each new
+  sequence. `llama-rs run` only: a local `llama-rs-server` uses the default.
 - `--streaming-cache <lru|off>` — `lru` (default) keeps a budget-accounted
   LRU cache of fetched experts; `off` is a zero-copy, no-cache debug mode
   that re-reads every expert from disk on every access.
@@ -252,7 +260,8 @@ NVMe → OS page cache → ExpertStore (RAM) → VRAM expert cache → compute
   resident in VRAM, exactly as in non-streaming GPU inference.
 - Routed experts are fetched per token from the RAM `ExpertStore` and
   uploaded on demand into a budget-accounted **VRAM expert cache** (LRU tier
-  + heat-pinned hot sub-tier, capped by `--streaming-vram-budget`). VRAM
+  + heat-pinned hot sub-tier, sized by `--streaming-vram-budget` or, unset,
+  derived from free VRAM). VRAM
   hits skip disk and the RAM→VRAM copy entirely.
 - Uploads overlap GPU compute via a pinned-host staging ring and a
   dedicated copy stream: 3 slots × 128 MiB, a constant ~384 MiB footprint

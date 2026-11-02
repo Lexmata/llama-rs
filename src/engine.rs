@@ -2069,9 +2069,16 @@ impl Engine {
         {
             if cudarc::driver::CudaContext::new(0).is_ok() {
                 let architecture = model.architecture();
-                match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
+                // `--streaming-vram-budget` also caps this engine's routed-expert
+                // VRAM cache. These architectures refuse `--gpu --streaming`
+                // (`reject_non_mla_gpu_streaming`), so it is read from the
+                // `StreamingConfig` the CLI always resolves, `enabled` or not.
+                let expert_vram_budget =
+                    engine_config.streaming.as_ref().and_then(|s| s.vram_budget);
+                match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model_with_expert_vram_budget(
                     model,
                     gpu_seq_len,
+                    expert_vram_budget,
                 ) {
                     Ok(gpu) => {
                         tracing::info!(
@@ -2631,10 +2638,16 @@ impl Engine {
                 Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
                 _ => model_config.max_seq_len,
             };
-            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model(
+            let vram_budget = engine_config
+                .streaming
+                .as_ref()
+                .filter(|s| s.enabled)
+                .and_then(|s| s.vram_budget);
+            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model_with_vram_budget(
                 &v4_model,
                 gpu_seq_len,
                 expert_store.map(Arc::clone),
+                vram_budget,
             ) {
                 Ok(fused) => {
                     tracing::info!("DeepSeek-V4 on fused CUDA");

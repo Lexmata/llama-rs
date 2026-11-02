@@ -9177,6 +9177,17 @@ mod plan_tests {
 
         struct Flag(Arc<AtomicBool>);
         impl tracing::Subscriber for Flag {
+            // `sometimes`, not the default `always`/`never` derived from
+            // `enabled`: the warning's callsite may first be registered by
+            // another test thread under the global no-op dispatcher and get
+            // its interest cached as `never`, which would hide the event from
+            // this scoped subscriber. `sometimes` forces a per-event check.
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::sometimes()
+            }
             fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
                 true
             }
@@ -9209,9 +9220,24 @@ mod plan_tests {
 
         let flag = Arc::new(AtomicBool::new(false));
         let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
-        let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
-            ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
-        });
+        // The warning is emitted deterministically, but CAPTURING it through
+        // a thread-scoped subscriber is not: callsite interest and tracing's
+        // global max level are process-wide, and other test threads
+        // registering/dropping dispatchers concurrently can make one capture
+        // miss the event. So retry the capture a few times, rebuilding the
+        // interest cache each time. A real regression (the warning gone)
+        // still fails every attempt.
+        for _ in 0..5 {
+            let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
+                // Re-evaluate every cached callsite interest now that this
+                // subscriber is installed (see `register_callsite` above).
+                tracing::callsite::rebuild_interest_cache();
+                ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
+            });
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+        }
         assert!(
             flag.load(Ordering::SeqCst),
             "a full-attention layer with no QSA block must warn"

@@ -937,6 +937,145 @@ fn build_v4_hc(
     Ok((hc_attn, hc_ffn))
 }
 
+/// Synthetic V4 GGUFs shared by this module's tests and the fused CUDA
+/// engine's tests (`backend::cuda::v4_gpu`).
+#[cfg(test)]
+pub(crate) mod test_fixtures {
+    use crate::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
+
+    fn varied(n: usize, seed: usize) -> Vec<f32> {
+        (0..n)
+            .map(|i| (((i + seed * 7919).wrapping_mul(2654435761) % 2000) as f32) / 1000.0 - 1.0)
+            .collect()
+    }
+
+    /// `numel` MXFP4 elements: unit-scale blocks (`e = 127`) of varied
+    /// nibbles, so values span the E2M1 codebook without blowing up.
+    fn mxfp4_bytes(numel: usize, seed: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(numel / 32 * 17);
+        for b in 0..numel / 32 {
+            out.push(127u8);
+            for i in 0..16 {
+                out.push(((b * 31 + i * 7 + seed * 13) % 251) as u8);
+            }
+        }
+        out
+    }
+
+    /// 2-layer dense-schedule V4 GGUF with MXFP4 routed experts (the dtype
+    /// the fused engine streams): hidden 32, 2 heads, q_lora 4, head_dim 4,
+    /// 1 output group, 4 experts top-2 with FFN 32, 1 F32 shared expert,
+    /// vocab 32, hc_mult 2.
+    pub(crate) fn write_tiny_v4_mxfp4_gguf(path: &std::path::Path) {
+        const H: u64 = 32;
+        const FFN: u64 = 32;
+        const HC: u64 = 2;
+        let u = MetadataValue::Uint32;
+        let mut b = GgufBuilder::new()
+            .version(3)
+            .architecture("deepseek4")
+            .metadata("deepseek4.vocab_size", u(32))
+            .metadata("deepseek4.embedding_length", u(H as u32))
+            .metadata("deepseek4.block_count", u(2))
+            .metadata("deepseek4.context_length", u(64))
+            .metadata(
+                "deepseek4.attention.layer_norm_rms_epsilon",
+                MetadataValue::Float32(1e-6),
+            )
+            .metadata("deepseek4.attention.head_count", u(2))
+            .metadata("deepseek4.attention.key_length", u(4))
+            .metadata("deepseek4.attention.value_length", u(4))
+            .metadata("deepseek4.attention.q_lora_rank", u(4))
+            .metadata("deepseek4.attention.sliding_window", u(4))
+            .metadata("deepseek4.rope.dimension_count", u(2))
+            .metadata("deepseek4.expert_count", u(4))
+            .metadata("deepseek4.expert_used_count", u(2))
+            .metadata("deepseek4.expert_gating_func", u(4))
+            .metadata("deepseek4.expert_feed_forward_length", u(FFN as u32))
+            .metadata("deepseek4.expert_shared_count", u(1))
+            .metadata("deepseek4.expert_weights_norm", MetadataValue::Bool(true))
+            .metadata(
+                "deepseek4.attention.compress_ratios",
+                MetadataValue::Array(crate::gguf::MetadataArray {
+                    values: vec![u(0), u(0)],
+                }),
+            )
+            .metadata("deepseek4.attention.output_group_count", u(1))
+            .metadata("deepseek4.attention.output_lora_rank", u(2))
+            .metadata("deepseek4.hyper_connection.count", u(HC as u32))
+            .metadata("deepseek4.hyper_connection.sinkhorn_iterations", u(20))
+            .metadata(
+                "deepseek4.hyper_connection.epsilon",
+                MetadataValue::Float32(1e-6),
+            );
+        let mix = (2 + HC) * HC;
+        let mut f32s: Vec<(String, Vec<u64>)> = vec![
+            ("token_embd.weight".into(), vec![H, 32]),
+            ("output_norm.weight".into(), vec![H]),
+            ("output.weight".into(), vec![H, 32]),
+            ("output_hc_fn.weight".into(), vec![HC * H, HC]),
+            ("output_hc_base.weight".into(), vec![HC]),
+        ];
+        let mut mxfp4: Vec<(String, Vec<u64>)> = Vec::new();
+        for layer in 0..2 {
+            let t = |n: &str| format!("blk.{layer}.{n}");
+            f32s.extend([
+                (t("attn_norm.weight"), vec![H]),
+                (t("attn_q_a.weight"), vec![H, 4]),
+                (t("attn_q_a_norm.weight"), vec![4]),
+                (t("attn_q_b.weight"), vec![4, 8]),
+                (t("attn_kv.weight"), vec![H, 4]),
+                (t("attn_kv_a_norm.weight"), vec![4]),
+                (t("attn_sinks.weight"), vec![2]),
+                (t("attn_output_a.weight"), vec![8, 2]),
+                (t("attn_output_b.weight"), vec![2, H]),
+                (t("ffn_norm.weight"), vec![H]),
+                (t("ffn_gate_inp.weight"), vec![H, 4]),
+                (t("exp_probs_b.bias"), vec![4]),
+                (t("ffn_gate_shexp.weight"), vec![H, FFN]),
+                (t("ffn_up_shexp.weight"), vec![H, FFN]),
+                (t("ffn_down_shexp.weight"), vec![FFN, H]),
+                (t("hc_attn_fn.weight"), vec![HC * H, mix]),
+                (t("hc_attn_base.weight"), vec![mix]),
+                (t("hc_attn_scale.weight"), vec![3]),
+                (t("hc_ffn_fn.weight"), vec![HC * H, mix]),
+                (t("hc_ffn_base.weight"), vec![mix]),
+                (t("hc_ffn_scale.weight"), vec![3]),
+            ]);
+            mxfp4.extend([
+                (t("ffn_gate_exps.weight"), vec![H, FFN, 4]),
+                (t("ffn_up_exps.weight"), vec![H, FFN, 4]),
+                (t("ffn_down_exps.weight"), vec![FFN, H, 4]),
+            ]);
+        }
+        for (i, (name, dims)) in f32s.iter().enumerate() {
+            let n: u64 = dims.iter().product();
+            let mut vals = varied(n as usize, i);
+            if name.ends_with("hc_scale.weight") {
+                vals = vec![1.0; n as usize];
+            }
+            let bytes = vals.iter().flat_map(|x| x.to_le_bytes()).collect();
+            b = b.tensor(TensorToWrite::new(name, dims.clone(), GgmlType::F32, bytes));
+        }
+        b = b.tensor(TensorToWrite::new(
+            "output_hc_scale.weight",
+            vec![1],
+            GgmlType::F32,
+            1.0f32.to_le_bytes().to_vec(),
+        ));
+        for (i, (name, dims)) in mxfp4.iter().enumerate() {
+            let n: u64 = dims.iter().product();
+            b = b.tensor(TensorToWrite::new(
+                name,
+                dims.clone(),
+                GgmlType::MXFP4,
+                mxfp4_bytes(n as usize, i),
+            ));
+        }
+        b.write_to_file(path).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1091,6 +1230,34 @@ mod tests {
             b = b.tensor(TensorToWrite::new(name, dims.clone(), GgmlType::F32, bytes));
         }
         b.write_to_file(path).unwrap();
+    }
+
+    /// The MXFP4-expert fixture loads and runs on the CPU (and can be
+    /// streamed), so the fused CUDA engine's streaming tests have a valid
+    /// model under them.
+    #[test]
+    fn mxfp4_fixture_runs_resident_and_streamed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4mx.gguf");
+        test_fixtures::write_tiny_v4_mxfp4_gguf(&path);
+        let mut outs = Vec::new();
+        for streamed in [false, true] {
+            let mut loader = ModelLoader::load(&path).unwrap();
+            if streamed {
+                loader.set_streaming(crate::model::streaming::StreamingConfig {
+                    enabled: true,
+                    budget_bytes: Some(1 << 20),
+                    ..Default::default()
+                });
+            }
+            let model = build_deepseek_v4_model(&loader).unwrap();
+            let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+            let l = model.forward(&[1, 2, 3], &mut ctx).unwrap();
+            let l = l.as_f32().unwrap().to_vec();
+            assert!(l.iter().all(|v| v.is_finite()) && l.iter().any(|v| *v != 0.0));
+            outs.push(l);
+        }
+        assert_eq!(outs[0], outs[1], "streamed CPU forward matches resident");
     }
 
     /// Full stack loads from a synthetic GGUF and produces finite logits;

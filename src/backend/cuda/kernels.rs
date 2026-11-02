@@ -3412,14 +3412,28 @@ impl CudaKernels {
     /// Compile and load all CUDA kernels
     pub fn new(ctx: Arc<CudaContext>) -> BackendResult<Self> {
         let mut include_paths = Vec::new();
-        for candidate in &[
+        // `CUDA_PATH` / `CUDA_HOME` (the toolkit-root variables CUDA
+        // installers and conda/pip environments set) win over the
+        // well-known system locations, so a toolkit outside them — or a
+        // newer one beside an old system copy — is the one compiled against.
+        let env_roots = ["CUDA_PATH", "CUDA_HOME"]
+            .iter()
+            .filter_map(|v| std::env::var(v).ok())
+            .map(|root| format!("{root}/include"));
+        let system = [
             "/usr/local/cuda/include",
             "/opt/cuda/targets/x86_64-linux/include",
             "/opt/cuda/include",
             "/usr/include",
-        ] {
-            if std::path::Path::new(candidate).join("cuda_fp16.h").exists() {
-                include_paths.push(candidate.to_string());
+        ]
+        .into_iter()
+        .map(String::from);
+        for candidate in env_roots.chain(system) {
+            if std::path::Path::new(&candidate)
+                .join("cuda_fp16.h")
+                .exists()
+            {
+                include_paths.push(candidate);
                 break;
             }
         }

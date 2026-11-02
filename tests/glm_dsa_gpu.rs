@@ -2986,10 +2986,19 @@ fn build_streamed_gpu_fixture(
 }
 
 /// `hits + misses` is exactly the number of `get_many`-driven expert
-/// accesses (see `StoreStats`), so it is the fetch counter the union is
-/// supposed to move.
+/// accesses (see `StoreStats`).
 fn store_fetches(store: &llama_rs::model::streaming::ExpertStore) -> u64 {
     let s = store.stats();
+    s.hits + s.misses
+}
+
+/// Routed-expert accesses at the fused path's fetch layer: one per union
+/// expert per MoE layer, whether it is served from VRAM (a cache hit, which
+/// never reaches the RAM store) or fetched from the store and uploaded (a
+/// miss). This is the fetch counter the union is supposed to move; the
+/// store's own counters only see the VRAM misses.
+fn expert_fetches(gpu: &llama_rs::backend::cuda::deepseek_gpu::DeepSeekGpuInference) -> u64 {
+    let s = gpu.vram_cache_stats();
     s.hits + s.misses
 }
 
@@ -3059,18 +3068,18 @@ fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
     // rejects this budget with the exact required figure in the message.
     const BUDGET: u64 = 2 * 6144 * 2;
 
-    let (mut sequential, seq_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    let (mut sequential, _seq_store) = build_streamed_gpu_fixture(&path, BUDGET);
     for &t in PREFIX {
         sequential.prefill_token(t).expect("prefill must succeed");
     }
-    let seq_before = store_fetches(&seq_store);
+    let seq_before = expert_fetches(&sequential);
     let seq_logits_0 = sequential
         .forward(PAIR[0])
         .expect("first sequential streamed forward must succeed");
     let seq_logits_1 = sequential
         .forward(PAIR[1])
         .expect("second sequential streamed forward must succeed");
-    let seq_fetches = store_fetches(&seq_store) - seq_before;
+    let seq_fetches = expert_fetches(&sequential) - seq_before;
 
     // Cross-oracle against the RESIDENT path, so the streamed reference above
     // is not merely self-consistent. The resident path fetches nothing and
@@ -3092,11 +3101,11 @@ fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
          expert's bytes come from, never the arithmetic"
     );
 
-    let (mut batched, bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    let (mut batched, _bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
     for &t in PREFIX {
         batched.prefill_token(t).expect("prefill must succeed");
     }
-    let bat_before = store_fetches(&bat_store);
+    let bat_before = expert_fetches(&batched);
     // Post-dedup union length, summed over the call's MoE layers. See
     // `MOE_UNION_EXPERT_TOTAL`: this is the only counter that sees the dedup
     // unconditionally, so it is what makes dropping `seen` a RED test.
@@ -3112,7 +3121,7 @@ fn gpu_streamed_t2_unions_the_fetch_and_keeps_per_row_gate_weights() {
             },
         )
         .expect("batched T=2 streamed call must succeed");
-    let union_fetches = store_fetches(&bat_store) - bat_before;
+    let union_fetches = expert_fetches(&batched) - bat_before;
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
     {
         let union_len = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL
@@ -3217,18 +3226,18 @@ fn gpu_streamed_t2_reduces_slots_in_selection_order_not_arrival_order() {
     // `top_k` and so is larger here than in the oracle above.
     const BUDGET: u64 = TOP_K * 6144 * 2;
 
-    let (mut sequential, seq_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    let (mut sequential, _seq_store) = build_streamed_gpu_fixture(&path, BUDGET);
     for &t in PREFIX {
         sequential.prefill_token(t).expect("prefill must succeed");
     }
-    let seq_before = store_fetches(&seq_store);
+    let seq_before = expert_fetches(&sequential);
     let seq_logits_0 = sequential
         .forward(PAIR[0])
         .expect("first sequential streamed forward must succeed");
     let seq_logits_1 = sequential
         .forward(PAIR[1])
         .expect("second sequential streamed forward must succeed");
-    let seq_fetches = store_fetches(&seq_store) - seq_before;
+    let seq_fetches = expert_fetches(&sequential) - seq_before;
     assert_eq!(
         seq_fetches,
         2 * MOE_LAYERS * TOP_K,
@@ -3236,11 +3245,11 @@ fn gpu_streamed_t2_reduces_slots_in_selection_order_not_arrival_order() {
          experts at each MoE layer, with no dedup available across calls"
     );
 
-    let (mut batched, bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
+    let (mut batched, _bat_store) = build_streamed_gpu_fixture(&path, BUDGET);
     for &t in PREFIX {
         batched.prefill_token(t).expect("prefill must succeed");
     }
-    let bat_before = store_fetches(&bat_store);
+    let bat_before = expert_fetches(&batched);
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
     let union_len_before = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL
         .load(std::sync::atomic::Ordering::Relaxed);
@@ -3253,7 +3262,7 @@ fn gpu_streamed_t2_reduces_slots_in_selection_order_not_arrival_order() {
             },
         )
         .expect("batched T=2 streamed call must succeed");
-    let union_fetches = store_fetches(&bat_store) - bat_before;
+    let union_fetches = expert_fetches(&batched) - bat_before;
     #[cfg(any(debug_assertions, feature = "diagnostics"))]
     {
         let union_len = llama_rs::backend::cuda::deepseek_gpu::MOE_UNION_EXPERT_TOTAL

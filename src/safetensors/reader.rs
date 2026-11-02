@@ -484,6 +484,26 @@ impl ShardedSafeTensors {
         crate::io::read_exact_at(&f.file, buf, start)
     }
 
+    /// [`Self::read_tensor_range`] into a freshly allocated, never
+    /// zero-filled buffer of `len` bytes, as parallel `piece`-byte reads on
+    /// the current rayon pool (see [`crate::io::read_vec_at_parallel`];
+    /// `usize::MAX` = one read).
+    pub fn read_tensor_vec(
+        &self,
+        shard: usize,
+        offset: u64,
+        len: usize,
+        piece: usize,
+    ) -> Option<std::io::Result<Vec<u8>>> {
+        let f = self.shards.get(shard)?;
+        let start = offset.checked_add(f.data_offset as u64)?;
+        let end = start.checked_add(len as u64)?;
+        if end > f.mmap.len() as u64 {
+            return None;
+        }
+        crate::io::read_vec_at_parallel(&f.file, len, start, piece)
+    }
+
     /// Bounds-checked raw slice by (shard, data-relative offset, len).
     /// The streaming layer's only byte-access path for SafeTensors,
     /// mirroring `GgufFile::tensor_slice`.

@@ -596,6 +596,31 @@ impl GpuSequenceCache {
     }
 }
 
+/// Cap on the default VRAM budget for streamed experts when
+/// `--streaming-vram-budget` is not given: 12 GiB (comfortably under a 24 GB
+/// card's free VRAM after the resident dense core, KV and workspace). Below
+/// the cap the default is `streaming::derived_expert_budget` — three
+/// quarters of what the cache may use (free plus what it already holds)
+/// after 1 GiB of headroom for per-token allocations — so a smaller card is
+/// not over-committed. The pinned sub-tier, a quarter of the budget, comes
+/// out of the same figure. 0 if the device cannot report free memory, which
+/// degrades to holding only the expert in use.
+const DEFAULT_EXPERT_VRAM_CAP: u64 = 12 * 1024 * 1024 * 1024;
+
+/// Host-side scratch for the streamed MoE fetch, reused across layers and
+/// calls so the per-layer union/fill bookkeeping allocates nothing once
+/// warm. Every buffer is cleared before use; taken out of the engine with
+/// `std::mem::take` for the duration of one layer (the expert application
+/// borrows `self` mutably) and put back afterwards.
+#[derive(Default)]
+struct StreamedMoeScratch {
+    seen: std::collections::HashSet<usize>,
+    union: Vec<usize>,
+    filled_slots: Vec<bool>,
+    to_fetch: Vec<usize>,
+    vram_hits: Vec<usize>,
+}
+
 pub struct DeepSeekGpuInference {
     blocks: GpuBlocks,
     cfg: crate::model::ModelConfig,
@@ -611,13 +636,24 @@ pub struct DeepSeekGpuInference {
     /// pre-uploaded resident (unchanged non-streaming behavior).
     expert_store: Option<Arc<ExpertStore>>,
     /// VRAM expert cache (spec §3). Inert when `expert_store` is `None`.
+    /// An explicit `--streaming-vram-budget` is kept as given; a default
+    /// one is re-derived from free VRAM at every sequence start (`reset`),
+    /// whenever a fresh per-sequence cache set is allocated
+    /// (`take_sequence_cache`; not when the engine's own set is handed over
+    /// by the first call), and on `restore_device_caches`.
     vram_cache: VramExpertCache<ExpertVramNames>,
+    /// Test seam: make the next `alloc_sequence_cache` fail as if out of
+    /// VRAM (see `fail_next_sequence_cache_alloc`).
+    fail_next_sequence_cache_alloc: bool,
     /// Async staging ring (Task 6): overlaps VRAM expert uploads with GPU
     /// compute via a dedicated copy stream. `Some` only when `expert_store`
     /// is `Some` (streaming enabled) — inert (and unallocated) otherwise.
     /// Falls back to the synchronous upload path transparently on any
     /// per-tensor ineligibility (see `vram_uploader.rs` module doc).
     upload_ring: Option<StagingRing>,
+    /// Reused bookkeeping for the streamed MoE fetch (see
+    /// [`StreamedMoeScratch`]).
+    moe_scratch: StreamedMoeScratch,
     max_seq: usize,
     pos: usize,
 
@@ -1146,25 +1182,6 @@ impl DeepSeekGpuInference {
         let shexp_inter = cfg.deepseek_moe.n_shared_experts.max(1) * expert_inter;
         let ffn_inter = dense_inter.max(shexp_inter);
 
-        // Default VRAM budget when the flag is absent: a conservative fixed
-        // cap (12 GiB — comfortably under a 24 GB 4090's free VRAM after the
-        // resident dense core + KV + workspace). A precise free-VRAM query is
-        // added in Task 6 once the capability probe confirms cudarc's exact
-        // memory-info API. An explicit `--streaming-vram-budget` always wins.
-        //
-        // WARNING: this is a fixed cap, not device-aware. On CUDA GPUs with
-        // <24 GB VRAM, 12 GiB (plus the `vram_budget / 4` pinned sub-tier
-        // below, which the degradation path does NOT reclaim once entries
-        // are pinned — see `VramExpertCache::mark_hot`) can over-commit the
-        // card alongside the resident dense core + KV + workspace. Users on
-        // smaller cards should pass an explicit `--streaming-vram-budget`
-        // rather than relying on this default.
-        const DEFAULT_VRAM_BUDGET: u64 = 12 * 1024 * 1024 * 1024;
-        let vram_budget_bytes = vram_budget.unwrap_or(DEFAULT_VRAM_BUDGET);
-        // Pin sub-tier gets up to a quarter of the VRAM budget for hot experts.
-        let vram_pin_budget = vram_budget_bytes / 4;
-        let vram_cache = VramExpertCache::new(vram_budget_bytes, vram_pin_budget);
-
         // Async staging ring (Task 6): only when streaming is enabled — 3
         // slots x 128 MiB (384 MiB constant footprint, independent of the
         // VRAM cache's own budget). A ring construction failure (e.g. pinned
@@ -1375,7 +1392,7 @@ impl DeepSeekGpuInference {
                 .unwrap_or_default(),
         };
 
-        let this = Self {
+        let mut this = Self {
             cfg: cfg.clone(),
             cache_geometry,
             caches_detached: false,
@@ -1385,8 +1402,17 @@ impl DeepSeekGpuInference {
             kernels,
             weights,
             expert_store,
-            vram_cache,
+            // An explicit `--streaming-vram-budget` always wins; the pinned
+            // sub-tier gets up to a quarter of the budget for hot experts. A
+            // default budget starts at 0 and is derived below, once every
+            // field here (the workspace included) is on the device.
+            vram_cache: match vram_budget {
+                Some(budget) => VramExpertCache::new(budget, budget / 4),
+                None => VramExpertCache::new_derived(None, DEFAULT_EXPERT_VRAM_CAP, 4),
+            },
+            fail_next_sequence_cache_alloc: false,
             upload_ring,
+            moe_scratch: StreamedMoeScratch::default(),
             max_seq,
             pos: 0,
             drafting: false,
@@ -1442,6 +1468,9 @@ impl DeepSeekGpuInference {
             mtp_hidden_in: alloc(mtp_hidden_len)?,
             blocks,
         };
+        // Sized only now that the resident dense core, KV caches and the
+        // whole workspace above are allocated.
+        this.rederive_expert_vram_budget();
         tracing::info!(
             "DeepSeek fused GPU inference ready: {:.1} MB VRAM, {} layers",
             vram_mb,
@@ -2453,8 +2482,18 @@ impl DeepSeekGpuInference {
                 // dominates. Union dedup is a fetch-order and fetch-count
                 // change ONLY — see the slot-fill note below for why it
                 // cannot move the math.
-                let mut seen = std::collections::HashSet::new();
-                let mut union: Vec<usize> = Vec::new();
+                // Reused scratch, put back after the reduce below (an error
+                // return just leaves a fresh empty one for the next call).
+                let mut scratch = std::mem::take(&mut self.moe_scratch);
+                let StreamedMoeScratch {
+                    seen,
+                    union,
+                    filled_slots,
+                    to_fetch,
+                    vram_hits,
+                } = &mut scratch;
+                seen.clear();
+                union.clear();
                 for (idx, _) in routes.iter() {
                     if idx.len() > top_k {
                         return Err(BackendError::OperationFailed(format!(
@@ -2483,86 +2522,87 @@ impl DeepSeekGpuInference {
                 // `None` to check, so the same invariant needs its own
                 // witness. Unreachable by construction — `union` is built
                 // from exactly these `(row, position)` pairs — which is
-                // why it is an assert rather than an error return, and
-                // why it costs nothing in release builds.
-                #[cfg(debug_assertions)]
-                let mut filled_slots = vec![false; t * top_k];
+                // why it is only asserted in debug builds.
+                filled_slots.clear();
+                filled_slots.resize(t * top_k, false);
 
-                // Fetch in budget-sized chunks and drop each chunk's `Arc`s
-                // before the next `get_many`, exactly as the CPU reference
-                // `model::moe::fill_union_expert_slots` does. Holding the
-                // whole union alive would defeat `chunk_union_by_budget`,
-                // which packs against the LRU tier's HEADROOM precisely
-                // because externally-referenced victims cannot be reclaimed
-                // (`store.rs`'s `chunk_union_by_budget` comment).
-                for chunk in store.chunk_union_by_budget(layer_idx, &union) {
-                    let cached = if speculative {
-                        store.get_many_speculative(layer_idx, &chunk)
-                    } else {
-                        store.get_many(layer_idx, &chunk)
-                    }
-                    .map_err(|e| BackendError::OperationFailed(format!("stream get_many: {e}")))?;
-                    for (&e, c) in chunk.iter().zip(cached.iter()) {
-                        let key = (layer_idx, e);
-                        let handle = {
-                            let mut uploader = match self.upload_ring.as_mut() {
-                                Some(ring) => super::vram_uploader::GpuExpertUploader::with_ring(
-                                    &mut self.weights,
-                                    ring,
-                                ),
-                                None => {
-                                    super::vram_uploader::GpuExpertUploader::new(&mut self.weights)
-                                }
-                            };
-                            self.vram_cache
-                                .get_or_upload(key, c.as_ref(), &mut uploader)
-                                .map_err(|e| {
-                                    BackendError::OperationFailed(format!("vram cache: {e}"))
-                                })?
-                        };
-                        // Apply this expert to EVERY (row, position) that
-                        // routes to it, writing each result into that
-                        // pair's own indexed slot rather than accumulating
-                        // it into `ffn_accum` as it arrives. Slot writes
-                        // are indexed, so the chunk order the budget
-                        // happens to produce cannot reorder any row's
-                        // reduce — the reduce below runs in selection
-                        // order per row, bit-identically to the pre-union
-                        // per-row loop.
-                        for (row, (idx, _w)) in routes.iter().enumerate() {
-                            for (position, &id) in idx.iter().enumerate() {
-                                if id != e {
-                                    continue;
-                                }
-                                let slot = row * top_k + position;
-                                #[cfg(debug_assertions)]
-                                {
-                                    filled_slots[slot] = true;
-                                }
-                                swiglu_ffn(
-                                    &self.kernels,
-                                    &self.weights,
-                                    &self.stream,
-                                    &self.h_norm,
-                                    &mut self.ffn_gate,
-                                    &mut self.ffn_up,
-                                    &mut self.ffn_act,
-                                    &mut self.expert_slots,
-                                    &handle.gate,
-                                    &handle.up,
-                                    &handle.down,
-                                    e_inter,
-                                    RowSpan {
-                                        in_row: row,
-                                        out_row: slot,
-                                        n_rows: 1,
-                                    },
-                                )?;
-                            }
+                // VRAM-resident experts first. They need nothing from the
+                // RAM store: going through `get_many` for them (as this loop
+                // used to, for the whole union) re-read from disk any expert
+                // the RAM LRU had evicted while it stayed resident in VRAM.
+                // Each handle is used immediately — before the next upload,
+                // whose eviction could free it. Their routing heat is still
+                // recorded, since the VRAM hot-pinning tier and the other
+                // learning features are fed from the store's heat map.
+                to_fetch.clear();
+                vram_hits.clear();
+                for &e in union.iter() {
+                    match self.vram_cache.lookup((layer_idx, e)) {
+                        Some(handle) => {
+                            self.apply_streamed_expert(
+                                &routes,
+                                e,
+                                &handle,
+                                e_inter,
+                                top_k,
+                                filled_slots,
+                            )?;
+                            vram_hits.push(e);
                         }
+                        None => to_fetch.push(e),
                     }
-                    // `cached` (and its `Arc`s) drop here, before the next
-                    // chunk's `get_many`.
+                }
+                store.record_routed(layer_idx, vram_hits, speculative);
+
+                // The rest stream from the RAM store in budget-sized chunks,
+                // each chunk's `Arc`s dropped before the next fetch, exactly
+                // as the CPU reference `model::moe::fill_union_expert_slots`
+                // does. Holding the whole union alive would defeat
+                // `chunk_union_by_budget`, which packs against the LRU tier's
+                // HEADROOM precisely because externally-referenced victims
+                // cannot be reclaimed (`store.rs`'s `chunk_union_by_budget`
+                // comment).
+                //
+                // `get_many_each` hands each expert over on THIS thread as
+                // soon as it is available — RAM-resident ones at once,
+                // missing ones as their reads land — so its upload and
+                // kernels are queued while the remaining reads are still in
+                // flight, instead of after the whole chunk has been read.
+                for chunk in store.chunk_union_by_budget(layer_idx, to_fetch) {
+                    store
+                        .get_many_each(layer_idx, &chunk, speculative, &mut |pos, c| {
+                            let e = chunk[pos];
+                            let handle = {
+                                let mut uploader = match self.upload_ring.as_mut() {
+                                    Some(ring) => {
+                                        super::vram_uploader::GpuExpertUploader::with_ring(
+                                            &mut self.weights,
+                                            ring,
+                                        )
+                                    }
+                                    None => super::vram_uploader::GpuExpertUploader::new(
+                                        &mut self.weights,
+                                    ),
+                                };
+                                self.vram_cache
+                                    .get_or_upload((layer_idx, e), &c.expert, &mut uploader)
+                                    .map_err(|e| format!("vram cache: {e}"))?
+                            };
+                            self.apply_streamed_expert(
+                                &routes,
+                                e,
+                                &handle,
+                                e_inter,
+                                top_k,
+                                filled_slots,
+                            )
+                            .map_err(|e| e.to_string())
+                        })
+                        .map_err(|e| {
+                            BackendError::OperationFailed(format!("stream get_many: {e}"))
+                        })?;
+                    // The chunk's `Arc`s dropped with `get_many_each`'s
+                    // return value, before the next chunk's fetch.
                 }
 
                 // Reduce each row's slots in ITS OWN selection order with
@@ -2571,11 +2611,7 @@ impl DeepSeekGpuInference {
                 for (row, (idx, w)) in routes.iter().enumerate() {
                     for (position, (_id, &we)) in idx.iter().zip(w.iter()).enumerate() {
                         let slot = row * top_k + position;
-                        // `debug_assert!` would still TYPE-CHECK its
-                        // operand in release, where `filled_slots` does
-                        // not exist, so the whole statement is gated.
-                        #[cfg(debug_assertions)]
-                        assert!(
+                        debug_assert!(
                             filled_slots[slot],
                             "layer {layer_idx}: expert slot {slot} (row {row}, \
                              position {position}) was never written by the union \
@@ -2585,6 +2621,7 @@ impl DeepSeekGpuInference {
                         self.scale_add_slot(we, row, slot, hidden_size)?;
                     }
                 }
+                self.moe_scratch = scratch;
             } else {
                 // Resident path (streaming off): nothing is fetched, so
                 // there is nothing to dedup. Straight per-row, per-position
@@ -3021,6 +3058,102 @@ impl DeepSeekGpuInference {
                 poisoned: false,
             });
         }
+        let cache = match self.alloc_sequence_cache() {
+            Ok(cache) => cache,
+            // The VRAM expert cache may have grown into the memory a new
+            // sequence's caches need. Give its LRU tier back — its experts
+            // are re-uploaded on demand — and retry once before failing the
+            // sequence. Frees are stream-ordered (and staging-ring uploads
+            // were allocated on the ring's copy stream), so wait for both
+            // streams first, or the retry may not see the memory yet.
+            // Only an allocation failure: any other error (e.g. a sticky
+            // context error) is returned as is, without flushing the cache.
+            Err(BackendError::AllocationFailed(_)) if self.expert_store.is_some() => {
+                let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+                self.vram_cache.evict_all_lru(&mut uploader);
+                if let Some(ring) = self.upload_ring.as_ref() {
+                    ring.synchronize()?;
+                }
+                self.stream
+                    .synchronize()
+                    .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))?;
+                self.alloc_sequence_cache()?
+            }
+            Err(e) => return Err(e),
+        };
+        // The default expert budget was sized for the caches that existed
+        // when it was derived. Re-derive it now that another sequence's set
+        // is resident, so the cache does not refill into memory that no
+        // longer exists and then flush itself on every failed upload.
+        // (Released sequences' memory is picked up at the next admission or
+        // sequence start — nothing re-derives on release.) The pinned
+        // sub-tier keeps its quarter of the budget, so a tight moment does
+        // not shrink it for good.
+        self.rederive_expert_vram_budget();
+        Ok(cache)
+    }
+
+    /// Re-derive a default expert budget from the VRAM free now (counting
+    /// what the cache holds as its own). A no-op without streaming, for an
+    /// explicit budget, or while released. Waits for the compute stream and
+    /// the staging ring's copy stream first: frees are stream-ordered and do
+    /// not count as free until they have run.
+    fn rederive_expert_vram_budget(&mut self) {
+        if self.expert_store.is_none() {
+            return;
+        }
+        let synced = self
+            .upload_ring
+            .as_ref()
+            .map_or(Ok(()), |ring| ring.synchronize())
+            .and_then(|()| {
+                self.stream
+                    .synchronize()
+                    .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+            });
+        if let Err(e) = synced {
+            tracing::warn!("sync before re-deriving the expert budget failed: {e}");
+            return;
+        }
+        self.vram_cache
+            .rederive_budget(super::vram_uploader::free_device_memory(
+                self.stream.context(),
+            ));
+    }
+
+    /// Test seam: the next per-sequence cache allocation fails as if VRAM
+    /// were exhausted, exercising `take_sequence_cache`'s evict-and-retry.
+    #[doc(hidden)]
+    pub fn fail_next_sequence_cache_alloc(&mut self) {
+        self.fail_next_sequence_cache_alloc = true;
+    }
+
+    /// Current byte budget of the streamed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_budget(&self) -> u64 {
+        self.vram_cache.budget()
+    }
+
+    /// Current pinned sub-tier budget of the streamed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_pin_budget(&self) -> u64 {
+        self.vram_cache.pin_budget()
+    }
+
+    /// Test seam: overwrite the current budget WITHOUT making it explicit,
+    /// so the next sequence admission's re-derivation is observable.
+    #[doc(hidden)]
+    pub fn set_default_expert_vram_budget_for_test(&mut self, bytes: u64) {
+        self.vram_cache.set_budgets(bytes, bytes / 4);
+    }
+
+    /// Allocate a fresh, zeroed K/V (+ DSA key) cache set for one sequence.
+    fn alloc_sequence_cache(&mut self) -> BackendResult<GpuSequenceCache> {
+        if std::mem::take(&mut self.fail_next_sequence_cache_alloc) {
+            return Err(BackendError::AllocationFailed(
+                "injected sequence-cache allocation failure (test seam)".into(),
+            ));
+        }
         let alloc = |n: usize| -> BackendResult<CudaSlice<f32>> {
             self.stream
                 .alloc_zeros::<f32>(n.max(1))
@@ -3260,6 +3393,55 @@ impl DeepSeekGpuInference {
             &(n as i32)
         )
         .map_err(|e| BackendError::OperationFailed(format!("scale_add: {e}")))
+    }
+
+    /// Apply streamed routed expert `e` (resident on the device as
+    /// `handle`) to EVERY `(row, position)` of `routes` that routes to it,
+    /// writing each result into that pair's own indexed slot
+    /// (`row * top_k + position`) rather than accumulating it as it arrives.
+    /// Slot writes are indexed, so the order experts arrive in (VRAM hits
+    /// first, then the RAM store's chunks in read-completion order) cannot
+    /// reorder any row's reduce — that runs afterwards in selection order
+    /// per row, bit-identically to a per-row loop. Marks each written slot
+    /// in `filled`.
+    fn apply_streamed_expert(
+        &mut self,
+        routes: &[(Vec<usize>, Vec<f32>)],
+        e: usize,
+        handle: &super::vram_uploader::ExpertVramNames,
+        e_inter: usize,
+        top_k: usize,
+        filled: &mut [bool],
+    ) -> BackendResult<()> {
+        for (row, (idx, _w)) in routes.iter().enumerate() {
+            for (position, &id) in idx.iter().enumerate() {
+                if id != e {
+                    continue;
+                }
+                let slot = row * top_k + position;
+                filled[slot] = true;
+                swiglu_ffn(
+                    &self.kernels,
+                    &self.weights,
+                    &self.stream,
+                    &self.h_norm,
+                    &mut self.ffn_gate,
+                    &mut self.ffn_up,
+                    &mut self.ffn_act,
+                    &mut self.expert_slots,
+                    &handle.gate,
+                    &handle.up,
+                    &handle.down,
+                    e_inter,
+                    RowSpan {
+                        in_row: row,
+                        out_row: slot,
+                        n_rows: 1,
+                    },
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// `ffn_accum[row] += w * expert_slots[slot]`.
@@ -3584,10 +3766,40 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn reset(&mut self) {
         self.pos = 0;
+        // A new sequence: size a default expert budget to the VRAM free now.
+        self.rederive_expert_vram_budget();
     }
 
     fn position(&self) -> usize {
         self.pos
+    }
+
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
+        self.vram_cache.restore();
+        // Frees are stream-ordered, possibly on another engine's streams
+        // (e.g. the model this one replaced): wait for every stream in the
+        // context, so the free-memory figure the budget is derived from
+        // counts them.
+        self.stream
+            .context()
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("context sync: {e}")))?;
+        self.rederive_expert_vram_budget();
+        Ok(())
+    }
+
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        let before = self.vram_cache.stats().resident_bytes;
+        let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+        self.vram_cache.release(&mut uploader);
+        let freed = before.saturating_sub(self.vram_cache.stats().resident_bytes);
+        if let Some(ring) = self.upload_ring.as_ref() {
+            ring.synchronize()?;
+        }
+        self.stream
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))?;
+        Ok(freed)
     }
 
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {

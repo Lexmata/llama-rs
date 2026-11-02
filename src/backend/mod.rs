@@ -117,6 +117,23 @@ pub trait Backend: Send + Sync {
     /// Quantized vector-matrix multiply (fused dequant + vec_mat for performance)
     fn vec_mat_q(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()>;
 
+    /// Two [`Self::vec_mat_q`]s that share the input vector
+    /// (`out_b = a @ b`, `out_c = a @ c`) — a SwiGLU expert's gate and up
+    /// projections. The default runs them one after the other; a backend
+    /// may run them concurrently, but each output must equal what its own
+    /// `vec_mat_q` call would produce.
+    fn vec_mat_q_pair(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        out_b: &mut Tensor,
+        c: &Tensor,
+        out_c: &mut Tensor,
+    ) -> BackendResult<()> {
+        self.vec_mat_q(a, b, out_b)?;
+        self.vec_mat_q(a, c, out_c)
+    }
+
     // =========================================================================
     // Position embeddings
     // =========================================================================
@@ -314,13 +331,35 @@ pub trait GpuInference: Send {
     /// Current sequence position (number of tokens processed so far).
     fn position(&self) -> usize;
 
-    /// VRAM expert-cache counters (spec §3), for backends that stream MoE
-    /// experts through a device-side cache. Default `None`; only the CUDA
-    /// DeepSeek fused path (`DeepSeekGpuInference`) overrides this. Lets
-    /// callers (tests, diagnostics) confirm the streamed path actually
-    /// uploaded/evicted experts rather than silently falling back.
+    /// VRAM expert-cache counters (spec §3), for backends that keep MoE
+    /// experts in a device-side cache. Default `None`; the CUDA engines with
+    /// a VRAM expert cache override this. Lets callers (tests, diagnostics)
+    /// confirm the cached path actually uploaded/evicted experts rather than
+    /// silently falling back.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         None
+    }
+
+    /// Give back device memory this engine holds only as a re-fillable cache
+    /// (the evictable tier of a VRAM expert cache), wait until it is
+    /// actually free, and keep it given back — the cache holds only the
+    /// expert in use — until [`Self::restore_device_caches`]. The engine
+    /// stays fully usable: experts are uploaded on demand. Called before
+    /// something else needs the memory, e.g. a server building a replacement
+    /// model while this one is still loaded and serving. Returns the bytes
+    /// of device memory it freed: 0 when the cache held nothing evictable (or
+    /// the engine has no such cache), in which case the hold is still in
+    /// place until restored. Default: nothing to release (`Ok(0)`).
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        Ok(0)
+    }
+
+    /// Undo [`Self::release_device_caches`] (e.g. the replacement model
+    /// failed to load), and re-size a cache budget that is derived from free
+    /// device memory to what is free now — also useful on its own, once
+    /// memory something else held has been freed. Default: nothing to do.
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
+        Ok(())
     }
 
     /// Whether this backend can serve [`Self::hidden_states`].
@@ -623,6 +662,40 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// reach them through the `dyn Model` handle without downcasting.
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
         self.gpu.lock().ok().and_then(|gpu| gpu.vram_cache_stats())
+    }
+
+    /// Delegates to the wrapped `GpuInference::release_device_caches`, and
+    /// reports the bytes it freed (0 if the release failed). Blocks until a
+    /// forward in progress on the engine finishes.
+    fn release_device_caches(&self) -> u64 {
+        match self.gpu.lock() {
+            Ok(mut gpu) => match gpu.release_device_caches() {
+                Ok(freed) => freed,
+                Err(e) => {
+                    tracing::warn!("releasing device caches failed: {e}");
+                    0
+                }
+            },
+            Err(_) => {
+                tracing::warn!("not releasing device caches: the GPU engine's lock is poisoned");
+                0
+            }
+        }
+    }
+
+    /// Delegates to the wrapped `GpuInference::restore_device_caches`.
+    /// Blocks until a forward in progress on the engine finishes.
+    fn restore_device_caches(&self) {
+        match self.gpu.lock() {
+            Ok(mut gpu) => {
+                if let Err(e) = gpu.restore_device_caches() {
+                    tracing::warn!("restoring device caches failed: {e}");
+                }
+            }
+            Err(_) => {
+                tracing::warn!("not restoring device caches: the GPU engine's lock is poisoned");
+            }
+        }
     }
 
     /// MTP speculative decoding driven by the wrapped engine's own

@@ -549,13 +549,31 @@ impl MoeExpert {
         let intermediate_dim = self.gate_proj.shape()[1];
         let hidden_dim = self.down_proj.shape()[1];
 
-        // Gate projection: x @ gate_proj
+        // Gate and up projections: x @ gate_proj, x @ up_proj. Both
+        // quantized/half → one `vec_mat_q_pair` (the CPU backend runs them
+        // concurrently); `vec_mat` only handles F32, so any F32 projection
+        // goes through the per-projection calls.
         let mut gate_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
-        if self.gate_proj.dtype() == DType::F32 {
-            backend.vec_mat(x, &self.gate_proj, &mut gate_out)?;
+        let mut up_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
+        if self.gate_proj.dtype() != DType::F32 && self.up_proj.dtype() != DType::F32 {
+            backend.vec_mat_q_pair(
+                x,
+                &self.gate_proj,
+                &mut gate_out,
+                &self.up_proj,
+                &mut up_out,
+            )?;
         } else {
-            backend.vec_mat_q(x, &self.gate_proj, &mut gate_out)?;
+            for (w, out) in [
+                (&self.gate_proj, &mut gate_out),
+                (&self.up_proj, &mut up_out),
+            ] {
+                if w.dtype() == DType::F32 {
+                    backend.vec_mat(x, w, out)?;
+                } else {
+                    backend.vec_mat_q(x, w, out)?;
+                }
+            }
         }
 
         // Clamped SwiGLU (DeepSeek V4, `Expert` in the reference
@@ -568,6 +586,7 @@ impl MoeExpert {
         // flips the sign of the product.
         if self.swiglu_limit > 0.0 {
             clamp_range(gate_out.as_f32_mut()?, f32::NEG_INFINITY, self.swiglu_limit);
+            clamp_range(up_out.as_f32_mut()?, -self.swiglu_limit, self.swiglu_limit);
         }
 
         // Apply activation to gate
@@ -580,18 +599,6 @@ impl MoeExpert {
             }
         } else {
             backend.silu(&gate_out, &mut gate_act)?;
-        }
-
-        // Up projection: x @ up_proj
-        let mut up_out = Tensor::zeros(vec![intermediate_dim], DType::F32);
-        // vec_mat only handles F32; vec_mat_q handles quantized AND half (F16/BF16)
-        if self.up_proj.dtype() == DType::F32 {
-            backend.vec_mat(x, &self.up_proj, &mut up_out)?;
-        } else {
-            backend.vec_mat_q(x, &self.up_proj, &mut up_out)?;
-        }
-        if self.swiglu_limit > 0.0 {
-            clamp_range(up_out.as_f32_mut()?, -self.swiglu_limit, self.swiglu_limit);
         }
 
         // Element-wise multiply
@@ -674,6 +681,100 @@ impl ExpertBank {
         }
     }
 
+    /// Run every routed expert in `ids` on the single-token input `x` and
+    /// return each one's output, indexed by selection POSITION (so
+    /// `out[p]` is expert `ids[p]`'s output — duplicates included).
+    ///
+    /// Experts run in parallel. For a streamed bank the compute is
+    /// overlapped with the fetch ([`ExpertStore::get_many_with`]): resident
+    /// experts start computing immediately and each missing expert starts
+    /// the moment its own read lands, so a decode step costs roughly
+    /// `max(fetch, compute)` rather than `fetch + compute`.
+    ///
+    /// Only the ORDER experts finish in varies; each output is written to its
+    /// own position slot, so a caller that reduces `out` in position order
+    /// gets bit-identical results to the sequential resolve-then-compute
+    /// path. `speculative` suppresses routing heat exactly like
+    /// [`Self::resolve_speculative`].
+    ///
+    /// [`ExpertStore::get_many_with`]: crate::model::streaming::ExpertStore::get_many_with
+    pub(crate) fn forward_routed(
+        &self,
+        ids: &[usize],
+        x: &Tensor,
+        backend: &dyn Backend,
+        speculative: bool,
+    ) -> Result<Vec<Vec<f32>>, crate::backend::BackendError> {
+        use crate::backend::BackendError;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        type Slot = std::sync::Mutex<Option<Vec<f32>>>;
+        let slots: Vec<Slot> = (0..ids.len())
+            .map(|_| std::sync::Mutex::new(None))
+            .collect();
+        // The first expert error is the result; once one is recorded the
+        // remaining experts skip their compute (it would be discarded).
+        let first_err: std::sync::Mutex<Option<BackendError>> = std::sync::Mutex::new(None);
+        let failed = AtomicBool::new(false);
+        let run = |position: usize, expert: &MoeExpert| {
+            if failed.load(Ordering::Relaxed) {
+                return;
+            }
+            match expert
+                .forward(x, backend)
+                .and_then(|t| Ok(t.as_f32()?.to_vec()))
+            {
+                Ok(v) => {
+                    *slots[position].lock().unwrap_or_else(|p| p.into_inner()) = Some(v);
+                }
+                Err(e) => {
+                    first_err
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_or_insert(e);
+                    failed.store(true, Ordering::Relaxed);
+                }
+            }
+        };
+        match self {
+            Self::Resident(v) => {
+                if let Some(&bad) = ids.iter().find(|&&id| id >= v.len()) {
+                    return Err(BackendError::InvalidArgument(format!(
+                        "routed expert {bad} out of range ({} experts)",
+                        v.len()
+                    )));
+                }
+                ids.par_iter()
+                    .enumerate()
+                    .for_each(|(position, &id)| run(position, &v[id]));
+            }
+            Self::Streamed {
+                store, layer_idx, ..
+            } => {
+                store
+                    .get_many_with(*layer_idx, ids, speculative, &|position, cached| {
+                        run(position, &cached.expert)
+                    })
+                    .map_err(BackendError::Streaming)?;
+            }
+        }
+        if let Some(e) = first_err.into_inner().unwrap_or_else(|p| p.into_inner()) {
+            return Err(e);
+        }
+        slots
+            .into_iter()
+            .enumerate()
+            .map(|(position, slot)| {
+                slot.into_inner()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .ok_or_else(|| {
+                        BackendError::Streaming(format!(
+                            "routed expert at position {position} was never computed"
+                        ))
+                    })
+            })
+            .collect()
+    }
+
     pub fn as_resident(&self) -> Option<&Vec<MoeExpert>> {
         match self {
             Self::Resident(v) => Some(v),
@@ -690,7 +791,9 @@ impl ExpertBank {
 
     /// Resolve the selected expert ids once, up front. For the streamed
     /// bank this performs the `get_many` fetch; for the resident bank it
-    /// borrows in place (no allocation).
+    /// borrows in place (no allocation). Public API for callers that run
+    /// the experts themselves; the crate's own forward paths use
+    /// `forward_routed`, which overlaps the fetch with compute.
     pub fn resolve(
         &self,
         ids: &[usize],
@@ -699,9 +802,11 @@ impl ExpertBank {
     }
 
     /// Like [`Self::resolve`], but a streamed fetch does NOT accumulate
-    /// routing heat (phase 7: MTP-aware heat exclusion). Used by the MTP
-    /// draft block, whose speculative expert accesses must warm the cache
-    /// without polluting the persisted usage profile. No effect on the
+    /// routing heat (phase 7: MTP-aware heat exclusion): for a caller that
+    /// runs the experts itself on a speculative (draft) path, whose expert
+    /// accesses must warm the cache without polluting the persisted usage
+    /// profile. The crate's own MTP draft path goes through
+    /// `forward_routed` with `speculative = true` instead. No effect on the
     /// resident bank.
     pub fn resolve_speculative(
         &self,
@@ -759,11 +864,19 @@ impl ResolvedExperts<'_> {
 /// `expert.forward(token_input)?.as_f32()?.to_vec()` and stores it at
 /// `slots[t][position]` (indexed `[token][position]`). Handles both bank
 /// arms:
-///   - `Resident`: index experts directly by id, no fetch.
+///   - `Resident`: index experts directly by id, no fetch; an out-of-range id
+///     is an `Err(BackendError::InvalidArgument)` (as in
+///     [`ExpertBank::forward_routed`]), never a panic.
 ///   - `Streamed`: order-preserving union dedup of the routed ids →
-///     `chunk_union_by_budget` → per-chunk `get_many` → id→`&MoeExpert` map →
-///     per-token/per-position slot-fill. Each chunk's Arcs drop before the
-///     next `get_many`, so the working-set budget (spec §2) is never exceeded.
+///     `chunk_union_by_budget` → per-chunk `get_many_with`, whose callback
+///     runs as each expert becomes available (resident ones at once, missing
+///     ones as their reads land, experts in parallel) and applies it to every
+///     (token, position) routed to it, writing each output into that
+///     position's own `Mutex` slot cell. The first forward error is recorded
+///     and the remaining callbacks stop computing (they return early); it is
+///     returned once the chunk's `get_many_with` completes. Each chunk's Arcs
+///     drop before the next chunk is fetched, so the working-set budget
+///     (spec §2) is never exceeded.
 ///
 /// Fill ORDER is irrelevant — these are indexed writes, not an accumulation —
 /// so the chunked/parallel fetch cannot reorder the caller's position-order
@@ -772,7 +885,7 @@ impl ResolvedExperts<'_> {
 /// has a shared-expert `gate_scale`; DeepSeek has none). Only the fetch +
 /// slot-fill lives here.
 ///
-/// `get_many`'s `String` error maps to `BackendError::Streaming`;
+/// `get_many_with`'s `String` error maps to `BackendError::Streaming`;
 /// `MoeExpert::forward`/`as_f32` already return `BackendError`. DeepSeek's
 /// caller wraps the whole result with `ModelError::Backend`, which is
 /// behavior-identical to its previous per-op `.map_err(ModelError::Backend)`
@@ -805,7 +918,13 @@ pub(crate) fn fill_union_expert_slots(
             // No fetch/chunking: index in place, fill each slot.
             for t in 0..n {
                 for (position, &id) in per_token_ids[t].iter().enumerate() {
-                    let out = experts[id].forward(token_inputs[t], backend)?;
+                    let expert = experts.get(id).ok_or_else(|| {
+                        crate::backend::BackendError::InvalidArgument(format!(
+                            "routed expert {id} out of range ({} experts)",
+                            experts.len()
+                        ))
+                    })?;
+                    let out = expert.forward(token_inputs[t], backend)?;
                     slots[t][position] = Some(out.as_f32()?.to_vec());
                 }
             }
@@ -828,25 +947,80 @@ pub(crate) fn fill_union_expert_slots(
             // union resident (spec §2). Each chunk's experts are applied to
             // every token/position routing to them, then the chunk's Arcs
             // are dropped before the next `get_many`.
+            //
+            // Within a chunk, each expert is applied to all of its routed
+            // tokens the moment it is available (`get_many_with`): resident
+            // experts at once, missing ones as their reads land, different
+            // experts in parallel. Each (token, position) slot is written by
+            // exactly one expert, so the fill order cannot change the result.
+            let slot_cells: Vec<Vec<std::sync::Mutex<Option<Vec<f32>>>>> = per_token_ids
+                .iter()
+                .map(|idx| idx.iter().map(|_| std::sync::Mutex::new(None)).collect())
+                .collect();
+            let first_err: std::sync::Mutex<Option<crate::backend::BackendError>> =
+                std::sync::Mutex::new(None);
+            // Set with `first_err`: lets other experts' callbacks stop
+            // computing outputs that will be discarded, without taking the
+            // error lock on every (token, position).
+            let failed = std::sync::atomic::AtomicBool::new(false);
             for chunk in store.chunk_union_by_budget(*layer_idx, &union) {
-                let fetched = store
-                    .get_many(*layer_idx, &chunk)
-                    .map_err(crate::backend::BackendError::Streaming)?;
-                let chunk_map: std::collections::HashMap<usize, &MoeExpert> = chunk
-                    .iter()
-                    .zip(fetched.iter())
-                    .map(|(&id, cached)| (id, &cached.expert))
-                    .collect();
-
-                for t in 0..n {
-                    for (position, &id) in per_token_ids[t].iter().enumerate() {
-                        if let Some(expert) = chunk_map.get(&id) {
-                            let out = expert.forward(token_inputs[t], backend)?;
-                            slots[t][position] = Some(out.as_f32()?.to_vec());
+                store
+                    .get_many_with(*layer_idx, &chunk, false, &|chunk_pos, cached| {
+                        use std::sync::atomic::Ordering;
+                        if failed.load(Ordering::Relaxed) {
+                            return;
                         }
-                    }
+                        let id = chunk[chunk_pos];
+                        // Every (token, position) this expert is routed to,
+                        // run in parallel: with a tight budget a chunk may
+                        // hold only an expert or two, and a batched prefill
+                        // routes many tokens to each — run serially, those
+                        // matvecs would leave most of the pool idle. Each
+                        // pair writes its own slot cell.
+                        let pairs: Vec<(usize, usize)> = (0..n)
+                            .flat_map(|t| {
+                                per_token_ids[t]
+                                    .iter()
+                                    .enumerate()
+                                    .filter(move |&(_, &rid)| rid == id)
+                                    .map(move |(position, _)| (t, position))
+                            })
+                            .collect();
+                        pairs.par_iter().for_each(|&(t, position)| {
+                            if failed.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let out = cached
+                                .expert
+                                .forward(token_inputs[t], backend)
+                                .and_then(|o| Ok(o.as_f32()?.to_vec()));
+                            match out {
+                                Ok(v) => {
+                                    *slot_cells[t][position]
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner()) = Some(v);
+                                }
+                                Err(e) => {
+                                    first_err
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get_or_insert(e);
+                                    failed.store(true, Ordering::Relaxed);
+                                }
+                            }
+                        });
+                    })
+                    .map_err(crate::backend::BackendError::Streaming)?;
+                if let Some(e) = first_err.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    return Err(e);
                 }
-                // `fetched` (and its Arcs) drop here.
+                // The chunk's Arcs dropped inside `get_many_with`'s return
+                // value above, before the next chunk is fetched.
+            }
+            for (t, row) in slot_cells.into_iter().enumerate() {
+                for (position, cell) in row.into_iter().enumerate() {
+                    slots[t][position] = cell.into_inner().unwrap_or_else(|p| p.into_inner());
+                }
             }
         }
     }
@@ -967,27 +1141,16 @@ impl MoeLayer {
                 Tensor::from_f32(&h_data[h_offset..h_offset + hidden_dim], vec![hidden_dim])?
             };
 
-            // Resolve this token's routed experts once, up front. For the
-            // streamed bank this is the get_many fetch (spec §1); for the
-            // resident bank it borrows in place (no allocation). `resolved`
-            // keeps streamed Arcs alive across the parallel compute below.
-            let resolved = self.experts.resolve(indices.as_slice())?;
+            // Run this token's routed experts in parallel. For the streamed
+            // bank the compute overlaps the get_many fetch (spec §1): a
+            // resident expert starts at once, a missing one as soon as its
+            // read lands. Outputs come back in selection order, so the
+            // position-order reduce below is unchanged.
+            let expert_outputs =
+                self.experts
+                    .forward_routed(indices.as_slice(), &token_input, backend, false)?;
 
-            // Run selected experts in parallel
-            let expert_results: Vec<(Vec<f32>, f32)> = indices
-                .par_iter()
-                .zip(weights.par_iter())
-                .enumerate()
-                .map(|(position, (&id, &weight))| {
-                    let expert = resolved.expert(position, id);
-                    let out = expert
-                        .forward(&token_input, backend)
-                        .expect("expert forward failed");
-                    (out.as_f32().unwrap().to_vec(), weight)
-                })
-                .collect();
-
-            for (expert_data, weight) in &expert_results {
+            for (expert_data, weight) in expert_outputs.iter().zip(weights.iter()) {
                 let out_slice = &mut output_data[b * hidden_dim..(b + 1) * hidden_dim];
                 for (o, &e) in out_slice.iter_mut().zip(expert_data.iter()) {
                     *o += weight * e;
@@ -1014,13 +1177,10 @@ impl MoeLayer {
                 let shared_results: Vec<Vec<f32>> = self
                     .shared_experts
                     .par_iter()
-                    .map(|expert| {
-                        let out = expert
-                            .forward(&token_input, backend)
-                            .expect("shared expert forward failed");
-                        out.as_f32().unwrap().to_vec()
+                    .map(|expert| -> Result<Vec<f32>, crate::backend::BackendError> {
+                        Ok(expert.forward(&token_input, backend)?.as_f32()?.to_vec())
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()?;
 
                 for shared_data in &shared_results {
                     let out_slice = &mut output_data[b * hidden_dim..(b + 1) * hidden_dim];
@@ -1666,25 +1826,28 @@ mod tests {
     /// could not discriminate: the tiny GGUF fixture has a stable top-2 per
     /// layer across all positions, so every token routes to the same
     /// experts and there's nothing for a per-token path to thrash on. Here
-    /// we control routing directly: 4 tokens, top-2 = {shared expert 0,
-    /// token-specific expert}, over an 8-expert fixture (`test_fixture_n(8)`,
+    /// we control routing directly: 4 tokens, top-2 = {token-specific expert
+    /// i+1, a shared expert reused by every OTHER token: 5 for tokens 0/2,
+    /// 6 for tokens 1/3}, over an 8-expert fixture (`test_fixture_n(8)`,
     /// hidden=4/ffn=8/F32 -> 384 disk bytes/expert) with `budget_bytes:
     /// Some(400)` (holds exactly ONE resident expert).
     ///
     /// Per-token path: each `forward` call fetches its token's 2-expert
-    /// selection in one `get_many`. Since only 1 expert fits resident,
-    /// expert 0 (shared by every token) is evicted after each token and
-    /// re-fetched (a miss) by the next token's call: 4 tokens x 2 ids = 8
-    /// misses total.
+    /// selection in one `get_many`. Eviction never drops the experts the
+    /// current call holds, so when token t's two experts are inserted the
+    /// only freeable victim is what token t-1 left resident; a shared expert
+    /// therefore never survives the token between its two uses, and every
+    /// access misses: 4 tokens x 2 ids = 8 misses. (A shared expert reused by
+    /// CONSECUTIVE tokens would legitimately stay cached — the SLRU keeps a
+    /// repeat-routed expert — which is why the sharing here alternates.)
     ///
-    /// Union path: `forward_batch` computes the deduped union {0,1,2,3,4}
-    /// (5 ids) up front and fetches it in budget-sized chunks (one expert
-    /// per chunk here). Each id appears exactly once in the union, so it is
+    /// Union path: `forward_batch` computes the deduped union {1..=6}
+    /// (6 ids) up front and fetches it in budget-sized chunks. Each id is
     /// fetched exactly once — applied to every token that routes to it while
-    /// resident, then dropped before the next chunk: 5 misses total.
+    /// resident: 6 misses.
     ///
-    /// 5 < 8: union strictly reduces fetch count under budget pressure that
-    /// forces the per-token path to re-fetch a shared expert repeatedly.
+    /// 6 < 8: union strictly reduces fetch count under budget pressure that
+    /// forces the per-token path to re-fetch shared experts.
     #[test]
     fn forward_batch_streamed_union_reduces_fetch_count_vs_per_token() {
         use crate::model::streaming::{
@@ -1708,16 +1871,17 @@ mod tests {
             renormalize_topk: true,
         };
 
-        // Router weights (expert-major, [hidden=4, num_experts=8]): expert 0
-        // scores 100 against ANY one-hot token (shared "always top-2"
-        // expert); expert (i+1) scores 1000 against token i only, 0 against
-        // the rest (token-specific expert). Experts 5..7 are never routed.
-        // Top-2 per token i is therefore unambiguously {i+1, 0}.
+        // Router weights (expert-major, [hidden=4, num_experts=8]): expert
+        // (i+1) scores 1000 against token i only (token-specific); expert 5
+        // scores 100 against tokens 0 and 2, expert 6 against tokens 1 and 3
+        // (shared, alternating); experts 0 and 7 are never routed. Top-2 per
+        // token i is therefore unambiguously {i+1, 5 + i % 2}.
         let hidden = 4usize;
+        let shared = |i: usize| 5 + i % 2;
         let mut router_w = vec![0f32; hidden * N_EXPERTS];
-        router_w[..hidden].fill(10.0); // expert 0 (row 0): shared across tokens
         for i in 0..N_TOKENS {
             router_w[(i + 1) * hidden + i] = 100.0; // expert i+1: token-i-only
+            router_w[shared(i) * hidden + i] = 10.0; // shared, every other token
         }
         let router = MoeRouter::from_weight(
             Tensor::from_f32(&router_w, vec![hidden, N_EXPERTS]).unwrap(),
@@ -1749,10 +1913,11 @@ mod tests {
             routed_sets.windows(2).any(|w| w[0] != w[1]),
             "routing must be diverse across tokens, got {routed_sets:?}"
         );
-        // And each set really is {0, i+1}, confirming the intended overlap
-        // (shared expert 0) plus per-token uniqueness (expert i+1).
+        // And each set really is {i+1, shared(i)}, confirming the intended
+        // overlap (alternating shared experts) plus per-token uniqueness.
         for (i, set) in routed_sets.iter().enumerate() {
-            let expected: std::collections::BTreeSet<usize> = [0, i + 1].into_iter().collect();
+            let expected: std::collections::BTreeSet<usize> =
+                [shared(i), i + 1].into_iter().collect();
             assert_eq!(*set, expected, "token {i} routed set");
         }
 
@@ -1819,10 +1984,10 @@ mod tests {
             );
         }
 
-        assert!(
-            misses_union < misses_per_token,
-            "expected union to issue strictly fewer fetches than per-token; \
-             misses_per_token={misses_per_token} misses_union={misses_union}"
+        assert_eq!(
+            (misses_per_token, misses_union),
+            (8, 6),
+            "per-token must re-fetch the shared experts; the union fetches each once"
         );
     }
 
@@ -2243,12 +2408,12 @@ mod tests {
         );
     }
 
-    /// Phase 7 (CAI-44) CPU-path seam: `ExpertBank::resolve_speculative` must
+    /// Phase 7 (CAI-44): the public `ExpertBank::resolve_speculative` must
     /// fetch through `get_many_speculative` (no heat) while `resolve` fetches
-    /// through `get_many` (heat). This is the exact line the MTP draft's CPU
-    /// chain (DeepSeekMoe::forward_speculative -> resolve_speculative) depends
-    /// on; the store-level unit tests cover the primitive, but nothing else
-    /// pins that the bank threads the speculative flag to the right store call.
+    /// through `get_many` (heat). The forward paths no longer resolve (they
+    /// run `forward_routed`, pinned by
+    /// `forward_routed_speculative_does_not_record_heat`); this keeps the
+    /// public resolve pair honest.
     #[test]
     fn expert_bank_resolve_speculative_does_not_record_heat() {
         use crate::model::streaming::{
@@ -2298,6 +2463,88 @@ mod tests {
         );
     }
 
+    /// Phase 7 (CAI-44), the last link of the MTP draft's CPU chain: a
+    /// speculative `ExpertBank::forward_routed` must reach the store without
+    /// recording routing heat, while a committed one records it. (The whole
+    /// chain from `DeepSeekMoeLayer::forward_speculative` is pinned by
+    /// `deepseek_moe`'s `forward_speculative_records_no_heat_and_forward_does`.)
+    #[test]
+    fn forward_routed_speculative_does_not_record_heat() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // repin > 0 activates the learning cache so heat is recorded.
+                repin: 1,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs);
+        let bank = ExpertBank::Streamed {
+            store: Arc::clone(&store),
+            layer_idx: 0,
+            num_experts: 4,
+        };
+        let backend = CpuBackend::new();
+        // The fixture's experts are hidden = 4.
+        let x = Tensor::from_f32(&[0.1f32, -0.2, 0.3, 0.05], vec![4]).unwrap();
+
+        bank.forward_routed(&[0], &x, &backend, false).unwrap();
+        bank.forward_routed(&[1], &x, &backend, true).unwrap();
+        bank.forward_routed(&[0], &x, &backend, true).unwrap();
+
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "a committed forward_routed earns heat; a speculative one of the \
+             same expert must not raise it"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "an expert run only speculatively must record no heat"
+        );
+    }
+
+    /// A shared expert whose forward fails makes `MoeLayer::forward` return
+    /// `Err` (like a routed one) instead of panicking.
+    #[test]
+    fn a_failing_shared_expert_is_an_error_not_a_panic() {
+        let backend = CpuBackend::new();
+        let config = MoeConfig {
+            num_experts: 4,
+            num_experts_per_token: 2,
+            expert_hidden_dim: 16,
+            num_shared_experts: 1,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: true,
+            renormalize_topk: true,
+        };
+        let mut layer = MoeLayer::new(8, config);
+        let input = Tensor::from_f32(&[0.1f32; 8], vec![8]).unwrap();
+        assert!(
+            layer.forward(&input, &backend).is_ok(),
+            "the same layer with a well-formed shared expert succeeds"
+        );
+        // A down projection of the wrong width: [3, 5] instead of [16, 8].
+        layer.shared_experts[0].down_proj = Tensor::from_f32(&[0.0f32; 15], vec![3, 5]).unwrap();
+        // Only the shared expert changed, so its error is the one returned.
+        assert!(layer.forward(&input, &backend).is_err());
+        assert!(
+            layer.shared_experts[0].forward(&input, &backend).is_err(),
+            "the mis-shaped shared expert fails on its own"
+        );
+    }
+
     /// Task 4 (V41 MoE): `ExpertExecutor` is object-safe — Plan 3's remote
     /// impl slots behind `&dyn ExpertExecutor` without touching callers.
     #[test]
@@ -2319,5 +2566,306 @@ mod tests {
             exec.run_experts(&[1.0, 2.0], &[0], &[1.0]).unwrap(),
             vec![2.0, 4.0]
         );
+    }
+
+    /// `[k, n]` column-major Q8_0 tensor of `w` (`W[i, j] = w[i + j * k]`)
+    /// and its dequantized f32 values in the same layout.
+    fn q8_0_matrix(w: &[f32], k: usize, n: usize) -> (Tensor, Vec<f32>) {
+        use crate::tensor::quant::{dequantize_q8_0, quantize_q8_0};
+        let mut bytes = Vec::new();
+        let mut deq = vec![0.0f32; k * n];
+        for (c, chunk) in w.as_chunks::<32>().0.iter().enumerate() {
+            let block = quantize_q8_0(chunk);
+            let out: &mut [f32; 32] = (&mut deq[c * 32..(c + 1) * 32]).try_into().unwrap();
+            dequantize_q8_0(&block, out);
+            bytes.extend_from_slice(bytemuck::bytes_of(&block));
+        }
+        (Tensor::new(bytes, vec![k, n], DType::Q8_0).unwrap(), deq)
+    }
+
+    /// `y[j] = sum_i x[i] * W[i, j]` in f64 for a `[k, n]` column-major `w`.
+    fn vec_mat_f64(x: &[f64], w: &[f32], k: usize, n: usize) -> Vec<f64> {
+        (0..n)
+            .map(|j| (0..k).map(|i| x[i] * f64::from(w[i + j * k])).sum())
+            .collect()
+    }
+
+    /// The mixed gate/up path of `MoeExpert::forward` — one projection F32
+    /// (`vec_mat`), the other quantized (`vec_mat_q`), so the paired
+    /// `vec_mat_q_pair` is NOT taken — matches an f64 SwiGLU over the
+    /// dequantized weights, for both orientations, with a quantized down
+    /// projection.
+    #[test]
+    fn expert_forward_mixed_f32_and_quantized_matches_reference() {
+        let (hidden, inter) = (64usize, 32usize);
+        let wave = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((seed * 131 + i * 7) % 97) as f32 - 48.0) * 0.004)
+                .collect()
+        };
+        let gate_w = wave(1, hidden * inter);
+        let up_w = wave(2, hidden * inter);
+        let down_w = wave(3, inter * hidden);
+        let (down_q, down_deq) = q8_0_matrix(&down_w, inter, hidden);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.21).sin()).collect();
+        let xt = Tensor::from_f32(&x, vec![hidden]).unwrap();
+        let backend = CpuBackend::new();
+        let x64: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+
+        for quantized_gate in [true, false] {
+            let (gate_q, gate_deq) = q8_0_matrix(&gate_w, hidden, inter);
+            let (up_q, up_deq) = q8_0_matrix(&up_w, hidden, inter);
+            let (gate_proj, gate_ref, up_proj, up_ref) = if quantized_gate {
+                (
+                    gate_q,
+                    gate_deq,
+                    Tensor::from_f32(&up_w, vec![hidden, inter]).unwrap(),
+                    up_w.clone(),
+                )
+            } else {
+                (
+                    Tensor::from_f32(&gate_w, vec![hidden, inter]).unwrap(),
+                    gate_w.clone(),
+                    up_q,
+                    up_deq,
+                )
+            };
+            let expert = MoeExpert {
+                gate_proj,
+                up_proj,
+                down_proj: down_q.clone(),
+                use_gelu: false,
+                swiglu_limit: 0.0,
+            };
+            let got = expert.forward(&xt, &backend).unwrap();
+            let got = got.as_f32().unwrap();
+
+            let g = vec_mat_f64(&x64, &gate_ref, hidden, inter);
+            let u = vec_mat_f64(&x64, &up_ref, hidden, inter);
+            let h: Vec<f64> = g
+                .iter()
+                .zip(&u)
+                .map(|(&g, &u)| g / (1.0 + (-g).exp()) * u)
+                .collect();
+            let want = vec_mat_f64(&h, &down_deq, inter, hidden);
+            assert_eq!(got.len(), hidden);
+            for (j, (&o, &w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (f64::from(o) - w).abs() <= 1e-5 + w.abs() * 1e-4,
+                    "quantized_gate={quantized_gate} out[{j}]: got {o}, want {w}"
+                );
+            }
+        }
+    }
+
+    /// The clamped SwiGLU on the paired path — gate and up both quantized, so
+    /// `vec_mat_q_pair` runs them together (the DeepSeek V4/V4.1 expert
+    /// path) — clamps `up` to `[-limit, limit]` and `gate` to at most
+    /// `limit`, matching an f64 reference over the dequantized weights.
+    #[test]
+    fn expert_forward_paired_quantized_swiglu_clamp_matches_reference() {
+        let (hidden, inter) = (64usize, 32usize);
+        let limit = 0.05f32;
+        let wave = |seed: usize, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((seed * 131 + i * 7) % 97) as f32 - 48.0) * 0.004)
+                .collect()
+        };
+        let (gate_q, gate_deq) = q8_0_matrix(&wave(1, hidden * inter), hidden, inter);
+        let (up_q, up_deq) = q8_0_matrix(&wave(2, hidden * inter), hidden, inter);
+        let (down_q, down_deq) = q8_0_matrix(&wave(3, inter * hidden), inter, hidden);
+        let x: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.21).sin()).collect();
+        let expert = MoeExpert {
+            gate_proj: gate_q,
+            up_proj: up_q,
+            down_proj: down_q,
+            use_gelu: false,
+            swiglu_limit: limit,
+        };
+        let backend = CpuBackend::new();
+        let got = expert
+            .forward(&Tensor::from_f32(&x, vec![hidden]).unwrap(), &backend)
+            .unwrap();
+        let got = got.as_f32().unwrap();
+
+        let x64: Vec<f64> = x.iter().map(|&v| f64::from(v)).collect();
+        let l = f64::from(limit);
+        let g = vec_mat_f64(&x64, &gate_deq, hidden, inter);
+        let u = vec_mat_f64(&x64, &up_deq, hidden, inter);
+        assert!(
+            g.iter().any(|&v| v > l) && u.iter().any(|&v| v.abs() > l),
+            "the inputs must exercise both clamps"
+        );
+        let h: Vec<f64> = g
+            .iter()
+            .zip(&u)
+            .map(|(&g, &u)| {
+                let g = g.min(l);
+                let u = u.clamp(-l, l);
+                g / (1.0 + (-g).exp()) * u
+            })
+            .collect();
+        let want = vec_mat_f64(&h, &down_deq, inter, hidden);
+        for (j, (&o, &w)) in got.iter().zip(&want).enumerate() {
+            assert!(
+                (f64::from(o) - w).abs() <= 1e-6 + w.abs() * 1e-4,
+                "out[{j}]: got {o}, want {w}"
+            );
+        }
+    }
+
+    /// On a streamed bank, an expert's own forward error comes back from
+    /// `forward_routed` as that error (not the "never computed" fallback).
+    #[test]
+    fn forward_routed_streamed_expert_error_is_returned() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs);
+        let bank = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: 4,
+        };
+        // The fixture's experts are hidden = 4; a 3-wide input fails them.
+        let x = Tensor::from_f32(&[0.1f32, 0.2, 0.3], vec![3]).unwrap();
+        let err = bank
+            .forward_routed(&[0, 1, 2], &x, &CpuBackend::new(), false)
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("never computed"),
+            "the expert's own error is returned: {err}"
+        );
+    }
+
+    /// `forward_routed` refuses an out-of-range id on a resident bank with
+    /// `InvalidArgument` (no panic, no partial result); on success each
+    /// output is its selection position's expert's; and an expert's own
+    /// forward error is returned as itself (the first one recorded) — not
+    /// the "never computed" fallback, which a resident bank cannot reach
+    /// (every position is run before the slots are read; only a streamed
+    /// store that skipped a callback could leave one empty).
+    #[test]
+    fn forward_routed_resident_errors() {
+        use crate::backend::BackendError;
+        let layer = test_moe_layer_resident();
+        let backend = CpuBackend::new();
+        let x = Tensor::from_f32(&[0.25f32; HIDDEN], vec![HIDDEN]).unwrap();
+
+        let err = layer
+            .experts
+            .forward_routed(&[0, 4], &x, &backend, false)
+            .unwrap_err();
+        match err {
+            BackendError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains("routed expert 4 out of range (4 experts)"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+
+        let ok = layer
+            .experts
+            .forward_routed(&[3, 1], &x, &backend, false)
+            .unwrap();
+        assert_eq!(ok.len(), 2);
+        let experts = layer.experts.as_resident().unwrap();
+        for (out, id) in ok.iter().zip([3usize, 1]) {
+            let want = experts[id].forward(&x, &backend).unwrap();
+            assert_eq!(
+                out.as_slice(),
+                want.as_f32().unwrap(),
+                "position order: expert {id}"
+            );
+        }
+
+        let bad_x = Tensor::from_f32(&[0.25f32; HIDDEN + 1], vec![HIDDEN + 1]).unwrap();
+        let err = layer
+            .experts
+            .forward_routed(&[3, 1], &bad_x, &backend, false)
+            .unwrap_err();
+        assert!(
+            !err.to_string().contains("never computed"),
+            "an expert's forward error must surface as itself, got {err}"
+        );
+    }
+
+    /// The batched/union fill's resident arm returns `InvalidArgument` for
+    /// an out-of-range routed id (it used to index `experts[id]` and panic),
+    /// matching `forward_routed`.
+    #[test]
+    fn fill_union_expert_slots_resident_out_of_range_id_is_err() {
+        use crate::backend::BackendError;
+        let layer = test_moe_layer_resident();
+        let backend = CpuBackend::new();
+        let x = Tensor::from_f32(&[0.5f32; HIDDEN], vec![HIDDEN]).unwrap();
+        let inputs = [&x, &x];
+        let ids = vec![vec![0usize, 1], vec![2, 9]];
+        // A panic (the old unchecked `experts[id]`) fails this test too.
+        let err = fill_union_expert_slots(&layer.experts, &ids, &inputs, &backend).unwrap_err();
+        match err {
+            BackendError::InvalidArgument(msg) => {
+                assert!(
+                    msg.contains("routed expert 9 out of range (4 experts)"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected InvalidArgument, got {other:?}"),
+        }
+        // In-range ids still fill every slot.
+        let ok_ids = vec![vec![0usize, 1], vec![2, 3]];
+        let slots = fill_union_expert_slots(&layer.experts, &ok_ids, &inputs, &backend).unwrap();
+        assert!(slots.iter().flatten().all(Option::is_some));
+    }
+
+    /// The streamed union fill returns an expert forward error (here a token
+    /// input of the wrong width) as `Err` — the first error recorded, after
+    /// which the remaining callbacks stop computing — never a partial fill.
+    #[test]
+    fn fill_union_expert_slots_streamed_forward_error_is_err() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture();
+        let backend = CpuBackend::new();
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(Arc::clone(&f))),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+        let bank = ExpertBank::Streamed {
+            store,
+            layer_idx: 0,
+            num_experts: specs.len(),
+        };
+        let good = Tensor::from_f32(&[0.5f32, -1.0, 2.0, 0.25], vec![4]).unwrap();
+        let bad = Tensor::from_f32(&[0.5f32; 5], vec![5]).unwrap();
+        let ids = vec![vec![0usize, 1], vec![1, 0], vec![0, 1]];
+
+        let ok = fill_union_expert_slots(&bank, &ids, &[&good, &good, &good], &backend).unwrap();
+        assert!(ok.iter().flatten().all(Option::is_some));
+
+        let err = fill_union_expert_slots(&bank, &ids, &[&good, &bad, &good], &backend);
+        assert!(err.is_err(), "a failing expert forward must fail the fill");
     }
 }

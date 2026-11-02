@@ -12,7 +12,8 @@ pub use config::{
     CacheMode, PrefetchMode, RequantMode, StreamingConfig, available_ram_bytes, parse_budget,
     streaming_config_from_flags,
 };
-pub(crate) use prefetch::{LoaderPool, PrefetchRequest, Priority};
+pub use prefetch::Priority;
+pub(crate) use prefetch::{LoaderPool, PrefetchRequest};
 pub use spec::{ExpertProj, ExpertSpec, Nvfp4Spec, TensorSpec};
 pub use store::{CachedExpert, ExpertStore, StoreStats, WeightSource};
 pub use usage::UsageFile;

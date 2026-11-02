@@ -82,6 +82,14 @@ pub struct GpuOnlyInference {
     moe_expert_gate: CudaSlice<f32>,
     moe_expert_up: CudaSlice<f32>,
     moe_expert_down: CudaSlice<f32>,
+    /// Routed experts kept on the device between tokens. MoE experts live in
+    /// host RAM and used to be re-uploaded on every token for every layer,
+    /// even when the same expert had just run; an expert found here is used
+    /// straight from VRAM. Sized from the VRAM left free once the rest of
+    /// the model is resident (see `from_model`).
+    expert_vram: crate::model::streaming::VramExpertCache<super::vram_uploader::ExpertVramNames>,
+    /// Whether any layer is MoE (gates `vram_cache_stats`).
+    has_moe: bool,
     // Per-layer flag: true if this layer has full attention
     has_gpu_attention: Vec<bool>,
     // Per-layer flag: true if this layer is DeltaNet
@@ -845,6 +853,18 @@ fn scaled_add_gpu(
 
 impl GpuOnlyInference {
     pub fn from_model(model: LlamaModel, max_seq_len: usize) -> BackendResult<Self> {
+        Self::from_model_with_expert_vram_budget(model, max_seq_len, None)
+    }
+
+    /// [`Self::from_model`] with an explicit byte cap for the routed-expert
+    /// VRAM cache (`--streaming-vram-budget`). `None` sizes it from the VRAM
+    /// free once the model is resident (three quarters of it, after 1 GiB of
+    /// headroom).
+    pub fn from_model_with_expert_vram_budget(
+        model: LlamaModel,
+        max_seq_len: usize,
+        expert_vram_budget: Option<u64>,
+    ) -> BackendResult<Self> {
         let (
             model_config,
             token_embedding,
@@ -1194,6 +1214,38 @@ impl GpuOnlyInference {
             moe_count,
         );
 
+        // Unlike the DeepSeek/V4 fused paths there is no 12 GiB cap (that is
+        // those paths' historical default for streamed checkpoints far larger
+        // than VRAM; here every expert is already in host RAM and the cache
+        // is the only consumer of the remaining VRAM) and no pinned sub-tier
+        // (nothing feeds this engine a routing-heat map to pin from).
+        //
+        // VRAM for routed experts kept between tokens: the caller's cap if
+        // given, else three quarters of what is still free once every
+        // resident weight, cache and scratch buffer above is allocated, after
+        // 1 GiB of headroom for per-token allocations. If the query fails the
+        // budget is 0, which degrades to the old upload-per-token behaviour
+        // (the cache always keeps the expert it just uploaded until the next
+        // upload).
+        // A derived budget is re-derived at every sequence start (`reset`)
+        // and on `restore_device_caches`, so memory freed later (e.g. by a
+        // model this one replaced) is picked up.
+        let expert_vram = match expert_vram_budget {
+            Some(b) => crate::model::streaming::VramExpertCache::new(b, 0),
+            None => crate::model::streaming::VramExpertCache::new_derived(
+                super::vram_uploader::free_device_memory(&ctx),
+                u64::MAX,
+                0,
+            ),
+        };
+        let has_moe = layers.iter().any(|l| l.moe().is_some());
+        if has_moe {
+            tracing::info!(
+                "MoE expert VRAM cache: {:.1} GiB",
+                expert_vram.budget() as f64 / (1u64 << 30) as f64
+            );
+        }
+
         Ok(Self {
             ctx,
             stream,
@@ -1240,6 +1292,8 @@ impl GpuOnlyInference {
             moe_expert_gate,
             moe_expert_up,
             moe_expert_down,
+            expert_vram,
+            has_moe,
             has_gpu_attention,
             is_deltanet,
             is_mamba,
@@ -1254,6 +1308,37 @@ impl GpuOnlyInference {
             m2_y_normed: m2_y_normed_buf,
             m2_config_gpu: m2_config_gpu_buf,
         })
+    }
+
+    /// Override the routed-expert VRAM budget (sized from free VRAM at
+    /// load) with an explicit one, never re-derived. Takes effect at the
+    /// next upload. Exists so tests can exercise eviction on models far
+    /// smaller than any real VRAM.
+    #[doc(hidden)]
+    pub fn set_expert_vram_budget(&mut self, bytes: u64) {
+        self.expert_vram.set_explicit_budget(bytes);
+    }
+
+    /// Current byte budget of the routed-expert VRAM cache.
+    #[doc(hidden)]
+    pub fn expert_vram_budget(&self) -> u64 {
+        self.expert_vram.budget()
+    }
+
+    /// Re-derive a default (free-VRAM-derived) expert budget from what is
+    /// free now. A no-op for an explicit budget or while released. Waits for
+    /// the stream first: frees are stream-ordered (experts evicted by the
+    /// last token) and do not count as free until they have run.
+    fn rederive_expert_vram_budget(&mut self) {
+        if !self.has_moe {
+            return;
+        }
+        if let Err(e) = self.stream.synchronize() {
+            tracing::warn!("sync before re-deriving the expert budget failed: {e}");
+            return;
+        }
+        self.expert_vram
+            .rederive_budget(super::vram_uploader::free_device_memory(&self.ctx));
     }
 
     pub fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
@@ -1338,6 +1423,8 @@ impl GpuOnlyInference {
 
     pub fn reset(&mut self) {
         self.pos = 0;
+        // A new sequence: size a default expert budget to the VRAM free now.
+        self.rederive_expert_vram_budget();
         // Zero DeltaNet states
         for cs in self.dn_conv_states.iter_mut().flatten() {
             let len = cs.len();
@@ -2667,33 +2754,25 @@ impl GpuOnlyInference {
             })?;
             let expert = &residents[expert_idx];
 
-            // Upload expert weights to GPU scratch store (transposed for kernels)
-            let gate_name = format!("{}.moe_scratch.gate", prefix);
-            let up_name = format!("{}.moe_scratch.up", prefix);
-            let down_name = format!("{}.moe_scratch.down", prefix);
-
-            super::dequant_weights::upload_expert_weight_to_store(
-                &mut self.weights,
-                &gate_name,
-                &expert.gate_proj,
-            )?;
-            super::dequant_weights::upload_expert_weight_to_store(
-                &mut self.weights,
-                &up_name,
-                &expert.up_proj,
-            )?;
-            super::dequant_weights::upload_expert_weight_to_store(
-                &mut self.weights,
-                &down_name,
-                &expert.down_proj,
-            )?;
+            // The expert's device copy: straight from the VRAM cache when it
+            // ran recently, otherwise uploaded (transposed for the kernels)
+            // into the cache, evicting the least recently used experts as
+            // needed. The handle is used right away, before the next upload
+            // could evict it.
+            let names = {
+                let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+                self.expert_vram
+                    .get_or_upload((layer_idx, expert_idx), expert, &mut uploader)
+                    .map_err(BackendError::OperationFailed)?
+            };
+            let (gate_name, up_name, down_name) = (&names.gate, &names.up, &names.down);
 
             // Gate projection: hidden_norm → moe_expert_gate
             linear_gpu(
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &gate_name,
+                gate_name,
                 None,
                 &self.hidden_norm,
                 &mut self.moe_expert_gate,
@@ -2712,7 +2791,7 @@ impl GpuOnlyInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &up_name,
+                up_name,
                 None,
                 &self.hidden_norm,
                 &mut self.moe_expert_up,
@@ -2733,7 +2812,7 @@ impl GpuOnlyInference {
                 &self.kernels,
                 &self.weights,
                 &self.stream,
-                &down_name,
+                down_name,
                 None,
                 &self.moe_expert_down,
                 &mut self.moe_expert_out,
@@ -2854,6 +2933,37 @@ impl GpuOnlyInference {
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for GpuOnlyInference {
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        let before = self.expert_vram.stats().resident_bytes;
+        let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
+        self.expert_vram.release(&mut uploader);
+        let freed = before.saturating_sub(self.expert_vram.stats().resident_bytes);
+        self.stream
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))?;
+        Ok(freed)
+    }
+
+    fn restore_device_caches(&mut self) -> BackendResult<()> {
+        self.expert_vram.restore();
+        // Frees are stream-ordered, possibly on another engine's streams
+        // (e.g. the model this one replaced): wait for every stream in the
+        // context, so the free-memory figure the budget is derived from
+        // counts them.
+        self.stream
+            .context()
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("context sync: {e}")))?;
+        self.rederive_expert_vram_budget();
+        Ok(())
+    }
+
+    /// The routed-expert VRAM cache's counters (`None` for a model without
+    /// MoE layers).
+    fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {
+        self.has_moe.then(|| self.expert_vram.stats())
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         GpuOnlyInference::forward(self, token_id)
     }

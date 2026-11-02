@@ -2076,8 +2076,10 @@ impl DeepSeekV41Layer {
     /// `config.num_experts_per_token` from the `expert_used_count`
     /// metadata — never a hardcoded 6). The router and bias are
     /// dequantized per call; resident experts split per call (cloned
-    /// tensors) while streamed experts resolve through the layer's
-    /// [`ExpertBank`] via `get_many` — both accumulate identically.
+    /// tensors) while streamed experts run through the layer's
+    /// [`ExpertBank::forward_routed`] (in parallel, each expert's compute
+    /// overlapping the fetch of the others) — both accumulate identically,
+    /// in selection order.
     /// `layer_idx` names the split experts
     /// (`blk.{i}.ffn_*_exps.{e}.weight`) so a future GPU weight store can
     /// dispatch them per layer.
@@ -2110,15 +2112,15 @@ impl DeepSeekV41Layer {
             swiglu_limit: V41_SWIGLU_LIMIT,
         };
         if let Some(bank) = self.expert_bank.as_ref() {
-            let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
             let x_t = Tensor::from_f32(x, vec![hidden])?;
+            // Routed experts run in parallel; a streamed bank overlaps their
+            // compute with the fetch (`ExpertBank::forward_routed`). Outputs
+            // come back in selection order and are reduced in that order.
+            let ys = bank
+                .forward_routed(&idx, &x_t, backend, false)
+                .map_err(ModelError::Backend)?;
             let mut out = vec![0.0f32; hidden];
-            for (position, (&id, &w)) in idx.iter().zip(weights.iter()).enumerate() {
-                let y = resolved
-                    .expert(position, id)
-                    .forward(&x_t, backend)
-                    .map_err(ModelError::Backend)?;
-                let y = y.as_f32()?;
+            for (y, &w) in ys.iter().zip(weights.iter()) {
                 for (o, &e) in out.iter_mut().zip(y.iter()) {
                     *o += w * e;
                 }
@@ -3847,8 +3849,9 @@ impl DeepSeekV41Model {
     /// hoisted router/bias, run the selected experts plus the shared
     /// expert through the stock [`LocalExpertExecutor`]. Resident layers
     /// union-split the newly selected experts from the fused tensors;
-    /// streamed layers resolve them through the [`ExpertBank`] (`get_many`
-    /// fetch) — both accumulate in selection order, identically.
+    /// streamed layers run them through [`ExpertBank::forward_routed`] (in
+    /// parallel, compute overlapping the fetch) — both accumulate in
+    /// selection order, identically.
     /// `top_k` rides the config (`expert_used_count`), never a constant.
     ///
     /// `n_exp`/`inter` ride the caller rather than the config so the DSpark
@@ -3911,15 +3914,15 @@ impl DeepSeekV41Model {
         }
         let hidden = self.config.hidden_size;
         if let Some(bank) = layer.expert_bank.as_ref() {
-            let resolved = bank.resolve(&idx).map_err(ModelError::Backend)?;
             let f_t = Tensor::from_f32(f, vec![hidden])?;
+            // Routed experts run in parallel; a streamed bank overlaps their
+            // compute with the fetch (`ExpertBank::forward_routed`). Outputs
+            // come back in selection order and are reduced in that order.
+            let ys = bank
+                .forward_routed(&idx, &f_t, backend, false)
+                .map_err(ModelError::Backend)?;
             let mut out = vec![0.0f32; hidden];
-            for (position, (&id, &w)) in idx.iter().zip(weights.iter()).enumerate() {
-                let y = resolved
-                    .expert(position, id)
-                    .forward(&f_t, backend)
-                    .map_err(ModelError::Backend)?;
-                let y = y.as_f32()?;
+            for (y, &w) in ys.iter().zip(weights.iter()) {
                 for (o, &e) in out.iter_mut().zip(y.iter()) {
                     *o += w * e;
                 }

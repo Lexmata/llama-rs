@@ -72,11 +72,14 @@ pub struct StreamingConfig {
     /// behavior (no background loader pool).
     pub prefetch: PrefetchMode,
     /// VRAM cap for the CUDA hybrid expert cache (`--streaming-vram-budget`),
-    /// in bytes. `None` = let the DeepSeek GPU path use its default, a fixed
-    /// 12 GiB cap (device-aware free-VRAM sizing is not yet implemented; on
-    /// GPUs with <24 GB VRAM this default can over-commit — pass an explicit
-    /// value on smaller cards). Ignored entirely on non-CUDA builds and on
-    /// the CPU streaming path.
+    /// in bytes. Also caps the general CUDA engine's routed-expert cache
+    /// (read even when streaming is not `enabled`: the architectures that
+    /// engine serves refuse GPU streaming). `None` = the default: three
+    /// quarters of the VRAM free once the model is loaded plus what the
+    /// cache holds (after 1 GiB of headroom), re-derived at each new
+    /// sequence, at most 12 GiB on the DeepSeek/V4 fused paths. Ignored on
+    /// non-CUDA builds and on the CPU path. A local `llama-rs-server` always
+    /// uses the default.
     pub vram_budget: Option<u64>,
 }
 
@@ -189,7 +192,16 @@ pub fn streaming_config_from_flags(
     if cache_mode == CacheMode::ViewOnly && prefetch_mode != PrefetchMode::Off {
         return Err("prefetch requires the LRU cache (drop --streaming-cache off)".to_string());
     }
+    // A percentage would be resolved against host RAM, not the device's
+    // memory — e.g. `50%` on a 128 GB host with a 24 GB card would be a
+    // 64 GB "VRAM" budget. Accept sizes and byte counts only.
     let vram_budget = match vram_budget {
+        Some(b) if b.trim().ends_with('%') => {
+            return Err(format!(
+                "--streaming-vram-budget takes a size (e.g. 18G, 512M) or a byte count, \
+                 not a percentage: {b}"
+            ));
+        }
         Some(b) => Some(parse_budget(b, available_ram)?),
         None => None,
     };
@@ -553,7 +565,7 @@ mod tests {
 
     #[test]
     fn vram_budget_flag_parses() {
-        // Present: parsed as a byte budget (G/M/bytes/percent via parse_budget).
+        // Present: parsed as a byte budget (G/M/bytes via parse_budget).
         let c = streaming_config_from_flags(
             true,
             None,
@@ -576,6 +588,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.vram_budget, None);
+
+        // A percentage (which would be of host RAM, not VRAM) is refused.
+        let err = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            None,
+            None,
+            0,
+            "off",
+            Some("50%"),
+            1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a percentage"), "{err}");
 
         // Bad value is a startup error, not a silent default.
         assert!(

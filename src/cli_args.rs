@@ -46,7 +46,10 @@ pub struct StreamingArgs {
     #[arg(long, value_name = "SIZE")]
     pub streaming_budget: Option<String>,
 
-    /// Loader threads for streaming fetches.
+    /// Threads reading streamed experts: the size of the demand-read I/O
+    /// pool and, with --streaming-prefetch on, of the prefetch loader pool
+    /// and its I/O pool (up to 3× this many threads; they mostly wait on
+    /// the disk).
     #[arg(long, default_value_t = 8)]
     pub streaming_io_threads: usize,
 
@@ -82,11 +85,17 @@ pub struct StreamingArgs {
     #[arg(long, default_value = "off")]
     pub streaming_prefetch: String,
 
-    /// VRAM budget for the CUDA hybrid expert cache: "18G", "512M", or
-    /// bytes. Only used with --gpu + --streaming on a DeepSeek model.
-    /// Default: a fixed 12 GiB cap (device-aware free-VRAM sizing is not
-    /// yet implemented). On GPUs with <24 GB VRAM the default can
-    /// over-commit — pass an explicit value on smaller cards.
+    /// VRAM budget for the CUDA expert cache: "18G", "512M", or bytes. Used
+    /// with --gpu: by the DeepSeek/V4 fused paths with --streaming, and as
+    /// the cap on the general CUDA engine's (Qwen3-MoE/Qwen3Next) routed-
+    /// expert cache (those architectures refuse --gpu --streaming, so it
+    /// applies without --streaming); the DeepSeek-V4.1 hybrid engine has no
+    /// VRAM expert cache and ignores it. Default: three quarters of the VRAM
+    /// free once the model is loaded plus what the cache holds (after 1 GiB
+    /// of headroom), re-derived at each new sequence, at most 12 GiB on the
+    /// DeepSeek/V4 paths. `llama-rs run` only: a local llama-rs-server
+    /// always uses the default (the server accepts the flag only with
+    /// --distributed, where shards apply it).
     #[arg(long, value_name = "SIZE")]
     pub streaming_vram_budget: Option<String>,
 }

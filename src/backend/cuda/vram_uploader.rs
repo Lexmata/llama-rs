@@ -50,28 +50,49 @@
 //! optimization, not a correctness requirement) — the ring is strictly
 //! additive on top of it.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 /// Device handle for one uploaded expert: the three scratch tensor names the
-/// fused MoE matmul resolves against in `GpuWeightStore`. Cheap to clone
-/// (three short `String`s) so `VramExpertCache::get_or_upload` can hand back
-/// an owned copy without holding a borrow across the subsequent `swiglu_ffn`.
+/// fused MoE matmul resolves against in `GpuWeightStore`, behind one `Arc`.
+/// Every VRAM-cache hit (`VramExpertCache::lookup` / `get_or_upload`) hands
+/// back an owned clone so no borrow is held across the subsequent
+/// `swiglu_ffn`; sharing the names makes that clone a single reference-count
+/// bump instead of three `String` allocations per hit. Derefs to
+/// [`ExpertVramNameSet`], so `handle.gate` etc. read as before.
 #[derive(Debug, Clone)]
-pub struct ExpertVramNames {
+pub struct ExpertVramNames(Arc<ExpertVramNameSet>);
+
+/// The scratch tensor names of one uploaded expert (see [`ExpertVramNames`]).
+#[derive(Debug)]
+pub struct ExpertVramNameSet {
     pub gate: String,
     pub up: String,
     pub down: String,
 }
 
-use std::sync::Arc;
+impl Deref for ExpertVramNames {
+    type Target = ExpertVramNameSet;
+
+    fn deref(&self) -> &ExpertVramNameSet {
+        &self.0
+    }
+}
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 
-use crate::model::streaming::{
-    CachedExpert, DeviceUploader, ProjectionSink, upload_projections_transactional,
-};
+use crate::model::streaming::{DeviceUploader, ProjectionSink, upload_projections_transactional};
 
 use super::dequant_weights::{
     GpuWeightStore, upload_expert_weight_to_store, upload_expert_weight_via_ring,
 };
+
+/// Device memory free right now, or `None` if the driver cannot say. What
+/// the expert caches' derived budgets are sized from (see
+/// `streaming::derived_expert_budget`).
+pub(crate) fn free_device_memory(ctx: &CudaContext) -> Option<u64> {
+    ctx.mem_get_info().ok().map(|(free, _)| free as u64)
+}
 
 /// A bounded ring of pinned-host staging buffers feeding a dedicated copy
 /// stream, so cache entries stay pageable and are memcpy'd into a staging
@@ -148,6 +169,14 @@ impl StagingRing {
         })
     }
 
+    /// Block until every upload enqueued on the copy stream has completed
+    /// (and frees enqueued there have taken effect).
+    pub fn synchronize(&self) -> Result<(), crate::backend::BackendError> {
+        self.copy_stream.synchronize().map_err(|e| {
+            crate::backend::BackendError::OperationFailed(format!("copy stream sync: {e}"))
+        })
+    }
+
     /// Max bytes a single `upload_bytes` call can stage. Tensors larger than
     /// this fall back to the synchronous path (`upload_expert_weight_via_ring`
     /// in `dequant_weights.rs`).
@@ -171,11 +200,23 @@ impl StagingRing {
     /// redundant. With `num_slots > 1` the synchronize below still overlaps
     /// with compute/copies on the other slots.
     pub fn upload_bytes(&mut self, bytes: &[u8]) -> Result<CudaSlice<u8>, String> {
-        if bytes.len() > self.slot_bytes {
+        self.upload_with(bytes.len(), |dst| dst.copy_from_slice(bytes))
+    }
+
+    /// [`Self::upload_bytes`], but `fill` writes the `len` bytes straight
+    /// into the pinned staging slot (it must write all of them), so a caller
+    /// that has to reshape the bytes anyway — the quantized block transpose
+    /// — does it in the same pass instead of into a temporary that is then
+    /// copied here.
+    pub fn upload_with(
+        &mut self,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<CudaSlice<u8>, String> {
+        if len > self.slot_bytes {
             return Err(format!(
-                "upload_bytes: {} bytes exceeds ring slot size {}",
-                bytes.len(),
-                self.slot_bytes
+                "staging-ring upload: {} bytes exceeds ring slot size {}",
+                len, self.slot_bytes
             ));
         }
         let idx = self.next;
@@ -199,14 +240,14 @@ impl StagingRing {
             let host = slot
                 .as_mut_slice()
                 .map_err(|e| format!("pinned slot view (slot {idx}): {e}"))?;
-            host[..bytes.len()].copy_from_slice(bytes);
+            fill(&mut host[..len]);
         }
         let host_view = slot
             .as_slice()
             .map_err(|e| format!("pinned slot view (slot {idx}): {e}"))?;
         let device_slice = self
             .copy_stream
-            .clone_htod(&host_view[..bytes.len()])
+            .clone_htod(&host_view[..len])
             .map_err(|e| format!("async H2D (slot {idx}): {e}"))?;
 
         // Arm slot `idx`'s reuse guard: the next call that picks this slot
@@ -255,11 +296,11 @@ impl<'a> GpuExpertUploader<'a> {
     /// `blk.*`/`output*` names).
     fn names(key: (usize, usize)) -> ExpertVramNames {
         let (l, e) = key;
-        ExpertVramNames {
+        ExpertVramNames(Arc::new(ExpertVramNameSet {
             gate: format!("__stream.{l}.{e}.gate"),
             up: format!("__stream.{l}.{e}.up"),
             down: format!("__stream.{l}.{e}.down"),
-        }
+        }))
     }
 
     fn upload_one(&mut self, name: &str, tensor: &crate::tensor::Tensor) -> Result<(), String> {
@@ -305,17 +346,56 @@ impl DeviceUploader for GpuExpertUploader<'_> {
     fn upload(
         &mut self,
         key: (usize, usize),
-        expert: &CachedExpert,
+        expert: &crate::model::moe::MoeExpert,
     ) -> Result<ExpertVramNames, String> {
         let names = Self::names(key);
         upload_projections_transactional(
             self,
-            (&names.gate, &expert.expert.gate_proj),
-            (&names.up, &expert.expert.up_proj),
-            (&names.down, &expert.expert.down_proj),
+            (&names.gate, &expert.gate_proj),
+            (&names.up, &expert.up_proj),
+            (&names.down, &expert.down_proj),
         )
         .map_err(|e| format!("vram upload {e} {key:?}"))?;
         Ok(names)
+    }
+
+    /// Refuse an expert with a projection no upload path can take (see
+    /// `upload_supported`) before the cache mistakes the failure for VRAM
+    /// pressure and flushes its LRU tier to retry.
+    fn validate(&self, expert: &crate::model::moe::MoeExpert) -> Result<(), String> {
+        use super::dequant_weights::upload_supported;
+        for (what, t) in [
+            ("gate", &expert.gate_proj),
+            ("up", &expert.up_proj),
+            ("down", &expert.down_proj),
+        ] {
+            if !upload_supported(t) {
+                return Err(format!(
+                    "expert {what} projection has dtype {:?}, which no GPU upload path supports",
+                    t.dtype()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// What the upload really allocates: projections without a quantized
+    /// kernel are stored as f32 on the device.
+    fn device_bytes(&self, expert: &crate::model::moe::MoeExpert) -> u64 {
+        use super::dequant_weights::uploaded_device_bytes;
+        uploaded_device_bytes(&expert.gate_proj)
+            + uploaded_device_bytes(&expert.up_proj)
+            + uploaded_device_bytes(&expert.down_proj)
+    }
+
+    /// Device frees are stream-ordered — on the store's stream, and (for
+    /// staging-ring uploads) the ring's copy stream — so wait for both
+    /// before the degrade retry allocates again.
+    fn settle(&mut self) {
+        if let Some(ring) = self.ring.as_deref() {
+            let _ = ring.synchronize();
+        }
+        let _ = self.store.stream().synchronize();
     }
 
     fn free(&mut self, handle: &ExpertVramNames) {

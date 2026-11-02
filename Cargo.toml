@@ -161,6 +161,11 @@ fancy-regex = "0.18.0"
 prost-build = "0.14"
 tonic-prost-build = "0.14"
 
+[target.'cfg(unix)'.dependencies]
+# Positional reads into uninitialized buffers (`io::read_vec_at`) on the
+# expert-streaming hot path.
+libc = "0.2"
+
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3.10"

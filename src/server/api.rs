@@ -83,16 +83,16 @@ pub struct DistributedServing {
 }
 
 /// The model-side state of a server, however it was loaded.
-struct LoadedModel {
-    model: Arc<dyn Model>,
-    tokenizer: Tokenizer,
-    config: ModelConfig,
-    backend: Arc<dyn Backend>,
-    chat_template: ChatTemplate,
+pub(super) struct LoadedModel {
+    pub(super) model: Arc<dyn Model>,
+    pub(super) tokenizer: Tokenizer,
+    pub(super) config: ModelConfig,
+    pub(super) backend: Arc<dyn Backend>,
+    pub(super) chat_template: ChatTemplate,
     /// Jinja renderer, tool-call format and end-of-turn ids from the
     /// checkpoint. Carried here rather than rebuilt in `build_app_state`
     /// because only the load paths hold the `GgufFile` it comes from.
-    chat_setup: crate::chat::ChatSetup,
+    pub(super) chat_setup: crate::chat::ChatSetup,
     /// The shards' per-sequence KV cap, when this is a distributed model:
     /// the server must not admit more concurrent requests than the cluster
     /// can hold sequences for, or the extra ones evict each other mid-answer.
@@ -101,7 +101,35 @@ struct LoadedModel {
 
 /// Load the checkpoint on this node, exactly as the server always has.
 fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::error::Error>> {
-    let gguf = GgufFile::open(&config.model_path)?;
+    load_local_model_from(&config.model_path, config.max_context_len, config.use_gpu)
+        .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
+
+/// A GPU engine failed to initialise for an otherwise loadable model (the
+/// error `select_model_and_backend` returns). Distinguished from the other
+/// load errors so a hot reload can tell a failure that freeing device memory
+/// might fix from one that would just fail again.
+#[derive(Debug)]
+pub(crate) struct GpuInitError(pub(crate) String);
+
+impl std::fmt::Display for GpuInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GpuInitError {}
+
+/// [`load_local_model`] from its three inputs, shared with the hot reload
+/// (`handlers::reload_model_from_path`) so a reload loads exactly as startup
+/// does: same context clamp (`max_context_len`, 0 = the model's native
+/// length), same per-architecture builder and engine choice.
+pub(super) fn load_local_model_from(
+    model_path: &str,
+    max_context_len: usize,
+    use_gpu: bool,
+) -> Result<LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
+    let gguf = GgufFile::open(model_path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     tracing::info!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
 
@@ -118,10 +146,10 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         chat_setup.tool_format
     );
 
-    let mut loader = ModelLoader::load(&config.model_path)?;
+    let mut loader = ModelLoader::load(model_path)?;
 
-    if config.max_context_len > 0 {
-        let ctx_len = config.max_context_len;
+    if max_context_len > 0 {
+        let ctx_len = max_context_len;
         let native = loader.config().max_seq_len;
         let clamped = ctx_len.min(native);
         loader.config_mut().max_seq_len = clamped;
@@ -142,9 +170,9 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     // the CLI does, instead of failing here with a generic tensor lookup.
     if loader.architecture() == crate::model::Architecture::Qwen4Exp {
         let engine_config = EngineConfig {
-            model_path: config.model_path.clone(),
-            use_gpu: config.use_gpu,
-            max_context_len: (config.max_context_len > 0).then_some(config.max_context_len),
+            model_path: model_path.to_string(),
+            use_gpu,
+            max_context_len: (max_context_len > 0).then_some(max_context_len),
             ..EngineConfig::default()
         };
         let parts = Engine::load(engine_config)?.into_parts();
@@ -163,7 +191,8 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu);
+    let (model, backend) =
+        select_model_and_backend(model, &model_config, use_gpu).map_err(GpuInitError)?;
     Ok(LoadedModel {
         model,
         tokenizer,
@@ -339,6 +368,13 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         tool_format: RwLock::new(loaded.chat_setup.tool_format),
         eog_ids: RwLock::new(loaded.chat_setup.eog_ids),
         add_bos: RwLock::new(loaded.chat_setup.add_bos),
+        reload_lock: tokio::sync::Mutex::new(()),
+        swap_lock: RwLock::new(()),
+        max_context_len: config.max_context_len,
+        #[cfg(test)]
+        fail_reload_loads: std::sync::atomic::AtomicUsize::new(0),
+        #[cfg(test)]
+        reload_events: std::sync::Mutex::new(Vec::new()),
     }))
 }
 
@@ -413,8 +449,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
             loop {
                 stream.recv().await;
                 tracing::info!("SIGHUP received: reloading model...");
-                let path = state_for_signal.model_path.read().await.clone();
-                match handlers::reload_model_from_path(&state_for_signal, &path).await {
+                match handlers::reload_current_model(&state_for_signal).await {
                     Ok((name, ctx)) => {
                         tracing::info!("Model reloaded via SIGHUP: {} (ctx={})", name, ctx);
                     }
@@ -529,6 +564,9 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// A served model and the backend it runs with.
+pub(crate) type SelectedModel = (Arc<dyn Model>, Arc<dyn Backend>);
+
 /// Select the model implementation and backend for a locally loaded model.
 ///
 /// When GPU is available and enabled, creates a [`GpuModelWrapper`] that runs
@@ -538,11 +576,15 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 ///
 /// When GPU is disabled (or unavailable), the raw `LlamaModel` is used with
 /// a `CpuBackend` that performs every operation on the host.
+///
+/// `Err` when a GPU engine's init fails: the model was consumed by it, so
+/// there is nothing to fall back to. The caller decides what that means —
+/// a failed startup, or (on a hot reload) keeping the current model.
 pub(crate) fn select_model_and_backend(
     model: crate::model::LlamaModel,
     config: &ModelConfig,
     requested_gpu: bool,
-) -> (Arc<dyn Model>, Arc<dyn Backend>) {
+) -> Result<SelectedModel, String> {
     // `requested_gpu` is `ServerConfig::use_gpu`, which the binary builds
     // from `--gpu` OR `[model] gpu` -- both, because either one alone said
     // "run on the GPU" and honouring only the flag made a config file's
@@ -556,10 +598,10 @@ pub(crate) fn select_model_and_backend(
 
     if !use_gpu {
         tracing::info!("GPU disabled (no --gpu flag and LLAMA_GPU not set or 0)");
-        return (
+        return Ok((
             Arc::new(model),
             Arc::new(crate::backend::cpu::CpuBackend::new()),
-        );
+        ));
     }
 
     #[allow(unused_variables)]
@@ -588,15 +630,16 @@ pub(crate) fn select_model_and_backend(
                     );
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: CUDA GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "CUDA GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         } else {
@@ -615,15 +658,16 @@ pub(crate) fn select_model_and_backend(
                     tracing::info!("Using full GPU inference on Vulkan");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: Vulkan GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "Vulkan GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         }
@@ -638,15 +682,16 @@ pub(crate) fn select_model_and_backend(
                     tracing::info!("Using full GPU inference on Metal");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: Metal GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "Metal GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         }
@@ -660,15 +705,16 @@ pub(crate) fn select_model_and_backend(
                     tracing::info!("Using full GPU inference on DX12");
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
+                    return Ok((
                         Arc::new(wrapper),
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
+                    ));
                 }
                 Err(e) => {
-                    tracing::error!("FATAL: DX12 GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                    return Err(format!(
+                        "DX12 GPU inference init failed: {e} (the model was consumed by \
+                         the attempt; run without --gpu / LLAMA_GPU=1 to use the CPU)"
+                    ));
                 }
             }
         }
@@ -687,8 +733,8 @@ pub(crate) fn select_model_and_backend(
     }
 
     tracing::warn!("Falling back to CPU");
-    (
+    Ok((
         Arc::new(model),
         Arc::new(crate::backend::cpu::CpuBackend::new()),
-    )
+    ))
 }

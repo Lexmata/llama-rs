@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 /// Whether a prefetch request is on the hot path (blocking the current
 /// forward pass) or purely speculative lookahead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Priority {
+pub enum Priority {
     /// Needed now — never cancelled by an epoch bump.
     Demand,
     /// Best-effort lookahead — dropped if stale (`epoch < current`) by the
@@ -27,6 +27,19 @@ pub(crate) struct PrefetchRequest {
     pub expert: usize,
     pub epoch: u64,
     pub priority: Priority,
+}
+
+/// What `LoaderPool::submit` did with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubmitOutcome {
+    /// A brand-new key was queued: a new job.
+    Queued,
+    /// A still-queued speculative job for the same key was promoted to
+    /// demand. The job already existed, so this is not a new submission.
+    Upgraded,
+    /// The request duplicated a job already queued or running and was
+    /// dropped.
+    Duplicate,
 }
 
 struct PoolState {
@@ -58,14 +71,34 @@ pub(crate) struct LoaderPool {
 }
 
 impl LoaderPool {
-    /// Spawn `n_workers` background threads that call `run(layer, expert)`
-    /// for each dequeued request. `run` must be safe to call concurrently
-    /// from multiple threads. A panic inside `run` is caught and ignored —
-    /// prefetch work is advisory, so a single bad fetch must not take down
-    /// a worker thread or the process.
-    pub(crate) fn new<F>(n_workers: usize, run: F) -> Self
+    /// Spawn up to `n_workers` background threads that call `run(layer,
+    /// expert)` for each dequeued request. `run` must be safe to call
+    /// concurrently from multiple threads. A panic inside `run` is caught and
+    /// ignored — prefetch work is advisory, so a single bad fetch must not
+    /// take down a worker thread or the process.
+    ///
+    /// Thread creation degrades instead of panicking: if the OS refuses a
+    /// worker, a warning is logged and the pool runs with the workers it got;
+    /// if it refuses every one, `None` is returned and the caller runs with
+    /// prefetch off (prefetch is advisory, a demand fetch stays correct).
+    pub(crate) fn new<F>(n_workers: usize, run: F) -> Option<Self>
     where
         F: Fn(usize, usize) + Send + Sync + 'static,
+    {
+        Self::with_spawner(n_workers, run, |i, body| {
+            std::thread::Builder::new()
+                .name(format!("llrs-prefetch-{i}"))
+                .spawn(body)
+        })
+    }
+
+    /// [`Self::new`] with the thread creation supplied by the caller, so a
+    /// test can make it fail. `spawn(i, body)` starts worker `i` running
+    /// `body`.
+    pub(super) fn with_spawner<F, S>(n_workers: usize, run: F, mut spawn: S) -> Option<Self>
+    where
+        F: Fn(usize, usize) + Send + Sync + 'static,
+        S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
     {
         let state = Arc::new(Mutex::new(PoolState {
             demand: VecDeque::new(),
@@ -77,20 +110,51 @@ impl LoaderPool {
         let cond = Arc::new(Condvar::new());
         let run = Arc::new(run);
 
-        let workers = (0..n_workers)
-            .map(|_| {
-                let state = Arc::clone(&state);
-                let cond = Arc::clone(&cond);
-                let run = Arc::clone(&run);
-                std::thread::spawn(move || Self::worker_loop(state, cond, run))
-            })
-            .collect();
+        let mut workers = Vec::with_capacity(n_workers);
+        for i in 0..n_workers {
+            let state = Arc::clone(&state);
+            let cond = Arc::clone(&cond);
+            let run = Arc::clone(&run);
+            match spawn(i, Box::new(move || Self::worker_loop(state, cond, run))) {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    tracing::warn!(
+                        "streaming: could not spawn prefetch worker {} of {n_workers} ({e}); \
+                         running with {}",
+                        i + 1,
+                        workers.len()
+                    );
+                    break;
+                }
+            }
+        }
+        if workers.is_empty() {
+            if n_workers > 0 {
+                tracing::warn!("streaming: no prefetch worker could be spawned; prefetch is off");
+            }
+            return None;
+        }
 
-        Self {
+        Some(Self {
             state,
             cond,
             workers,
-        }
+        })
+    }
+
+    /// Test-only: the number of worker threads the pool runs.
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Test-only: whether the pool has nothing queued and nothing running
+    /// (every submitted job has either been dropped or its callback has
+    /// returned).
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.demand.is_empty() && guard.speculative.is_empty() && guard.queued.is_empty()
     }
 
     fn worker_loop<F>(state: Arc<Mutex<PoolState>>, cond: Arc<Condvar>, run: Arc<F>)
@@ -165,11 +229,16 @@ impl LoaderPool {
     /// popped it and is running the callback) is a true no-op — the fetch is
     /// already happening and can't be reordered or un-cancelled after the
     /// fact.
-    pub(crate) fn submit(&self, req: PrefetchRequest) {
+    /// Returns what happened to the request: `Queued` for a brand-new key,
+    /// `Upgraded` when it promoted a still-queued speculative job of the
+    /// same key to demand (the job already existed, so this is NOT a new
+    /// submission), `Duplicate` when it duplicated a job already queued or
+    /// running, which is dropped.
+    pub(crate) fn submit(&self, req: PrefetchRequest) -> SubmitOutcome {
         let key = (req.layer, req.expert);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
 
-        let mut should_notify = false;
+        let mut outcome = SubmitOutcome::Duplicate;
         match guard.queued.get(&key).copied() {
             None => {
                 // Brand-new key: enqueue as requested.
@@ -178,7 +247,7 @@ impl LoaderPool {
                     Priority::Demand => guard.demand.push_back(key),
                     Priority::Speculative => guard.speculative.push_back(req),
                 }
-                should_notify = true;
+                outcome = SubmitOutcome::Queued;
             }
             Some(Priority::Speculative) if req.priority == Priority::Demand => {
                 // Priority upgrade — but only possible if the request is
@@ -193,20 +262,34 @@ impl LoaderPool {
                     guard.speculative.remove(pos);
                     guard.demand.push_back(key);
                     guard.queued.insert(key, Priority::Demand);
-                    should_notify = true;
+                    outcome = SubmitOutcome::Upgraded;
+                }
+            }
+            Some(Priority::Speculative) if req.priority == Priority::Speculative => {
+                // The same guess again. Still a duplicate — but if the queued
+                // job is from an older epoch, carry the newer epoch over to
+                // it: a worker would otherwise drop the old job as stale and
+                // the fresh guess, deduplicated against it, would be lost.
+                if let Some(queued) = guard
+                    .speculative
+                    .iter_mut()
+                    .find(|r| (r.layer, r.expert) == key)
+                {
+                    queued.epoch = queued.epoch.max(req.epoch);
                 }
             }
             Some(_) => {
                 // True duplicate: already queued/in-flight as Demand (any
-                // resubmission is a no-op), or already queued/in-flight as
-                // Speculative and resubmitted as Speculative again.
+                // resubmission is a no-op), or a speculative job already
+                // running.
             }
         }
 
         drop(guard);
-        if should_notify {
+        if outcome != SubmitOutcome::Duplicate {
             self.cond.notify_one();
         }
+        outcome
     }
 
     /// Advance the pool's epoch. Speculative requests still queued whose
@@ -217,6 +300,46 @@ impl LoaderPool {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.epoch += 1;
         guard.epoch
+    }
+
+    /// Drop every still-QUEUED speculative request for a layer BEFORE
+    /// `layer` (in-flight ones finish). Called when a demand fetch for
+    /// `layer` starts: the forward pass has moved past those layers for this
+    /// step, so a guess for one of them can no longer be used and its read
+    /// would only steal device bandwidth from the layers still to come.
+    /// Guesses for `layer` itself and later layers are kept — a later chunk
+    /// or token of the same layer may still need them. (A new forward step
+    /// cancels everything left over through the epoch.) Returns how many
+    /// were dropped.
+    ///
+    /// The queue is shared by every sequence using the owning store, and a
+    /// request does not record which sequence submitted it: when several
+    /// sequences share one store (e.g. concurrent server requests on one
+    /// streamed model), a demand fetch for `layer` by one sequence also
+    /// drops the still-queued guesses OTHER sequences made for earlier
+    /// layers, which they may not have reached yet. Those guesses are lost
+    /// (the other sequence's demand fetch reads the expert itself); this is
+    /// a throughput effect only, never a correctness one.
+    pub(crate) fn drop_speculative_before_layer(&self, layer: usize) -> usize {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.speculative.len();
+        if before == 0 {
+            return 0;
+        }
+        let PoolState {
+            speculative,
+            queued,
+            ..
+        } = &mut *guard;
+        speculative.retain(|r| {
+            if r.layer < layer {
+                queued.remove(&(r.layer, r.expert));
+                false
+            } else {
+                true
+            }
+        });
+        before - guard.speculative.len()
     }
 
     /// The pool's current epoch, read under the lock. New speculative
@@ -244,6 +367,102 @@ impl Drop for LoaderPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_speculative_before_layer_drops_only_earlier_layers_queued_guesses() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let gate = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (g, st, r) = (Arc::clone(&gate), Arc::clone(&started), Arc::clone(&ran));
+        let pool = LoaderPool::new(1, move |layer, expert| {
+            if (layer, expert) == (9, 9) {
+                st.store(true, Ordering::Release);
+                // Bounded: a test that never opens the gate must not wedge
+                // this worker (and `LoaderPool::drop`'s join) forever.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !g.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+            r.lock().unwrap().push((layer, expert));
+        })
+        .expect("one worker spawns");
+        // Declared after `pool`, so it drops first: an assertion failing
+        // before the gate is opened below still releases the parked worker
+        // before `LoaderPool::drop` joins it.
+        struct OpenOnDrop(Arc<AtomicBool>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _open_gate = OpenOnDrop(Arc::clone(&gate));
+        let req = |layer, expert, priority| PrefetchRequest {
+            layer,
+            expert,
+            epoch: 0,
+            priority,
+        };
+        // Park the only worker so everything below stays queued.
+        pool.submit(req(9, 9, Priority::Demand));
+        let t0 = std::time::Instant::now();
+        while !started.load(Ordering::Acquire) {
+            assert!(
+                t0.elapsed().as_secs() < 10,
+                "the worker never picked up the parking job"
+            );
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        assert_eq!(
+            pool.submit(req(2, 1, Priority::Speculative)),
+            SubmitOutcome::Queued,
+            "a new key is queued"
+        );
+        assert_eq!(
+            pool.submit(req(2, 1, Priority::Speculative)),
+            SubmitOutcome::Duplicate,
+            "a duplicate of a queued job is dropped (and reported so)"
+        );
+        // A demand resubmission of a still-queued guess upgrades the
+        // existing job — it is not a new one (the store counts only
+        // `Queued` as a submission) — and a further demand resubmission is
+        // a plain duplicate.
+        assert_eq!(
+            pool.submit(req(5, 7, Priority::Speculative)),
+            SubmitOutcome::Queued
+        );
+        assert_eq!(
+            pool.submit(req(5, 7, Priority::Demand)),
+            SubmitOutcome::Upgraded
+        );
+        assert_eq!(
+            pool.submit(req(5, 7, Priority::Demand)),
+            SubmitOutcome::Duplicate
+        );
+        pool.submit(req(3, 1, Priority::Speculative));
+        pool.submit(req(4, 1, Priority::Speculative));
+        pool.submit(req(2, 2, Priority::Speculative));
+        pool.submit(req(1, 5, Priority::Demand));
+        // Layer 3's demand fetch starts: layers 1-2's queued guesses are
+        // stale and dropped; layer 3's and 4's stay; demand work is untouched.
+        assert_eq!(pool.drop_speculative_before_layer(3), 2);
+        // A dropped key can be submitted again (its dedup entry is gone).
+        assert_eq!(
+            pool.submit(req(2, 2, Priority::Speculative)),
+            SubmitOutcome::Queued
+        );
+        gate.store(true, Ordering::Release);
+        let t0 = std::time::Instant::now();
+        while ran.lock().unwrap().len() < 6 && t0.elapsed().as_secs() < 10 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let mut got = ran.lock().unwrap().clone();
+        got.sort_unstable();
+        // The upgraded (5, 7) runs exactly once.
+        assert_eq!(got, vec![(1, 5), (2, 2), (3, 1), (4, 1), (5, 7), (9, 9)]);
+    }
 
     #[test]
     fn pool_runs_demand_before_speculative_and_cancels_stale() {
@@ -280,7 +499,8 @@ mod tests {
             }
             o2.lock().unwrap().push((layer, expert));
             r2.fetch_add(1, Ordering::SeqCst);
-        });
+        })
+        .expect("one worker spawns");
         let epoch0 = 0;
         // The blocker. Wait until the worker has actually picked it up, so the
         // submissions below cannot be popped before it.
@@ -372,7 +592,8 @@ mod tests {
                 g2.wait();
             }
             o2.lock().unwrap().push((layer, expert));
-        });
+        })
+        .expect("one worker spawns");
 
         // Submit a throwaway speculative request first: the lone worker
         // will pop and block on it (via the gate), holding the queue open
@@ -483,7 +704,8 @@ mod tests {
             // the FIFO order + barrier, not on timing.
             std::thread::sleep(std::time::Duration::from_millis(1));
             r2.lock().unwrap().push((l, e));
-        });
+        })
+        .expect("one worker spawns");
 
         // Throwaway job (distinct key, outside both ranges): the lone worker
         // pops it and blocks on the gate, holding the queue open for setup.
@@ -552,5 +774,112 @@ mod tests {
             );
         }
         drop(pool); // joins workers
+    }
+    /// Worker creation degrades instead of panicking: a refused worker
+    /// leaves the pool with the ones already spawned (which still run
+    /// jobs), and refusing every worker yields no pool at all.
+    #[test]
+    fn pool_degrades_when_worker_threads_cannot_be_spawned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refuse_from = |limit: usize| {
+            move |i: usize, body: Box<dyn FnOnce() + Send + 'static>| {
+                if i >= limit {
+                    Err(std::io::Error::other("refused"))
+                } else {
+                    std::thread::Builder::new().spawn(body)
+                }
+            }
+        };
+
+        assert!(LoaderPool::with_spawner(3, |_, _| {}, refuse_from(0)).is_none());
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&ran);
+        let pool = LoaderPool::with_spawner(
+            3,
+            move |_, _| {
+                r.fetch_add(1, Ordering::SeqCst);
+            },
+            refuse_from(1),
+        )
+        .expect("one worker spawned");
+        assert_eq!(pool.worker_count(), 1);
+        for e in 0..4 {
+            pool.submit(PrefetchRequest {
+                layer: 0,
+                expert: e,
+                epoch: 0,
+                priority: Priority::Demand,
+            });
+        }
+        let t0 = std::time::Instant::now();
+        while !pool.is_idle() {
+            assert!(t0.elapsed().as_secs() < 10, "the lone worker stalled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 4);
+    }
+
+    /// A speculative guess re-made in a newer epoch while the old job is
+    /// still queued is not lost: the queued job takes the newer epoch, so a
+    /// worker runs it instead of dropping it as stale.
+    #[test]
+    fn a_requeued_guess_from_a_newer_epoch_survives_the_epoch_bump() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        let gate = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let (g, st, r) = (Arc::clone(&gate), Arc::clone(&started), Arc::clone(&ran));
+        let pool = LoaderPool::new(1, move |layer, expert| {
+            if (layer, expert) == (9, 9) {
+                st.store(true, Ordering::Release);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !g.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_micros(50));
+                }
+            }
+            r.lock().unwrap().push((layer, expert));
+        })
+        .expect("one worker spawns");
+        struct OpenOnDrop(Arc<AtomicBool>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _open_gate = OpenOnDrop(Arc::clone(&gate));
+        let req = |layer, expert, epoch, priority| PrefetchRequest {
+            layer,
+            expert,
+            epoch,
+            priority,
+        };
+        // Park the only worker so the guess below stays queued.
+        pool.submit(req(9, 9, 0, Priority::Demand));
+        let t0 = std::time::Instant::now();
+        while !started.load(Ordering::Acquire) {
+            assert!(t0.elapsed().as_secs() < 10, "the worker never parked");
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        assert_eq!(
+            pool.submit(req(2, 1, 0, Priority::Speculative)),
+            SubmitOutcome::Queued
+        );
+        let epoch = pool.bump_epoch();
+        assert_eq!(
+            pool.submit(req(2, 1, epoch, Priority::Speculative)),
+            SubmitOutcome::Duplicate
+        );
+        gate.store(true, Ordering::Release);
+        let t0 = std::time::Instant::now();
+        while !ran.lock().unwrap().contains(&(2, 1)) {
+            assert!(
+                t0.elapsed().as_secs() < 10,
+                "the re-made guess was dropped as stale: {:?}",
+                ran.lock().unwrap()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 }

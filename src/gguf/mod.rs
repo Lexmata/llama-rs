@@ -305,6 +305,28 @@ impl GgufFile {
         crate::io::read_exact_at(file, buf, start)
     }
 
+    /// [`Self::read_tensor_range`] into a freshly allocated, never
+    /// zero-filled buffer of `len` bytes, as parallel `piece`-byte reads on
+    /// the current rayon pool (see [`crate::io::read_vec_at_parallel`];
+    /// `usize::MAX` = one read).
+    pub fn read_tensor_vec(
+        &self,
+        shard: usize,
+        offset: u64,
+        len: usize,
+        piece: usize,
+    ) -> Option<std::io::Result<Vec<u8>>> {
+        let file = self.files.get(shard)?;
+        let mmap_len = self.mmaps.get(shard)?.len();
+        let data_offset = *self.data_offsets.get(shard)?;
+        let start = data_offset.checked_add(offset)?;
+        let end = start.checked_add(len as u64)?;
+        if end > mmap_len as u64 {
+            return None;
+        }
+        crate::io::read_vec_at_parallel(file, len, start, piece)
+    }
+
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
         let info = self.data.get_tensor(name)?;
         self.tensor_bytes(info)

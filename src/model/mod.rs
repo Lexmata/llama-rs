@@ -778,14 +778,37 @@ pub trait Model: Send + Sync {
     /// VRAM expert-cache counters (spec §3) for streamed GPU MoE backends.
     /// Default `None`; `backend::GpuModelWrapper` overrides this by
     /// delegating to the wrapped `GpuInference::vram_cache_stats`, which in
-    /// turn is only non-`None` for the CUDA DeepSeek fused path
-    /// (`backend::cuda::deepseek_gpu::DeepSeekGpuInference`). Exposed so
+    /// turn is non-`None` for the CUDA engines with a VRAM expert cache: the
+    /// general engine (`gpu_only`, any MoE model), the DeepSeek fused path
+    /// and the V4 fused path (when streaming). Exposed so
     /// integration tests (and future diagnostics) can confirm a streamed
     /// run actually exercised the VRAM cache rather than silently falling
     /// back to a resident path.
     fn vram_cache_stats(&self) -> Option<streaming::VramCacheStats> {
         None
     }
+
+    /// Give back device memory held only as a re-fillable cache (a GPU
+    /// engine's VRAM expert cache), and keep it given back until
+    /// [`Self::restore_device_caches`] — e.g. while a server builds a
+    /// replacement model next to this one. The model stays usable. Returns
+    /// the bytes of device memory it freed: 0 when there was nothing to give
+    /// back (a CPU model, an engine without such a cache, or an empty one) --
+    /// a caller that releases to make room for something else need not retry
+    /// then. Even at 0 an engine may now hold its cache at zero; undo that
+    /// with `restore_device_caches`. May block (on a forward in progress,
+    /// and a device synchronize): call it off an async executor. Default:
+    /// nothing to release (0); `backend::GpuModelWrapper` delegates to its
+    /// engine.
+    fn release_device_caches(&self) -> u64 {
+        0
+    }
+
+    /// Undo [`Self::release_device_caches`], and re-size a device cache
+    /// budget derived from free memory to what is free now (e.g. after the
+    /// model this one replaced was dropped). May block, like
+    /// `release_device_caches`. Default: nothing to do.
+    fn restore_device_caches(&self) {}
 }
 
 #[cfg(test)]

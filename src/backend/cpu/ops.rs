@@ -1012,6 +1012,199 @@ pub fn vec_mat_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> 
 // Fused Quantized Dispatch Helpers
 // =============================================================================
 
+/// Output rows per rayon task for a fused quantized matvec over `raw_len`
+/// bytes of weights producing `rows` outputs.
+///
+/// The heuristic is "am I already on a rayon worker?". That is how the MoE
+/// expert loop (`ExpertBank::forward_routed`, the batched-prefill fill)
+/// runs each expert's matvecs — in parallel with the other experts' — and
+/// there it batches rows so each task covers ~64 KiB of weights: one task
+/// per ~0.5 µs row from several experts' matvecs at once made rayon's
+/// work-stealing a third of compute time. Called from outside the pool (a
+/// dense projection on the forward thread) it returns 1, leaving rayon's
+/// adaptive split alone: measured on the same box, batching an isolated
+/// 512x2048 Q4_K/Q8_0 matvec made it 1.25-2.3x slower.
+///
+/// It is a heuristic, not a guarantee that other work is in flight: a
+/// matvec that runs on a worker alone (a single shared expert's projection,
+/// or `vec_mat_q_pair`'s `rayon::join` halves) is batched too. Measured,
+/// that case goes both ways by shape (~0.7-1.4x of the per-row split for a
+/// single matvec) and the gate/up pair still beats the two sequential calls
+/// it replaced. Each output is one dot product either way, so results never
+/// depend on this.
+fn min_rows_per_task(raw_len: usize, rows: usize) -> usize {
+    if rayon::current_thread_index().is_none() {
+        return 1;
+    }
+    const BYTES_PER_TASK: usize = 64 * 1024;
+    let row_bytes = (raw_len / rows.max(1)).max(1);
+    (BYTES_PER_TASK / row_bytes).clamp(1, 256)
+}
+
+/// Decode one weight row (`row` bytes of `dtype`, `out.len()` elements)
+/// into `out` with the same per-block decoders `dequantize` uses. `false`
+/// when `dtype` has no row decoder here, or the bytes are misaligned or
+/// mis-sized for its blocks — the caller then takes the whole-matrix path.
+fn decode_row(dtype: DType, row: &[u8], out: &mut [f32]) -> bool {
+    if !row_decodable(dtype, row, out.len()) {
+        return false;
+    }
+    fn blocks<B: bytemuck::Pod, const N: usize>(
+        row: &[u8],
+        out: &mut [f32],
+        f: fn(&B, &mut [f32; N]),
+    ) {
+        let bs: &[B] = bytemuck::cast_slice(row);
+        for (b, o) in bs.iter().zip(out.as_chunks_mut::<N>().0) {
+            f(b, o);
+        }
+    }
+    match dtype {
+        DType::F16 | DType::BF16 => {
+            for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+                let bits = u16::from_le_bytes(*c);
+                *o = if dtype == DType::F16 {
+                    half::f16::from_bits(bits).to_f32()
+                } else {
+                    half::bf16::from_bits(bits).to_f32()
+                };
+            }
+        }
+        DType::Q4_1 => blocks::<BlockQ4_1, 32>(row, out, dequantize_q4_1),
+        DType::Q5_0 => blocks::<BlockQ5_0, 32>(row, out, dequantize_q5_0),
+        DType::Q5_1 => blocks::<BlockQ5_1, 32>(row, out, dequantize_q5_1),
+        DType::Q8_1 => blocks::<BlockQ8_1, 32>(row, out, dequantize_q8_1),
+        DType::MXFP4 => blocks::<BlockMxfp4, 32>(row, out, dequantize_mxfp4),
+        DType::Q2K => blocks::<BlockQ2K, 256>(row, out, dequantize_q2_k),
+        DType::Q3K => blocks::<BlockQ3K, 256>(row, out, dequantize_q3_k),
+        DType::IQ2XXS => blocks::<BlockIQ2XXS, 256>(row, out, dequantize_iq2_xxs),
+        _ => unreachable!("row_decodable accepts only the dtypes decoded above"),
+    }
+    true
+}
+
+/// Whether [`decode_row`] accepts a `row` of `len` elements of `dtype`: a
+/// dtype it decodes, bytes aligned for and exactly filling that dtype's
+/// blocks. Validation only — nothing is decoded.
+fn row_decodable(dtype: DType, row: &[u8], len: usize) -> bool {
+    fn fits<B: bytemuck::Pod, const N: usize>(row: &[u8], len: usize) -> bool {
+        bytemuck::try_cast_slice::<u8, B>(row).is_ok_and(|bs| bs.len() * N == len)
+    }
+    match dtype {
+        DType::F16 | DType::BF16 => row.len() == len * 2,
+        DType::Q4_1 => fits::<BlockQ4_1, 32>(row, len),
+        DType::Q5_0 => fits::<BlockQ5_0, 32>(row, len),
+        DType::Q5_1 => fits::<BlockQ5_1, 32>(row, len),
+        DType::Q8_1 => fits::<BlockQ8_1, 32>(row, len),
+        DType::MXFP4 => fits::<BlockMxfp4, 32>(row, len),
+        DType::Q2K => fits::<BlockQ2K, 256>(row, len),
+        DType::Q3K => fits::<BlockQ3K, 256>(row, len),
+        DType::IQ2XXS => fits::<BlockIQ2XXS, 256>(row, len),
+        _ => false,
+    }
+}
+
+/// Matvec over `out.len()` weight rows of `k` elements each, for a dtype
+/// without a fused dot kernel: decode each row into a per-task scratch
+/// buffer and `simd::dot_f32` it against `x`.
+///
+/// Replaces dequantizing the WHOLE matrix to a fresh f32 buffer (after
+/// copying its raw bytes) on every call — for a streamed BF16 or MXFP4
+/// expert that was a multi-MB allocation, copy and decode per projection
+/// per token. Same decoders, same `dot_f32` (argument order kept via
+/// `x_first`), so results are bit-identical to that path. `None` when a
+/// row can't be decoded here (see `decode_row`); nothing has been written.
+fn dot_decoded_rows(
+    dtype: DType,
+    raw: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    k: usize,
+    x_first: bool,
+) -> Option<()> {
+    use super::simd;
+    let rows = out.len();
+    if rows == 0 || k == 0 || !raw.len().is_multiple_of(rows) {
+        return None;
+    }
+    let row_bytes = raw.len() / rows;
+    // Validate the first row (no decode) so an unsupported dtype or a layout
+    // mismatch is refused before any output is touched. Sizes are multiples
+    // of alignment and `row_bytes` is a whole number of blocks, so if row 0
+    // passes, every row does.
+    if !row_decodable(dtype, &raw[..row_bytes], k) {
+        return None;
+    }
+    let rows_per_task = min_rows_per_task(raw.len(), rows);
+    let decode_chunk = |scratch: &mut [f32], c: usize, chunk: &mut [f32]| {
+        for (r, o) in chunk.iter_mut().enumerate() {
+            let j = c * rows_per_task + r;
+            let ok = decode_row(dtype, &raw[j * row_bytes..][..row_bytes], scratch);
+            // Never stale scratch in an output: row 0's validation implies
+            // this, but it is checked, not assumed.
+            assert!(ok, "every row decodes once the first one does");
+            *o = if x_first {
+                simd::dot_f32(x, scratch)
+            } else {
+                simd::dot_f32(scratch, x)
+            };
+        }
+    };
+    out.par_chunks_mut(rows_per_task)
+        .enumerate()
+        .for_each(|(c, chunk)| {
+            DECODE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut buf) => {
+                    // Every element is overwritten by `decode_row` before it
+                    // is read, so stale contents from a previous call (or a
+                    // previous dtype) never reach an output.
+                    buf.resize(k, 0.0);
+                    decode_chunk(&mut buf[..k], c, chunk);
+                }
+                Err(_) => {
+                    // Defensive only, unreachable today: the borrow spans
+                    // just `decode_row` + `dot_f32`, neither of which yields
+                    // to rayon, so no other job can run on this thread (and
+                    // reach this scratch) while it is held. Should that ever
+                    // change, use a private buffer rather than share it.
+                    let mut buf = vec![0.0f32; k];
+                    decode_chunk(&mut buf, c, chunk);
+                }
+            });
+        });
+    Some(())
+}
+
+thread_local! {
+    /// Per-thread row-decode buffer for [`dot_decoded_rows`], kept across
+    /// calls (grown to the largest `k` seen) so a streamed BF16 / MXFP4
+    /// expert's projections do not allocate and zero a `k`-float buffer per
+    /// rayon task every token.
+    static DECODE_SCRATCH: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with `x`'s first `n` K-quant sub-block sums
+/// ([`super::simd::kquant_x_sums`]): computed once per Q4_K/Q5_K matvec and
+/// shared by every row's dot, instead of each row re-summing all of `x`.
+///
+/// The sums live on the stack for any `k` up to 32768 (`n <= 1024`) — no
+/// heap allocation and no shared scratch to guard against re-entrancy;
+/// only a larger input falls back to a heap buffer.
+fn with_kquant_x_sums<R>(x: &[f32], n: usize, f: impl FnOnce(&[f32]) -> R) -> R {
+    use super::simd;
+    const STACK_SUMS: usize = 1024;
+    if n <= STACK_SUMS {
+        let mut buf = [0.0f32; STACK_SUMS];
+        simd::kquant_x_sums(x, &mut buf[..n]);
+        f(&buf[..n])
+    } else {
+        let mut buf = vec![0.0f32; n];
+        simd::kquant_x_sums(x, &mut buf);
+        f(&buf)
+    }
+}
+
 /// Dispatch fused matvec (A @ x) over quantized row data.
 /// Each of the `m` rows consists of `k/block_size` contiguous blocks.
 fn fused_matvec_dispatch(
@@ -1024,64 +1217,96 @@ fn fused_matvec_dispatch(
 ) -> BackendResult<()> {
     use super::simd;
 
+    // Coarser tasks only when nested inside another parallel loop (MoE
+    // experts); see `min_rows_per_task`. Results never depend on it.
+    let rows_per_task = min_rows_per_task(raw.len(), out.len());
+
     match dtype {
         DType::Q4_0 => {
             let all: &[BlockQ4_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q4_0(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q4_0(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8_0 => {
             let all: &[BlockQ8_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q8_0(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q8_0(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q4K => {
             let all: &[BlockQ4K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q4_k(&all[i * bpc..(i + 1) * bpc], x);
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(i, o)| {
+                        *o = simd::dot_q4_k(&all[i * bpc..(i + 1) * bpc], x, sums);
+                    });
             });
             Ok(())
         }
         DType::Q5K => {
             let all: &[BlockQ5K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q5_k(&all[i * bpc..(i + 1) * bpc], x);
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(i, o)| {
+                        *o = simd::dot_q5_k(&all[i * bpc..(i + 1) * bpc], x, sums);
+                    });
             });
             Ok(())
         }
         DType::Q6K => {
             let all: &[BlockQ6K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q6_k(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q6_k(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8K => {
             let all: &[BlockQ8K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_q8_k(&all[i * bpc..(i + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_q8_k(&all[i * bpc..(i + 1) * bpc], x);
+                });
             Ok(())
         }
         _ => {
+            if dot_decoded_rows(dtype, raw, x, out, k, false).is_some() {
+                return Ok(());
+            }
             let mut a_f32 = Tensor::zeros(vec![m, k], DType::F32);
             let a_tensor = Tensor::new(raw.to_vec(), vec![m, k], dtype)
                 .map_err(|e| BackendError::InvalidArgument(format!("tensor rebuild: {e}")))?;
             dequantize(&a_tensor, &mut a_f32)?;
             let a_data = a_f32.as_f32()?;
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                *o = simd::dot_f32(&a_data[i * k..(i + 1) * k], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(i, o)| {
+                    *o = simd::dot_f32(&a_data[i * k..(i + 1) * k], x);
+                });
             Ok(())
         }
     }
@@ -1100,56 +1325,85 @@ fn fused_vecmat_dispatch(
 ) -> BackendResult<()> {
     use super::simd;
 
+    // Coarser tasks only when nested inside another parallel loop (MoE
+    // experts); see `min_rows_per_task`. Results never depend on it.
+    let rows_per_task = min_rows_per_task(raw.len(), out.len());
+
     match dtype {
         DType::Q4_0 => {
             let all: &[BlockQ4_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q4_0(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q4_0(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8_0 => {
             let all: &[BlockQ8_0] = bytemuck::cast_slice(raw);
             let bpc = k / 32;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q8_0(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q8_0(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q4K => {
             let all: &[BlockQ4K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q4_k(&all[j * bpc..(j + 1) * bpc], x);
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(j, o)| {
+                        *o = simd::dot_q4_k(&all[j * bpc..(j + 1) * bpc], x, sums);
+                    });
             });
             Ok(())
         }
         DType::Q5K => {
             let all: &[BlockQ5K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q5_k(&all[j * bpc..(j + 1) * bpc], x);
+            with_kquant_x_sums(x, bpc * 8, |sums| {
+                out.par_iter_mut()
+                    .with_min_len(rows_per_task)
+                    .enumerate()
+                    .for_each(|(j, o)| {
+                        *o = simd::dot_q5_k(&all[j * bpc..(j + 1) * bpc], x, sums);
+                    });
             });
             Ok(())
         }
         DType::Q6K => {
             let all: &[BlockQ6K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q6_k(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q6_k(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         DType::Q8K => {
             let all: &[BlockQ8K] = bytemuck::cast_slice(raw);
             let bpc = k / 256;
-            out.par_iter_mut().enumerate().for_each(|(j, o)| {
-                *o = simd::dot_q8_k(&all[j * bpc..(j + 1) * bpc], x);
-            });
+            out.par_iter_mut()
+                .with_min_len(rows_per_task)
+                .enumerate()
+                .for_each(|(j, o)| {
+                    *o = simd::dot_q8_k(&all[j * bpc..(j + 1) * bpc], x);
+                });
             Ok(())
         }
         _ => {
+            if dot_decoded_rows(dtype, raw, x, out, k, true).is_some() {
+                return Ok(());
+            }
             let mut b_f32 = Tensor::zeros(vec![k, n], DType::F32);
             let b_tensor = Tensor::new(raw.to_vec(), vec![k, n], dtype)
                 .map_err(|e| BackendError::InvalidArgument(format!("tensor rebuild: {e}")))?;
@@ -1548,6 +1802,301 @@ fn check_dtype(t: &Tensor, expected: DType) -> BackendResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Above 32768 inputs (`n > 1024` sub-blocks) the K-quant sums move off
+    /// the stack to a heap buffer; both paths hand `f` exactly
+    /// `kquant_x_sums`' result.
+    #[test]
+    fn kquant_x_sums_heap_fallback_matches_the_direct_sums() {
+        for n in [1024usize, 1025, 1100] {
+            let x: Vec<f32> = (0..n * 32)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+                .collect();
+            let mut direct = vec![0.0f32; n];
+            crate::backend::cpu::simd::kquant_x_sums(&x, &mut direct);
+            let got = with_kquant_x_sums(&x, n, |sums| sums.to_vec());
+            assert_eq!(got, direct, "n = {n}");
+        }
+    }
+
+    /// The same bit-identity, through the BATCHED task split: run on a rayon
+    /// worker (as inside the MoE expert loop) with rows wide enough that
+    /// each task covers several rows and the last chunk is ragged — the
+    /// libtest thread alone only ever sees one-row tasks. BF16 exercises the
+    /// decoded-row path's multi-row indexing; a Q4_K matrix exercises the
+    /// fused-kernel dispatch under the same batching, compared bit-for-bit
+    /// against the same call made off the pool (one-row tasks).
+    #[test]
+    fn batched_row_tasks_are_bit_identical_inside_a_worker() {
+        let (k, rows) = (8192usize, 37usize); // BF16: 16 KiB rows
+        let raw: Vec<u8> = (0..k * rows)
+            .flat_map(|i| {
+                half::bf16::from_f32(((i * 7919 % 1000) as f32 - 500.0) * 1e-3)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect();
+        let x: Vec<f32> = (0..k)
+            .map(|i| ((i * 31 % 17) as f32 - 8.0) * 0.125)
+            .collect();
+        let w = Tensor::new(raw.clone(), vec![k, rows], DType::BF16).unwrap();
+        let mut w_f32 = Tensor::zeros(vec![k, rows], DType::F32);
+        dequantize(&w, &mut w_f32).unwrap();
+        let wf = w_f32.as_f32().unwrap().to_vec();
+        let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+        // Q4_K: finite scales, varied quants; reference computed off the
+        // pool (one-row tasks).
+        let mut q4k: Vec<u8> = (0..DType::Q4K.size_for_elements(k * rows))
+            .map(|i| (i * 131 % 251) as u8)
+            .collect();
+        for blk in q4k
+            .as_chunks_mut::<{ crate::tensor::quant::BlockQ4K::TYPE_SIZE }>()
+            .0
+        {
+            blk[..2].copy_from_slice(&half::f16::from_f32(0.01).to_bits().to_le_bytes());
+            blk[2..4].copy_from_slice(&half::f16::from_f32(0.005).to_bits().to_le_bytes());
+        }
+        let wq = Tensor::new(q4k.clone(), vec![k, rows], DType::Q4K).unwrap();
+        let mut q_ref = Tensor::zeros(vec![rows], DType::F32);
+        vec_mat_q(&xt, &wq, &mut q_ref).unwrap();
+        rayon::scope(|sc| {
+            sc.spawn(|_| {
+                let per_task = min_rows_per_task(raw.len(), rows);
+                assert!(per_task > 1, "the batched split must engage on a worker");
+                assert_ne!(rows % per_task, 0, "the last chunk must be ragged");
+                let mut out = Tensor::zeros(vec![rows], DType::F32);
+                vec_mat_q(&xt, &w, &mut out).unwrap();
+                let mut out2 = vec![0.0f32; rows];
+                fused_matvec_dispatch(DType::BF16, &raw, &x, &mut out2, rows, k).unwrap();
+                assert!(
+                    min_rows_per_task(q4k.len(), rows) > 1,
+                    "the Q4_K matvec must batch too"
+                );
+                let mut q_out = Tensor::zeros(vec![rows], DType::F32);
+                vec_mat_q(&xt, &wq, &mut q_out).unwrap();
+                for (j, (a, b)) in q_out
+                    .as_f32()
+                    .unwrap()
+                    .iter()
+                    .zip(q_ref.as_f32().unwrap())
+                    .enumerate()
+                {
+                    assert_eq!(a.to_bits(), b.to_bits(), "Q4_K row {j}");
+                }
+                for j in 0..rows {
+                    let row = &wf[j * k..(j + 1) * k];
+                    let want = super::super::simd::dot_f32(&x, row);
+                    assert_eq!(
+                        out.as_f32().unwrap()[j].to_bits(),
+                        want.to_bits(),
+                        "vec_mat row {j}"
+                    );
+                    let want2 = super::super::simd::dot_f32(row, &x);
+                    assert_eq!(out2[j].to_bits(), want2.to_bits(), "matvec row {j}");
+                }
+            });
+        });
+    }
+
+    /// The row-streaming path for dtypes without a fused dot kernel is
+    /// bit-identical to dequantizing the whole matrix first (the path it
+    /// replaced), in both orientations.
+    #[test]
+    fn decoded_row_matvec_is_bit_identical_to_whole_matrix_dequant() {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut byte = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 24) as u8
+        };
+        for dtype in [
+            DType::BF16,
+            DType::F16,
+            DType::MXFP4,
+            DType::Q4_1,
+            DType::Q5_0,
+            DType::Q5_1,
+            DType::Q8_1,
+            DType::Q2K,
+            DType::Q3K,
+            DType::IQ2XXS,
+        ] {
+            let (k, rows) = (512usize, 37usize);
+            let mut raw: Vec<u8> = (0..dtype.size_for_elements(k * rows))
+                .map(|_| byte())
+                .collect();
+            if matches!(dtype, DType::BF16 | DType::F16) {
+                // Keep half values finite so the comparison is meaningful.
+                for c in raw.as_chunks_mut::<2>().0 {
+                    c[1] &= 0x3F;
+                }
+            }
+            let x: Vec<f32> = (0..k).map(|i| ((i * 7 % 13) as f32 - 6.0) * 0.25).collect();
+            let w = Tensor::new(raw.clone(), vec![k, rows], dtype).unwrap();
+            let mut w_f32 = Tensor::zeros(vec![k, rows], DType::F32);
+            dequantize(&w, &mut w_f32).unwrap();
+            let wf = w_f32.as_f32().unwrap();
+
+            // vec_mat_q orientation: dot_f32(x, row).
+            let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+            let mut out = Tensor::zeros(vec![rows], DType::F32);
+            vec_mat_q(&xt, &w, &mut out).unwrap();
+            for (j, &o) in out.as_f32().unwrap().iter().enumerate() {
+                let want = super::super::simd::dot_f32(&x, &wf[j * k..(j + 1) * k]);
+                assert_eq!(o.to_bits(), want.to_bits(), "{dtype:?} vec_mat row {j}");
+            }
+
+            // matvec orientation: dot_f32(row, x).
+            let mut out2 = vec![0.0f32; rows];
+            fused_matvec_dispatch(dtype, &raw, &x, &mut out2, rows, k).unwrap();
+            for (j, &o) in out2.iter().enumerate() {
+                let want = super::super::simd::dot_f32(&wf[j * k..(j + 1) * k], &x);
+                assert_eq!(o.to_bits(), want.to_bits(), "{dtype:?} matvec row {j}");
+            }
+        }
+    }
+
+    /// The fused quantized dispatch (`matvec_q` / `vec_mat_q`) against an
+    /// independent f64 reference, in both orientations, for every dtype with
+    /// a fused kernel arm that the generic path does not cover. Several
+    /// blocks per row and several rows make per-row slicing (`i * bpc`), the
+    /// K-quant sub-block sums (`with_kquant_x_sums(x, bpc * 8, ..)`, shared
+    /// by every row) and the per-orientation arms observable: a slip there
+    /// still agrees with itself, but not with dequantize-then-dot.
+    ///
+    /// Tolerance: |got - ref| <= sum|w*x| * 1e-6 + 1e-6, the same bound as
+    /// the per-kernel tests in `simd.rs`. It holds here (debug and release)
+    /// even though each row reduces 768 products across 3-24 blocks and the
+    /// K-quant kernels compute `d*sc*sum(q*x) - dmin*m*sum(x)` per sub-block:
+    /// the f32 rounding stays well under ~8 ulp of the magnitude, while any
+    /// plumbing slip moves a row by O(1) of its magnitude.
+    #[test]
+    fn fused_quant_dispatch_matches_f64_dequant_reference_both_orientations() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (m, k) = (5usize, 768usize);
+        // Nonzero mean so the K-quant `dmin * m * sum(x)` term matters.
+        let x: Vec<f32> = (0..k)
+            .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 0.7)
+            .collect();
+        for dtype in [DType::Q4_0, DType::Q8_0, DType::Q4K, DType::Q5K, DType::Q6K] {
+            let mut raw: Vec<u8> = (0..dtype.size_for_elements(k * m))
+                .map(|_| (next() >> 24) as u8)
+                .collect();
+            let scale = |next: &mut dyn FnMut() -> u64| {
+                half::f16::from_f32(0.002 + ((next() >> 56) as f32) * 1e-4)
+                    .to_bits()
+                    .to_le_bytes()
+            };
+            // Overwrite the f16 scale fields with finite, varied values.
+            match dtype {
+                DType::Q4_0 => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ4_0::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q8_0 => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ8_0::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q4K => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ4K::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                        blk[2..4].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q5K => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ5K::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                        blk[2..4].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q6K => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ6K::TYPE_SIZE }>().0 {
+                        blk[208..210].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            // Reference: dequantize every block with the crate's
+            // `dequantize_*`, row r = outputs r, element order = k.
+            let mut wf = vec![0.0f32; m * k];
+            match dtype {
+                DType::Q4_0 => {
+                    let blocks: &[BlockQ4_0] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<32>().0) {
+                        dequantize_q4_0(b, o);
+                    }
+                }
+                DType::Q8_0 => {
+                    let blocks: &[BlockQ8_0] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<32>().0) {
+                        dequantize_q8_0(b, o);
+                    }
+                }
+                DType::Q4K => {
+                    let blocks: &[BlockQ4K] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<256>().0) {
+                        dequantize_q4_k(b, o);
+                    }
+                }
+                DType::Q5K => {
+                    let blocks: &[BlockQ5K] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<256>().0) {
+                        dequantize_q5_k(b, o);
+                    }
+                }
+                DType::Q6K => {
+                    let blocks: &[BlockQ6K] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<256>().0) {
+                        dequantize_q6_k(b, o);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(wf.iter().all(|v| v.is_finite()), "{dtype:?} weights finite");
+
+            let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+            // matvec_q: A is [m, k], row i holds output i's k/bs blocks.
+            let a = Tensor::new(raw.clone(), vec![m, k], dtype).unwrap();
+            let mut mv = Tensor::zeros(vec![m], DType::F32);
+            matvec_q(&a, &xt, &mut mv).unwrap();
+            // vec_mat_q: W is GGUF [k, n] (`ne[0] = k` contiguous), the
+            // same bytes with column j holding output j's blocks.
+            let w = Tensor::new(raw.clone(), vec![k, m], dtype).unwrap();
+            let mut vm = Tensor::zeros(vec![m], DType::F32);
+            vec_mat_q(&xt, &w, &mut vm).unwrap();
+
+            for r in 0..m {
+                let row = &wf[r * k..(r + 1) * k];
+                let (mut want, mut mag) = (0.0f64, 0.0f64);
+                for (&wi, &xi) in row.iter().zip(&x) {
+                    let p = f64::from(wi) * f64::from(xi);
+                    want += p;
+                    mag += p.abs();
+                }
+                let tol = mag * 1e-6 + 1e-6;
+                for (name, got) in [
+                    ("matvec_q", mv.as_f32().unwrap()[r]),
+                    ("vec_mat_q", vm.as_f32().unwrap()[r]),
+                ] {
+                    let err = (f64::from(got) - want).abs();
+                    assert!(
+                        err <= tol,
+                        "{dtype:?} {name} row {r}: got {got}, want {want}, err {err:e}, tol {tol:e}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Deterministic probe vector spanning several SIMD chunks + a remainder.
     fn simd_probe(n: usize) -> Vec<f32> {
