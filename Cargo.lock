@@ -1537,6 +1537,7 @@ dependencies = [
  "hailort-sys",
  "half",
  "hmac",
+ "indexmap",
  "indicatif",
  "memmap2",
  "metal",

@@ -94,6 +94,7 @@ pub mod gguf;
 #[cfg(feature = "huggingface")]
 pub mod huggingface;
 pub mod io;
+pub mod jev;
 #[cfg(feature = "cli")]
 pub mod logging;
 pub mod model;
