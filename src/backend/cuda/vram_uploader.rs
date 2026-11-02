@@ -50,18 +50,34 @@
 //! optimization, not a correctness requirement) — the ring is strictly
 //! additive on top of it.
 
+use std::ops::Deref;
+use std::sync::Arc;
+
 /// Device handle for one uploaded expert: the three scratch tensor names the
-/// fused MoE matmul resolves against in `GpuWeightStore`. Cheap to clone
-/// (three short `String`s) so `VramExpertCache::get_or_upload` can hand back
-/// an owned copy without holding a borrow across the subsequent `swiglu_ffn`.
+/// fused MoE matmul resolves against in `GpuWeightStore`, behind one `Arc`.
+/// Every VRAM-cache hit (`VramExpertCache::lookup` / `get_or_upload`) hands
+/// back an owned clone so no borrow is held across the subsequent
+/// `swiglu_ffn`; sharing the names makes that clone a single reference-count
+/// bump instead of three `String` allocations per hit. Derefs to
+/// [`ExpertVramNameSet`], so `handle.gate` etc. read as before.
 #[derive(Debug, Clone)]
-pub struct ExpertVramNames {
+pub struct ExpertVramNames(Arc<ExpertVramNameSet>);
+
+/// The scratch tensor names of one uploaded expert (see [`ExpertVramNames`]).
+#[derive(Debug)]
+pub struct ExpertVramNameSet {
     pub gate: String,
     pub up: String,
     pub down: String,
 }
 
-use std::sync::Arc;
+impl Deref for ExpertVramNames {
+    type Target = ExpertVramNameSet;
+
+    fn deref(&self) -> &ExpertVramNameSet {
+        &self.0
+    }
+}
 
 use cudarc::driver::{CudaContext, CudaEvent, CudaSlice, CudaStream, PinnedHostSlice};
 
@@ -280,11 +296,11 @@ impl<'a> GpuExpertUploader<'a> {
     /// `blk.*`/`output*` names).
     fn names(key: (usize, usize)) -> ExpertVramNames {
         let (l, e) = key;
-        ExpertVramNames {
+        ExpertVramNames(Arc::new(ExpertVramNameSet {
             gate: format!("__stream.{l}.{e}.gate"),
             up: format!("__stream.{l}.{e}.up"),
             down: format!("__stream.{l}.{e}.down"),
-        }
+        }))
     }
 
     fn upload_one(&mut self, name: &str, tensor: &crate::tensor::Tensor) -> Result<(), String> {

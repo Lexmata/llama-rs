@@ -607,6 +607,20 @@ impl GpuSequenceCache {
 /// degrades to holding only the expert in use.
 const DEFAULT_EXPERT_VRAM_CAP: u64 = 12 * 1024 * 1024 * 1024;
 
+/// Host-side scratch for the streamed MoE fetch, reused across layers and
+/// calls so the per-layer union/fill bookkeeping allocates nothing once
+/// warm. Every buffer is cleared before use; taken out of the engine with
+/// `std::mem::take` for the duration of one layer (the expert application
+/// borrows `self` mutably) and put back afterwards.
+#[derive(Default)]
+struct StreamedMoeScratch {
+    seen: std::collections::HashSet<usize>,
+    union: Vec<usize>,
+    filled_slots: Vec<bool>,
+    to_fetch: Vec<usize>,
+    vram_hits: Vec<usize>,
+}
+
 pub struct DeepSeekGpuInference {
     blocks: GpuBlocks,
     cfg: crate::model::ModelConfig,
@@ -637,6 +651,9 @@ pub struct DeepSeekGpuInference {
     /// Falls back to the synchronous upload path transparently on any
     /// per-tensor ineligibility (see `vram_uploader.rs` module doc).
     upload_ring: Option<StagingRing>,
+    /// Reused bookkeeping for the streamed MoE fetch (see
+    /// [`StreamedMoeScratch`]).
+    moe_scratch: StreamedMoeScratch,
     max_seq: usize,
     pos: usize,
 
@@ -1395,6 +1412,7 @@ impl DeepSeekGpuInference {
             },
             fail_next_sequence_cache_alloc: false,
             upload_ring,
+            moe_scratch: StreamedMoeScratch::default(),
             max_seq,
             pos: 0,
             drafting: false,
@@ -2464,8 +2482,18 @@ impl DeepSeekGpuInference {
                 // dominates. Union dedup is a fetch-order and fetch-count
                 // change ONLY — see the slot-fill note below for why it
                 // cannot move the math.
-                let mut seen = std::collections::HashSet::new();
-                let mut union: Vec<usize> = Vec::new();
+                // Reused scratch, put back after the reduce below (an error
+                // return just leaves a fresh empty one for the next call).
+                let mut scratch = std::mem::take(&mut self.moe_scratch);
+                let StreamedMoeScratch {
+                    seen,
+                    union,
+                    filled_slots,
+                    to_fetch,
+                    vram_hits,
+                } = &mut scratch;
+                seen.clear();
+                union.clear();
                 for (idx, _) in routes.iter() {
                     if idx.len() > top_k {
                         return Err(BackendError::OperationFailed(format!(
@@ -2495,7 +2523,8 @@ impl DeepSeekGpuInference {
                 // witness. Unreachable by construction — `union` is built
                 // from exactly these `(row, position)` pairs — which is
                 // why it is only asserted in debug builds.
-                let mut filled_slots = vec![false; t * top_k];
+                filled_slots.clear();
+                filled_slots.resize(t * top_k, false);
 
                 // VRAM-resident experts first. They need nothing from the
                 // RAM store: going through `get_many` for them (as this loop
@@ -2505,9 +2534,9 @@ impl DeepSeekGpuInference {
                 // whose eviction could free it. Their routing heat is still
                 // recorded, since the VRAM hot-pinning tier and the other
                 // learning features are fed from the store's heat map.
-                let mut to_fetch: Vec<usize> = Vec::with_capacity(union.len());
-                let mut vram_hits: Vec<usize> = Vec::with_capacity(union.len());
-                for &e in &union {
+                to_fetch.clear();
+                vram_hits.clear();
+                for &e in union.iter() {
                     match self.vram_cache.lookup((layer_idx, e)) {
                         Some(handle) => {
                             self.apply_streamed_expert(
@@ -2516,14 +2545,14 @@ impl DeepSeekGpuInference {
                                 &handle,
                                 e_inter,
                                 top_k,
-                                &mut filled_slots,
+                                filled_slots,
                             )?;
                             vram_hits.push(e);
                         }
                         None => to_fetch.push(e),
                     }
                 }
-                store.record_routed(layer_idx, &vram_hits, speculative);
+                store.record_routed(layer_idx, vram_hits, speculative);
 
                 // The rest stream from the RAM store in budget-sized chunks,
                 // each chunk's `Arc`s dropped before the next fetch, exactly
@@ -2539,7 +2568,7 @@ impl DeepSeekGpuInference {
                 // missing ones as their reads land — so its upload and
                 // kernels are queued while the remaining reads are still in
                 // flight, instead of after the whole chunk has been read.
-                for chunk in store.chunk_union_by_budget(layer_idx, &to_fetch) {
+                for chunk in store.chunk_union_by_budget(layer_idx, to_fetch) {
                     store
                         .get_many_each(layer_idx, &chunk, speculative, &mut |pos, c| {
                             let e = chunk[pos];
@@ -2565,7 +2594,7 @@ impl DeepSeekGpuInference {
                                 &handle,
                                 e_inter,
                                 top_k,
-                                &mut filled_slots,
+                                filled_slots,
                             )
                             .map_err(|e| e.to_string())
                         })
@@ -2592,6 +2621,7 @@ impl DeepSeekGpuInference {
                         self.scale_add_slot(we, row, slot, hidden_size)?;
                     }
                 }
+                self.moe_scratch = scratch;
             } else {
                 // Resident path (streaming off): nothing is fetched, so
                 // there is nothing to dedup. Straight per-row, per-position

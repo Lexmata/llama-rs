@@ -391,6 +391,9 @@ struct Snapshot {
 
 impl Snapshot {
     async fn take(state: &AppState) -> Self {
+        // One `swap_lock` read across every field, so a reload cannot swap
+        // the model between them.
+        let _swap = state.swap_lock.read().await;
         let (vocab_size, max_seq_len) = {
             let c = state.config.read().await;
             (c.vocab_size, c.max_seq_len)

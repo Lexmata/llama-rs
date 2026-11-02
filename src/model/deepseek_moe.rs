@@ -1647,6 +1647,90 @@ mod tests {
         }
     }
 
+    /// Phase 7 (CAI-44), end to end on the CPU chain the MTP draft runs:
+    /// `DeepSeekMoeLayer::forward_speculative` must reach the store without
+    /// recording routing heat, and `forward` must record it. A dropped or
+    /// inverted `speculative` flag anywhere between the layer and the store
+    /// would let every draft pollute the persisted usage profile.
+    #[test]
+    fn forward_speculative_records_no_heat_and_forward_does() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
+        };
+        use std::sync::Arc;
+
+        const N_EXPERTS: usize = 8;
+        let hidden = 4usize;
+        let (_dir, f, specs) = test_fixture_n(N_EXPERTS);
+        let backend = CpuBackend::default();
+        // Experts 4, 5, 6 win for a token in dim 0; every other expert -1.
+        let mut router_w = vec![-1.0f32; hidden * N_EXPERTS];
+        router_w[6 * hidden] = 1.0;
+        router_w[5 * hidden] = 0.5;
+        router_w[4 * hidden] = 0.3;
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // repin > 0 activates the learning cache so heat is recorded.
+                repin: 1,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs.clone());
+        let layer = DeepSeekMoeLayer::new(
+            DeepSeekMoeConfig {
+                n_shared_experts: 0,
+                first_k_dense_replace: 0,
+                moe_layer_freq: 1,
+                routed_scaling_factor: 1.0,
+                scoring_func: ScoringFunc::Softmax,
+                topk_method: TopkMethod::Greedy,
+                norm_topk_prob: false,
+                n_group: 1,
+                topk_group: 1,
+            },
+            hidden,
+            N_EXPERTS,
+            3,
+            Tensor::from_f32(&router_w, vec![N_EXPERTS, hidden]).unwrap(),
+            None,
+            None,
+            ExpertBank::Streamed {
+                store: Arc::clone(&store),
+                layer_idx: 0,
+                num_experts: specs.len(),
+            },
+            vec![],
+        )
+        .unwrap();
+        let x = Tensor::from_f32(&[1.0f32, 0.0, 0.0, 0.0], vec![hidden]).unwrap();
+
+        layer.forward_speculative(&x, &backend).unwrap();
+        assert!(
+            store.heat_snapshot().is_empty(),
+            "a speculative forward recorded heat: {:?}",
+            store.heat_snapshot()
+        );
+        layer.forward(&x, &backend).unwrap();
+        layer.forward_speculative(&x, &backend).unwrap();
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        for e in [4usize, 5, 6] {
+            assert_eq!(
+                heats.get(&(0, e)).copied(),
+                Some(1.0),
+                "expert {e}: one committed forward earns exactly one unit of heat"
+            );
+        }
+        assert_eq!(
+            heats.len(),
+            3,
+            "only the routed experts carry heat: {heats:?}"
+        );
+    }
+
     #[test]
     fn forward_norm_topk_prob_redistributes_weights_to_sum_one_then_scales() {
         // V3-style routing config: norm_topk_prob=true + routed_scaling_factor=2.5.

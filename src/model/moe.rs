@@ -861,7 +861,7 @@ impl ResolvedExperts<'_> {
 /// has a shared-expert `gate_scale`; DeepSeek has none). Only the fetch +
 /// slot-fill lives here.
 ///
-/// `get_many`'s `String` error maps to `BackendError::Streaming`;
+/// `get_many_with`'s `String` error maps to `BackendError::Streaming`;
 /// `MoeExpert::forward`/`as_f32` already return `BackendError`. DeepSeek's
 /// caller wraps the whole result with `ModelError::Backend`, which is
 /// behavior-identical to its previous per-op `.map_err(ModelError::Backend)`
@@ -2439,13 +2439,11 @@ mod tests {
         );
     }
 
-    /// Phase 7 (CAI-44), on the path the forwards actually take: the MTP
-    /// draft's CPU chain (`DeepSeekMoeLayer::forward_speculative` ->
-    /// `forward_selected(speculative = true)` -> `ExpertBank::forward_routed`)
-    /// must reach the store without recording routing heat, while a
-    /// committed `forward_routed` records it. A dropped or inverted flag
-    /// anywhere on that chain would let every draft pollute the persisted
-    /// usage profile.
+    /// Phase 7 (CAI-44), the last link of the MTP draft's CPU chain: a
+    /// speculative `ExpertBank::forward_routed` must reach the store without
+    /// recording routing heat, while a committed one records it. (The whole
+    /// chain from `DeepSeekMoeLayer::forward_speculative` is pinned by
+    /// `deepseek_moe`'s `forward_speculative_records_no_heat_and_forward_does`.)
     #[test]
     fn forward_routed_speculative_does_not_record_heat() {
         use crate::model::streaming::{
@@ -2508,10 +2506,19 @@ mod tests {
             renormalize_topk: true,
         };
         let mut layer = MoeLayer::new(8, config);
+        let input = Tensor::from_f32(&[0.1f32; 8], vec![8]).unwrap();
+        assert!(
+            layer.forward(&input, &backend).is_ok(),
+            "the same layer with a well-formed shared expert succeeds"
+        );
         // A down projection of the wrong width: [3, 5] instead of [16, 8].
         layer.shared_experts[0].down_proj = Tensor::from_f32(&[0.0f32; 15], vec![3, 5]).unwrap();
-        let input = Tensor::from_f32(&[0.1f32; 8], vec![8]).unwrap();
+        // Only the shared expert changed, so its error is the one returned.
         assert!(layer.forward(&input, &backend).is_err());
+        assert!(
+            layer.shared_experts[0].forward(&input, &backend).is_err(),
+            "the mis-shaped shared expert fails on its own"
+        );
     }
 
     /// Task 4 (V41 MoE): `ExpertExecutor` is object-safe — Plan 3's remote

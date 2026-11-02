@@ -86,6 +86,14 @@ pub struct AppState {
     /// Held for the whole of a model reload, so reloads never overlap (see
     /// `reload_model_from_path`).
     pub reload_lock: tokio::sync::Mutex<()>,
+    /// Makes a reload's swap atomic for requests: the reload holds it for
+    /// writing while it replaces the model, tokenizer, config, template and
+    /// the rest; a request holds it for reading while it reads them (for the
+    /// non-streaming paths, through the generation that uses them), so it
+    /// never pairs the new model with the old tokenizer or template. Taken
+    /// before any of the fields' own locks, never while holding one, and
+    /// never twice by one task (a queued writer would block the second read).
+    pub swap_lock: RwLock<()>,
     /// `--max-context-len` (0 = each model's native length), applied to a
     /// reloaded model exactly as to the one loaded at startup.
     pub max_context_len: usize,
@@ -413,6 +421,7 @@ pub(super) async fn acquire_inference_slot_owned(
 // =============================================================================
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<HealthResponse> {
+    let _swap = state.swap_lock.read().await;
     let config = state.config.read().await;
     let model_name = state.model_name.read().await;
     Json(HealthResponse {
@@ -479,6 +488,7 @@ pub async fn embeddings(
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
     };
 
+    let _swap = state.swap_lock.read().await;
     let model = state.model.read().await;
     let tokenizer = state.tokenizer.read().await;
     let config = state.config.read().await;
@@ -620,6 +630,8 @@ pub async fn chat_completions(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
+    // Held through `generate_response`, which reads the model's other parts.
+    let _swap = state.swap_lock.read().await;
     let chat_template = state.chat_template.read().await;
     let model_name = state.model_name.read().await;
 
@@ -734,6 +746,8 @@ pub async fn completions(
 
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
+    // Held through `generate_response`, which reads the model's other parts.
+    let _swap = state.swap_lock.read().await;
     let model_name = state.model_name.read().await;
 
     let sampler_config = SamplerConfig {
@@ -969,8 +983,10 @@ async fn reload_model_locked(
         .to_string();
     let ctx_size = loaded.config.max_seq_len;
 
-    // Swap atomically
-    *state.model.write().await = loaded.model;
+    // Swap atomically: requests read these under `swap_lock` (read), so
+    // none sees a mix of the old and new model's parts.
+    let swap = state.swap_lock.write().await;
+    let old_model = std::mem::replace(&mut *state.model.write().await, loaded.model);
     *state.tokenizer.write().await = Arc::new(loaded.tokenizer);
     *state.config.write().await = loaded.config;
     *state.model_name.write().await = name.clone();
@@ -981,6 +997,12 @@ async fn reload_model_locked(
     *state.tool_format.write().await = loaded.chat_setup.tool_format;
     *state.eog_ids.write().await = loaded.chat_setup.eog_ids;
     *state.add_bos.write().await = loaded.chat_setup.add_bos;
+    drop(swap);
+    // Dropping the last handle to the old model frees its whole engine
+    // (device buffers and host weights): blocking work, off the executor.
+    if let Err(e) = tokio::task::spawn_blocking(move || drop(old_model)).await {
+        tracing::warn!("dropping the replaced model panicked: {e}");
+    }
 
     // The new model's default expert-cache budget was sized while the old
     // model was still resident. Re-size it now that the swap has dropped
@@ -1207,6 +1229,8 @@ fn extract_json_from_text(text: &str) -> Option<String> {
 }
 
 /// Generate text response using the model
+/// The caller holds `AppState::swap_lock` for reading (it must not be
+/// taken again here: a reload queued for writing would deadlock it).
 async fn generate_response(
     state: &AppState,
     prompt: &str,
@@ -1465,7 +1489,9 @@ async fn stream_chat_completion(
     let request_id = format!("chatcmpl-{}", created);
 
     // Clone everything the worker needs out of the shared state up front so no
-    // lock guard has to cross into the blocking thread.
+    // lock guard has to cross into the blocking thread — all under one
+    // `swap_lock` read, so a reload cannot swap the model in between.
+    let swap = state.swap_lock.read().await;
     let prompt = {
         let chat_template = state.chat_template.read().await;
         render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
@@ -1492,6 +1518,7 @@ async fn stream_chat_completion(
         let config = state.config.read().await;
         (config.vocab_size, config.max_seq_len)
     };
+    drop(swap);
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -2067,6 +2094,7 @@ pub async fn retrieve_and_generate(
         ..Default::default()
     };
 
+    let _swap = app_state.swap_lock.read().await;
     let generated_text = match generate_response(
         &app_state,
         &rag_response.output,
@@ -3007,6 +3035,7 @@ pub(in crate::server) mod tests {
             eog_ids: RwLock::new(chat_setup.eog_ids),
             add_bos: RwLock::new(chat_setup.add_bos),
             reload_lock: tokio::sync::Mutex::new(()),
+            swap_lock: RwLock::new(()),
             max_context_len: 0,
             fail_next_reload_select: std::sync::atomic::AtomicBool::new(false),
             reload_events: std::sync::Mutex::new(Vec::new()),
@@ -3536,6 +3565,36 @@ pub(in crate::server) mod tests {
             assert_eq!(name, "other");
         }
 
+        /// The swap waits for requests reading the model's parts under
+        /// `swap_lock`, so none of them sees a mix of the old and the new.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_swap_waits_for_a_request_snapshotting_the_model() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            let snapshot = state.swap_lock.read().await;
+            let reload = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { reload_model_from_path(&state, &path).await.is_ok() }
+            });
+            // Wait (bounded) until the reload has loaded the replacement and
+            // is about to swap: it released the current model's caches first.
+            let t0 = std::time::Instant::now();
+            while calls.lock().unwrap().is_empty() {
+                assert!(t0.elapsed() < std::time::Duration::from_secs(30));
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // The load itself takes milliseconds; give it ample time to reach
+            // the swap, which must not happen while the snapshot is held.
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            assert!(
+                Arc::ptr_eq(&*state.model.read().await, &recorder),
+                "the model was swapped under a request's snapshot"
+            );
+            assert!(!reload.is_finished());
+            drop(snapshot);
+            assert!(reload.await.unwrap());
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
         /// A reload loads exactly as startup does: an architecture with its
         /// own engine (qwen4exp, no `build_model` arm) reloads, and the
         /// server's `--max-context-len` clamp applies.
@@ -3553,7 +3612,8 @@ pub(in crate::server) mod tests {
                 state.model.read().await.architecture(),
                 crate::model::Architecture::Qwen4Exp
             );
-            assert!(ctx <= 8, "the context clamp applied: {ctx}");
+            // The fixture's native context is 64.
+            assert_eq!(ctx, 8, "the context clamp applied");
         }
     }
 }

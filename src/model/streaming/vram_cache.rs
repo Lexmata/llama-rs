@@ -6,7 +6,7 @@
 //! Vec-backed `MockUploader`). Generic over the uploader's handle type `H`
 //! so this module compiles and unit-tests on a CPU-only box.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::moe::MoeExpert;
 
@@ -125,6 +125,12 @@ pub struct VramExpertCache<H> {
     pin_budget_bytes: u64,
     clock: u64,
     entries: HashMap<(usize, usize), VramEntry<H>>,
+    /// Recency index over `entries`: `last_used -> key`, ordered oldest
+    /// first, so the LRU victim is the first key (O(log n) per eviction
+    /// instead of a full scan). Stamps come from `clock`, which every
+    /// `lookup`/`get_or_upload` bumps before touching or inserting at most
+    /// one entry, so they are unique and this map mirrors `entries` exactly.
+    lru: BTreeMap<u64, (usize, usize)>,
     pinned: HashMap<(usize, usize), VramEntry<H>>,
     /// Keys currently designated hot by the heat map (`mark_hot`). A miss on
     /// a designated key goes into `pinned` when it fits under
@@ -145,6 +151,7 @@ impl<H: Clone> VramExpertCache<H> {
             pin_budget_bytes: pin_budget_bytes.min(budget_bytes),
             clock: 0,
             entries: HashMap::new(),
+            lru: BTreeMap::new(),
             pinned: HashMap::new(),
             hot: HashSet::new(),
             stats: VramCacheStats::default(),
@@ -253,7 +260,9 @@ impl<H: Clone> VramExpertCache<H> {
             return Some(e.handle.clone());
         }
         let e = self.entries.get_mut(&key)?;
+        self.lru.remove(&e.last_used);
         e.last_used = self.clock;
+        self.lru.insert(self.clock, key);
         self.stats.hits += 1;
         Some(e.handle.clone())
     }
@@ -278,7 +287,9 @@ impl<H: Clone> VramExpertCache<H> {
             return Ok(e.handle.clone());
         }
         if let Some(e) = self.entries.get_mut(&key) {
+            self.lru.remove(&e.last_used);
             e.last_used = self.clock;
+            self.lru.insert(self.clock, key);
             self.stats.hits += 1;
             return Ok(e.handle.clone());
         }
@@ -318,6 +329,7 @@ impl<H: Clone> VramExpertCache<H> {
             );
         } else {
             self.stats.resident_bytes += bytes;
+            self.lru.insert(self.clock, key);
             self.entries.insert(
                 key,
                 VramEntry {
@@ -353,15 +365,13 @@ impl<H: Clone> VramExpertCache<H> {
         protect: Option<(usize, usize)>,
     ) {
         while self.stats.resident_bytes + self.stats.pinned_bytes > self.budget_bytes {
-            let Some(victim_key) = self
-                .entries
-                .iter()
-                .filter(|(k, _)| Some(**k) != protect)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| *k)
+            // The oldest stamp not belonging to `protect`: at most the first
+            // two index entries are ever visited.
+            let Some((&stamp, &victim_key)) = self.lru.iter().find(|(_, k)| Some(**k) != protect)
             else {
                 break;
             };
+            self.lru.remove(&stamp);
             if let Some(victim) = self.entries.remove(&victim_key) {
                 self.stats.resident_bytes = self.stats.resident_bytes.saturating_sub(victim.bytes);
                 self.stats.evictions += 1;
@@ -369,6 +379,23 @@ impl<H: Clone> VramExpertCache<H> {
                 uploader.free(&victim.handle);
             }
         }
+        self.debug_check_lru();
+    }
+
+    /// Debug-build invariant: the recency index and `entries` describe the
+    /// same set, each key under its entry's own `last_used` stamp.
+    fn debug_check_lru(&self) {
+        debug_assert_eq!(
+            self.lru.len(),
+            self.entries.len(),
+            "VRAM cache recency index out of sync with entries"
+        );
+        debug_assert!(
+            self.lru
+                .iter()
+                .all(|(stamp, key)| self.entries.get(key).is_some_and(|e| e.last_used == *stamp)),
+            "VRAM cache recency index disagrees with an entry's last_used"
+        );
     }
 
     /// Drop every LRU entry, freeing their device memory. Pinned tier
@@ -383,7 +410,9 @@ impl<H: Clone> VramExpertCache<H> {
             // with `frees` (matching `evict_to_budget`, which bumps both).
             self.stats.evictions += 1;
         }
+        self.lru.clear();
         self.stats.resident_bytes = 0;
+        self.debug_check_lru();
     }
 
     /// Change the byte budget. Takes effect at the next upload, which evicts
@@ -691,6 +720,40 @@ mod tests {
         assert_eq!(cache.lookup((0, 1)), None, "untouched entry was evicted");
         let s = cache.stats();
         assert_eq!((s.hits, s.misses, s.uploads), (2, 3, 3));
+    }
+
+    /// Eviction follows true LRU order after interleaved touches (through
+    /// both `lookup` and `get_or_upload` hits), and the recency index stays
+    /// in step with the entries across touches, evictions and a drain.
+    #[test]
+    fn eviction_order_is_lru_after_interleaved_touches() {
+        let ex = real_experts(6);
+        let one = ex[0].bytes as u64;
+        let mut cache: VramExpertCache<u64> = VramExpertCache::new(4 * one, 0);
+        let mut up = MockUploader::default();
+        // Handles 0..4 -> keys (0,0)..(0,3); recency 0 < 1 < 2 < 3.
+        for (i, e) in ex.iter().enumerate().take(4) {
+            cache.get_or_upload((0, i), &e.expert, &mut up).unwrap();
+        }
+        // Touch 0 (lookup), 2 (hit), 1 (lookup): recency 3 < 0 < 2 < 1.
+        assert!(cache.lookup((0, 0)).is_some());
+        cache.get_or_upload((0, 2), &ex[2].expert, &mut up).unwrap();
+        assert!(cache.lookup((0, 1)).is_some());
+        cache.debug_check_lru();
+        // Two fresh misses evict the two least recent: 3 then 0.
+        cache.get_or_upload((0, 4), &ex[4].expert, &mut up).unwrap();
+        cache.get_or_upload((0, 5), &ex[5].expert, &mut up).unwrap();
+        assert_eq!(up.freed, vec![3, 0], "victims in LRU order");
+        // Shrinking the budget evicts the rest oldest-first, sparing the
+        // just-inserted key: 2, 1, 4, then 5.
+        cache.set_budget(0);
+        cache.get_or_upload((0, 3), &ex[3].expert, &mut up).unwrap();
+        assert_eq!(up.freed, vec![3, 0, 2, 1, 4, 5]);
+        assert_eq!(cache.lru.len(), 1);
+        cache.debug_check_lru();
+        cache.evict_all_lru(&mut up);
+        assert!(cache.lru.is_empty() && cache.entries.is_empty());
+        assert_eq!(cache.stats().evictions, 7);
     }
 
     /// Build N real `CachedExpert`s from the shared GGUF fixture (F32, LRU

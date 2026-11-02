@@ -170,6 +170,23 @@ struct V4DeviceExpert {
 
 type V4ExpertHandle = Arc<V4DeviceExpert>;
 
+/// Host-side bookkeeping for the streamed routed experts, reused across
+/// layers and tokens so the per-token expert dispatch allocates nothing
+/// once warm. Every buffer is cleared before use; `moe_forward` takes it
+/// out of the view with `std::mem::take` for the dispatch (the expert
+/// computation borrows the view mutably) and puts it back afterwards.
+#[derive(Default)]
+struct RoutedScratch {
+    /// Per selection position: the expert's device handle once available.
+    pending: Vec<Option<V4ExpertHandle>>,
+    /// Selection positions not resident in VRAM (fetched from the store).
+    missing: Vec<usize>,
+    /// Expert ids served straight from VRAM (their heat is recorded).
+    vram_hits: Vec<usize>,
+    /// Expert ids of `missing`, in the same order, for the store fetch.
+    ids: Vec<usize>,
+}
+
 /// Uploads a streamed expert's three projections for the V4 VRAM cache.
 struct V4ExpertUploader<'a> {
     stream: &'a Arc<CudaStream>,
@@ -253,6 +270,8 @@ pub struct V4GpuInference {
     token_embd: Vec<f32>,
     hc_head: MhcHead,
     scratch: Scratch,
+    /// Reused host bookkeeping for the streamed routed experts.
+    routed_scratch: RoutedScratch,
 }
 
 fn alloc_f32(stream: &Arc<CudaStream>, n: usize, what: &str) -> BackendResult<CudaSlice<f32>> {
@@ -556,6 +575,7 @@ impl V4GpuInference {
             token_embd,
             hc_head,
             scratch,
+            routed_scratch: RoutedScratch::default(),
             config,
         })
     }
@@ -796,6 +816,7 @@ struct LayerView<'a> {
     weights: &'a GpuWeightStore,
     layer: &'a mut V4LayerGpu,
     s: &'a mut Scratch,
+    routed: &'a mut RoutedScratch,
     ones: &'a CudaSlice<f32>,
     norm_eps: f32,
     hidden: usize,
@@ -1890,9 +1911,19 @@ impl<'a> LayerView<'a> {
                 // and folded into `accum` in selection order exactly as
                 // before, so the sum is bit-identical; only the waiting
                 // overlaps.
-                let mut pending: Vec<Option<V4ExpertHandle>> = vec![None; idx.len()];
-                let mut missing: Vec<usize> = Vec::new();
-                let mut vram_hits: Vec<usize> = Vec::new();
+                // Reused scratch, put back once every expert is computed (an
+                // error return just leaves a fresh empty one for next time).
+                let mut scratch = std::mem::take(self.routed);
+                let RoutedScratch {
+                    pending,
+                    missing,
+                    vram_hits,
+                    ids,
+                } = &mut scratch;
+                pending.clear();
+                pending.resize(idx.len(), None);
+                missing.clear();
+                vram_hits.clear();
                 for (pos, &e) in idx.iter().enumerate() {
                     match self.vram.lookup((layer_idx, e)) {
                         Some(h) => {
@@ -1902,13 +1933,14 @@ impl<'a> LayerView<'a> {
                         None => missing.push(pos),
                     }
                 }
-                store.record_routed(layer_idx, &vram_hits, false);
+                store.record_routed(layer_idx, vram_hits, false);
                 let mut next = 0usize;
-                self.drain_ready_experts(&idx, &weights, &mut pending, &mut next, hidden, inter)?;
+                self.drain_ready_experts(&idx, &weights, pending, &mut next, hidden, inter)?;
                 if !missing.is_empty() {
-                    let ids: Vec<usize> = missing.iter().map(|&p| idx[p]).collect();
+                    ids.clear();
+                    ids.extend(missing.iter().map(|&p| idx[p]));
                     store
-                        .get_many_each(layer_idx, &ids, false, &mut |i, c| {
+                        .get_many_each(layer_idx, ids, false, &mut |i, c| {
                             let pos = missing[i];
                             let mut uploader = V4ExpertUploader {
                                 stream: self.stream,
@@ -1919,12 +1951,7 @@ impl<'a> LayerView<'a> {
                                 .map_err(|e| format!("V4 vram cache: {e}"))?;
                             pending[pos] = Some(h);
                             self.drain_ready_experts(
-                                &idx,
-                                &weights,
-                                &mut pending,
-                                &mut next,
-                                hidden,
-                                inter,
+                                &idx, &weights, pending, &mut next, hidden, inter,
                             )
                             .map_err(|e| e.to_string())
                         })
@@ -1932,6 +1959,10 @@ impl<'a> LayerView<'a> {
                             BackendError::OperationFailed(format!("V4 expert fetch: {e}"))
                         })?;
                 }
+                // Drop any handle left uncomputed (only on the error below),
+                // so the scratch never keeps an evicted expert's VRAM alive.
+                scratch.pending.clear();
+                *self.routed = scratch;
                 if next != idx.len() {
                     return Err(BackendError::OperationFailed(format!(
                         "V4 routed experts: computed {next} of {}",
@@ -2016,6 +2047,7 @@ impl V4GpuInference {
             weights: &self.weights,
             layer: &mut self.layers[li],
             s: &mut self.scratch,
+            routed: &mut self.routed_scratch,
             ones: &self.ones,
             norm_eps: eps,
             hidden,
