@@ -665,20 +665,30 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// Delegates to the wrapped `GpuInference::release_device_caches`.
     /// Blocks until a forward in progress on the engine finishes.
     fn release_device_caches(&self) {
-        if let Ok(mut gpu) = self.gpu.lock()
-            && let Err(e) = gpu.release_device_caches()
-        {
-            tracing::warn!("releasing device caches failed: {e}");
+        match self.gpu.lock() {
+            Ok(mut gpu) => {
+                if let Err(e) = gpu.release_device_caches() {
+                    tracing::warn!("releasing device caches failed: {e}");
+                }
+            }
+            Err(_) => {
+                tracing::warn!("not releasing device caches: the GPU engine's lock is poisoned");
+            }
         }
     }
 
     /// Delegates to the wrapped `GpuInference::restore_device_caches`.
     /// Blocks until a forward in progress on the engine finishes.
     fn restore_device_caches(&self) {
-        if let Ok(mut gpu) = self.gpu.lock()
-            && let Err(e) = gpu.restore_device_caches()
-        {
-            tracing::warn!("restoring device caches failed: {e}");
+        match self.gpu.lock() {
+            Ok(mut gpu) => {
+                if let Err(e) = gpu.restore_device_caches() {
+                    tracing::warn!("restoring device caches failed: {e}");
+                }
+            }
+            Err(_) => {
+                tracing::warn!("not restoring device caches: the GPU engine's lock is poisoned");
+            }
         }
     }
 

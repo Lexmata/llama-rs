@@ -339,6 +339,9 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         tool_format: RwLock::new(loaded.chat_setup.tool_format),
         eog_ids: RwLock::new(loaded.chat_setup.eog_ids),
         add_bos: RwLock::new(loaded.chat_setup.add_bos),
+        reload_lock: tokio::sync::Mutex::new(()),
+        #[cfg(test)]
+        fail_next_reload_select: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 

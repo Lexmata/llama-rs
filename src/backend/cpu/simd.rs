@@ -2146,9 +2146,10 @@ mod tests {
         sums
     }
 
-    /// `sum(dequant(w) * x)` in f64: an independent reference for the fused
-    /// K-quant dots (checks the precomputed-sum `dmin * min` term too, which
-    /// a SIMD-vs-scalar comparison alone would not, since both share it).
+    /// `sum(dequant(w) * x)` in f64: an independent reference for every
+    /// fused dot, so a block-layout error shared by a SIMD kernel and its
+    /// scalar twin is still caught (for Q4_K/Q5_K that includes the
+    /// precomputed-sum `dmin * min` term both share).
     fn dequant_dot_f64<B: Copy, const N: usize>(
         blocks: &[B],
         x: &[f32],
@@ -2272,6 +2273,11 @@ mod tests {
                 (f6 - s6).abs() <= mag6 * 1e-6 + 1e-6,
                 "q6_k n_blocks={n_blocks}: simd {f6} vs scalar {s6}"
             );
+            let r6 = dequant_dot_f64(&q6, &x, crate::tensor::quant::dequantize_q6_k);
+            assert!(
+                (f64::from(f6) - r6).abs() <= f64::from(mag6) * 1e-6 + 1e-6,
+                "q6_k n_blocks={n_blocks}: simd {f6} vs dequantized reference {r6}"
+            );
         }
     }
 
@@ -2345,6 +2351,11 @@ mod tests {
                 (f - sl).abs() <= mag40 * 1e-6 + 1e-6,
                 "q4_0 n_blocks={n_blocks}: simd {f} vs scalar {sl}"
             );
+            let r40 = dequant_dot_f64(&q40, &x, crate::tensor::quant::dequantize_q4_0);
+            assert!(
+                (f64::from(f) - r40).abs() <= f64::from(mag40) * 1e-6 + 1e-6,
+                "q4_0 n_blocks={n_blocks}: simd {f} vs dequantized reference {r40}"
+            );
         }
     }
 
@@ -2388,6 +2399,11 @@ mod tests {
             assert!(
                 (fast - slow).abs() <= mag * 1e-6 + 1e-6,
                 "n_blocks={n_blocks}: simd {fast} vs scalar {slow} (magnitude {mag})"
+            );
+            let reference = dequant_dot_f64(&blocks, &x, crate::tensor::quant::dequantize_q8_0);
+            assert!(
+                (f64::from(fast) - reference).abs() <= f64::from(mag) * 1e-6 + 1e-6,
+                "n_blocks={n_blocks}: simd {fast} vs dequantized reference {reference}"
             );
         }
     }

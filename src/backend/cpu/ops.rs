@@ -1162,9 +1162,11 @@ fn dot_decoded_rows(
                     decode_chunk(&mut buf[..k], c, chunk);
                 }
                 Err(_) => {
-                    // This thread's scratch is already lent out further up
-                    // its stack (a nested matvec run by work stealing):
-                    // use a private buffer rather than share it.
+                    // Defensive only, unreachable today: the borrow spans
+                    // just `decode_row` + `dot_f32`, neither of which yields
+                    // to rayon, so no other job can run on this thread (and
+                    // reach this scratch) while it is held. Should that ever
+                    // change, use a private buffer rather than share it.
                     let mut buf = vec![0.0f32; k];
                     decode_chunk(&mut buf, c, chunk);
                 }

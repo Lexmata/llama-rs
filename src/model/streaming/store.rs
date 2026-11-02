@@ -131,12 +131,85 @@ fn catch_fetch_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 }
 
 /// The store's dedicated expert-read pool (see `ExpertStoreInner::io_pool`).
-fn build_io_pool(threads: usize, name: &'static str) -> rayon::ThreadPool {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .thread_name(move |i| format!("{name}-{i}"))
-        .build()
-        .expect("spawning the expert-streaming I/O threads")
+/// `None` if the OS refused even a one-thread pool; reads then run without a
+/// dedicated pool (see [`select_io_pool`]).
+fn build_io_pool(threads: usize, name: &'static str) -> Option<rayon::ThreadPool> {
+    select_io_pool(threads, name, |n| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .thread_name(move |i| format!("{name}-{i}"))
+            .build()
+    })
+}
+
+/// Build a `threads`-worker pool with `build`, degrading instead of
+/// panicking when the OS refuses the threads: warn and retry with a single
+/// worker, and if that fails too, return `None` so the store's reads run
+/// without a dedicated pool (on the calling thread / global rayon pool —
+/// slower, since reads then compete with compute, but still correct).
+fn select_io_pool<P, E: std::fmt::Display>(
+    threads: usize,
+    name: &str,
+    mut build: impl FnMut(usize) -> Result<P, E>,
+) -> Option<P> {
+    match build(threads) {
+        Ok(pool) => return Some(pool),
+        Err(e) => {
+            tracing::warn!(
+                "streaming: could not spawn {threads} {name} I/O threads ({e}); \
+                 retrying with 1"
+            );
+        }
+    }
+    if threads > 1 {
+        match build(1) {
+            Ok(pool) => return Some(pool),
+            Err(e) => {
+                tracing::warn!(
+                    "streaming: could not spawn a {name} I/O thread ({e}); \
+                     expert reads will run without a dedicated I/O pool"
+                );
+            }
+        }
+    } else {
+        tracing::warn!("streaming: expert reads will run without a dedicated {name} I/O pool");
+    }
+    None
+}
+
+/// Bookkeeping for a pin's read (see `ExpertStoreInner::read_for_pin`),
+/// under the re-acquired cache lock and BEFORE the pin decides whether to
+/// install: an own read charges its `bytes_read` (it did the disk I/O,
+/// whether or not the pin is then installed) and hands `entry` to any demand
+/// fetch waiting on it. A copy taken from someone else's read charges
+/// nothing — its owner does. Resolving before the install is safe because
+/// the lock is held throughout: a waiter only re-examines the cache after
+/// it is released, by which point the pin (if any) is in place.
+fn settle_pin_read(
+    cache: &mut CacheState,
+    claims: &mut InflightClaims<'_>,
+    key: (usize, usize),
+    entry: &Arc<CachedExpert>,
+    own_read: bool,
+    disk_bytes: u64,
+) {
+    if own_read {
+        cache.stats.bytes_read += disk_bytes;
+        claims.resolve_locked(cache, key, &Ok(Arc::clone(entry)));
+    }
+}
+
+/// Run `op` in an in-place scope of `pool`, or — when the store has no
+/// dedicated I/O pool (see [`select_io_pool`]) — of the global rayon pool,
+/// so `get_many_lru`'s read fan-out works unchanged either way.
+fn io_scope<'scope, R>(
+    pool: Option<&rayon::ThreadPool>,
+    op: impl FnOnce(&rayon::Scope<'scope>) -> R,
+) -> R {
+    match pool {
+        Some(pool) => pool.in_place_scope(op),
+        None => rayon::in_place_scope(op),
+    }
 }
 
 /// Requantize a BF16 or F16 byte buffer to Q8_0 block bytes. Returns `None`
@@ -339,9 +412,11 @@ pub struct StoreStats {
     /// Prefetch jobs actually handed to the background pool by
     /// `ExpertStore::prefetch` (the seam both the Lookahead and Deferred
     /// callers in the forward loop go through). Bumped once per key that is
-    /// NOT already resident (LRU or pinned) and therefore results in a real
-    /// `LoaderPool::submit` call — a key skipped for already being resident
-    /// never reaches the pool and never bumps this.
+    /// neither resident (LRU or pinned) nor already in flight (in
+    /// `CacheState::inflight`, whether still `Reading` or `Landed` awaiting
+    /// insertion) and therefore results in a real `LoaderPool::submit` call —
+    /// a key skipped for either reason never reaches the pool and never
+    /// bumps this.
     ///
     /// This is deliberately distinct from `prefetch_loads`: `prefetch_
     /// submitted` increments synchronously, on the calling thread, the
@@ -356,10 +431,15 @@ pub struct StoreStats {
     pub prefetch_submitted: u64,
     /// Queued (not yet started) lookahead guesses dropped because the
     /// forward pass had moved past their layer (a demand fetch for a later
-    /// layer started first; see `ExpertStore::get_many`).
-    /// (An upper bound on what the pool then attempted: requests it drops as
-    /// stale after an epoch bump, and duplicates `LoaderPool::submit`
-    /// dedups, are not subtracted.)
+    /// layer started first; every `get_many*` entry point does this, see
+    /// `ExpertStore::drop_queued_speculative`). An exact count of removals
+    /// from the pool's queue — a duplicate `LoaderPool::submit` dedups was
+    /// never queued, so it is never counted here.
+    ///
+    /// `prefetch_submitted - prefetch_dropped` is therefore an upper bound
+    /// on the reads the pool attempted: requests the pool itself drops as
+    /// stale after an epoch bump (and submissions it deduped against a
+    /// queued or running job) are not subtracted.
     pub prefetch_dropped: u64,
     /// Subset of `hits`: demand accesses served by waiting on a read another
     /// fetch (the prefetch pool, or a concurrent demand fetch) already had
@@ -826,12 +906,32 @@ impl CacheState {
     /// simultaneously counted in both `entries`/`resident_bytes` and
     /// `pinned`/`pinned_bytes` (simplify: was duplicated inline in three
     /// places).
-    fn take_lru_entry_for_pin(&mut self, key: (usize, usize)) {
+    ///
+    /// `incoming` is the buffer about to be pinned. A pin that took another
+    /// fetch's in-flight read (see `ExpertStoreInner::read_for_pin`) pins
+    /// the very `Arc` that fetch inserted into `entries` — and the pinned
+    /// tier then holds it forever, so it can never be reclaimed from
+    /// `evicted_pending`. Its resident accounting is therefore transferred
+    /// outright, wherever it sits (in `entries` or already evicted into
+    /// `evicted_pending`), instead of waiting for a reclaim that would never
+    /// come.
+    fn take_lru_entry_for_pin(&mut self, key: (usize, usize), incoming: &Arc<CachedExpert>) {
         // The pinned tier wins; drop any prefetch marker so it stays a strict
         // subset of `entries`.
         self.prefetched.remove(&key);
+        if let Some(pos) = self
+            .evicted_pending
+            .iter()
+            .position(|e| Arc::ptr_eq(e, incoming))
+        {
+            let shared = self.evicted_pending.swap_remove(pos);
+            self.stats.resident_bytes = self
+                .stats
+                .resident_bytes
+                .saturating_sub(shared.bytes as u64);
+        }
         if let Some(existing) = self.remove_entry(&key) {
-            if Arc::strong_count(&existing.expert) == 1 {
+            if Arc::strong_count(&existing.expert) == 1 || Arc::ptr_eq(&existing.expert, incoming) {
                 debug_assert!(
                     self.stats.resident_bytes >= existing.expert.bytes as u64,
                     "resident_bytes underflow transferring an LRU entry to the pinned tier"
@@ -879,12 +979,22 @@ struct ExpertStoreInner {
     /// `get_many_with`'s overlap. On its own pool a read is issued at once
     /// and the device works while the cores compute. Its workers mostly sit
     /// in syscalls, so the extra threads do not compete for cores.
-    io_pool: rayon::ThreadPool,
+    ///
+    /// `None` only if the OS refused to spawn even one I/O thread (see
+    /// [`select_io_pool`]): reads then run on the global rayon pool / the
+    /// calling thread instead of failing the store's construction.
+    io_pool: Option<rayon::ThreadPool>,
     /// Separate split-read pool for background prefetch (present only when
-    /// prefetch is enabled). Speculative reads get the same per-read
-    /// parallelism as demand reads, but can never occupy the pool a demand
-    /// read is waiting on.
+    /// prefetch is enabled and its threads could be spawned). Speculative
+    /// reads get the same per-read parallelism as demand reads, but can
+    /// never occupy the pool a demand read is waiting on. Falls back to
+    /// `io_pool` when absent.
     prefetch_io_pool: Option<rayon::ThreadPool>,
+    /// Test-only: prefetch jobs the background pool has finished running
+    /// (`fetch_and_insert_speculative` returned, whatever it decided), so a
+    /// test can wait until a submitted job has definitely been processed.
+    #[cfg(test)]
+    prefetch_jobs_run: std::sync::atomic::AtomicU64,
 }
 
 /// Budget-accounted expert cache over a retained mmap (spec §1).
@@ -934,8 +1044,13 @@ impl ExpertStore {
             cache: Mutex::new(CacheState::default()),
             learning_active,
             io_pool: build_io_pool(config_io_threads, "llrs-expert-io"),
-            prefetch_io_pool: prefetch_enabled
-                .then(|| build_io_pool(config_io_threads, "llrs-prefetch-io")),
+            prefetch_io_pool: if prefetch_enabled {
+                build_io_pool(config_io_threads, "llrs-prefetch-io")
+            } else {
+                None
+            },
+            #[cfg(test)]
+            prefetch_jobs_run: std::sync::atomic::AtomicU64::new(0),
         });
         let pool = if prefetch_enabled {
             let weak = Arc::downgrade(&inner);
@@ -943,6 +1058,8 @@ impl ExpertStore {
             Some(LoaderPool::new(n_workers, move |layer, expert| {
                 if let Some(inner) = weak.upgrade() {
                     inner.fetch_and_insert_speculative(layer, expert);
+                    #[cfg(test)]
+                    inner.prefetch_jobs_run.fetch_add(1, Ordering::SeqCst);
                 }
             }))
         } else {
@@ -954,8 +1071,10 @@ impl ExpertStore {
     /// Queue background loads for `expert_ids` in `layer_idx` at `priority`.
     /// No-op if this store has no prefetch pool. Never bumps heat and never
     /// blocks — a demand `get_many` remains the correctness path. Keys that
-    /// are already resident (LRU or pinned) are skipped so a redundant
-    /// submission doesn't re-read bytes off disk. This is the ONLY call site
+    /// are already resident (LRU or pinned) or already in flight (being read
+    /// by a demand fetch or another prefetch, or read and awaiting
+    /// insertion) are skipped so a redundant submission doesn't re-read
+    /// bytes off disk. This is the ONLY call site
     /// in the store that hands a job to the background pool, so it's also
     /// where `StoreStats::prefetch_submitted` is bumped — synchronously, on
     /// this calling thread, one increment per key actually submitted.
@@ -1344,6 +1463,61 @@ impl ExpertStoreInner {
         }
     }
 
+    /// Read `key`'s expert for a pin (`pin_experts`, repin grow/swap),
+    /// honouring `CacheState::inflight` exactly as a demand miss does, so a
+    /// pin and a concurrent demand fetch or prefetch never read the same
+    /// bytes twice:
+    /// - read and awaiting insertion (`Landed`): take that copy;
+    /// - being read (`Reading`): wait for that read and take its result
+    ///   (if it fails or is abandoned, classify again — claiming and reading
+    ///   it ourselves unless someone else got there first);
+    /// - otherwise: claim it in `claims` (so a demand miss arriving
+    ///   meanwhile waits on this read instead of re-reading) and read it.
+    ///
+    /// Returns the expert and whether THIS call read it. An own read stays
+    /// claimed until the caller re-locks and calls [`settle_pin_read`]; a
+    /// failed own read is published to any waiters before returning `Err`.
+    fn read_for_pin<'a>(
+        &'a self,
+        key: (usize, usize),
+        spec: &ExpertSpec,
+        claims: &mut InflightClaims<'a>,
+    ) -> Result<(Arc<CachedExpert>, bool), String> {
+        loop {
+            let rx = {
+                let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+                match cache.inflight.get_mut(&key) {
+                    Some(Inflight::Landed(entry)) => {
+                        return Ok((Arc::clone(entry), false));
+                    }
+                    Some(Inflight::Reading(waiters)) => {
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        waiters.push(tx);
+                        rx
+                    }
+                    None => {
+                        cache.inflight.insert(key, Inflight::Reading(Vec::new()));
+                        claims.keys.push(key);
+                        break;
+                    }
+                }
+            };
+            // The owner always publishes an outcome (`InflightClaims`), so
+            // this cannot block forever. Not holding any claim of our own
+            // while waiting, we cannot be part of a wait cycle.
+            if let Ok((_, Ok(entry), _)) = rx.recv() {
+                return Ok((entry, false));
+            }
+        }
+        match self.materialize_owned(spec) {
+            Ok(entry) => Ok((entry, true)),
+            Err(err) => {
+                claims.resolve(key, &Err(err.clone()));
+                Err(err)
+            }
+        }
+    }
+
     /// Finding 7: grow the pinned tier by pinning `hot_key` directly (no
     /// swap), used when `repin_one` finds room left under `cap`. Re-verifies
     /// both that `hot_key` is still unpinned and that it still fits in the
@@ -1389,8 +1563,9 @@ impl ExpertStoreInner {
             }
         }
 
-        let entry = match self.materialize_owned(spec) {
-            Ok(entry) => entry,
+        let mut claims = InflightClaims::new(&self.cache);
+        let (entry, own_read) = match self.read_for_pin(hot_key, spec, &mut claims) {
+            Ok(read) => read,
             Err(err) => {
                 tracing::warn!("streaming: repin: failed to materialize {hot_key:?}: {err}");
                 return false;
@@ -1399,6 +1574,14 @@ impl ExpertStoreInner {
         let entry_bytes = entry.bytes as u64;
 
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        settle_pin_read(
+            &mut cache,
+            &mut claims,
+            hot_key,
+            &entry,
+            own_read,
+            disk_bytes,
+        );
         if cache.pinned.contains_key(&hot_key) {
             return false;
         }
@@ -1406,8 +1589,7 @@ impl ExpertStoreInner {
         if entry_bytes > room {
             return false;
         }
-        cache.take_lru_entry_for_pin(hot_key);
-        cache.stats.bytes_read += disk_bytes;
+        cache.take_lru_entry_for_pin(hot_key, &entry);
         cache.stats.pinned_bytes += entry_bytes;
         cache.pinned.insert(hot_key, entry);
         cache.stats.repin_swaps += 1;
@@ -1438,8 +1620,9 @@ impl ExpertStoreInner {
         let Some(spec) = specs.get(e) else {
             return false;
         };
-        let entry = match self.materialize_owned(spec) {
-            Ok(entry) => entry,
+        let mut claims = InflightClaims::new(&self.cache);
+        let (entry, own_read) = match self.read_for_pin(hot_key, spec, &mut claims) {
+            Ok(read) => read,
             Err(err) => {
                 tracing::warn!("streaming: repin: failed to materialize {hot_key:?}: {err}");
                 return false;
@@ -1453,6 +1636,14 @@ impl ExpertStoreInner {
 
         // Re-lock, re-verify the decision still holds, then install.
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        settle_pin_read(
+            &mut cache,
+            &mut claims,
+            hot_key,
+            &entry,
+            own_read,
+            disk_bytes,
+        );
         if !cache.pinned.contains_key(&cold_key) || cache.pinned.contains_key(&hot_key) {
             return false;
         }
@@ -1490,8 +1681,7 @@ impl ExpertStoreInner {
         // LRU entry, transfer its accounting the same way `pin_experts` does
         // rather than double-counting it between `resident_bytes` and
         // `pinned_bytes`.
-        cache.take_lru_entry_for_pin(hot_key);
-        cache.stats.bytes_read += disk_bytes;
+        cache.take_lru_entry_for_pin(hot_key, &entry);
         cache.stats.pinned_bytes += entry_bytes;
         cache.pinned.insert(hot_key, entry);
         cache.stats.repin_swaps += 1;
@@ -1917,11 +2107,13 @@ impl ExpertStoreInner {
                 continue;
             }
 
-            let entry = self.materialize_owned(spec)?;
+            let key = (layer_idx, e);
+            let mut claims = InflightClaims::new(&self.cache);
+            let (entry, own_read) = self.read_for_pin(key, spec, &mut claims)?;
             let entry_bytes = entry.bytes as u64;
 
             let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-            let key = (layer_idx, e);
+            settle_pin_read(&mut cache, &mut claims, key, &entry, own_read, disk_bytes);
             if cache.pinned.contains_key(&key) {
                 // Raced in by a concurrent pin_experts call: keep the
                 // winner, discard our redundant materialize.
@@ -1930,8 +2122,7 @@ impl ExpertStoreInner {
             // Pinned tier wins: if this key is a plain LRU entry already,
             // transfer its resident-byte accounting so it's never double
             // counted between `resident_bytes` and `pinned_bytes`.
-            cache.take_lru_entry_for_pin(key);
-            cache.stats.bytes_read += disk_bytes;
+            cache.take_lru_entry_for_pin(key, &entry);
             cache.stats.pinned_bytes += entry_bytes;
             cache.pinned.insert(key, entry);
             total_pinned += entry_bytes;
@@ -2207,7 +2398,7 @@ impl ExpertStoreInner {
             // runs here, on the calling thread, which is what lets a
             // `Ready::Serial` callback hold non-`Send` `&mut` state.
             rayon::in_place_scope(|cs| {
-                self.io_pool.in_place_scope(|io| {
+                io_scope(self.io_pool.as_ref(), |io| {
                     // Issue a read on the I/O pool. It ALWAYS sends exactly
                     // one message (a panicking read is caught and sent as an
                     // error), which the counted receive loop relies on.
@@ -2460,7 +2651,7 @@ impl ExpertStoreInner {
     /// already-quantized dtypes, or non-32-aligned numel) fall through to a
     /// raw copy — requant never fails a fetch.
     fn materialize_owned(&self, spec: &ExpertSpec) -> Result<Arc<CachedExpert>, String> {
-        self.materialize_owned_on(spec, &self.io_pool)
+        self.materialize_owned_on(spec, self.io_pool.as_ref())
     }
 
     /// `materialize_owned`, choosing which pool the reads run on (each
@@ -2471,7 +2662,7 @@ impl ExpertStoreInner {
     fn materialize_owned_on(
         &self,
         spec: &ExpertSpec,
-        pool: &rayon::ThreadPool,
+        pool: Option<&rayon::ThreadPool>,
     ) -> Result<Arc<CachedExpert>, String> {
         let piece = crate::io::PARALLEL_READ_PIECE;
         let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
@@ -2484,8 +2675,12 @@ impl ExpertStoreInner {
             Ok(t)
         };
         // `install` is a no-op hop when already on the I/O pool, as from
-        // `get_many_lru`; pin/repin callers arrive from elsewhere.
-        let (gate_proj, up_proj, down_proj) = pool.install(|| fetch_ordered(spec, mk))?;
+        // `get_many_lru`; pin/repin callers arrive from elsewhere. Without a
+        // pool (its threads could not be spawned) the read runs right here.
+        let (gate_proj, up_proj, down_proj) = match pool {
+            Some(pool) => pool.install(|| fetch_ordered(spec, mk))?,
+            None => fetch_ordered(spec, mk)?,
+        };
         let bytes = gate_proj.data().len() + up_proj.data().len() + down_proj.data().len();
         Ok(Arc::new(CachedExpert {
             expert: MoeExpert {
@@ -2670,7 +2865,7 @@ impl ExpertStoreInner {
         }
 
         // Materialize OUTSIDE the lock (real disk I/O + optional requant).
-        let pool = self.prefetch_io_pool.as_ref().unwrap_or(&self.io_pool);
+        let pool = self.prefetch_io_pool.as_ref().or(self.io_pool.as_ref());
         let entry = match self.materialize_owned_on(spec, pool) {
             Ok(entry) => entry,
             Err(err) => {
@@ -3238,12 +3433,27 @@ mod tests {
             store.prefetch(0, &[2], crate::model::streaming::Priority::Speculative);
             let got = store.get_many(0, &[2]).unwrap();
             assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 2000.0);
-            // Let a still-queued prefetch job (if demand won) run and skip.
+            // Wait (bounded) until the prefetch job has definitely been
+            // processed — run to completion (read or skip) or dropped from
+            // the queue — and no read is left in flight, so a prefetch that
+            // re-read the expert after the demand fetch would be caught.
             let t0 = std::time::Instant::now();
-            while t0.elapsed() < std::time::Duration::from_millis(20) {
+            loop {
+                let s = store.stats();
+                let run = store.inner.prefetch_jobs_run.load(Ordering::SeqCst);
+                let settled = run + s.prefetch_dropped == s.prefetch_submitted
+                    && store.inner.cache.lock().unwrap().inflight.is_empty();
+                if settled {
+                    break;
+                }
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_secs(10),
+                    "prefetch job never processed: run={run} {s:?}"
+                );
                 std::thread::yield_now();
             }
             let s = store.stats();
+            assert_eq!(s.prefetch_submitted, 1, "{s:?}");
             assert_eq!(s.bytes_read, per_expert, "{s:?}");
             assert_eq!(s.hits + s.misses, 1);
         }
@@ -5204,5 +5414,238 @@ mod tests {
             err.contains(&name) && err.contains("block-scale companion"),
             "the failure must name the tensor and what the bad range was: {err}"
         );
+    }
+
+    fn lru_store(f: Arc<GgufFile>, budget: u64) -> ExpertStore {
+        ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget),
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The I/O pools degrade instead of panicking when the OS refuses
+    /// threads: retry with one worker, and give up (no dedicated pool) only
+    /// if that fails too.
+    #[test]
+    fn select_io_pool_retries_with_one_thread_then_falls_back_to_none() {
+        let mut asked = Vec::new();
+        let got = select_io_pool(4, "test", |n| {
+            asked.push(n);
+            Err::<(), _>("refused")
+        });
+        assert!(got.is_none());
+        assert_eq!(asked, vec![4, 1]);
+
+        let mut asked = Vec::new();
+        let got = select_io_pool(4, "test", |n| {
+            asked.push(n);
+            if n == 1 { Ok(n) } else { Err("refused") }
+        });
+        assert_eq!(got, Some(1));
+        assert_eq!(asked, vec![4, 1]);
+
+        let mut asked = Vec::new();
+        let got = select_io_pool(1, "test", |n| {
+            asked.push(n);
+            Err::<(), _>("refused")
+        });
+        assert!(got.is_none());
+        assert_eq!(asked, vec![1], "a one-thread request is not retried");
+
+        assert_eq!(select_io_pool(3, "test", Ok::<_, String>), Some(3));
+    }
+
+    /// A store whose I/O pool could not be spawned still serves demand
+    /// fetches (with and without `on_ready`) and pins, reading on the
+    /// global pool / calling thread instead.
+    #[test]
+    fn a_store_without_an_io_pool_still_reads() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let mut store = lru_store(f, 1 << 20);
+        Arc::get_mut(&mut store.inner)
+            .expect("no prefetch pool holds the inner")
+            .io_pool = None;
+        store.register_layer(0, specs);
+        let got = store.get_many(0, &[0, 1]).unwrap();
+        assert_eq!(got[1].expert.gate_proj.as_f32().unwrap()[0], 1000.0);
+        let got = store.get_many_with(0, &[2, 1], false, &|_, _| {}).unwrap();
+        assert_eq!(got[0].expert.gate_proj.as_f32().unwrap()[0], 2000.0);
+        assert!(store.pin_experts(&[(0, 3)], u64::MAX).unwrap() > 0);
+        let s = store.stats();
+        assert_eq!((s.hits, s.misses), (1, 3), "{s:?}");
+    }
+
+    /// A pin of an expert someone else is reading waits for that read and
+    /// pins the very buffer it produced — no second disk read — and moves
+    /// that buffer's resident accounting into the pinned tier (it is the
+    /// same `Arc` the owner inserted into the LRU tier).
+    #[test]
+    fn pin_waits_on_an_inflight_read_instead_of_rereading() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert = (specs[2].gate.len + specs[2].up.len + specs[2].down.len) as u64;
+        let store = lru_store(f, 1 << 20);
+        store.register_layer(0, specs.clone());
+        let entry = store.inner.materialize_owned(&specs[2]).unwrap();
+        let mut claims = claim_inflight(&store, (0, 2));
+        std::thread::scope(|sc| {
+            let pinner = sc.spawn(|| store.pin_experts(&[(0, 2)], u64::MAX));
+            wait_for_waiters(&store, (0, 2), 1);
+            // Finish the read the way the prefetch owner does: account and
+            // insert it, then publish.
+            let mut cache = store.inner.cache.lock().unwrap();
+            cache.stats.prefetch_loads += 1;
+            cache.stats.bytes_read += per_expert;
+            cache.stats.resident_bytes += entry.bytes as u64;
+            cache.insert_entry((0, 2), Arc::clone(&entry));
+            claims.resolve_locked(&mut cache, (0, 2), &Ok(Arc::clone(&entry)));
+            drop(cache);
+            assert_eq!(pinner.join().unwrap().unwrap(), entry.bytes as u64);
+        });
+        let cache = store.inner.cache.lock().unwrap();
+        assert!(Arc::ptr_eq(&cache.pinned[&(0, 2)], &entry));
+        assert!(!cache.entries.contains_key(&(0, 2)));
+        assert!(cache.evicted_pending.is_empty());
+        assert!(cache.inflight.is_empty());
+        assert_eq!(cache.stats.bytes_read, per_expert, "read once");
+        assert_eq!(cache.stats.resident_bytes, 0, "{:?}", cache.stats);
+        assert_eq!(cache.stats.pinned_bytes, entry.bytes as u64);
+    }
+
+    /// A pin of an expert whose demand read has landed but is not yet
+    /// inserted takes that copy (charging no `bytes_read`: the demand owner
+    /// does), and the owner's later insertion finds the key pinned and keeps
+    /// the pinned copy.
+    #[test]
+    fn pin_takes_a_landed_read_and_the_owner_defers_to_it() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = lru_store(f, 1 << 20);
+        store.register_layer(0, specs.clone());
+        let entry = store.inner.materialize_owned(&specs[2]).unwrap();
+        let mut claims = claim_inflight(&store, (0, 2));
+        claims.resolve((0, 2), &Ok(Arc::clone(&entry)));
+        assert_eq!(
+            store.pin_experts(&[(0, 2)], u64::MAX).unwrap(),
+            entry.bytes as u64
+        );
+        {
+            let mut cache = store.inner.cache.lock().unwrap();
+            assert!(Arc::ptr_eq(&cache.pinned[&(0, 2)], &entry));
+            assert_eq!(cache.stats.bytes_read, 0, "the owner charges the read");
+            // The owner retires its marker on insertion.
+            cache.inflight.remove(&(0, 2));
+        }
+        let got = store.get_many(0, &[2]).unwrap();
+        assert!(Arc::ptr_eq(&got[0], &entry), "served from the pin");
+        assert_eq!(store.stats().pin_hits, 1);
+    }
+
+    /// A pin whose own read is awaited by a demand fetch hands that fetch
+    /// the pinned buffer: the demand access is a pinned `inflight_waits`
+    /// hit and the bytes are charged once, to the pin.
+    #[test]
+    fn a_demand_fetch_waits_on_a_pins_read() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert = (specs[2].gate.len + specs[2].up.len + specs[2].down.len) as u64;
+        let store = lru_store(f, 1 << 20);
+        store.register_layer(0, specs.clone());
+        // Drive `read_for_pin`'s claim by hand so the demand fetch is
+        // guaranteed to subscribe before the pin's read lands.
+        let mut claims = InflightClaims::new(&store.inner.cache);
+        std::thread::scope(|sc| {
+            // Claim first (the classify step), then let a demand subscribe.
+            store
+                .inner
+                .cache
+                .lock()
+                .unwrap()
+                .inflight
+                .insert((0, 2), Inflight::Reading(Vec::new()));
+            claims.keys.push((0, 2));
+            let demand = sc.spawn(|| store.get_many(0, &[2]));
+            wait_for_waiters(&store, (0, 2), 1);
+            let entry = store.inner.materialize_owned(&specs[2]).unwrap();
+            let mut cache = store.inner.cache.lock().unwrap();
+            settle_pin_read(&mut cache, &mut claims, (0, 2), &entry, true, per_expert);
+            cache.take_lru_entry_for_pin((0, 2), &entry);
+            cache.stats.pinned_bytes += entry.bytes as u64;
+            cache.pinned.insert((0, 2), Arc::clone(&entry));
+            drop(cache);
+            let got = demand.join().unwrap().unwrap();
+            assert!(Arc::ptr_eq(&got[0], &entry));
+        });
+        let s = store.stats();
+        assert_eq!(
+            (s.hits, s.misses, s.pin_hits, s.inflight_waits, s.bytes_read),
+            (1, 0, 1, 1, per_expert),
+            "{s:?}"
+        );
+        assert!(store.inner.cache.lock().unwrap().inflight.is_empty());
+    }
+
+    /// Pins racing demand fetches and prefetches for the same experts keep
+    /// every invariant: the hit/miss identity, nothing left in flight, and
+    /// no buffer counted in both tiers.
+    #[test]
+    fn concurrent_pins_and_demand_fetches_hold_invariants() {
+        for _ in 0..20 {
+            let (_dir, f, specs) = test_fixture_n(6);
+            let store = ExpertStore::new(
+                Arc::new(WeightSource::Gguf(f)),
+                StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::Lru,
+                    budget_bytes: Some(1 << 20),
+                    io_threads: 2,
+                    prefetch: crate::model::streaming::PrefetchMode::Lookahead,
+                    ..Default::default()
+                },
+            );
+            store.register_layer(0, specs);
+            std::thread::scope(|sc| {
+                for t in 0..3 {
+                    let store = &store;
+                    sc.spawn(move || {
+                        for i in 0..12 {
+                            store.prefetch(
+                                0,
+                                &[(t + i + 1) % 6],
+                                crate::model::streaming::Priority::Speculative,
+                            );
+                            let got = store.get_many(0, &[(t + i) % 6]).unwrap();
+                            assert_eq!(
+                                got[0].expert.gate_proj.as_f32().unwrap()[0],
+                                (((t + i) % 6) * 1000) as f32
+                            );
+                        }
+                    });
+                }
+                let keys: Vec<(usize, usize)> = (0..6).map(|e| (0, e)).collect();
+                store.pin_experts(&keys, u64::MAX).unwrap();
+            });
+            store.new_generation_epoch();
+            let t0 = std::time::Instant::now();
+            while !store.inner.cache.lock().unwrap().inflight.is_empty() {
+                assert!(t0.elapsed().as_secs() < 10, "a read was left in flight");
+                std::thread::yield_now();
+            }
+            let cache = store.inner.cache.lock().unwrap();
+            assert_eq!(cache.stats.hits + cache.stats.misses, 3 * 12);
+            for k in cache.pinned.keys() {
+                assert!(!cache.entries.contains_key(k), "{k:?} in both tiers");
+            }
+            for p in cache.pinned.values() {
+                assert!(
+                    !cache.evicted_pending.iter().any(|e| Arc::ptr_eq(e, p)),
+                    "a pinned buffer is still counted as evicted-pending"
+                );
+            }
+            let pinned: u64 = cache.pinned.values().map(|e| e.bytes as u64).sum();
+            assert_eq!(cache.stats.pinned_bytes, pinned);
+        }
     }
 }

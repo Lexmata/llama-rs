@@ -83,6 +83,13 @@ pub struct AppState {
     pub eog_ids: RwLock<Vec<u32>>,
     /// Whether prompts get a BOS token prepended (`tokenizer.ggml.add_bos_token`).
     pub add_bos: RwLock<bool>,
+    /// Held for the whole of a model reload, so reloads never overlap (see
+    /// `reload_model_from_path`).
+    pub reload_lock: tokio::sync::Mutex<()>,
+    /// Test seam: the next reload's model selection fails as if the GPU
+    /// engine's init had.
+    #[cfg(test)]
+    pub(crate) fail_next_reload_select: std::sync::atomic::AtomicBool,
 }
 
 /// An [`InferenceContext`] that releases its sequence when it goes away.
@@ -827,14 +834,16 @@ pub async fn load_model(
 /// would answer with silent garbage, so this says so instead -- an operator
 /// reconfigures a cluster by restarting the server (and the shards) against
 /// a new TOML.
+///
+/// The reload runs as its own task, so it finishes (or fails cleanly) even
+/// if the caller's future is dropped mid-way — e.g. an HTTP client that
+/// times out during the load. Cancelling it part-way would leave the
+/// current model's device caches released for good, or the swap half-done.
+/// Reloads are serialised (`AppState::reload_lock`).
 pub async fn reload_model_from_path(
-    state: &AppState,
+    state: &Arc<AppState>,
     model_path: &str,
 ) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::engine::ChatTemplate;
-    use crate::gguf::GgufFile;
-    use crate::model::ModelLoader;
-
     if let Some(cluster) = &state.distributed_cluster {
         tracing::warn!(
             cluster = %cluster,
@@ -842,14 +851,45 @@ pub async fn reload_model_from_path(
         );
         return Err(distributed_reload_refusal().into());
     }
+    let state = Arc::clone(state);
+    let model_path = model_path.to_string();
+    tokio::spawn(async move { reload_model_task(&state, &model_path).await })
+        .await
+        .map_err(|e| format!("model reload task failed: {e}"))?
+}
 
-    let gguf = GgufFile::open(model_path)?;
-    let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    let chat_template = ChatTemplate::detect(&gguf);
-    let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    let loader = ModelLoader::load(model_path)?;
-    let model_config = loader.config().clone();
-    let model = loader.build_model()?;
+/// The body of [`reload_model_from_path`], run as a spawned task.
+async fn reload_model_task(
+    state: &AppState,
+    model_path: &str,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
+    use crate::engine::ChatTemplate;
+    use crate::gguf::GgufFile;
+    use crate::model::ModelLoader;
+
+    // One reload at a time: two overlapping reloads (SIGHUP and
+    // `/v1/models/load`) would each release and restore the current
+    // model's caches, and one's restore could refill the cache while the
+    // other is still building its replacement.
+    let _reload = state.reload_lock.lock().await;
+
+    // Loading parses and reads the checkpoint: blocking work, off the
+    // async executor.
+    let path = model_path.to_string();
+    let (tokenizer, chat_template, chat_setup, model_config, model) = tokio::task::spawn_blocking(
+        move || -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+            let gguf = GgufFile::open(&path)?;
+            let tokenizer = Tokenizer::from_gguf(&gguf)?;
+            let chat_template = ChatTemplate::detect(&gguf);
+            let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
+            let loader = ModelLoader::load(&path)?;
+            let model_config = loader.config().clone();
+            let model = loader.build_model()?;
+            Ok((tokenizer, chat_template, chat_setup, model_config, model))
+        },
+    )
+    .await
+    .map_err(|e| format!("model load task failed: {e}"))??;
 
     // The current model stays loaded — and keeps serving — until the swap
     // below, so the new one is built next to it. First have it give back
@@ -861,16 +901,32 @@ pub async fn reload_model_from_path(
     let current = state.model.read().await.clone();
     run_blocking_on_model(&current, |m| m.release_device_caches()).await;
 
-    let (gpu_model, backend) =
-        match super::api::select_model_and_backend(model, &model_config, state.use_gpu) {
-            Ok(selected) => selected,
-            Err(e) => {
-                // Keep serving the current model, with its cache back.
-                tracing::error!("model reload failed, keeping the current model: {e}");
-                run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
-                return Err(e.into());
-            }
-        };
+    #[cfg(test)]
+    let injected_failure = state
+        .fail_next_reload_select
+        .swap(false, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let injected_failure = false;
+    let use_gpu = state.use_gpu;
+    let select_config = model_config.clone();
+    let selected = tokio::task::spawn_blocking(move || {
+        if injected_failure {
+            return Err("injected GPU init failure (test seam)".to_string());
+        }
+        super::api::select_model_and_backend(model, &select_config, use_gpu)
+    })
+    .await
+    .map_err(|e| format!("model selection task failed: {e}"))
+    .and_then(|r| r);
+    let (gpu_model, backend) = match selected {
+        Ok(selected) => selected,
+        Err(e) => {
+            // Keep serving the current model, with its cache back.
+            tracing::error!("model reload failed, keeping the current model: {e}");
+            run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+            return Err(e.into());
+        }
+    };
     drop(current);
 
     let name = std::path::Path::new(model_path)
@@ -2917,6 +2973,8 @@ pub(in crate::server) mod tests {
             tool_format: RwLock::new(chat_setup.tool_format),
             eog_ids: RwLock::new(chat_setup.eog_ids),
             add_bos: RwLock::new(chat_setup.add_bos),
+            reload_lock: tokio::sync::Mutex::new(()),
+            fail_next_reload_select: std::sync::atomic::AtomicBool::new(false),
         });
         (state, dir)
     }
@@ -3283,6 +3341,133 @@ pub(in crate::server) mod tests {
             assert_eq!(resp.status(), StatusCode::OK);
             let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
             assert_eq!(body["data"][0]["id"], "tiny_dense");
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Model reload and device caches
+    // -------------------------------------------------------------------------
+
+    mod reload {
+        use super::*;
+        use std::sync::Mutex;
+
+        /// A stand-in current model that records the device-cache calls a
+        /// reload makes on it.
+        struct Recorder {
+            config: ModelConfig,
+            calls: Arc<Mutex<Vec<&'static str>>>,
+        }
+
+        impl Model for Recorder {
+            fn forward(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut crate::model::InferenceContext,
+            ) -> crate::model::ModelResult<crate::tensor::Tensor> {
+                Err(crate::model::ModelError::UnsupportedArchitecture(
+                    "recorder".into(),
+                ))
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn architecture(&self) -> crate::model::Architecture {
+                crate::model::Architecture::Llama
+            }
+            fn release_device_caches(&self) {
+                self.calls.lock().unwrap().push("release");
+            }
+            fn restore_device_caches(&self) {
+                self.calls.lock().unwrap().push("restore");
+            }
+        }
+
+        /// A state serving a `Recorder`, the recorder, its call log, and the
+        /// path of a loadable replacement checkpoint.
+        async fn recorded_state() -> (
+            Arc<AppState>,
+            Arc<dyn Model>,
+            Arc<Mutex<Vec<&'static str>>>,
+            String,
+            tempfile::TempDir,
+        ) {
+            let (state, dir) = build_state(2, None);
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorder: Arc<dyn Model> = Arc::new(Recorder {
+                config: state.config.read().await.clone(),
+                calls: Arc::clone(&calls),
+            });
+            *state.model.write().await = Arc::clone(&recorder);
+            let path = state.model_path.read().await.clone();
+            (state, recorder, calls, path, dir)
+        }
+
+        /// A reload releases the current model's device caches before
+        /// building the replacement, then swaps it in (never restoring the
+        /// model it replaced).
+        #[tokio::test]
+        async fn a_reload_releases_the_current_models_caches_then_swaps() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            reload_model_from_path(&state, &path).await.unwrap();
+            assert_eq!(*calls.lock().unwrap(), ["release"]);
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// When the replacement's GPU engine fails to initialise, the reload
+        /// fails, the current model keeps serving, and its caches are
+        /// restored — rather than the process exiting.
+        #[tokio::test]
+        async fn a_failed_reload_keeps_the_current_model_and_restores_its_caches() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            state
+                .fail_next_reload_select
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let err = reload_model_from_path(&state, &path).await.unwrap_err();
+            assert!(err.to_string().contains("injected"), "{err}");
+            assert_eq!(*calls.lock().unwrap(), ["release", "restore"]);
+            assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// Dropping the caller's future part-way (a client that hangs up)
+        /// does not cancel the reload: it still completes the swap, so the
+        /// current model is never left released without being replaced.
+        #[tokio::test]
+        async fn a_dropped_reload_still_completes() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            let mut reload = Box::pin(reload_model_from_path(&state, &path));
+            assert!(futures::poll!(&mut reload).is_pending());
+            drop(reload);
+            let t0 = std::time::Instant::now();
+            while Arc::ptr_eq(&*state.model.read().await, &recorder) {
+                assert!(
+                    t0.elapsed() < std::time::Duration::from_secs(30),
+                    "the dropped reload never completed"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            // Wait for the task to release the reload lock (it is done).
+            drop(state.reload_lock.lock().await);
+            assert_eq!(*calls.lock().unwrap(), ["release"]);
+        }
+
+        /// Reloads are serialised: one waits for the reload lock.
+        #[tokio::test]
+        async fn reloads_wait_for_one_another() {
+            let (state, recorder, _calls, path, _dir) = recorded_state().await;
+            let held = state.reload_lock.lock().await;
+            let reload = tokio::spawn({
+                let state = Arc::clone(&state);
+                async move { reload_model_from_path(&state, &path).await.is_ok() }
+            });
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            assert!(
+                Arc::ptr_eq(&*state.model.read().await, &recorder),
+                "a reload ran while another held the lock"
+            );
+            drop(held);
+            assert!(reload.await.unwrap());
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
         }
     }
 }

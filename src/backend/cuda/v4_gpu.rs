@@ -156,7 +156,11 @@ struct Scratch {
 ///
 /// Held through an `Arc` (the VRAM cache's handle type): an expert evicted
 /// from [`VramExpertCache`] while the current token still has it queued for
-/// compute keeps its device memory until that last reference drops.
+/// compute keeps its device memory until that last reference drops. The
+/// cache stops counting it at eviction, so until the token's queued experts
+/// drain, live expert VRAM can exceed the budget by up to the experts one
+/// layer step has queued — small next to the default budget's 1 GiB of
+/// headroom.
 struct V4DeviceExpert {
     gate: (CudaSlice<u8>, Vec<usize>, DType),
     up: (CudaSlice<u8>, Vec<usize>, DType),
@@ -2487,6 +2491,14 @@ impl GpuInference for V4GpuInference {
 
     fn restore_device_caches(&mut self) -> BackendResult<()> {
         self.vram_cache.restore();
+        // Frees are stream-ordered, possibly on another engine's streams
+        // (e.g. the model this one replaced): wait for every stream in the
+        // context, so the free-memory figure the budget is derived from
+        // counts them.
+        self.stream
+            .context()
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("context sync: {e}")))?;
         self.rederive_expert_vram_budget();
         Ok(())
     }

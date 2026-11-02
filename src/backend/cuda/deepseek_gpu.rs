@@ -3730,6 +3730,14 @@ impl GpuInference for DeepSeekGpuInference {
 
     fn restore_device_caches(&mut self) -> BackendResult<()> {
         self.vram_cache.restore();
+        // Frees are stream-ordered, possibly on another engine's streams
+        // (e.g. the model this one replaced): wait for every stream in the
+        // context, so the free-memory figure the budget is derived from
+        // counts them.
+        self.stream
+            .context()
+            .synchronize()
+            .map_err(|e| BackendError::OperationFailed(format!("context sync: {e}")))?;
         self.rederive_expert_vram_budget();
         Ok(())
     }
