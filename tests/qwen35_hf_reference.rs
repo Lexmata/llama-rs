@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use llama_rs::backend::cpu::CpuBackend;
 use llama_rs::model::layers::AttentionLayer;
+use llama_rs::model::lora_merge::{LoraMergedSource, PeftLora};
 use llama_rs::model::{Architecture, HfConfig, Model, ModelSource, RopeType, build_llama_model};
 use llama_rs::safetensors::SafeTensorsLoader;
 
@@ -79,6 +80,59 @@ fn qwen35_cpu_last_hidden_matches_hf() {
 
     let loader = SafeTensorsLoader::load(&fixture()).unwrap();
     let model = build_llama_model(&loader).unwrap();
+    let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+    let got = model.hidden_states(&token_ids, &mut ctx).unwrap();
+    let got = got.as_f32().unwrap().to_vec();
+    assert_eq!(got.len(), want.len());
+
+    let ref_max = want.iter().fold(0f32, |m, v| m.max(v.abs()));
+    let tol = 1e-4 * ref_max.max(1.0);
+    let max_diff = got
+        .iter()
+        .zip(&want)
+        .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(
+        max_diff <= tol,
+        "max |port - HF| = {max_diff:e} exceeds {tol:e} (ref max {ref_max})"
+    );
+}
+
+#[test]
+fn qwen35_merged_last_hidden_matches_hf() {
+    let r = reference();
+    let token_ids: Vec<u32> = r["token_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x.as_u64().unwrap() as u32)
+        .collect();
+    let want = f32_list(&r["merged_last_hidden"]);
+
+    let loader = SafeTensorsLoader::load(&fixture()).unwrap();
+    let lora = PeftLora::load(&fixture().join("adapter"), loader.architecture()).unwrap();
+    assert!(!lora.is_empty());
+    let merged = LoraMergedSource::new(&loader, &lora).unwrap();
+
+    // Probe: exact bf16 base and merged values at [row, col] of the HF tensor.
+    let probe = &r["lora_probe"];
+    let hf_tensor = probe["hf_tensor"].as_str().unwrap();
+    let (row, col) = (
+        probe["row"].as_u64().unwrap() as usize,
+        probe["col"].as_u64().unwrap() as usize,
+    );
+    let internal = llama_rs::safetensors::hf_to_internal(hf_tensor, loader.architecture()).unwrap();
+    let base_t = loader.load_tensor(&internal).unwrap();
+    let merged_t = merged.load_tensor(&internal).unwrap();
+    // Internal shape is [in, out]; bytes are HF [out, in] row-major.
+    let in_dim = base_t.shape()[0];
+    let at = |t: &llama_rs::tensor::Tensor| {
+        let off = (row * in_dim + col) * 2;
+        half::bf16::from_le_bytes([t.data()[off], t.data()[off + 1]]).to_f32()
+    };
+    assert_eq!(at(&base_t), probe["base"].as_f64().unwrap() as f32);
+    assert_eq!(at(&merged_t), probe["merged"].as_f64().unwrap() as f32);
+
+    let model = build_llama_model(&merged).unwrap();
     let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
     let got = model.hidden_states(&token_ids, &mut ctx).unwrap();
     let got = got.as_f32().unwrap().to_vec();

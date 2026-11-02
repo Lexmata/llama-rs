@@ -31,6 +31,7 @@ pub mod layers;
 mod llama;
 mod loader;
 pub mod lora;
+pub mod lora_merge;
 pub mod mamba;
 pub mod mamba2;
 pub(crate) mod mhc;
