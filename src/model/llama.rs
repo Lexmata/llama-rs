@@ -250,22 +250,89 @@ impl LlamaModel {
         &self.token_embedding
     }
 
-    /// Dequantize the embedding table once and return it as a `Cow`.
+    /// Gather and convert only the embedding rows for `tokens`.
     ///
-    /// For F32 embeddings this borrows the existing data (zero-copy).
-    /// For quantized embeddings this dequantizes once into an owned `Vec`.
-    fn dequantize_embeddings<'a>(
-        &'a self,
-        backend: &dyn Backend,
-    ) -> ModelResult<std::borrow::Cow<'a, [f32]>> {
-        if self.token_embedding.dtype() == DType::F32 {
-            Ok(std::borrow::Cow::Borrowed(self.token_embedding.as_f32()?))
-        } else {
-            let numel = self.token_embedding.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            backend.dequantize(&self.token_embedding, &mut dequant)?;
-            Ok(std::borrow::Cow::Owned(dequant.as_f32()?.to_vec()))
+    /// Returns a flat `[tokens.len() * hidden_size]` f32 buffer. Only the
+    /// requested rows are converted (F32 copy, or per-row dequantization for
+    /// F16/BF16/quantized tables), so a large vocabulary is never expanded to
+    /// f32 as a whole. Out-of-range token ids return an error.
+    ///
+    /// If a row is not a whole number of quantization blocks (unsupported
+    /// hidden size for that dtype), falls back to dequantizing the full table.
+    fn embed_rows(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
+        let hidden_size = self.config.hidden_size;
+        let vocab_size = self.config.vocab_size;
+        let dtype = self.token_embedding.dtype();
+
+        for &token in tokens {
+            if token as usize >= vocab_size {
+                return Err(ModelError::InvalidMetadata {
+                    key: "token".into(),
+                    message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
+                });
+            }
         }
+
+        let out_len = tokens.len().checked_mul(hidden_size).ok_or_else(|| {
+            ModelError::InvalidMetadata {
+                key: "embedding".into(),
+                message: "Embedding output size overflows usize".into(),
+            }
+        })?;
+        let mut output = Vec::with_capacity(out_len);
+
+        let bounds_err = |token: u32, end: usize, len: usize| ModelError::InvalidMetadata {
+            key: "embedding".into(),
+            message: format!(
+                "Embedding index out of bounds: token={}, src_end={}, embedding_len={}",
+                token, end, len
+            ),
+        };
+
+        if dtype == DType::F32 {
+            let table = self.token_embedding.as_f32()?;
+            for &token in tokens {
+                let start = token as usize * hidden_size;
+                let end = start + hidden_size;
+                let row = table
+                    .get(start..end)
+                    .ok_or_else(|| bounds_err(token, end, table.len()))?;
+                output.extend_from_slice(row);
+            }
+            return Ok(output);
+        }
+
+        let block = dtype.block_size();
+        if !hidden_size.is_multiple_of(block) {
+            // Row is not a whole number of blocks: use the whole-table path.
+            let mut dequant = Tensor::zeros(vec![self.token_embedding.numel()], DType::F32);
+            backend.dequantize(&self.token_embedding, &mut dequant)?;
+            let table = dequant.as_f32()?;
+            for &token in tokens {
+                let start = token as usize * hidden_size;
+                let end = start + hidden_size;
+                let row = table
+                    .get(start..end)
+                    .ok_or_else(|| bounds_err(token, end, table.len()))?;
+                output.extend_from_slice(row);
+            }
+            return Ok(output);
+        }
+
+        let row_bytes = hidden_size / block * dtype.block_bytes();
+        let data = self.token_embedding.data();
+        for &token in tokens {
+            let start = token as usize * row_bytes;
+            let end = start + row_bytes;
+            let bytes = data
+                .get(start..end)
+                .ok_or_else(|| bounds_err(token, end, data.len()))?;
+            let row = Tensor::new(bytes.to_vec(), vec![hidden_size], dtype)?;
+            let mut dequant = Tensor::zeros(vec![hidden_size], DType::F32);
+            backend.dequantize(&row, &mut dequant)?;
+            output.extend_from_slice(dequant.as_f32()?);
+        }
+        Ok(output)
     }
 
     /// Dequantize the per-layer token embedding table once and return as `Cow`.
@@ -399,45 +466,9 @@ impl LlamaModel {
     /// Get token embedding for given token IDs (public for testing)
     pub fn embed_tokens(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Tensor> {
         let hidden_size = self.config.hidden_size;
-        let vocab_size = self.config.vocab_size;
         let seq_len = tokens.len();
 
-        let embedding_data = self.dequantize_embeddings(backend)?;
-
-        let mut output = vec![0.0f32; seq_len * hidden_size];
-
-        // GGUF stores embeddings with shape listed as [hidden_size, vocab_size]
-        // but in the file's convention, this means the data is laid out as [vocab_size][hidden_size]
-        // i.e., each row is a token's embedding vector
-        // So embedding for token t starts at t * hidden_size
-        for (i, &token) in tokens.iter().enumerate() {
-            let token_idx = token as usize;
-            if token_idx >= vocab_size {
-                return Err(ModelError::InvalidMetadata {
-                    key: "token".into(),
-                    message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
-                });
-            }
-
-            let src_start = token_idx * hidden_size;
-            let src_end = src_start + hidden_size;
-
-            if src_end > embedding_data.len() {
-                return Err(ModelError::InvalidMetadata {
-                    key: "embedding".into(),
-                    message: format!(
-                        "Embedding index out of bounds: token_idx={}, src_end={}, embedding_len={}",
-                        token_idx,
-                        src_end,
-                        embedding_data.len()
-                    ),
-                });
-            }
-
-            let dst_start = i * hidden_size;
-            output[dst_start..dst_start + hidden_size]
-                .copy_from_slice(&embedding_data[src_start..src_end]);
-        }
+        let output = self.embed_rows(tokens, backend)?;
 
         if seq_len == 1 {
             Tensor::from_f32(&output, vec![hidden_size])
@@ -502,25 +533,13 @@ impl LlamaModel {
             });
         }
 
-        let embedding_data = self.dequantize_embeddings(backend)?;
         let hidden_size = self.config.hidden_size;
-        let vocab_size = self.config.vocab_size;
+        let embedding_data = self.embed_rows(tokens, backend)?;
 
-        // Build per-token hidden states from embeddings
+        // Build per-token hidden states from the gathered embedding rows
         let mut hiddens: Vec<Tensor> = Vec::with_capacity(num_tokens);
-        for &token in tokens {
-            let token_idx = token as usize;
-            if token_idx >= vocab_size {
-                return Err(ModelError::InvalidMetadata {
-                    key: "token".into(),
-                    message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
-                });
-            }
-            let src = token_idx * hidden_size;
-            hiddens.push(Tensor::from_f32(
-                &embedding_data[src..src + hidden_size],
-                vec![hidden_size],
-            )?);
+        for row in embedding_data.chunks_exact(hidden_size) {
+            hiddens.push(Tensor::from_f32(row, vec![hidden_size])?);
         }
 
         if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
@@ -811,6 +830,47 @@ mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
     use crate::model::layers::{Attention, AttentionLayer, FeedForward, FfnLayer, RMSNorm};
+
+    fn bf16_bytes(v: f32) -> [u8; 2] {
+        let b = v.to_bits();
+        [(b >> 16) as u8, (b >> 24) as u8]
+    }
+
+    fn bf16_table_model() -> (LlamaModel, Vec<f32>) {
+        let mut model = tiny_llama();
+        let (vocab, hidden) = (10usize, 8usize);
+        model.config.vocab_size = vocab;
+        model.config.hidden_size = hidden;
+        // Values exactly representable in bf16.
+        let vals: Vec<f32> = (0..vocab * hidden).map(|i| i as f32 * 0.25).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| bf16_bytes(v)).collect();
+        model.token_embedding = Tensor::new(bytes, vec![vocab, hidden], DType::BF16).unwrap();
+        (model, vals)
+    }
+
+    #[test]
+    fn embed_rows_bf16_matches_full_dequant() {
+        let (model, _) = bf16_table_model();
+        let backend = CpuBackend::new();
+        let mut full = Tensor::zeros(vec![80], DType::F32);
+        backend.dequantize(&model.token_embedding, &mut full).unwrap();
+        let full = full.as_f32().unwrap().to_vec();
+
+        let got = model.embed_rows(&[7, 0, 7], &backend).unwrap();
+        let mut want = Vec::new();
+        for t in [7usize, 0, 7] {
+            want.extend_from_slice(&full[t * 8..(t + 1) * 8]);
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn embed_rows_rejects_out_of_range_token() {
+        let (model, _) = bf16_table_model();
+        let backend = CpuBackend::new();
+        assert!(model.embed_rows(&[10], &backend).is_err());
+        assert!(model.embed_rows(&[0, u32::MAX], &backend).is_err());
+    }
 
     #[test]
     fn test_llama_config() {
