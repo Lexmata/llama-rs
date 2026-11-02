@@ -155,22 +155,36 @@ impl DecisionHead {
             choice: temp("choice")?,
             score: temp("score")?,
         };
-        Ok(Self::from_parts(weight, bias, hidden, temps))
+        Self::from_parts(weight, bias, hidden, temps)
     }
 
     /// Build a head from raw parts (`weight` is `[24 * hidden]` row-major).
+    ///
+    /// Fails with `JevError::Load` if the buffer sizes do not match.
     pub fn from_parts(
         weight: Vec<f32>,
         bias: Vec<f32>,
         hidden: usize,
         temps: KindTemperatures,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, JevError> {
+        if weight.len() != NUM_SLOTS * hidden {
+            return Err(load_err(format!(
+                "head weight has {} elements, expected {NUM_SLOTS} * {hidden}",
+                weight.len()
+            )));
+        }
+        if bias.len() != NUM_SLOTS {
+            return Err(load_err(format!(
+                "head bias has {} elements, expected {NUM_SLOTS}",
+                bias.len()
+            )));
+        }
+        Ok(Self {
             weight,
             bias,
             hidden,
             temps,
-        }
+        })
     }
 
     /// Hidden size the head expects.
@@ -294,5 +308,29 @@ mod tests {
             let err = load_modified(tag, edit).expect_err(tag);
             assert!(err.to_string().contains(field), "{tag}: {err}");
         }
+    }
+
+    #[test]
+    fn from_parts_rejects_bad_sizes() {
+        let t = KindTemperatures {
+            noul: 1.0,
+            choice: 1.0,
+            score: 1.0,
+        };
+        assert!(DecisionHead::from_parts(vec![0.0; 24 * 4 - 1], vec![0.0; 24], 4, t).is_err());
+        assert!(DecisionHead::from_parts(vec![0.0; 24 * 4], vec![0.0; 23], 4, t).is_err());
+        assert!(DecisionHead::from_parts(vec![0.0; 24 * 4], vec![0.0; 24], 4, t).is_ok());
+    }
+
+    #[test]
+    fn probabilities_wrong_hidden_len_is_empty() {
+        let t = KindTemperatures {
+            noul: 1.0,
+            choice: 1.0,
+            score: 1.0,
+        };
+        let head = DecisionHead::from_parts(vec![0.0; 24 * 4], vec![0.0; 24], 4, t).unwrap();
+        assert!(head.probabilities(Kind::Noul, &[0.0; 3], 2).is_empty());
+        assert_eq!(head.probabilities(Kind::Noul, &[0.0; 4], 2).len(), 2);
     }
 }

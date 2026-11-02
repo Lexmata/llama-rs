@@ -2,6 +2,7 @@
 
 use indexmap::IndexMap;
 
+use super::JevError;
 use super::prompt::{Kind, RenderedQuestion};
 use super::protocol::Answer;
 
@@ -14,6 +15,9 @@ pub fn confidence(p: &[f64]) -> f64 {
     let h: f64 = p.iter().filter(|&&x| x > 0.0).map(|&x| -x * x.ln()).sum();
     (1.0 - h / (k as f64).ln()).clamp(0.0, 1.0)
 }
+
+/// Number of score levels the model was trained with.
+const MODEL_LEVELS: usize = 6;
 
 /// Redistribute the model's 6-level distribution onto `n` caller levels.
 ///
@@ -48,8 +52,28 @@ pub fn rescale_levels(p6: &[f64], n: usize) -> Vec<f64> {
 ///
 /// For score questions `probs` is the model's 6-level distribution, rescaled
 /// to the caller's level count. Noul expects `[P(false), P(true)]`.
-pub fn build_answer(rq: &RenderedQuestion, probs: &[f64]) -> Answer {
-    match rq.kind {
+///
+/// Fails with `JevError::Inference` if `probs` has the wrong length (noul 2,
+/// score 6, choice one per label) or contains a non-finite value.
+pub fn build_answer(rq: &RenderedQuestion, probs: &[f64]) -> Result<Answer, JevError> {
+    let expected = match rq.kind {
+        Kind::Noul => 2,
+        Kind::Score => MODEL_LEVELS,
+        Kind::Choice => rq.labels.len(),
+    };
+    if probs.len() != expected || expected == 0 {
+        return Err(JevError::Inference(format!(
+            "decision head returned {} probabilities for a {} question, expected {expected}",
+            probs.len(),
+            rq.kind.as_str()
+        )));
+    }
+    if probs.iter().any(|p| !p.is_finite()) {
+        return Err(JevError::Inference(
+            "decision head returned a non-finite probability".into(),
+        ));
+    }
+    Ok(match rq.kind {
         Kind::Noul => Answer::Noul {
             noul: probs.get(1).copied().unwrap_or(0.0),
         },
@@ -86,7 +110,7 @@ pub fn build_answer(rq: &RenderedQuestion, probs: &[f64]) -> Answer {
                 confidence: confidence(&q),
             }
         }
-    }
+    })
 }
 
 #[cfg(test)]
@@ -149,7 +173,7 @@ mod tests {
 
     #[test]
     fn noul_answer_is_p_true() {
-        match build_answer(&rq(Kind::Noul, &["false", "true"]), &[0.25, 0.75]) {
+        match build_answer(&rq(Kind::Noul, &["false", "true"]), &[0.25, 0.75]).unwrap() {
             Answer::Noul { noul } => assert_eq!(noul, 0.75),
             other => panic!("{other:?}"),
         }
@@ -158,7 +182,7 @@ mod tests {
     #[test]
     fn choice_answer_uses_caller_names_in_order() {
         let r = rq(Kind::Choice, &["é:x", "b\nc", "a"]);
-        match build_answer(&r, &[0.2, 0.7, 0.1]) {
+        match build_answer(&r, &[0.2, 0.7, 0.1]).unwrap() {
             Answer::Choice {
                 choice,
                 probabilities,
@@ -177,7 +201,7 @@ mod tests {
     fn score_answer_legend_and_expected_value() {
         let r = rq(Kind::Score, &["low", "mid", "high"]);
         let p6 = [0.1, 0.2, 0.3, 0.1, 0.2, 0.1];
-        match build_answer(&r, &p6) {
+        match build_answer(&r, &p6).unwrap() {
             Answer::Score {
                 score,
                 legend,
@@ -196,5 +220,18 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn build_answer_rejects_wrong_length() {
+        assert!(build_answer(&rq(Kind::Noul, &["false", "true"]), &[]).is_err());
+        assert!(build_answer(&rq(Kind::Score, &["a", "b", "c"]), &[0.2; 5]).is_err());
+        assert!(build_answer(&rq(Kind::Choice, &["a", "b", "c"]), &[0.5, 0.5]).is_err());
+    }
+
+    #[test]
+    fn build_answer_rejects_nan() {
+        assert!(build_answer(&rq(Kind::Noul, &["false", "true"]), &[f64::NAN, 0.5]).is_err());
+        assert!(build_answer(&rq(Kind::Choice, &["a", "b"]), &[f64::INFINITY, 0.0]).is_err());
     }
 }
