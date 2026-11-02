@@ -2295,9 +2295,12 @@ mod tests {
         }
     }
 
-    /// `dot_q4_k` / `dot_q5_k` panic (via a bounds check, not a
-    /// `debug_assert`, so in release builds too) when `x_sums` is one block
-    /// short, instead of reading out of bounds.
+    /// `dot_q4_k` / `dot_q5_k` panic when `x_sums` is one block short,
+    /// instead of reading out of bounds. In a debug build the dispatchers'
+    /// `debug_assert` fires first; in release a short input falls through to
+    /// the scalar kernel, whose indexing is bounds-checked — so that kernel
+    /// is also called directly here, which pins the bounds check in every
+    /// build profile.
     #[test]
     fn dot_q4_k_and_q5_k_panic_on_short_x_sums() {
         use crate::tensor::quant::{BlockQ4K, BlockQ5K};
@@ -2325,6 +2328,10 @@ mod tests {
         assert!(r4.is_err(), "dot_q4_k must panic on x_sums one block short");
         let r5 = std::panic::catch_unwind(|| super::dot_q5_k(&q5, &x, &short_sums));
         assert!(r5.is_err(), "dot_q5_k must panic on x_sums one block short");
+        let s4 = std::panic::catch_unwind(|| super::dot_q4_k_scalar(&q4, &x, &short_sums));
+        assert!(s4.is_err(), "the Q4_K scalar kernel bounds-checks x_sums");
+        let s5 = std::panic::catch_unwind(|| super::dot_q5_k_scalar(&q5, &x, &short_sums));
+        assert!(s5.is_err(), "the Q5_K scalar kernel bounds-checks x_sums");
     }
 
     /// The dispatched Q5_K / Q4_0 dots match their scalar kernels to float

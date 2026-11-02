@@ -105,6 +105,21 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         .map_err(|e| -> Box<dyn std::error::Error> { e })
 }
 
+/// A GPU engine failed to initialise for an otherwise loadable model (the
+/// error `select_model_and_backend` returns). Distinguished from the other
+/// load errors so a hot reload can tell a failure that freeing device memory
+/// might fix from one that would just fail again.
+#[derive(Debug)]
+pub(crate) struct GpuInitError(pub(crate) String);
+
+impl std::fmt::Display for GpuInitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GpuInitError {}
+
 /// [`load_local_model`] from its three inputs, shared with the hot reload
 /// (`handlers::reload_model_from_path`) so a reload loads exactly as startup
 /// does: same context clamp (`max_context_len`, 0 = the model's native
@@ -176,7 +191,8 @@ pub(super) fn load_local_model_from(
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, use_gpu)?;
+    let (model, backend) =
+        select_model_and_backend(model, &model_config, use_gpu).map_err(GpuInitError)?;
     Ok(LoadedModel {
         model,
         tokenizer,

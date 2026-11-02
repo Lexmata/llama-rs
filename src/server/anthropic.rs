@@ -35,7 +35,7 @@ use crate::chat::{
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
 
-use super::handlers::{AppState, OwnedQueueGuard, acquire_inference_slot_owned};
+use super::handlers::{AppState, acquire_inference_slot_owned};
 
 // =============================================================================
 // Wire types
@@ -663,11 +663,17 @@ pub async fn messages(
         user_stops: req.stop_sequences.clone().unwrap_or_default(),
     };
     let (tx, rx) = mpsc::channel::<WorkerMsg>(64);
-    tokio::task::spawn_blocking(move || worker.run(tx));
+    // The inference slot travels with the worker (see
+    // `handlers::InferenceSlot`): it outlives a stream or response its client
+    // dropped until it has stopped driving the device sequence.
+    tokio::task::spawn_blocking(move || {
+        let _slot = (permit, guard);
+        worker.run(tx)
+    });
 
     if req.stream {
         let emitter = SseEmitter::new(msg_id, model_name, input_tokens);
-        let s = sse_stream(rx, emitter, permit, guard);
+        let s = sse_stream(rx, emitter);
         let ping = Event::default().event("ping").data(r#"{"type":"ping"}"#);
         return Sse::new(s)
             .keep_alive(
@@ -678,9 +684,7 @@ pub async fn messages(
             .into_response();
     }
 
-    // Non-streaming: hold the slot until the worker is done.
-    let _permit = permit;
-    let _guard = guard;
+    // Non-streaming: the worker holds the slot until it is done.
     let (events, finish) = match collect_worker(rx).await {
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
@@ -1182,15 +1186,11 @@ struct SseState {
     emitter: SseEmitter,
     queue: VecDeque<Frame>,
     done: bool,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    _guard: OwnedQueueGuard,
 }
 
 fn sse_stream(
     rx: mpsc::Receiver<WorkerMsg>,
     emitter: SseEmitter,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    guard: OwnedQueueGuard,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     // `message_start` goes out before the first token so the client has the
     // message id immediately and a long prefill shows as pings after it, as
@@ -1203,8 +1203,6 @@ fn sse_stream(
         emitter,
         queue,
         done: false,
-        _permit: permit,
-        _guard: guard,
     };
     stream::unfold(init, |mut st| async move {
         loop {

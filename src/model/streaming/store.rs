@@ -627,7 +627,8 @@ type OnReadySerial<'a> = &'a mut dyn FnMut(usize, &Arc<CachedExpert>) -> Result<
 enum Ready<'a> {
     /// Nothing: plain `get_many`.
     Nothing,
-    /// Fan out to the global rayon pool, concurrently with remaining reads.
+    /// Fan out to the caller's current rayon pool (the global pool when
+    /// called off-pool), concurrently with remaining reads.
     Parallel(OnReady<'a>),
     /// Run on the CALLING thread, in arrival order (hits first). The first
     /// error stops further calls; the fetch still completes its bookkeeping
@@ -1209,35 +1210,55 @@ impl ExpertStore {
             return;
         };
         let epoch = pool.current_epoch();
-        {
-            let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
-            for &e in expert_ids {
-                let key = (layer_idx, e);
-                if cache.entries.contains_key(&key)
-                    || cache.pinned.contains_key(&key)
-                    || cache.inflight.contains_key(&key)
-                {
-                    continue;
-                }
-                // This IS the submission point (finding CAI-34): count a job
-                // that just crossed from this calling thread into the
-                // background pool's queue here, synchronously, rather than
-                // when a pool worker lands it — see the field doc on
-                // `prefetch_submitted`. A submission the pool drops as a
-                // duplicate of a job already queued is not one, and neither
-                // is a demand resubmission that merely upgrades a still-
-                // queued speculative job of the same key (that job was
-                // already counted when it was first queued).
-                let outcome = pool.submit(PrefetchRequest {
-                    layer: layer_idx,
-                    expert: e,
-                    epoch,
-                    priority,
-                });
-                if outcome == SubmitOutcome::Queued {
-                    cache.stats.prefetch_submitted += 1;
-                }
+        // Filter under the cache lock, but submit with it RELEASED:
+        // `LoaderPool::submit` takes the pool lock and may scan the
+        // speculative queue, and holding the cache mutex across that would
+        // stall every demand fetch for the length of the batch. Nothing is
+        // lost by the gap: a key that becomes resident or in flight after the
+        // filter is still skipped, because the job re-checks residency and
+        // in-flight state under the cache lock before claiming and reading
+        // (`fetch_and_insert_speculative`). No lock is ever held while the
+        // other is taken here, so this cannot invert with
+        // `drop_queued_speculative` (pool lock, released, then cache lock).
+        let candidates: Vec<usize> = {
+            let cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
+            expert_ids
+                .iter()
+                .copied()
+                .filter(|&e| {
+                    let key = (layer_idx, e);
+                    !(cache.entries.contains_key(&key)
+                        || cache.pinned.contains_key(&key)
+                        || cache.inflight.contains_key(&key))
+                })
+                .collect()
+        };
+        if candidates.is_empty() {
+            return;
+        }
+        // This IS the submission point (finding CAI-34): count a job that just
+        // crossed from this calling thread into the background pool's queue
+        // here, synchronously, rather than when a pool worker lands it — see
+        // the field doc on `prefetch_submitted`. A submission the pool drops
+        // as a duplicate of a job already queued is not one, and neither is a
+        // demand resubmission that merely upgrades a still-queued speculative
+        // job of the same key (that job was already counted when it was first
+        // queued).
+        let mut queued = 0u64;
+        for e in candidates {
+            let outcome = pool.submit(PrefetchRequest {
+                layer: layer_idx,
+                expert: e,
+                epoch,
+                priority,
+            });
+            if outcome == SubmitOutcome::Queued {
+                queued += 1;
             }
+        }
+        if queued > 0 {
+            let mut cache = self.inner.cache.lock().unwrap_or_else(|p| p.into_inner());
+            cache.stats.prefetch_submitted += queued;
         }
     }
 
@@ -1688,7 +1709,10 @@ impl ExpertStoreInner {
                 return Ok((entry, false));
             }
         }
-        match self.materialize_owned(spec) {
+        // A panicking read is caught and returned as an error (on both the
+        // scoped-thread and the direct read path), so the claim is resolved
+        // with that error right here and its waiters see it.
+        match catch_fetch_panic(|| self.materialize_owned(spec)).and_then(|r| r) {
             Ok(entry) => Ok((entry, true)),
             Err(err) => {
                 claims.resolve(key, &Err(err.clone()));
@@ -1768,6 +1792,10 @@ impl ExpertStoreInner {
         cache.pinned.insert(hot_key, entry);
         cache.stats.repin_swaps += 1;
         if let Some(b) = self.config.budget_bytes {
+            // Release reclaimable `evicted_pending` bytes first, as
+            // `fetch_and_insert_speculative` does: a stale `resident_bytes`
+            // would make the eviction drop live LRU entries needlessly.
+            cache.drain_reclaimed();
             cache.evict_to_budget(b);
         }
         true
@@ -1858,6 +1886,10 @@ impl ExpertStoreInner {
         cache.pinned.insert(hot_key, entry);
         cache.stats.repin_swaps += 1;
         if let Some(b) = self.config.budget_bytes {
+            // Release reclaimable `evicted_pending` bytes first, as
+            // `fetch_and_insert_speculative` does: a stale `resident_bytes`
+            // would make the eviction drop live LRU entries needlessly.
+            cache.drain_reclaimed();
             cache.evict_to_budget(b);
         }
         true
@@ -2368,6 +2400,9 @@ impl ExpertStoreInner {
             // compensate so the total never exceeds the user's stated
             // budget.
             if let Some(b) = self.config.budget_bytes {
+                // Drain reclaimable `evicted_pending` bytes first so the
+                // eviction measures against the live total, not a stale one.
+                cache.drain_reclaimed();
                 cache.evict_to_budget(b);
             }
         }
@@ -2640,7 +2675,8 @@ impl ExpertStoreInner {
         let run = catch_fetch_panic(|| {
             let expected = miss_keys.len() + awaited.len();
             // Two in-place scopes, neither of which moves this body to
-            // another thread: `cs` (global pool) for parallel compute
+            // another thread: `cs` (the caller's current rayon pool — the
+            // global pool when called off-pool) for parallel compute
             // callbacks, `io` (I/O pool) for the reads. The receive loop
             // runs here, on the calling thread, which is what lets a
             // `Ready::Serial` callback hold non-`Send` `&mut` state.
@@ -2944,6 +2980,19 @@ impl ExpertStoreInner {
         self.materialize_owned_on(spec, self.io_pool.as_ref())
     }
 
+    /// One owned (copied-out, possibly dequantized/requantized) tensor,
+    /// read in `piece`-byte parallel pieces (`usize::MAX`: whole, on this
+    /// thread, no rayon).
+    fn owned_tensor(&self, ts: &TensorSpec, piece: usize) -> Result<Tensor, String> {
+        let bytes = self.source.read_owned_split(ts, piece)?;
+        let bytes = self.dequantize_nvfp4(ts, bytes)?;
+        let (data, dtype) = self.maybe_requant(ts, bytes);
+        let mut t = Tensor::new(data, ts.shape.clone(), dtype)
+            .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
+        t.set_name(ts.name.clone());
+        Ok(t)
+    }
+
     /// `materialize_owned`, choosing which pool the reads run on (each
     /// projection split into parallel pieces there). `get_many` and pin
     /// fetches use the demand `io_pool`; background prefetch passes
@@ -2963,15 +3012,7 @@ impl ExpertStoreInner {
             Some(_) => crate::io::PARALLEL_READ_PIECE,
             None => usize::MAX,
         };
-        let mk = |ts: &TensorSpec| -> Result<Tensor, String> {
-            let bytes = self.source.read_owned_split(ts, piece)?;
-            let bytes = self.dequantize_nvfp4(ts, bytes)?;
-            let (data, dtype) = self.maybe_requant(ts, bytes);
-            let mut t = Tensor::new(data, ts.shape.clone(), dtype)
-                .map_err(|e| format!("owned tensor for {}: {e}", ts.name))?;
-            t.set_name(ts.name.clone());
-            Ok(t)
-        };
+        let mk = |ts: &TensorSpec| -> Result<Tensor, String> { self.owned_tensor(ts, piece) };
         // `install` is a no-op hop when already on the I/O pool, as from
         // `get_many_lru`; pin/repin callers arrive from elsewhere. From a
         // worker of ANOTHER rayon pool, `install` would have that worker run
@@ -2979,18 +3020,42 @@ impl ExpertStoreInner {
         // while holding the key's in-flight claim, so a stolen `get_many`
         // of that key would wait forever on the frame beneath it. Such a
         // caller hands the `install` to a plain scoped thread instead, which
-        // just blocks. Without a pool (its threads could not be spawned) the
-        // read runs right here.
+        // just blocks. If the OS refuses that thread, the read falls back to
+        // whole projections on this thread (no rayon at all, exactly the
+        // no-pool path below), which is safe with the claim held. Without a
+        // pool (its threads could not be spawned) the read runs right here.
         let (gate_proj, up_proj, down_proj) = match pool {
             Some(pool)
                 if rayon::current_thread_index().is_some()
                     && pool.current_thread_index().is_none() =>
             {
                 std::thread::scope(|s| {
-                    s.spawn(|| pool.install(|| fetch_ordered(spec, mk)))
-                        .join()
-                        .map_err(|_| "expert read thread panicked".to_string())
-                })??
+                    let spawned = std::thread::Builder::new()
+                        .name("expert-pin-read".to_string())
+                        .spawn_scoped(s, || pool.install(|| fetch_ordered(spec, mk)));
+                    match spawned {
+                        Ok(handle) => handle.join().map_err(|e| {
+                            let msg = e
+                                .downcast_ref::<&str>()
+                                .copied()
+                                .or_else(|| e.downcast_ref::<String>().map(String::as_str));
+                            match msg {
+                                Some(m) => format!("expert read thread panicked: {m}"),
+                                None => "expert read thread panicked".to_string(),
+                            }
+                        })?,
+                        Err(err) => {
+                            tracing::warn!(
+                                "streaming: could not spawn an expert read thread ({err}); \
+                                 reading whole projections on the calling thread"
+                            );
+                            let whole = |ts: &TensorSpec| -> Result<Tensor, String> {
+                                self.owned_tensor(ts, usize::MAX)
+                            };
+                            fetch_ordered(spec, whole)
+                        }
+                    }
+                })?
             }
             Some(pool) => pool.install(|| fetch_ordered(spec, mk))?,
             None => fetch_ordered(spec, mk)?,
@@ -5165,6 +5230,58 @@ mod tests {
         let s = store.stats();
         assert_eq!(s.pinned_bytes, per_expert as u64);
         assert!(s.resident_bytes + s.pinned_bytes <= budget_bytes);
+    }
+
+    /// A pin that pushes resident+pinned over the shared budget first
+    /// drains reclaimable `evicted_pending` entries: their bytes are still
+    /// counted in `resident_bytes`, and evicting against that stale total
+    /// would drop live LRU entries for no reason.
+    #[test]
+    fn pin_drains_reclaimed_before_evicting_to_budget() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let per_expert: usize = specs[0].gate.len + specs[0].up.len + specs[0].down.len;
+        // Floor (top_k=1) = 2 experts, so the pin cap is exactly 1 expert.
+        let budget_bytes = (3 * per_expert) as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(budget_bytes),
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        let held = store.get_many(0, &[1]).unwrap().remove(0);
+        drop(store.get_many(0, &[2]).unwrap());
+        drop(store.get_many(0, &[3]).unwrap());
+        {
+            // Move expert 1 out of the LRU tier while held (as an eviction of
+            // a held entry does), then release the hold: it is reclaimable,
+            // but its bytes are still counted until the next drain.
+            let mut cache = store.inner.cache.lock().unwrap();
+            let entry = cache.remove_entry(&(0, 1)).expect("expert 1 is resident");
+            cache.evicted_pending.push(entry.expert);
+        }
+        drop(held);
+        // Read the raw field: `stats()` itself drains.
+        assert_eq!(
+            store.inner.cache.lock().unwrap().stats.resident_bytes,
+            budget_bytes
+        );
+
+        let pinned = store.pin_experts(&[(0, 0)], budget_bytes).unwrap();
+        assert_eq!(pinned, per_expert as u64);
+        let cache = store.inner.cache.lock().unwrap();
+        assert!(cache.evicted_pending.is_empty(), "reclaimed by the pin");
+        assert!(
+            cache.entries.contains_key(&(0, 2)) && cache.entries.contains_key(&(0, 3)),
+            "live LRU entries must survive: the live total fits the budget"
+        );
+        assert_eq!(
+            cache.stats.resident_bytes + cache.stats.pinned_bytes,
+            budget_bytes
+        );
     }
 
     #[test]
