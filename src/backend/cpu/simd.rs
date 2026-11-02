@@ -1200,7 +1200,8 @@ unsafe fn dot_q8_0_neon(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
 /// them to every row's [`dot_q4_k`] / [`dot_q5_k`] instead of each row
 /// re-summing the whole input. Eight independent lane accumulators, then a
 /// fixed pairwise fold: the order is the same on every target, so the sums
-/// (and the dots built on them) do not depend on the SIMD level.
+/// do not depend on the SIMD level (the dots built on them still do, at
+/// float-rounding level: each kernel adds its terms in its own order).
 ///
 /// # Panics
 /// If `x.len() < out.len() * 32`.

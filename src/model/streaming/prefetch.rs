@@ -58,14 +58,34 @@ pub(crate) struct LoaderPool {
 }
 
 impl LoaderPool {
-    /// Spawn `n_workers` background threads that call `run(layer, expert)`
-    /// for each dequeued request. `run` must be safe to call concurrently
-    /// from multiple threads. A panic inside `run` is caught and ignored —
-    /// prefetch work is advisory, so a single bad fetch must not take down
-    /// a worker thread or the process.
-    pub(crate) fn new<F>(n_workers: usize, run: F) -> Self
+    /// Spawn up to `n_workers` background threads that call `run(layer,
+    /// expert)` for each dequeued request. `run` must be safe to call
+    /// concurrently from multiple threads. A panic inside `run` is caught and
+    /// ignored — prefetch work is advisory, so a single bad fetch must not
+    /// take down a worker thread or the process.
+    ///
+    /// Thread creation degrades instead of panicking: if the OS refuses a
+    /// worker, a warning is logged and the pool runs with the workers it got;
+    /// if it refuses every one, `None` is returned and the caller runs with
+    /// prefetch off (prefetch is advisory, a demand fetch stays correct).
+    pub(crate) fn new<F>(n_workers: usize, run: F) -> Option<Self>
     where
         F: Fn(usize, usize) + Send + Sync + 'static,
+    {
+        Self::with_spawner(n_workers, run, |i, body| {
+            std::thread::Builder::new()
+                .name(format!("llrs-prefetch-{i}"))
+                .spawn(body)
+        })
+    }
+
+    /// [`Self::new`] with the thread creation supplied by the caller, so a
+    /// test can make it fail. `spawn(i, body)` starts worker `i` running
+    /// `body`.
+    fn with_spawner<F, S>(n_workers: usize, run: F, mut spawn: S) -> Option<Self>
+    where
+        F: Fn(usize, usize) + Send + Sync + 'static,
+        S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
     {
         let state = Arc::new(Mutex::new(PoolState {
             demand: VecDeque::new(),
@@ -77,20 +97,51 @@ impl LoaderPool {
         let cond = Arc::new(Condvar::new());
         let run = Arc::new(run);
 
-        let workers = (0..n_workers)
-            .map(|_| {
-                let state = Arc::clone(&state);
-                let cond = Arc::clone(&cond);
-                let run = Arc::clone(&run);
-                std::thread::spawn(move || Self::worker_loop(state, cond, run))
-            })
-            .collect();
+        let mut workers = Vec::with_capacity(n_workers);
+        for i in 0..n_workers {
+            let state = Arc::clone(&state);
+            let cond = Arc::clone(&cond);
+            let run = Arc::clone(&run);
+            match spawn(i, Box::new(move || Self::worker_loop(state, cond, run))) {
+                Ok(handle) => workers.push(handle),
+                Err(e) => {
+                    tracing::warn!(
+                        "streaming: could not spawn prefetch worker {} of {n_workers} ({e}); \
+                         running with {}",
+                        i + 1,
+                        workers.len()
+                    );
+                    break;
+                }
+            }
+        }
+        if workers.is_empty() {
+            if n_workers > 0 {
+                tracing::warn!("streaming: no prefetch worker could be spawned; prefetch is off");
+            }
+            return None;
+        }
 
-        Self {
+        Some(Self {
             state,
             cond,
             workers,
-        }
+        })
+    }
+
+    /// Test-only: the number of worker threads the pool runs.
+    #[cfg(test)]
+    pub(crate) fn worker_count(&self) -> usize {
+        self.workers.len()
+    }
+
+    /// Test-only: whether the pool has nothing queued and nothing running
+    /// (every submitted job has either been dropped or its callback has
+    /// returned).
+    #[cfg(test)]
+    pub(crate) fn is_idle(&self) -> bool {
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.demand.is_empty() && guard.speculative.is_empty() && guard.queued.is_empty()
     }
 
     fn worker_loop<F>(state: Arc<Mutex<PoolState>>, cond: Arc<Condvar>, run: Arc<F>)
@@ -228,6 +279,15 @@ impl LoaderPool {
     /// or token of the same layer may still need them. (A new forward step
     /// cancels everything left over through the epoch.) Returns how many
     /// were dropped.
+    ///
+    /// The queue is shared by every sequence using the owning store, and a
+    /// request does not record which sequence submitted it: when several
+    /// sequences share one store (e.g. concurrent server requests on one
+    /// streamed model), a demand fetch for `layer` by one sequence also
+    /// drops the still-queued guesses OTHER sequences made for earlier
+    /// layers, which they may not have reached yet. Those guesses are lost
+    /// (the other sequence's demand fetch reads the expert itself); this is
+    /// a throughput effect only, never a correctness one.
     pub(crate) fn drop_speculative_before_layer(&self, layer: usize) -> usize {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let before = guard.speculative.len();
@@ -292,7 +352,8 @@ mod tests {
                 }
             }
             r.lock().unwrap().push((layer, expert));
-        });
+        })
+        .expect("one worker spawns");
         let req = |layer, expert, priority| PrefetchRequest {
             layer,
             expert,
@@ -359,7 +420,8 @@ mod tests {
             }
             o2.lock().unwrap().push((layer, expert));
             r2.fetch_add(1, Ordering::SeqCst);
-        });
+        })
+        .expect("one worker spawns");
         let epoch0 = 0;
         // The blocker. Wait until the worker has actually picked it up, so the
         // submissions below cannot be popped before it.
@@ -451,7 +513,8 @@ mod tests {
                 g2.wait();
             }
             o2.lock().unwrap().push((layer, expert));
-        });
+        })
+        .expect("one worker spawns");
 
         // Submit a throwaway speculative request first: the lone worker
         // will pop and block on it (via the gate), holding the queue open
@@ -562,7 +625,8 @@ mod tests {
             // the FIFO order + barrier, not on timing.
             std::thread::sleep(std::time::Duration::from_millis(1));
             r2.lock().unwrap().push((l, e));
-        });
+        })
+        .expect("one worker spawns");
 
         // Throwaway job (distinct key, outside both ranges): the lone worker
         // pops it and blocks on the gate, holding the queue open for setup.
@@ -631,5 +695,49 @@ mod tests {
             );
         }
         drop(pool); // joins workers
+    }
+    /// Worker creation degrades instead of panicking: a refused worker
+    /// leaves the pool with the ones already spawned (which still run
+    /// jobs), and refusing every worker yields no pool at all.
+    #[test]
+    fn pool_degrades_when_worker_threads_cannot_be_spawned() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let refuse_from = |limit: usize| {
+            move |i: usize, body: Box<dyn FnOnce() + Send + 'static>| {
+                if i >= limit {
+                    Err(std::io::Error::other("refused"))
+                } else {
+                    std::thread::Builder::new().spawn(body)
+                }
+            }
+        };
+
+        assert!(LoaderPool::with_spawner(3, |_, _| {}, refuse_from(0)).is_none());
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let r = Arc::clone(&ran);
+        let pool = LoaderPool::with_spawner(
+            3,
+            move |_, _| {
+                r.fetch_add(1, Ordering::SeqCst);
+            },
+            refuse_from(1),
+        )
+        .expect("one worker spawned");
+        assert_eq!(pool.worker_count(), 1);
+        for e in 0..4 {
+            pool.submit(PrefetchRequest {
+                layer: 0,
+                expert: e,
+                epoch: 0,
+                priority: Priority::Demand,
+            });
+        }
+        let t0 = std::time::Instant::now();
+        while !pool.is_idle() {
+            assert!(t0.elapsed().as_secs() < 10, "the lone worker stalled");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 4);
     }
 }

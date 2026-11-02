@@ -945,35 +945,44 @@ pub(crate) fn fill_union_expert_slots(
                             return;
                         }
                         let id = chunk[chunk_pos];
-                        for t in 0..n {
-                            for (position, &rid) in per_token_ids[t].iter().enumerate() {
-                                if rid != id {
-                                    continue;
+                        // Every (token, position) this expert is routed to,
+                        // run in parallel: with a tight budget a chunk may
+                        // hold only an expert or two, and a batched prefill
+                        // routes many tokens to each — run serially, those
+                        // matvecs would leave most of the pool idle. Each
+                        // pair writes its own slot cell.
+                        let pairs: Vec<(usize, usize)> = (0..n)
+                            .flat_map(|t| {
+                                per_token_ids[t]
+                                    .iter()
+                                    .enumerate()
+                                    .filter(move |&(_, &rid)| rid == id)
+                                    .map(move |(position, _)| (t, position))
+                            })
+                            .collect();
+                        pairs.par_iter().for_each(|&(t, position)| {
+                            if failed.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let out = cached
+                                .expert
+                                .forward(token_inputs[t], backend)
+                                .and_then(|o| Ok(o.as_f32()?.to_vec()));
+                            match out {
+                                Ok(v) => {
+                                    *slot_cells[t][position]
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner()) = Some(v);
                                 }
-                                if failed.load(Ordering::Relaxed) {
-                                    return;
-                                }
-                                let out = cached
-                                    .expert
-                                    .forward(token_inputs[t], backend)
-                                    .and_then(|o| Ok(o.as_f32()?.to_vec()));
-                                match out {
-                                    Ok(v) => {
-                                        *slot_cells[t][position]
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner()) = Some(v)
-                                    }
-                                    Err(e) => {
-                                        first_err
-                                            .lock()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .get_or_insert(e);
-                                        failed.store(true, Ordering::Relaxed);
-                                        return;
-                                    }
+                                Err(e) => {
+                                    first_err
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .get_or_insert(e);
+                                    failed.store(true, Ordering::Relaxed);
                                 }
                             }
-                        }
+                        });
                     })
                     .map_err(crate::backend::BackendError::Streaming)?;
                 if let Some(e) = first_err.lock().unwrap_or_else(|p| p.into_inner()).take() {
@@ -1142,13 +1151,10 @@ impl MoeLayer {
                 let shared_results: Vec<Vec<f32>> = self
                     .shared_experts
                     .par_iter()
-                    .map(|expert| {
-                        let out = expert
-                            .forward(&token_input, backend)
-                            .expect("shared expert forward failed");
-                        out.as_f32().unwrap().to_vec()
+                    .map(|expert| -> Result<Vec<f32>, crate::backend::BackendError> {
+                        Ok(expert.forward(&token_input, backend)?.as_f32()?.to_vec())
                     })
-                    .collect();
+                    .collect::<Result<_, _>>()?;
 
                 for shared_data in &shared_results {
                     let out_slice = &mut output_data[b * hidden_dim..(b + 1) * hidden_dim];

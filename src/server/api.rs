@@ -83,16 +83,16 @@ pub struct DistributedServing {
 }
 
 /// The model-side state of a server, however it was loaded.
-struct LoadedModel {
-    model: Arc<dyn Model>,
-    tokenizer: Tokenizer,
-    config: ModelConfig,
-    backend: Arc<dyn Backend>,
-    chat_template: ChatTemplate,
+pub(super) struct LoadedModel {
+    pub(super) model: Arc<dyn Model>,
+    pub(super) tokenizer: Tokenizer,
+    pub(super) config: ModelConfig,
+    pub(super) backend: Arc<dyn Backend>,
+    pub(super) chat_template: ChatTemplate,
     /// Jinja renderer, tool-call format and end-of-turn ids from the
     /// checkpoint. Carried here rather than rebuilt in `build_app_state`
     /// because only the load paths hold the `GgufFile` it comes from.
-    chat_setup: crate::chat::ChatSetup,
+    pub(super) chat_setup: crate::chat::ChatSetup,
     /// The shards' per-sequence KV cap, when this is a distributed model:
     /// the server must not admit more concurrent requests than the cluster
     /// can hold sequences for, or the extra ones evict each other mid-answer.
@@ -101,7 +101,20 @@ struct LoadedModel {
 
 /// Load the checkpoint on this node, exactly as the server always has.
 fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::error::Error>> {
-    let gguf = GgufFile::open(&config.model_path)?;
+    load_local_model_from(&config.model_path, config.max_context_len, config.use_gpu)
+        .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
+
+/// [`load_local_model`] from its three inputs, shared with the hot reload
+/// (`handlers::reload_model_from_path`) so a reload loads exactly as startup
+/// does: same context clamp (`max_context_len`, 0 = the model's native
+/// length), same per-architecture builder and engine choice.
+pub(super) fn load_local_model_from(
+    model_path: &str,
+    max_context_len: usize,
+    use_gpu: bool,
+) -> Result<LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
+    let gguf = GgufFile::open(model_path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     tracing::info!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
 
@@ -118,10 +131,10 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         chat_setup.tool_format
     );
 
-    let mut loader = ModelLoader::load(&config.model_path)?;
+    let mut loader = ModelLoader::load(model_path)?;
 
-    if config.max_context_len > 0 {
-        let ctx_len = config.max_context_len;
+    if max_context_len > 0 {
+        let ctx_len = max_context_len;
         let native = loader.config().max_seq_len;
         let clamped = ctx_len.min(native);
         loader.config_mut().max_seq_len = clamped;
@@ -142,9 +155,9 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     // the CLI does, instead of failing here with a generic tensor lookup.
     if loader.architecture() == crate::model::Architecture::Qwen4Exp {
         let engine_config = EngineConfig {
-            model_path: config.model_path.clone(),
-            use_gpu: config.use_gpu,
-            max_context_len: (config.max_context_len > 0).then_some(config.max_context_len),
+            model_path: model_path.to_string(),
+            use_gpu,
+            max_context_len: (max_context_len > 0).then_some(max_context_len),
             ..EngineConfig::default()
         };
         let parts = Engine::load(engine_config)?.into_parts();
@@ -163,7 +176,7 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu)?;
+    let (model, backend) = select_model_and_backend(model, &model_config, use_gpu)?;
     Ok(LoadedModel {
         model,
         tokenizer,
@@ -340,8 +353,11 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         eog_ids: RwLock::new(loaded.chat_setup.eog_ids),
         add_bos: RwLock::new(loaded.chat_setup.add_bos),
         reload_lock: tokio::sync::Mutex::new(()),
+        max_context_len: config.max_context_len,
         #[cfg(test)]
         fail_next_reload_select: std::sync::atomic::AtomicBool::new(false),
+        #[cfg(test)]
+        reload_events: std::sync::Mutex::new(Vec::new()),
     }))
 }
 
@@ -416,8 +432,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
             loop {
                 stream.recv().await;
                 tracing::info!("SIGHUP received: reloading model...");
-                let path = state_for_signal.model_path.read().await.clone();
-                match handlers::reload_model_from_path(&state_for_signal, &path).await {
+                match handlers::reload_current_model(&state_for_signal).await {
                     Ok((name, ctx)) => {
                         tracing::info!("Model reloaded via SIGHUP: {} (ctx={})", name, ctx);
                     }

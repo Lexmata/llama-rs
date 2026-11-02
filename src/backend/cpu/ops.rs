@@ -1803,6 +1803,22 @@ fn check_dtype(t: &Tensor, expected: DType) -> BackendResult<()> {
 mod tests {
     use super::*;
 
+    /// Above 32768 inputs (`n > 1024` sub-blocks) the K-quant sums move off
+    /// the stack to a heap buffer; both paths hand `f` exactly
+    /// `kquant_x_sums`' result.
+    #[test]
+    fn kquant_x_sums_heap_fallback_matches_the_direct_sums() {
+        for n in [1024usize, 1025, 1100] {
+            let x: Vec<f32> = (0..n * 32)
+                .map(|i| ((i % 97) as f32 - 48.0) * 0.01)
+                .collect();
+            let mut direct = vec![0.0f32; n];
+            crate::backend::cpu::simd::kquant_x_sums(&x, &mut direct);
+            let got = with_kquant_x_sums(&x, n, |sums| sums.to_vec());
+            assert_eq!(got, direct, "n = {n}");
+        }
+    }
+
     /// The same bit-identity, through the BATCHED task split: run on a rayon
     /// worker (as inside the MoE expert loop) with rows wide enough that
     /// each task covers several rows and the last chunk is ragged — the

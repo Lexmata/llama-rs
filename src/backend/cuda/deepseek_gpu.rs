@@ -3065,14 +3065,30 @@ impl DeepSeekGpuInference {
 
     /// Re-derive a default expert budget from the VRAM free now (counting
     /// what the cache holds as its own). A no-op without streaming, for an
-    /// explicit budget, or while released.
+    /// explicit budget, or while released. Waits for the compute stream and
+    /// the staging ring's copy stream first: frees are stream-ordered and do
+    /// not count as free until they have run.
     fn rederive_expert_vram_budget(&mut self) {
-        if self.expert_store.is_some() {
-            self.vram_cache
-                .rederive_budget(super::vram_uploader::free_device_memory(
-                    self.stream.context(),
-                ));
+        if self.expert_store.is_none() {
+            return;
         }
+        let synced = self
+            .upload_ring
+            .as_ref()
+            .map_or(Ok(()), |ring| ring.synchronize())
+            .and_then(|()| {
+                self.stream
+                    .synchronize()
+                    .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+            });
+        if let Err(e) = synced {
+            tracing::warn!("sync before re-deriving the expert budget failed: {e}");
+            return;
+        }
+        self.vram_cache
+            .rederive_budget(super::vram_uploader::free_device_memory(
+                self.stream.context(),
+            ));
     }
 
     /// Test seam: the next per-sequence cache allocation fails as if VRAM

@@ -239,6 +239,11 @@ pub struct V4GpuInference {
     /// Set when `reset_buffers` failed; surfaced by the next `run_token`
     /// so the true cause (e.g. OOM) isn't masked as a context-length error.
     reset_error: Option<String>,
+    /// Test seam: the next `reset_buffers` fails as if VRAM were exhausted.
+    fail_next_reset_alloc: bool,
+    /// [`sequence_state_bytes`]: held back from free VRAM when the default
+    /// expert budget is derived.
+    reset_reserve: u64,
     expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
     /// Device-resident streamed experts (used only when streaming): a
     /// routed expert already here is applied straight from VRAM, without a
@@ -269,6 +274,29 @@ fn comp_state_len(ratio: usize, wide: usize) -> BackendResult<usize> {
 }
 
 /// Indexer state lengths `(kv_row_elems, cache_row_elems)`; `(0, 0)` off CSA.
+/// Bytes of one sequence's per-layer attention state — what `reset_buffers`
+/// allocates (a second copy of, transiently) on every reset. The default
+/// expert budget leaves this much on top of its headroom, so a full expert
+/// cache cannot starve the next reset.
+fn sequence_state_bytes(layers: &[V4LayerGpu]) -> BackendResult<u64> {
+    let mut floats = 0usize;
+    for layer in layers {
+        let comp_n = comp_state_len(layer.ratio, layer.wide)?;
+        let (idx_n, idx_cache_n) =
+            idx_state_lens(layer.ratio, layer.index_head_dim, layer.comp_slots)?;
+        // Every allocation is at least one float (`alloc_f32`'s `n.max(1)`).
+        floats +=
+            (layer.window * layer.head_dim).max(1) + (layer.comp_slots * layer.head_dim).max(1);
+        if comp_n > 0 {
+            floats += 2 * comp_n;
+        }
+        if idx_n > 0 {
+            floats += idx_cache_n.max(1) + 2 * idx_n;
+        }
+    }
+    Ok(floats as u64 * 4)
+}
+
 fn idx_state_lens(
     ratio: usize,
     idx_dim: usize,
@@ -494,10 +522,15 @@ impl V4GpuInference {
         // are allocated (less 1 GiB for per-token allocations) — a fixed
         // 12 GiB on a smaller card would starve the forward's own buffers.
         // No heat-pinned sub-tier: nothing feeds `mark_hot` on this path.
+        // The derived budget also leaves room for one more sequence's
+        // attention state, which every `reset` allocates before freeing the
+        // old one.
+        let reset_reserve = sequence_state_bytes(&layers)?;
         let vram_cache = match vram_budget {
             Some(budget) => VramExpertCache::new(budget, 0),
             None => VramExpertCache::new_derived(
-                super::vram_uploader::free_device_memory(&ctx),
+                super::vram_uploader::free_device_memory(&ctx)
+                    .map(|f| f.saturating_sub(reset_reserve)),
                 DEFAULT_V4_VRAM_BUDGET,
                 0,
             ),
@@ -516,6 +549,8 @@ impl V4GpuInference {
             max_seq,
             pos: 0,
             reset_error: None,
+            fail_next_reset_alloc: false,
+            reset_reserve,
             expert_store,
             vram_cache,
             token_embd,
@@ -2401,6 +2436,11 @@ impl V4GpuInference {
     /// clear host counters. Two-phase (allocate everything, then swap)
     /// so an allocation failure cannot leave half-reset layers behind.
     fn reset_buffers(&mut self) -> BackendResult<()> {
+        if std::mem::take(&mut self.fail_next_reset_alloc) {
+            return Err(BackendError::AllocationFailed(
+                "injected V4 reset allocation failure (test seam)".into(),
+            ));
+        }
         struct Fresh {
             ring: CudaSlice<f32>,
             comp: CudaSlice<f32>,
@@ -2468,11 +2508,29 @@ impl V4GpuInference {
     /// Re-derive a default expert budget from the VRAM free now (counting
     /// what the cache holds as its own). A no-op without streaming, for an
     /// explicit budget, or while released.
+    ///
+    /// Waits for the stream first: frees are stream-ordered (the old state
+    /// set a reset just dropped, experts evicted by the last token), and are
+    /// not counted as free until they have run. One more sequence's state
+    /// ([`sequence_state_bytes`]) is held back from the free figure.
     fn rederive_expert_vram_budget(&mut self) {
-        if self.expert_store.is_some() {
-            self.vram_cache
-                .rederive_budget(super::vram_uploader::free_device_memory(&self.ctx));
+        if self.expert_store.is_none() {
+            return;
         }
+        if let Err(e) = self.stream.synchronize() {
+            tracing::warn!("V4 sync before re-deriving the expert budget failed: {e}");
+            return;
+        }
+        let free = super::vram_uploader::free_device_memory(&self.ctx)
+            .map(|f| f.saturating_sub(self.reset_reserve));
+        self.vram_cache.rederive_budget(free);
+    }
+
+    /// Test seam: the next reset's state allocation fails as if VRAM were
+    /// exhausted, exercising `reset`'s evict-and-retry.
+    #[doc(hidden)]
+    pub fn fail_next_reset_alloc(&mut self) {
+        self.fail_next_reset_alloc = true;
     }
 
     /// Current byte budget of the streamed-expert VRAM cache.
@@ -2530,7 +2588,24 @@ impl GpuInference for V4GpuInference {
         // the position so the next token fails loudly instead of decoding
         // on stale caches (and without mislabeling it a context error).
         self.reset_error = None;
-        if let Err(e) = self.reset_buffers() {
+        let mut result = self.reset_buffers();
+        // The VRAM expert cache may hold the memory the new state set needs
+        // (it is allocated before the old one is freed). Give the cache's
+        // LRU tier back — its experts re-upload on demand — and retry once
+        // before poisoning the engine.
+        if matches!(result, Err(BackendError::AllocationFailed(_))) && self.expert_store.is_some() {
+            tracing::warn!("V4 reset could not allocate; evicting cached experts and retrying");
+            let mut uploader = V4ExpertUploader {
+                stream: &self.stream,
+            };
+            self.vram_cache.evict_all_lru(&mut uploader);
+            result = self
+                .stream
+                .synchronize()
+                .map_err(|e| BackendError::OperationFailed(format!("V4 sync: {e}")))
+                .and_then(|()| self.reset_buffers());
+        }
+        if let Err(e) = result {
             tracing::error!("V4 reset failed: {e}; poisoning engine");
             self.reset_error = Some(format!("V4 reset failed: {e}"));
             self.pos = self.max_seq;
@@ -2707,5 +2782,32 @@ mod tests {
             engine.expert_vram_budget() > 0,
             "restoring re-derived the default budget from free VRAM"
         );
+    }
+
+    /// A reset whose state allocation fails while the expert cache holds
+    /// VRAM gives the cache's LRU tier back and retries, instead of
+    /// poisoning the engine for good: the next sequence decodes as before.
+    #[test]
+    fn v4_reset_allocation_failure_evicts_experts_and_retries() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("v4mx.gguf");
+        crate::model::deepseek_v4::test_fixtures::write_tiny_v4_mxfp4_gguf(&path);
+        let Some(mut r) = decode(&path, true, Some(64 << 20)) else {
+            return;
+        };
+        let engine = &mut r.engine;
+        let before = engine.vram_cache_stats().unwrap();
+        assert!(before.resident_bytes > 0, "{before:?}");
+        engine.fail_next_reset_alloc();
+        engine.reset();
+        let after = engine.vram_cache_stats().unwrap();
+        assert!(
+            after.evictions > before.evictions,
+            "nothing evicted: {after:?}"
+        );
+        assert_eq!(after.resident_bytes, 0, "the LRU tier was given back");
+        assert_eq!(engine.position(), 0, "the engine was not poisoned");
+        let (tokens, _) = greedy(engine);
+        assert_eq!(tokens, r.tokens, "the next sequence decodes as before");
     }
 }

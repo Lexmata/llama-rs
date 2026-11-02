@@ -1326,12 +1326,19 @@ impl GpuOnlyInference {
     }
 
     /// Re-derive a default (free-VRAM-derived) expert budget from what is
-    /// free now. A no-op for an explicit budget or while released.
+    /// free now. A no-op for an explicit budget or while released. Waits for
+    /// the stream first: frees are stream-ordered (experts evicted by the
+    /// last token) and do not count as free until they have run.
     fn rederive_expert_vram_budget(&mut self) {
-        if self.has_moe {
-            self.expert_vram
-                .rederive_budget(super::vram_uploader::free_device_memory(&self.ctx));
+        if !self.has_moe {
+            return;
         }
+        if let Err(e) = self.stream.synchronize() {
+            tracing::warn!("sync before re-deriving the expert budget failed: {e}");
+            return;
+        }
+        self.expert_vram
+            .rederive_budget(super::vram_uploader::free_device_memory(&self.ctx));
     }
 
     pub fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
