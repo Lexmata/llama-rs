@@ -819,7 +819,6 @@ fn walkdir(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(entries)
 }
 
-/// Fallback for getting home directory
 /// Whether a repository file belongs to a SafeTensors model bundle.
 ///
 /// Only root-level files are taken: the `*.safetensors` weights, `config.json`,
@@ -845,6 +844,7 @@ fn ensure_parent_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Fallback for getting home directory
 fn dirs_fallback() -> PathBuf {
     std::env::var("HOME")
         .map(PathBuf::from)

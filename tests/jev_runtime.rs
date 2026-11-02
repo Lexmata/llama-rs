@@ -141,7 +141,11 @@ fn copy_fixture() -> tempfile::TempDir {
 }
 
 fn load_err(dir: &Path) -> String {
-    match JevRuntime::load_dir(dir, &opts()) {
+    load_err_with(dir, &opts())
+}
+
+fn load_err_with(dir: &Path, o: &JevLoadOptions) -> String {
+    match JevRuntime::load_dir(dir, o) {
         Ok(_) => panic!("load_dir unexpectedly succeeded"),
         Err(e) => e.to_string(),
     }
@@ -264,6 +268,19 @@ fn resolve_source_existing_dir_is_returned() {
 }
 
 #[test]
+fn max_seq_len_below_prompt_cap_is_load_error() {
+    let o = JevLoadOptions {
+        max_seq_len: 512,
+        ..JevLoadOptions::default()
+    };
+    let msg = load_err_with(&fixture(), &o);
+    assert!(
+        msg.starts_with("load error") && msg.contains("512"),
+        "unexpected error: {msg}"
+    );
+}
+
+#[test]
 fn use_gpu_is_rejected_until_supported() {
     let o = JevLoadOptions {
         use_gpu: true,
@@ -273,6 +290,7 @@ fn use_gpu_is_rejected_until_supported() {
 }
 
 #[test]
+#[ignore = "needs JEV_9B_DIR and LLAMA_RS_JEV_CPU=1"]
 fn real_model_golden_noul_cpu() {
     let Ok(dir) = std::env::var("JEV_9B_DIR") else {
         return;

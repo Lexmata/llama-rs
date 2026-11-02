@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use super::JevError;
 use super::answer::build_answer;
 use super::head::DecisionHead;
-use super::prompt::{Kind, encode_prompt, render_question, render_state};
+use super::prompt::{Kind, MAX_PROMPT_TOKENS, encode_prompt, render_question, render_state};
 use super::protocol::{SystemOneRequest, SystemOneResponse, Usage};
 use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
@@ -45,7 +45,8 @@ pub trait LastHidden: Send {
 pub struct JevLoadOptions {
     /// Run the backbone on the GPU (not yet supported; loading fails).
     pub use_gpu: bool,
-    /// Maximum sequence length the inference context is sized for.
+    /// Maximum sequence length the inference context is sized for (at least
+    /// `MAX_PROMPT_TOKENS`; loading fails below that).
     pub max_seq_len: usize,
 }
 
@@ -187,11 +188,12 @@ impl JevRuntime {
         let client = HfClient::new();
         tracing::info!(repo = %repo, "downloading JEV checkpoint");
         let dir = client
-            .download_safetensors_bundle(&repo, true)
+            .download_safetensors_bundle(&repo, false)
             .map_err(|e| load_err(format!("downloading {repo}: {e}")))?;
         for file in JEV_EXTRA_FILES {
+            tracing::info!(repo = %repo, file, "downloading JEV file");
             client
-                .download_file(&repo, file, true)
+                .download_file(&repo, file, false)
                 .map_err(|e| load_err(format!("downloading {repo}/{file}: {e}")))?;
         }
         Ok(dir)
@@ -218,6 +220,12 @@ impl JevRuntime {
             return Err(load_err(
                 "GPU inference for JEV is not supported yet; load without use_gpu",
             ));
+        }
+        if opts.max_seq_len < MAX_PROMPT_TOKENS {
+            return Err(load_err(format!(
+                "max_seq_len {} is below the prompt cap of {MAX_PROMPT_TOKENS} tokens",
+                opts.max_seq_len
+            )));
         }
         let start = Instant::now();
         check_required_files(dir)?;
