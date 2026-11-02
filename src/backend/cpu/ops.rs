@@ -1957,6 +1957,147 @@ mod tests {
         }
     }
 
+    /// The fused quantized dispatch (`matvec_q` / `vec_mat_q`) against an
+    /// independent f64 reference, in both orientations, for every dtype with
+    /// a fused kernel arm that the generic path does not cover. Several
+    /// blocks per row and several rows make per-row slicing (`i * bpc`), the
+    /// K-quant sub-block sums (`with_kquant_x_sums(x, bpc * 8, ..)`, shared
+    /// by every row) and the per-orientation arms observable: a slip there
+    /// still agrees with itself, but not with dequantize-then-dot.
+    ///
+    /// Tolerance: |got - ref| <= sum|w*x| * 1e-6 + 1e-6, the same bound as
+    /// the per-kernel tests in `simd.rs`. It holds here (debug and release)
+    /// even though each row reduces 768 products across 3-24 blocks and the
+    /// K-quant kernels compute `d*sc*sum(q*x) - dmin*m*sum(x)` per sub-block:
+    /// the f32 rounding stays well under ~8 ulp of the magnitude, while any
+    /// plumbing slip moves a row by O(1) of its magnitude.
+    #[test]
+    fn fused_quant_dispatch_matches_f64_dequant_reference_both_orientations() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let (m, k) = (5usize, 768usize);
+        // Nonzero mean so the K-quant `dmin * m * sum(x)` term matters.
+        let x: Vec<f32> = (0..k)
+            .map(|_| ((next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 0.7)
+            .collect();
+        for dtype in [DType::Q4_0, DType::Q8_0, DType::Q4K, DType::Q5K, DType::Q6K] {
+            let mut raw: Vec<u8> = (0..dtype.size_for_elements(k * m))
+                .map(|_| (next() >> 24) as u8)
+                .collect();
+            let scale = |next: &mut dyn FnMut() -> u64| {
+                half::f16::from_f32(0.002 + ((next() >> 56) as f32) * 1e-4)
+                    .to_bits()
+                    .to_le_bytes()
+            };
+            // Overwrite the f16 scale fields with finite, varied values.
+            match dtype {
+                DType::Q4_0 => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ4_0::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q8_0 => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ8_0::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q4K => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ4K::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                        blk[2..4].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q5K => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ5K::TYPE_SIZE }>().0 {
+                        blk[..2].copy_from_slice(&scale(&mut next));
+                        blk[2..4].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                DType::Q6K => {
+                    for blk in raw.as_chunks_mut::<{ BlockQ6K::TYPE_SIZE }>().0 {
+                        blk[208..210].copy_from_slice(&scale(&mut next));
+                    }
+                }
+                _ => unreachable!(),
+            }
+
+            // Reference: dequantize every block with the crate's
+            // `dequantize_*`, row r = outputs r, element order = k.
+            let mut wf = vec![0.0f32; m * k];
+            match dtype {
+                DType::Q4_0 => {
+                    let blocks: &[BlockQ4_0] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<32>().0) {
+                        dequantize_q4_0(b, o);
+                    }
+                }
+                DType::Q8_0 => {
+                    let blocks: &[BlockQ8_0] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<32>().0) {
+                        dequantize_q8_0(b, o);
+                    }
+                }
+                DType::Q4K => {
+                    let blocks: &[BlockQ4K] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<256>().0) {
+                        dequantize_q4_k(b, o);
+                    }
+                }
+                DType::Q5K => {
+                    let blocks: &[BlockQ5K] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<256>().0) {
+                        dequantize_q5_k(b, o);
+                    }
+                }
+                DType::Q6K => {
+                    let blocks: &[BlockQ6K] = bytemuck::cast_slice(&raw);
+                    for (b, o) in blocks.iter().zip(wf.as_chunks_mut::<256>().0) {
+                        dequantize_q6_k(b, o);
+                    }
+                }
+                _ => unreachable!(),
+            }
+            assert!(wf.iter().all(|v| v.is_finite()), "{dtype:?} weights finite");
+
+            let xt = Tensor::from_f32(&x, vec![k]).unwrap();
+            // matvec_q: A is [m, k], row i holds output i's k/bs blocks.
+            let a = Tensor::new(raw.clone(), vec![m, k], dtype).unwrap();
+            let mut mv = Tensor::zeros(vec![m], DType::F32);
+            matvec_q(&a, &xt, &mut mv).unwrap();
+            // vec_mat_q: W is GGUF [k, n] (`ne[0] = k` contiguous), the
+            // same bytes with column j holding output j's blocks.
+            let w = Tensor::new(raw.clone(), vec![k, m], dtype).unwrap();
+            let mut vm = Tensor::zeros(vec![m], DType::F32);
+            vec_mat_q(&xt, &w, &mut vm).unwrap();
+
+            for r in 0..m {
+                let row = &wf[r * k..(r + 1) * k];
+                let (mut want, mut mag) = (0.0f64, 0.0f64);
+                for (&wi, &xi) in row.iter().zip(&x) {
+                    let p = f64::from(wi) * f64::from(xi);
+                    want += p;
+                    mag += p.abs();
+                }
+                let tol = mag * 1e-6 + 1e-6;
+                for (name, got) in [
+                    ("matvec_q", mv.as_f32().unwrap()[r]),
+                    ("vec_mat_q", vm.as_f32().unwrap()[r]),
+                ] {
+                    let err = (f64::from(got) - want).abs();
+                    assert!(
+                        err <= tol,
+                        "{dtype:?} {name} row {r}: got {got}, want {want}, err {err:e}, tol {tol:e}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Deterministic probe vector spanning several SIMD chunks + a remainder.
     fn simd_probe(n: usize) -> Vec<f32> {
         (0..n)

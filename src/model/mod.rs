@@ -790,11 +790,18 @@ pub trait Model: Send + Sync {
     /// Give back device memory held only as a re-fillable cache (a GPU
     /// engine's VRAM expert cache), and keep it given back until
     /// [`Self::restore_device_caches`] — e.g. while a server builds a
-    /// replacement model next to this one. The model stays usable. May block
-    /// (on a forward in progress, and a device synchronize): call it off an
-    /// async executor. Default: nothing to release;
-    /// `backend::GpuModelWrapper` delegates to its engine.
-    fn release_device_caches(&self) {}
+    /// replacement model next to this one. The model stays usable. Returns
+    /// the bytes of device memory it freed: 0 when there was nothing to give
+    /// back (a CPU model, an engine without such a cache, or an empty one) --
+    /// a caller that releases to make room for something else need not retry
+    /// then. Even at 0 an engine may now hold its cache at zero; undo that
+    /// with `restore_device_caches`. May block (on a forward in progress,
+    /// and a device synchronize): call it off an async executor. Default:
+    /// nothing to release (0); `backend::GpuModelWrapper` delegates to its
+    /// engine.
+    fn release_device_caches(&self) -> u64 {
+        0
+    }
 
     /// Undo [`Self::release_device_caches`], and re-size a device cache
     /// budget derived from free memory to what is free now (e.g. after the

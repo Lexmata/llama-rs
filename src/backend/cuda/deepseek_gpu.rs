@@ -3788,15 +3788,18 @@ impl GpuInference for DeepSeekGpuInference {
         Ok(())
     }
 
-    fn release_device_caches(&mut self) -> BackendResult<()> {
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        let before = self.vram_cache.stats().resident_bytes;
         let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
         self.vram_cache.release(&mut uploader);
+        let freed = before.saturating_sub(self.vram_cache.stats().resident_bytes);
         if let Some(ring) = self.upload_ring.as_ref() {
             ring.synchronize()?;
         }
         self.stream
             .synchronize()
-            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))?;
+        Ok(freed)
     }
 
     fn vram_cache_stats(&self) -> Option<crate::model::streaming::VramCacheStats> {

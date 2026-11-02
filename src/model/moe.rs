@@ -802,9 +802,11 @@ impl ExpertBank {
     }
 
     /// Like [`Self::resolve`], but a streamed fetch does NOT accumulate
-    /// routing heat (phase 7: MTP-aware heat exclusion). Used by the MTP
-    /// draft block, whose speculative expert accesses must warm the cache
-    /// without polluting the persisted usage profile. No effect on the
+    /// routing heat (phase 7: MTP-aware heat exclusion): for a caller that
+    /// runs the experts itself on a speculative (draft) path, whose expert
+    /// accesses must warm the cache without polluting the persisted usage
+    /// profile. The crate's own MTP draft path goes through
+    /// `forward_routed` with `speculative = true` instead. No effect on the
     /// resident bank.
     pub fn resolve_speculative(
         &self,

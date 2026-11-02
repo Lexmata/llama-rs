@@ -2607,14 +2607,17 @@ impl GpuInference for V4GpuInference {
         Ok(())
     }
 
-    fn release_device_caches(&mut self) -> BackendResult<()> {
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        let before = self.vram_cache.stats().resident_bytes;
         let mut uploader = V4ExpertUploader {
             stream: &self.stream,
         };
         self.vram_cache.release(&mut uploader);
+        let freed = before.saturating_sub(self.vram_cache.stats().resident_bytes);
         self.stream
             .synchronize()
-            .map_err(|e| BackendError::OperationFailed(format!("V4 sync: {e}")))
+            .map_err(|e| BackendError::OperationFailed(format!("V4 sync: {e}")))?;
+        Ok(freed)
     }
 
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {

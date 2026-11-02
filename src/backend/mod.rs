@@ -346,10 +346,12 @@ pub trait GpuInference: Send {
     /// expert in use — until [`Self::restore_device_caches`]. The engine
     /// stays fully usable: experts are uploaded on demand. Called before
     /// something else needs the memory, e.g. a server building a replacement
-    /// model while this one is still loaded and serving. Default: nothing to
-    /// release.
-    fn release_device_caches(&mut self) -> BackendResult<()> {
-        Ok(())
+    /// model while this one is still loaded and serving. Returns the bytes
+    /// of device memory it freed: 0 when the cache held nothing evictable (or
+    /// the engine has no such cache), in which case the hold is still in
+    /// place until restored. Default: nothing to release (`Ok(0)`).
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        Ok(0)
     }
 
     /// Undo [`Self::release_device_caches`] (e.g. the replacement model
@@ -662,17 +664,21 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         self.gpu.lock().ok().and_then(|gpu| gpu.vram_cache_stats())
     }
 
-    /// Delegates to the wrapped `GpuInference::release_device_caches`.
-    /// Blocks until a forward in progress on the engine finishes.
-    fn release_device_caches(&self) {
+    /// Delegates to the wrapped `GpuInference::release_device_caches`, and
+    /// reports the bytes it freed (0 if the release failed). Blocks until a
+    /// forward in progress on the engine finishes.
+    fn release_device_caches(&self) -> u64 {
         match self.gpu.lock() {
-            Ok(mut gpu) => {
-                if let Err(e) = gpu.release_device_caches() {
+            Ok(mut gpu) => match gpu.release_device_caches() {
+                Ok(freed) => freed,
+                Err(e) => {
                     tracing::warn!("releasing device caches failed: {e}");
+                    0
                 }
-            }
+            },
             Err(_) => {
                 tracing::warn!("not releasing device caches: the GPU engine's lock is poisoned");
+                0
             }
         }
     }

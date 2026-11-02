@@ -2933,12 +2933,15 @@ impl GpuOnlyInference {
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for GpuOnlyInference {
-    fn release_device_caches(&mut self) -> BackendResult<()> {
+    fn release_device_caches(&mut self) -> BackendResult<u64> {
+        let before = self.expert_vram.stats().resident_bytes;
         let mut uploader = super::vram_uploader::GpuExpertUploader::new(&mut self.weights);
         self.expert_vram.release(&mut uploader);
+        let freed = before.saturating_sub(self.expert_vram.stats().resident_bytes);
         self.stream
             .synchronize()
-            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))
+            .map_err(|e| BackendError::OperationFailed(format!("sync: {e}")))?;
+        Ok(freed)
     }
 
     fn restore_device_caches(&mut self) -> BackendResult<()> {

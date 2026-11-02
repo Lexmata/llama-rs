@@ -480,12 +480,20 @@ pub struct StoreStats {
     /// that only upgrades a still-queued `Speculative` job of the same key
     /// (one job, counted once when first queued).
     ///
+    /// The keys are filtered under the cache lock, then submitted with no
+    /// lock held, so a key that turned resident in between is still counted
+    /// (its job then skips it). The count is taken on the calling thread
+    /// right after the hand-off, under a second short lock — so a
+    /// concurrent `stats()` snapshot can briefly show a job already landed
+    /// (`prefetch_loads`) or dropped (`prefetch_dropped`) before it shows
+    /// here; compare them with `saturating_sub`.
+    ///
     /// This is deliberately distinct from `prefetch_loads`: `prefetch_
-    /// submitted` increments synchronously, on the calling thread, the
-    /// moment the seam hands work off; `prefetch_loads` increments later,
-    /// on a background pool thread, once `fetch_and_insert_speculative`
-    /// actually finishes materializing that job. Submission is therefore
-    /// deterministic and immediate; completion is scheduler-dependent (pool
+    /// submitted` increments on the calling thread, before `prefetch`
+    /// returns; `prefetch_loads` increments later, on a background pool
+    /// thread, once `fetch_and_insert_speculative` actually finishes
+    /// materializing that job. Submission is therefore deterministic once
+    /// `prefetch` has returned; completion is scheduler-dependent (pool
     /// thread scheduling, disk I/O latency, epoch cancellation racing the
     /// job before it runs) and can legitimately still read 0 right after a
     /// submission that did happen. A test that wants to assert "prefetch
@@ -498,10 +506,12 @@ pub struct StoreStats {
     /// from the pool's queue — a duplicate `LoaderPool::submit` dedups was
     /// never queued, so it is never counted here.
     ///
-    /// `prefetch_submitted - prefetch_dropped` is therefore an upper bound
-    /// on the reads the pool attempted: requests the pool itself drops as
-    /// stale after an epoch bump are not subtracted (pool-deduped
-    /// submissions are in neither counter).
+    /// `prefetch_submitted.saturating_sub(prefetch_dropped)` is therefore an
+    /// upper bound on the reads the pool attempted once `prefetch` calls
+    /// have returned: requests the pool itself drops as stale after an epoch
+    /// bump are not subtracted (pool-deduped submissions are in neither
+    /// counter). A concurrent snapshot can briefly show a drop before its
+    /// submission (see `prefetch_submitted`), hence `saturating_sub`.
     ///
     /// When several sequences share one store, a drop is triggered by any
     /// sequence's demand fetch and can remove guesses another sequence made
@@ -2945,6 +2955,10 @@ impl ExpertStoreInner {
                 }
             }
             if let Some(budget) = self.config.budget_bytes {
+                // Holders may have dropped evicted buffers while this fetch
+                // read from disk; reclaim them first, or their stale bytes
+                // make eviction drop live entries that would have fit.
+                cache.drain_reclaimed();
                 cache.evict_to_budget(budget);
             }
         }
