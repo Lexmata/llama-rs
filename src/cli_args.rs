@@ -89,7 +89,8 @@ pub struct StreamingArgs {
     /// with --gpu: by the DeepSeek/V4 fused paths with --streaming, and as
     /// the cap on the general CUDA engine's (Qwen3-MoE/Qwen3Next) routed-
     /// expert cache (those architectures refuse --gpu --streaming, so it
-    /// applies without --streaming). Default: three quarters of the VRAM
+    /// applies without --streaming); the DeepSeek-V4.1 hybrid engine has no
+    /// VRAM expert cache and ignores it. Default: three quarters of the VRAM
     /// free once the model is loaded plus what the cache holds (after 1 GiB
     /// of headroom), re-derived at each new sequence, at most 12 GiB on the
     /// DeepSeek/V4 paths. `llama-rs run` only: a local llama-rs-server

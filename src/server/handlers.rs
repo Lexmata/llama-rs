@@ -4023,14 +4023,82 @@ pub(in crate::server) mod tests {
         use futures::StreamExt;
         use std::time::Duration;
 
+        /// A test-controlled latch a [`SlowModel`] pass parks at while it is
+        /// closed, so a test can drop its client while the worker is known
+        /// to be inside a forward (it cannot have released its slot yet)
+        /// instead of racing the worker's between-token cancellation check.
+        #[derive(Default)]
+        struct Gate {
+            /// `true` while passes must park.
+            closed: std::sync::Mutex<bool>,
+            changed: std::sync::Condvar,
+            /// Passes parked at the gate right now.
+            parked: AtomicUsize,
+        }
+
+        impl Gate {
+            /// Makes every later pass park until [`Gate::open`].
+            fn close(&self) {
+                *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            }
+
+            /// Lets parked (and later) passes through.
+            fn open(&self) {
+                *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                self.changed.notify_all();
+            }
+
+            /// Called by a pass: parks while the gate is closed (at most
+            /// 30 s, so a failing test cannot wedge a blocking thread).
+            fn pass(&self) {
+                let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+                if !*closed {
+                    return;
+                }
+                self.parked.fetch_add(1, Ordering::SeqCst);
+                let (closed, _) = self
+                    .changed
+                    .wait_timeout_while(closed, Duration::from_secs(30), |closed| *closed)
+                    .unwrap_or_else(|e| e.into_inner());
+                self.parked.fetch_sub(1, Ordering::SeqCst);
+                drop(closed);
+            }
+
+            /// Closes the gate and waits (at most 10 s) until a pass is
+            /// parked at it: the worker is then stuck inside a forward.
+            async fn close_and_wait_parked(&self) {
+                self.close();
+                let t0 = std::time::Instant::now();
+                while self.parked.load(Ordering::SeqCst) == 0 {
+                    assert!(
+                        t0.elapsed() < Duration::from_secs(10),
+                        "the worker never reached a forward"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        }
+
+        /// Opens its gate when dropped, so a failed assertion does not leave
+        /// a blocking thread parked.
+        struct OpenOnDrop(Arc<Gate>);
+
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.open();
+            }
+        }
+
         /// A model whose every forward (and hidden-state pass) takes 20 ms,
         /// so a generation is long enough to observe mid-flight. Its logits
         /// overwhelmingly favour `favour`'s tokens in order (by default only
         /// token 0, which is not the fixture's EOS, 2), so a generation runs
-        /// to `max_tokens` unless cancelled.
+        /// to `max_tokens` unless cancelled. With a `gate`, each pass first
+        /// waits at it (see [`Gate`]).
         struct SlowModel {
             config: ModelConfig,
             favour: Vec<(usize, f32)>,
+            gate: Option<Arc<Gate>>,
         }
 
         impl SlowModel {
@@ -4038,6 +4106,14 @@ pub(in crate::server) mod tests {
                 Self {
                     config,
                     favour: vec![(0, 100.0)],
+                    gate: None,
+                }
+            }
+
+            fn pass(&self) {
+                std::thread::sleep(Duration::from_millis(20));
+                if let Some(gate) = &self.gate {
+                    gate.pass();
                 }
             }
         }
@@ -4048,7 +4124,7 @@ pub(in crate::server) mod tests {
                 _tokens: &[u32],
                 _ctx: &mut crate::model::InferenceContext,
             ) -> crate::model::ModelResult<crate::tensor::Tensor> {
-                std::thread::sleep(Duration::from_millis(20));
+                self.pass();
                 let mut logits = vec![-100.0f32; self.config.vocab_size];
                 for &(token, logit) in &self.favour {
                     logits[token] = logit;
@@ -4063,7 +4139,7 @@ pub(in crate::server) mod tests {
                 _tokens: &[u32],
                 _ctx: &mut crate::model::InferenceContext,
             ) -> crate::model::ModelResult<crate::tensor::Tensor> {
-                std::thread::sleep(Duration::from_millis(20));
+                self.pass();
                 let hidden = vec![1.0f32; self.config.hidden_size];
                 Ok(crate::tensor::Tensor::from_f32(
                     &hidden,
@@ -4078,12 +4154,30 @@ pub(in crate::server) mod tests {
             }
         }
 
-        /// A test state serving a default [`SlowModel`].
-        async fn slow_state() -> (Arc<AppState>, tempfile::TempDir) {
+        /// A test state serving a default [`SlowModel`] behind an (open)
+        /// [`Gate`], and a guard that opens the gate when dropped.
+        async fn gated_slow_state() -> (Arc<AppState>, tempfile::TempDir, Arc<Gate>, OpenOnDrop) {
             let (state, dir) = build_state(2, None);
             let config = state.config.read().await.clone();
-            *state.model.write().await = Arc::new(SlowModel::new(config));
-            (state, dir)
+            let gate = Arc::new(Gate::default());
+            *state.model.write().await = Arc::new(SlowModel {
+                gate: Some(Arc::clone(&gate)),
+                ..SlowModel::new(config)
+            });
+            let guard = OpenOnDrop(Arc::clone(&gate));
+            (state, dir, gate, guard)
+        }
+
+        /// With the worker parked inside a forward, drops `client` (the
+        /// caller, handler or stream), checks the work still holds its slot
+        /// (deterministic: the worker cannot have released it), then lets
+        /// the worker go and checks it gives the slot back promptly.
+        async fn drop_while_parked<T>(state: &AppState, gate: &Gate, client: T) {
+            gate.close_and_wait_parked().await;
+            drop(client);
+            assert_slot_held(state);
+            gate.open();
+            assert_slot_released_promptly(state).await;
         }
 
         /// Asserts that the one inference slot is taken right now (the
@@ -4146,7 +4240,7 @@ pub(in crate::server) mod tests {
         /// early instead of running to `max_tokens`, releasing the slot.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_dropped_generation_keeps_its_slot_until_it_stops() {
-            let (state, _dir) = slow_state().await;
+            let (state, _dir, gate, _open) = gated_slow_state().await;
             let snap = ModelSnapshot::take(&state).await;
             let slot = acquire_inference_slot_owned(Arc::clone(&state))
                 .await
@@ -4165,11 +4259,9 @@ pub(in crate::server) mod tests {
             assert!(futures::poll!(&mut generation).is_pending());
             // Let the blocking task get going, then hang up.
             tokio::time::sleep(Duration::from_millis(100)).await;
-            drop(generation);
-            assert_slot_held(&state);
             // The generation notices the cancellation at its next token and
             // gives the slot back — well before `max_tokens` would.
-            assert_slot_released_promptly(&state).await;
+            drop_while_parked(&state, &gate, generation).await;
         }
 
         /// A generation whose caller is gone before its blocking work starts
@@ -4242,7 +4334,7 @@ pub(in crate::server) mod tests {
         /// back — well before the whole batch would have run.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_dropped_embeddings_batch_keeps_its_slot_until_it_stops() {
-            let (state, _dir) = slow_state().await;
+            let (state, _dir, gate, _open) = gated_slow_state().await;
             // Hundreds of texts at >= 20 ms each: seconds, unless cancelled.
             let input: Vec<String> = (0..500).map(|_| "A b c".to_string()).collect();
             let request: EmbeddingRequest = serde_json::from_value(serde_json::json!({
@@ -4251,9 +4343,7 @@ pub(in crate::server) mod tests {
             .unwrap();
             let mut fut = Box::pin(embeddings(State(Arc::clone(&state)), Json(request)));
             run_until_slot_taken(&state, &mut fut).await;
-            drop(fut);
-            assert_slot_held(&state);
-            assert_slot_released_promptly(&state).await;
+            drop_while_parked(&state, &gate, fut).await;
         }
 
         /// The OpenAI streaming worker of a tool-calling request (which
@@ -4275,9 +4365,12 @@ pub(in crate::server) mod tests {
                 &vocab,
                 vec![crate::tokenizer::TokenType::Normal; vocab.len()],
             ));
+            let gate = Arc::new(Gate::default());
+            let _open = OpenOnDrop(Arc::clone(&gate));
             *state.model.write().await = Arc::new(SlowModel {
                 config,
                 favour: vec![(3, 100.0), (4, 50.0)],
+                gate: Some(Arc::clone(&gate)),
             });
             let app = Router::new()
                 .route("/v1/chat/completions", post(chat_completions))
@@ -4309,16 +4402,14 @@ pub(in crate::server) mod tests {
             assert!(String::from_utf8_lossy(&first).contains("assistant"));
             // Let the worker decode a few (silent) tool-call tokens.
             tokio::time::sleep(Duration::from_millis(200)).await;
-            drop(body);
-            assert_slot_held(&state);
-            assert_slot_released_promptly(&state).await;
+            drop_while_parked(&state, &gate, body).await;
         }
 
         /// The Anthropic worker keeps its slot after its non-streaming
         /// handler is dropped, then notices and releases it promptly.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_dropped_anthropic_message_keeps_its_slot_until_it_stops() {
-            let (state, _dir) = slow_state().await;
+            let (state, _dir, gate, _open) = gated_slow_state().await;
             let app = Router::new()
                 .route(
                     "/v1/messages",
@@ -4335,16 +4426,14 @@ pub(in crate::server) mod tests {
                 }),
             )));
             run_until_slot_taken(&state, &mut fut).await;
-            drop(fut);
-            assert_slot_held(&state);
-            assert_slot_released_promptly(&state).await;
+            drop_while_parked(&state, &gate, fut).await;
         }
 
         /// The Anthropic worker keeps its slot after its SSE stream is
         /// dropped, then notices and releases it promptly.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_dropped_anthropic_stream_keeps_its_slot_until_it_stops() {
-            let (state, _dir) = slow_state().await;
+            let (state, _dir, gate, _open) = gated_slow_state().await;
             let app = Router::new()
                 .route(
                     "/v1/messages",
@@ -4372,9 +4461,7 @@ pub(in crate::server) mod tests {
                 .unwrap();
             assert!(String::from_utf8_lossy(&first).contains("message_start"));
             tokio::time::sleep(Duration::from_millis(200)).await;
-            drop(body);
-            assert_slot_held(&state);
-            assert_slot_released_promptly(&state).await;
+            drop_while_parked(&state, &gate, body).await;
         }
 
         /// A malformed embeddings request is rejected before it takes (or

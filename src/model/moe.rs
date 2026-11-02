@@ -2751,8 +2751,9 @@ mod tests {
     }
 
     /// `forward_routed` refuses an out-of-range id on a resident bank with
-    /// `InvalidArgument` (no panic, no partial result), and an expert's own
-    /// forward error comes back as that error in its position's slot — not
+    /// `InvalidArgument` (no panic, no partial result); on success each
+    /// output is its selection position's expert's; and an expert's own
+    /// forward error is returned as itself (the first one recorded) — not
     /// the "never computed" fallback, which a resident bank cannot reach
     /// (every position is run before the slots are read; only a streamed
     /// store that skipped a callback could leave one empty).
@@ -2782,6 +2783,15 @@ mod tests {
             .forward_routed(&[3, 1], &x, &backend, false)
             .unwrap();
         assert_eq!(ok.len(), 2);
+        let experts = layer.experts.as_resident().unwrap();
+        for (out, id) in ok.iter().zip([3usize, 1]) {
+            let want = experts[id].forward(&x, &backend).unwrap();
+            assert_eq!(
+                out.as_slice(),
+                want.as_f32().unwrap(),
+                "position order: expert {id}"
+            );
+        }
 
         let bad_x = Tensor::from_f32(&[0.25f32; HIDDEN + 1], vec![HIDDEN + 1]).unwrap();
         let err = layer

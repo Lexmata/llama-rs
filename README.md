@@ -152,7 +152,8 @@ Flags:
   build: the DeepSeek/GLM and DeepSeek-V4 fused paths' streamed-expert cache
   (with `--streaming`), and the general CUDA engine's routed-expert cache
   (Qwen3-MoE/Qwen3Next, which keep experts in host RAM and cache them in VRAM
-  without `--streaming`). Unset, each cache takes three quarters of the VRAM
+  without `--streaming`); the DeepSeek-V4.1 hybrid engine has no VRAM expert
+  cache and ignores it. Unset, each cache takes three quarters of the VRAM
   free once the model is loaded plus what it already holds (after 1 GiB of
   headroom), at most 12 GiB on the DeepSeek/V4 paths, re-derived at each new
   sequence. `llama-rs run` only: a local `llama-rs-server` uses the default.

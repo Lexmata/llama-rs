@@ -781,7 +781,9 @@ impl Drop for InflightClaims<'_> {
 impl CacheState {
     /// Drain `evicted_pending` entries whose only remaining strong ref is
     /// ours (i.e. the last external holder dropped), decrementing
-    /// `resident_bytes` for each. Called at the top of every `get_many`.
+    /// `resident_bytes` for each. Must run before every `evict_to_budget`
+    /// (stale `resident_bytes` would make eviction drop live entries that
+    /// fit) and before stats are reported; every such site calls it.
     fn drain_reclaimed(&mut self) {
         self.evicted_pending.retain(|e| {
             if Arc::strong_count(e) == 1 {
@@ -3203,12 +3205,16 @@ impl ExpertStoreInner {
     ///   (no double-fetch);
     /// - the materialize happens OUTSIDE the lock (real disk I/O), mirroring
     ///   `repin_grow`'s decision/materialize/re-verify discipline;
-    /// - if a demand fetch (or a pin) raced this key resident while we were
-    ///   fetching, the freshly-materialized Arc is dropped (waiters still get
-    ///   it) and only its disk I/O is accounted: `bytes_read += disk_bytes`,
+    /// - if the key is found resident at the re-lock, the freshly-
+    ///   materialized Arc is dropped (waiters still get it) and only its disk
+    ///   I/O is accounted: `bytes_read += disk_bytes`,
     ///   exactly as the demand path charges a redundant read it lost — the
     ///   bytes really were read — but no `prefetch_loads` (nothing was
-    ///   installed) and no `resident_bytes`.
+    ///   installed) and no `resident_bytes`. This is a defensive guard: the
+    ///   key's `Reading` claim is held throughout, so through the store's
+    ///   own protocol nothing can make it resident meanwhile (a demand fetch
+    ///   subscribes to the claim, a pin waits on it, another prefetch skips
+    ///   it).
     ///
     /// On a fresh install: NO heat bump, NO `misses` bump (it was never a
     /// demand access); DO `prefetch_loads += 1`, `bytes_read += disk_bytes`
@@ -3294,8 +3300,9 @@ impl ExpertStoreInner {
         // reading.
         cache.drain_reclaimed();
         if cache.entries.contains_key(&key) || cache.pinned.contains_key(&key) {
-            // Raced (e.g. a concurrent `pin_experts`): drop our redundant
-            // materialize; waiters still get a valid copy. The disk read
+            // Defensive (our claim keeps the store's own paths from making
+            // the key resident meanwhile): drop our redundant materialize;
+            // waiters still get a valid copy. The disk read
             // happened, so it is charged to `bytes_read` (as the demand path
             // charges a redundant read), but nothing was installed, so it is
             // not a `prefetch_loads`.

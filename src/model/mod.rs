@@ -778,8 +778,9 @@ pub trait Model: Send + Sync {
     /// VRAM expert-cache counters (spec §3) for streamed GPU MoE backends.
     /// Default `None`; `backend::GpuModelWrapper` overrides this by
     /// delegating to the wrapped `GpuInference::vram_cache_stats`, which in
-    /// turn is only non-`None` for the CUDA DeepSeek fused path
-    /// (`backend::cuda::deepseek_gpu::DeepSeekGpuInference`). Exposed so
+    /// turn is non-`None` for the CUDA engines with a VRAM expert cache: the
+    /// general engine (`gpu_only`, any MoE model), the DeepSeek fused path
+    /// and the V4 fused path (when streaming). Exposed so
     /// integration tests (and future diagnostics) can confirm a streamed
     /// run actually exercised the VRAM cache rather than silently falling
     /// back to a resident path.

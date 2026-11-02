@@ -2122,6 +2122,9 @@ mod tests {
                 "{test}: AVX2+FMA unavailable on this host; the SIMD kernels were not exercised"
             );
         }
+        // Neither x86_64 nor aarch64 (NEON is baseline there): scalar only.
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        eprintln!("{test}: no SIMD kernels on this target; the scalar kernels were compared");
         let _ = test;
     }
 
