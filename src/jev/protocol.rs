@@ -26,6 +26,9 @@ pub const RESERVED_QUESTION_NAMES: [&str; 6] =
 pub struct SystemOneRequest {
     /// The document or data to classify (string, object or array).
     pub state: Value,
+    /// The caller's raw `state` JSON text (preserves object key order).
+    #[serde(skip)]
+    pub state_text: String,
     /// Questions keyed by caller-chosen name, in request order.
     pub questions: IndexMap<String, Question>,
     /// Accepted and ignored for routing.
@@ -235,10 +238,12 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
     // Re-parse with raw values so question and criteria key order is preserved.
     #[derive(Deserialize)]
     struct Raw {
+        state: Box<RawValue>,
         questions: IndexMap<String, Box<RawValue>>,
     }
     let raw: Raw = serde_json::from_slice(body)
         .map_err(|e| rerr(format!("invalid questions: {e}"), "questions"))?;
+    let state_text = raw.state.get().to_string();
     let raw_q = raw.questions;
     if raw_q.is_empty() || raw_q.len() > MAX_QUESTIONS {
         return Err(rerr(
@@ -276,6 +281,7 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
     }
     Ok(SystemOneRequest {
         state,
+        state_text,
         questions,
         model,
     })
