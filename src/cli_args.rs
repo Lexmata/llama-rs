@@ -46,7 +46,10 @@ pub struct StreamingArgs {
     #[arg(long, value_name = "SIZE")]
     pub streaming_budget: Option<String>,
 
-    /// Loader threads for streaming fetches.
+    /// Threads reading streamed experts: the size of the demand-read I/O
+    /// pool and, with --streaming-prefetch on, of the prefetch loader pool
+    /// and its I/O pool (up to 3× this many threads; they mostly wait on
+    /// the disk).
     #[arg(long, default_value_t = 8)]
     pub streaming_io_threads: usize,
 

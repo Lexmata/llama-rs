@@ -98,10 +98,10 @@ pub struct AppState {
     /// `--max-context-len` (0 = each model's native length), applied to a
     /// reloaded model exactly as to the one loaded at startup.
     pub max_context_len: usize,
-    /// Test seam: the next reload's load fails as if the GPU engine's init
-    /// had.
+    /// Test seam: this many of the next reload load attempts fail as if the
+    /// GPU engine's init had.
     #[cfg(test)]
-    pub(crate) fail_next_reload_select: std::sync::atomic::AtomicBool,
+    pub(crate) fail_reload_loads: std::sync::atomic::AtomicUsize,
     /// Test seam: reloads entering/leaving the reload lock, in order.
     #[cfg(test)]
     pub(crate) reload_events: std::sync::Mutex<Vec<&'static str>>,
@@ -494,50 +494,64 @@ pub async fn embeddings(
     };
 
     let snap = ModelSnapshot::take(&state).await;
-    let ModelSnapshot {
-        model,
-        tokenizer,
-        config,
-        backend,
-        model_name,
-        ..
-    } = &snap;
+    let texts: Vec<String> = texts.iter().map(|s| s.to_string()).collect();
+    // Every forward is blocking work: run the batch on tokio's blocking pool.
+    let computed = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<EmbeddingData>, usize, String), (StatusCode, ErrorResponse)> {
+            let ModelSnapshot {
+                model,
+                tokenizer,
+                config,
+                backend,
+                model_name,
+                ..
+            } = &snap;
+            let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), config);
+            let mut results = Vec::with_capacity(texts.len());
+            let mut total_prompt_tokens = 0usize;
+            for (i, text) in texts.iter().enumerate() {
+                let tokens = tokenizer.encode(text, true).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        ErrorResponse::new(
+                            format!("Tokenization failed: {}", e),
+                            "invalid_request_error",
+                        ),
+                    )
+                })?;
+                total_prompt_tokens += tokens.len();
 
-    let embed_config = EmbeddingConfig::default();
-    let extractor = EmbeddingExtractor::new(embed_config, config);
-
-    let mut results = Vec::with_capacity(texts.len());
-    let mut total_prompt_tokens = 0usize;
-
-    for (i, text) in texts.iter().enumerate() {
-        let tokens = match tokenizer.encode(text, true) {
-            Ok(t) => t,
-            Err(e) => {
-                let error = ErrorResponse::new(
-                    format!("Tokenization failed: {}", e),
-                    "invalid_request_error",
-                );
-                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-            }
-        };
-        total_prompt_tokens += tokens.len();
-
-        // One sequence per text, released as soon as its embedding is out.
-        let mut ctx = SequenceGuard::new(Arc::clone(model), backend.clone());
-        match extractor.embed_text(model.as_ref(), tokenizer, &mut ctx, text) {
-            Ok(embedding) => {
+                // One sequence per text, released as soon as its embedding
+                // is out.
+                let mut ctx = SequenceGuard::new(Arc::clone(model), backend.clone());
+                let embedding = extractor
+                    .embed_text(model.as_ref(), tokenizer, &mut ctx, text)
+                    .map_err(|e| {
+                        (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            ErrorResponse::new(format!("Embedding failed: {}", e), "server_error"),
+                        )
+                    })?;
                 results.push(EmbeddingData {
                     object: "embedding".to_string(),
                     embedding,
                     index: i,
                 });
             }
-            Err(e) => {
-                let error = ErrorResponse::new(format!("Embedding failed: {}", e), "server_error");
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-            }
+            Ok((results, total_prompt_tokens, model_name.clone()))
+        },
+    )
+    .await;
+    let (results, total_prompt_tokens, model_name) = match computed {
+        Ok(Ok(done)) => done,
+        Ok(Err((status, error))) => {
+            return (status, Json(error)).into_response();
         }
-    }
+        Err(e) => {
+            let error = ErrorResponse::new(format!("embedding task failed: {e}"), "server_error");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+        }
+    };
 
     if request.encoding_format == "base64" {
         // base64 format: the `embedding` field becomes a base64 string of the
@@ -639,7 +653,6 @@ pub async fn chat_completions(
     let request_id = format!("chatcmpl-{}", created);
 
     let snap = ModelSnapshot::take(&state).await;
-    let model_name = &snap.model_name;
 
     let prompt = render_chat_prompt(
         &request.messages,
@@ -658,12 +671,13 @@ pub async fn chat_completions(
     let has_tools = request.tools.is_some();
     let forced_function = forced_function(&request.tool_choice);
 
+    let model_name = snap.model_name.clone();
     match generate_response(
-        &snap,
-        &prompt,
+        snap,
+        prompt,
         request.max_tokens,
         sampler_config,
-        request.stop.as_deref(),
+        request.stop.clone(),
         has_tools,
     )
     .await
@@ -757,7 +771,6 @@ pub async fn completions(
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
     let snap = ModelSnapshot::take(&state).await;
-    let model_name = &snap.model_name;
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -765,12 +778,13 @@ pub async fn completions(
         ..Default::default()
     };
 
+    let model_name = snap.model_name.clone();
     match generate_response(
-        &snap,
-        &request.prompt,
+        snap,
+        request.prompt.clone(),
         request.max_tokens,
         sampler_config,
-        request.stop.as_deref(),
+        request.stop.clone(),
         false,
     )
     .await
@@ -943,52 +957,40 @@ async fn reload_model_locked(
     model_path: &str,
 ) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
     // The current model stays loaded — and keeps serving — until the swap
-    // below, so the new one is built next to it. First have it give back
-    // what it holds only as a re-fillable device cache (a GPU engine's VRAM
-    // expert cache can occupy most of the free VRAM), and keep it given
-    // back, so requests still decoding on it cannot refill the cache while
-    // the replacement loads and uploads. Blocking work (it waits for a
-    // forward in progress and synchronizes the device), so off the async
-    // executor.
+    // below, so the new one is built next to it.
     //
     // Open and parse the checkpoint first (cheap: header and tensor index):
-    // a reload that fails that — a mistyped path, not a GGUF — fails
-    // without having flushed the serving model's warm cache.
+    // a reload that fails that — a mistyped path, not a GGUF — fails before
+    // anything else happens.
     let probe_path = model_path.to_string();
     tokio::task::spawn_blocking(move || crate::gguf::GgufFile::open(&probe_path).map(drop))
         .await
         .map_err(|e| format!("model reload check failed: {e}"))??;
     let current = state.model.read().await.clone();
-    run_blocking_on_model(&current, |m| m.release_device_caches()).await;
 
-    // Load exactly as startup does (context clamp, per-architecture
-    // builder, GPU engine choice): blocking work, off the async executor.
-    #[cfg(test)]
-    let injected_failure = state
-        .fail_next_reload_select
-        .swap(false, std::sync::atomic::Ordering::SeqCst);
-    #[cfg(not(test))]
-    let injected_failure = false;
-    let (path, max_context_len, use_gpu) =
-        (model_path.to_string(), state.max_context_len, state.use_gpu);
-    let loaded = tokio::task::spawn_blocking(move || {
-        if injected_failure {
-            return Err("injected GPU init failure (test seam)".into());
-        }
-        super::api::load_local_model_from(&path, max_context_len, use_gpu)
-    })
-    .await
-    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-        format!("model load task failed: {e}").into()
-    })
-    .and_then(|r| r);
-    let loaded = match loaded {
+    // Build the replacement while the current model keeps its device
+    // caches, so it serves at full speed meanwhile. Only if that fails —
+    // e.g. its GPU engine could not allocate because the current model's
+    // VRAM expert cache holds the memory — have the current model give
+    // back what it holds only as a re-fillable cache, keep it given back
+    // (so requests still decoding on it cannot refill it), and try once
+    // more. If that fails too, restore the cache and keep serving.
+    let loaded = match load_replacement(state, model_path).await {
         Ok(loaded) => loaded,
-        Err(e) => {
-            // Keep serving the current model, with its cache back.
-            tracing::error!("model reload failed, keeping the current model: {e}");
-            run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
-            return Err(e);
+        Err(first) => {
+            tracing::warn!(
+                "model reload: building the replacement failed ({first}); releasing the \
+                 current model's device caches and retrying once"
+            );
+            run_blocking_on_model(&current, |m| m.release_device_caches()).await;
+            match load_replacement(state, model_path).await {
+                Ok(loaded) => loaded,
+                Err(e) => {
+                    tracing::error!("model reload failed, keeping the current model: {e}");
+                    run_blocking_on_model(&current, |m| m.restore_device_caches()).await;
+                    return Err(e);
+                }
+            }
         }
     };
     drop(current);
@@ -1032,6 +1034,39 @@ async fn reload_model_locked(
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
+}
+
+/// Load `model_path` exactly as startup does (context clamp,
+/// per-architecture builder, GPU engine choice): blocking work, on tokio's
+/// blocking pool.
+async fn load_replacement(
+    state: &AppState,
+    model_path: &str,
+) -> Result<super::api::LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(test)]
+    let injected_failure = state
+        .fail_reload_loads
+        .try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        )
+        .is_ok();
+    #[cfg(not(test))]
+    let injected_failure = false;
+    let (path, max_context_len, use_gpu) =
+        (model_path.to_string(), state.max_context_len, state.use_gpu);
+    tokio::task::spawn_blocking(move || {
+        if injected_failure {
+            return Err("injected GPU init failure (test seam)".into());
+        }
+        super::api::load_local_model_from(&path, max_context_len, use_gpu)
+    })
+    .await
+    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
+        format!("model load task failed: {e}").into()
+    })
+    .and_then(|r| r)
 }
 
 /// Run a blocking `Model` call (one that may wait on the engine's lock and
@@ -1311,8 +1346,34 @@ impl ModelSnapshot {
     }
 }
 
-/// Generate text response using the model parts in `snap`.
+/// Generate a text response with the model parts in `snap`. The prefill and
+/// decode loop are blocking work (every forward), so they run on tokio's
+/// blocking pool — an executor thread stays free for `/health`, other
+/// requests and a reload's own steps while a long generation runs.
 async fn generate_response(
+    snap: ModelSnapshot,
+    prompt: String,
+    max_tokens: usize,
+    sampler_config: SamplerConfig,
+    stop_sequences: Option<Vec<String>>,
+    use_json_grammar: bool,
+) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
+    tokio::task::spawn_blocking(move || {
+        generate_response_blocking(
+            &snap,
+            &prompt,
+            max_tokens,
+            sampler_config,
+            stop_sequences.as_deref(),
+            use_json_grammar,
+        )
+    })
+    .await
+    .map_err(|e| format!("generation task failed: {e}"))?
+}
+
+/// The body of [`generate_response`], on a blocking thread.
+fn generate_response_blocking(
     snap: &ModelSnapshot,
     prompt: &str,
     max_tokens: usize,
@@ -2180,8 +2241,8 @@ pub async fn retrieve_and_generate(
 
     let snap = ModelSnapshot::take(&app_state).await;
     let generated_text = match generate_response(
-        &snap,
-        &rag_response.output,
+        snap,
+        rag_response.output.clone(),
         max_tokens,
         sampler_config,
         None,
@@ -3121,7 +3182,7 @@ pub(in crate::server) mod tests {
             reload_lock: tokio::sync::Mutex::new(()),
             swap_lock: RwLock::new(()),
             max_context_len: 0,
-            fail_next_reload_select: std::sync::atomic::AtomicBool::new(false),
+            fail_reload_loads: std::sync::atomic::AtomicUsize::new(0),
             reload_events: std::sync::Mutex::new(Vec::new()),
         });
         (state, dir)
@@ -3551,12 +3612,30 @@ pub(in crate::server) mod tests {
             (state, recorder, calls, path, dir)
         }
 
-        /// A reload releases the current model's device caches before
-        /// building the replacement, then swaps it in (never restoring the
-        /// model it replaced).
+        /// A reload whose replacement builds first time never touches the
+        /// serving model's device caches (it keeps serving at full speed
+        /// while the replacement loads), then swaps it in.
         #[tokio::test]
-        async fn a_reload_releases_the_current_models_caches_then_swaps() {
+        async fn a_reload_that_builds_first_time_leaves_the_caches_alone() {
             let (state, recorder, calls, path, _dir) = recorded_state().await;
+            reload_model_from_path(&state, &path).await.unwrap();
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
+            assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// When the replacement fails to build once (e.g. its GPU engine
+        /// could not allocate next to the serving model's VRAM cache), the
+        /// reload releases that cache, retries, and swaps the retry in.
+        #[tokio::test]
+        async fn a_reload_releases_the_caches_and_retries_after_a_failed_build() {
+            let (state, recorder, calls, path, _dir) = recorded_state().await;
+            state
+                .fail_reload_loads
+                .store(1, std::sync::atomic::Ordering::SeqCst);
             reload_model_from_path(&state, &path).await.unwrap();
             assert_eq!(*calls.lock().unwrap(), ["release"]);
             assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
@@ -3582,15 +3661,15 @@ pub(in crate::server) mod tests {
             assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
         }
 
-        /// When the replacement's GPU engine fails to initialise, the reload
-        /// fails, the current model keeps serving, and its caches are
-        /// restored — rather than the process exiting.
+        /// When the replacement's GPU engine fails to initialise even after
+        /// the release, the reload fails, the current model keeps serving,
+        /// and its caches are restored — rather than the process exiting.
         #[tokio::test]
         async fn a_failed_reload_keeps_the_current_model_and_restores_its_caches() {
             let (state, recorder, calls, path, _dir) = recorded_state().await;
             state
-                .fail_next_reload_select
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+                .fail_reload_loads
+                .store(2, std::sync::atomic::Ordering::SeqCst);
             let err = reload_model_from_path(&state, &path).await.unwrap_err();
             assert!(err.to_string().contains("injected"), "{err}");
             assert_eq!(*calls.lock().unwrap(), ["release", "restore"]);
@@ -3616,7 +3695,11 @@ pub(in crate::server) mod tests {
             }
             // Wait for the task to release the reload lock (it is done).
             drop(state.reload_lock.lock().await);
-            assert_eq!(*calls.lock().unwrap(), ["release"]);
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
         }
 
         /// Concurrent reloads never overlap: each enters and leaves the
@@ -3695,7 +3778,7 @@ pub(in crate::server) mod tests {
                 assert!(t0.elapsed() < std::time::Duration::from_secs(30));
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
             }
-            assert_eq!(*calls.lock().unwrap(), ["release"]);
+            assert!(calls.lock().unwrap().is_empty());
             // Give a swap that ignored the lock ample time to happen.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             assert!(

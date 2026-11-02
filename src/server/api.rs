@@ -356,7 +356,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         swap_lock: RwLock::new(()),
         max_context_len: config.max_context_len,
         #[cfg(test)]
-        fail_next_reload_select: std::sync::atomic::AtomicBool::new(false),
+        fail_reload_loads: std::sync::atomic::AtomicUsize::new(0),
         #[cfg(test)]
         reload_events: std::sync::Mutex::new(Vec::new()),
     }))

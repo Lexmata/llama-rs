@@ -793,7 +793,7 @@ impl ExpertBank {
     /// bank this performs the `get_many` fetch; for the resident bank it
     /// borrows in place (no allocation). Public API for callers that run
     /// the experts themselves; the crate's own forward paths use
-    /// [`Self::forward_routed`], which overlaps the fetch with compute.
+    /// `forward_routed`, which overlaps the fetch with compute.
     pub fn resolve(
         &self,
         ids: &[usize],

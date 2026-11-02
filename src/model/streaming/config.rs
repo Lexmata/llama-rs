@@ -192,7 +192,16 @@ pub fn streaming_config_from_flags(
     if cache_mode == CacheMode::ViewOnly && prefetch_mode != PrefetchMode::Off {
         return Err("prefetch requires the LRU cache (drop --streaming-cache off)".to_string());
     }
+    // A percentage would be resolved against host RAM, not the device's
+    // memory — e.g. `50%` on a 128 GB host with a 24 GB card would be a
+    // 64 GB "VRAM" budget. Accept sizes and byte counts only.
     let vram_budget = match vram_budget {
+        Some(b) if b.trim().ends_with('%') => {
+            return Err(format!(
+                "--streaming-vram-budget takes a size (e.g. 18G, 512M) or a byte count, \
+                 not a percentage: {b}"
+            ));
+        }
         Some(b) => Some(parse_budget(b, available_ram)?),
         None => None,
     };
@@ -556,7 +565,7 @@ mod tests {
 
     #[test]
     fn vram_budget_flag_parses() {
-        // Present: parsed as a byte budget (G/M/bytes/percent via parse_budget).
+        // Present: parsed as a byte budget (G/M/bytes via parse_budget).
         let c = streaming_config_from_flags(
             true,
             None,
@@ -579,6 +588,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d.vram_budget, None);
+
+        // A percentage (which would be of host RAM, not VRAM) is refused.
+        let err = streaming_config_from_flags(
+            true,
+            None,
+            8,
+            "lru",
+            None,
+            None,
+            None,
+            0,
+            "off",
+            Some("50%"),
+            1000,
+        )
+        .unwrap_err();
+        assert!(err.contains("not a percentage"), "{err}");
 
         // Bad value is a startup error, not a silent default.
         assert!(

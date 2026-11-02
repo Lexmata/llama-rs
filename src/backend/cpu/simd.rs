@@ -1116,8 +1116,8 @@ fn dot_q8_0_scalar(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
 /// AVX2+FMA Q8_0 dot: each block's 32 int8 quants are widened to f32 eight
 /// at a time and FMA'd against `x` in two independent accumulator chains;
 /// the block sum is then folded into the running total scaled by the
-/// block's `d` with one more FMA. Same math as the scalar kernel, different
-/// summation order (so ULP-level differences).
+/// block's `d` with one more FMA. Same math as the scalar kernel, with
+/// rounding-level differences (summation order and FMA contraction).
 ///
 /// # Safety
 /// Requires AVX2 and FMA, and `x.len() >= weights.len() * 32`.
@@ -1269,8 +1269,8 @@ fn kquant_min_factors(dmin: f32, mins: &[u8; 8]) -> [f32; 8] {
 /// `sum(q * x)` as a vector and folds `d * scale * qx` into the running
 /// total; the `dmin * min * sum(x)` terms take the precomputed sub-block
 /// sums, one 8-lane FMA per block into a separate accumulator subtracted at
-/// the end — the scalar kernel's math, vectorized (summation order differs,
-/// so ULP-level differences).
+/// the end — the scalar kernel's math, vectorized, with rounding-level
+/// differences (summation order and FMA contraction).
 ///
 /// # Safety
 /// Requires AVX2 and FMA, `x.len() >= weights.len() * 256` and
@@ -1382,15 +1382,18 @@ unsafe fn dot_q4_k_neon(weights: &[BlockQ4K], x: &[f32], x_sums: &[f32]) -> f32 
 }
 
 /// AVX2+FMA Q6_K dot: the scalar kernel's per-element terms
-/// `d * scale * q * x`, eight lanes at a time (summation order differs, so
-/// ULP-level differences).
+/// `d * scale * q * x`, eight lanes at a time into four independent
+/// accumulators (one per quarter of each 128-element half), with
+/// rounding-level differences (summation order and FMA contraction).
 ///
 /// # Safety
 /// Requires AVX2 and FMA, and `x.len() >= weights.len() * 256`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn dot_q6_k_avx2(weights: &[BlockQ6K], x: &[f32]) -> f32 {
-    let mut total = _mm256_setzero_ps();
+    // One accumulator per `k` (q1..q4): four independent FMA chains instead
+    // of a single latency-bound one, summed at the end.
+    let mut acc = [_mm256_setzero_ps(); 4];
     let m4 = _mm256_set1_epi32(0x0F);
     let m2 = _mm256_set1_epi32(0x03);
     let bias = _mm256_set1_epi32(32);
@@ -1431,12 +1434,15 @@ unsafe fn dot_q6_k_avx2(weights: &[BlockQ6K], x: &[f32]) -> f32 {
                     let qf = _mm256_cvtepi32_ps(_mm256_sub_epi32(q, bias));
                     let s = d * block.scales[sc + is + 2 * k] as f32;
                     let xv = _mm256_loadu_ps(xo.add(l0 + 32 * k));
-                    total = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(s), qf), xv, total);
+                    acc[k] = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_set1_ps(s), qf), xv, acc[k]);
                 }
             }
         }
     }
-    hsum_avx2(total)
+    hsum_avx2(_mm256_add_ps(
+        _mm256_add_ps(acc[0], acc[1]),
+        _mm256_add_ps(acc[2], acc[3]),
+    ))
 }
 
 /// NEON Q6_K dot: as `dot_q6_k_avx2`, four lanes at a time.
@@ -1445,7 +1451,9 @@ unsafe fn dot_q6_k_avx2(weights: &[BlockQ6K], x: &[f32]) -> f32 {
 /// `x.len() >= weights.len() * 256`.
 #[cfg(target_arch = "aarch64")]
 unsafe fn dot_q6_k_neon(weights: &[BlockQ6K], x: &[f32]) -> f32 {
-    let mut total = vdupq_n_f32(0.0);
+    // One accumulator per `k` (q1..q4): four independent FMA chains instead
+    // of a single latency-bound one, summed at the end.
+    let mut acc = [vdupq_n_f32(0.0); 4];
     let m4 = vdup_n_u8(0x0F);
     let m2 = vdup_n_u8(0x03);
     let bias = vdupq_n_s16(32);
@@ -1482,13 +1490,16 @@ unsafe fn dot_q6_k_neon(weights: &[BlockQ6K], x: &[f32]) -> f32 {
                     let xs = xo.add(l0 + 32 * k);
                     let lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(w)));
                     let hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(w)));
-                    total = vfmaq_f32(total, vmulq_n_f32(lo, s), vld1q_f32(xs));
-                    total = vfmaq_f32(total, vmulq_n_f32(hi, s), vld1q_f32(xs.add(4)));
+                    acc[k] = vfmaq_f32(acc[k], vmulq_n_f32(lo, s), vld1q_f32(xs));
+                    acc[k] = vfmaq_f32(acc[k], vmulq_n_f32(hi, s), vld1q_f32(xs.add(4)));
                 }
             }
         }
     }
-    vaddvq_f32(total)
+    vaddvq_f32(vaddq_f32(
+        vaddq_f32(acc[0], acc[1]),
+        vaddq_f32(acc[2], acc[3]),
+    ))
 }
 
 /// AVX2+FMA Q5_K dot: `dot_q4_k_avx2` plus each element's fifth bit from
@@ -2119,8 +2130,9 @@ mod tests {
     /// accumulate, `sum_i |term_i| * |x_i|`. Each block is dequantized with
     /// its scales made non-negative (and a K-quant's `dmin` negated, so its
     /// min term ADDS), so the decoded values are exactly those term
-    /// magnitudes with nothing cancelling. Summation-order differences are
-    /// bounded by a few ULPs of this.
+    /// magnitudes with nothing cancelling. Rounding-level differences
+    /// (summation order and FMA contraction) are bounded by a few ULPs of
+    /// this.
     fn term_magnitude<B: Copy, const N: usize>(
         blocks: &[B],
         x: &[f32],
@@ -2205,7 +2217,7 @@ mod tests {
     }
 
     /// The dispatched Q4_K / Q6_K dots match their scalar kernels to float
-    /// rounding (the SIMD kernels only reorder the summation).
+    /// rounding (summation order and FMA contraction differ).
     #[test]
     fn dot_q4_k_and_q6_k_simd_match_scalar() {
         note_if_simd_unavailable("dot_q4_k_and_q6_k_simd_match_scalar");
@@ -2281,6 +2293,38 @@ mod tests {
                 "q6_k n_blocks={n_blocks}: simd {f6} vs dequantized reference {r6}"
             );
         }
+    }
+
+    /// `dot_q4_k` / `dot_q5_k` panic (via a bounds check, not a
+    /// `debug_assert`, so in release builds too) when `x_sums` is one block
+    /// short, instead of reading out of bounds.
+    #[test]
+    fn dot_q4_k_and_q5_k_panic_on_short_x_sums() {
+        use crate::tensor::quant::{BlockQ4K, BlockQ5K};
+        let n_blocks = 2usize;
+        let x = vec![0.5f32; n_blocks * 256];
+        let short_sums = vec![1.0f32; (n_blocks - 1) * 8];
+        let q4: Vec<BlockQ4K> = (0..n_blocks)
+            .map(|_| BlockQ4K {
+                d: half::f16::from_f32(0.01),
+                dmin: half::f16::from_f32(0.005),
+                scales: [0x21; 12],
+                qs: [0x5A; 128],
+            })
+            .collect();
+        let q5: Vec<BlockQ5K> = (0..n_blocks)
+            .map(|_| BlockQ5K {
+                d: half::f16::from_f32(0.01),
+                dmin: half::f16::from_f32(0.005),
+                scales: [0x21; 12],
+                qh: [0xA5; 32],
+                qs: [0x5A; 128],
+            })
+            .collect();
+        let r4 = std::panic::catch_unwind(|| super::dot_q4_k(&q4, &x, &short_sums));
+        assert!(r4.is_err(), "dot_q4_k must panic on x_sums one block short");
+        let r5 = std::panic::catch_unwind(|| super::dot_q5_k(&q5, &x, &short_sums));
+        assert!(r5.is_err(), "dot_q5_k must panic on x_sums one block short");
     }
 
     /// The dispatched Q5_K / Q4_0 dots match their scalar kernels to float
@@ -2362,9 +2406,9 @@ mod tests {
     }
 
     /// The dispatched Q8_0 dot (AVX2/NEON where available) matches the
-    /// scalar kernel to float rounding: the SIMD kernels only reorder the
-    /// summation, so the difference is bounded by a few ULPs of the
-    /// magnitude sum, never a real deviation.
+    /// scalar kernel to float rounding: the SIMD kernels differ only in
+    /// summation order and FMA contraction, so the difference is bounded by
+    /// a few ULPs of the magnitude sum, never a real deviation.
     #[test]
     fn dot_q8_0_simd_matches_scalar() {
         note_if_simd_unavailable("dot_q8_0_simd_matches_scalar");

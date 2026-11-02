@@ -2973,9 +2973,25 @@ impl ExpertStoreInner {
             Ok(t)
         };
         // `install` is a no-op hop when already on the I/O pool, as from
-        // `get_many_lru`; pin/repin callers arrive from elsewhere. Without a
-        // pool (its threads could not be spawned) the read runs right here.
+        // `get_many_lru`; pin/repin callers arrive from elsewhere. From a
+        // worker of ANOTHER rayon pool, `install` would have that worker run
+        // other jobs of its own pool while it waits — and a pin read is made
+        // while holding the key's in-flight claim, so a stolen `get_many`
+        // of that key would wait forever on the frame beneath it. Such a
+        // caller hands the `install` to a plain scoped thread instead, which
+        // just blocks. Without a pool (its threads could not be spawned) the
+        // read runs right here.
         let (gate_proj, up_proj, down_proj) = match pool {
+            Some(pool)
+                if rayon::current_thread_index().is_some()
+                    && pool.current_thread_index().is_none() =>
+            {
+                std::thread::scope(|s| {
+                    s.spawn(|| pool.install(|| fetch_ordered(spec, mk)))
+                        .join()
+                        .map_err(|_| "expert read thread panicked".to_string())
+                })??
+            }
             Some(pool) => pool.install(|| fetch_ordered(spec, mk))?,
             None => fetch_ordered(spec, mk)?,
         };
@@ -6752,6 +6768,40 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(60))
             .expect("concurrent get_many from rayon workers without an I/O pool hung")
             .expect("the fetches succeed");
+    }
+
+    /// A pin made from a worker of another rayon pool, while that pool also
+    /// has a `get_many` of the same expert queued, completes: the pin's read
+    /// does not let its waiting worker steal the fetch that would then wait
+    /// on the pin's own claim.
+    #[test]
+    fn a_pin_from_a_rayon_worker_does_not_deadlock_with_a_fetch_of_its_key() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = Arc::new(lru_store(f, 1 << 20));
+        store.register_layer(0, specs);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let s2 = Arc::clone(&store);
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("a one-thread pool");
+            let res = pool.install(|| {
+                rayon::scope(|sc| {
+                    sc.spawn(|_| {
+                        s2.get_many(0, &[0]).expect("the fetch succeeds");
+                    });
+                    s2.pin_experts(&[(0, 0)], u64::MAX)
+                })
+            });
+            let _ = done_tx.send(res);
+        });
+        let pinned = done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("pin_experts from a rayon worker deadlocked with a fetch of its key")
+            .expect("the pin succeeds");
+        assert!(pinned > 0, "the expert was pinned");
+        assert!(store.inner.cache.lock().unwrap().inflight.is_empty());
     }
 
     /// A speculative prefetch then a demand prefetch of the same still-

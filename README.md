@@ -143,8 +143,10 @@ Flags:
 - `--streaming-budget <SIZE>` — RAM cap for the expert cache: a percentage
   (`"50%"`), a size (`"24G"`, `"512M"`), or a raw byte count. Defaults to
   50% of available RAM (read from `/proc/meminfo` on Linux) if omitted.
-- `--streaming-io-threads <N>` — number of loader threads used for
-  streaming fetches (default 8).
+- `--streaming-io-threads <N>` — threads reading streamed experts (default
+  8): the size of the demand-read I/O pool and, with `--streaming-prefetch`
+  on, of the prefetch loader pool and its I/O pool (up to 3×N threads, which
+  mostly wait on the disk).
 - `--streaming-vram-budget <SIZE>` — VRAM budget for the CUDA expert cache
   (`18G`, `512M`, or a raw byte count), with `--gpu` on a `--features cuda`
   build: the DeepSeek/GLM and DeepSeek-V4 fused paths' streamed-expert cache
