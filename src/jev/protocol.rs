@@ -189,6 +189,17 @@ pub struct RequestError {
     pub param: Option<String>,
 }
 
+impl std::fmt::Display for RequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.param {
+            Some(p) => write!(f, "{} (param: {p})", self.message),
+            None => write!(f, "{}", self.message),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
 fn rerr(message: impl Into<String>, param: impl Into<String>) -> RequestError {
     RequestError {
         message: message.into(),

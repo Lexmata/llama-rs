@@ -1,0 +1,298 @@
+//! The 24-slot decision head: a linear projection of the final hidden state
+//! with per-kind temperature calibration.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use super::JevError;
+use super::prompt::Kind;
+use crate::safetensors::reader::SafeTensorsFile;
+
+/// Total number of verbalizer slots.
+pub const NUM_SLOTS: usize = 24;
+
+/// First slot of a kind's range (noul `[0,2)`, score `[2,8)`, choice `[8,24)`).
+pub fn slot_start(kind: Kind) -> usize {
+    match kind {
+        Kind::Noul => 0,
+        Kind::Choice => 8,
+        Kind::Score => 2,
+    }
+}
+
+/// Per-kind calibration temperatures.
+#[derive(Clone, Copy, Debug)]
+pub struct KindTemperatures {
+    /// Temperature for noul questions.
+    pub noul: f32,
+    /// Temperature for choice questions.
+    pub choice: f32,
+    /// Temperature for score questions.
+    pub score: f32,
+}
+
+impl KindTemperatures {
+    fn get(&self, kind: Kind) -> f32 {
+        match kind {
+            Kind::Noul => self.noul,
+            Kind::Choice => self.choice,
+            Kind::Score => self.score,
+        }
+    }
+}
+
+/// Linear decision head over the final-norm hidden state.
+#[derive(Clone, Debug)]
+pub struct DecisionHead {
+    weight: Vec<f32>,
+    bias: Vec<f32>,
+    hidden: usize,
+    temps: KindTemperatures,
+}
+
+fn load_err(msg: impl Into<String>) -> JevError {
+    JevError::Load(msg.into())
+}
+
+fn read_json(path: &Path) -> Result<Value, JevError> {
+    let bytes = std::fs::read(path).map_err(|e| load_err(format!("{}: {e}", path.display())))?;
+    serde_json::from_slice(&bytes).map_err(|e| load_err(format!("{}: {e}", path.display())))
+}
+
+fn f32_tensor(file: &SafeTensorsFile, name: &str, shape: &[usize]) -> Result<Vec<f32>, JevError> {
+    let info = file
+        .tensor_info(name)
+        .ok_or_else(|| load_err(format!("head.safetensors: missing tensor {name}")))?;
+    if info.shape != shape {
+        return Err(load_err(format!(
+            "head.safetensors: {name} has shape {:?}, expected {shape:?}",
+            info.shape
+        )));
+    }
+    let data = file
+        .tensor_data(name)
+        .ok_or_else(|| load_err(format!("head.safetensors: missing data for {name}")))?;
+    if data.len() != shape.iter().product::<usize>() * 4 {
+        return Err(load_err(format!(
+            "head.safetensors: {name} is not F32 of the expected size"
+        )));
+    }
+    Ok(data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| f32::from_le_bytes(*c))
+        .collect())
+}
+
+fn check_range(slots: &Value, kind: &str, want: [u64; 2]) -> Result<(), JevError> {
+    let got = slots
+        .pointer(&format!("/ranges/{kind}"))
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(Value::as_u64).collect::<Vec<_>>());
+    if got != Some(vec![Some(want[0]), Some(want[1])]) {
+        return Err(load_err(format!(
+            "judge_config.json: slots.ranges.{kind} must be {want:?}"
+        )));
+    }
+    Ok(())
+}
+
+impl DecisionHead {
+    /// Load `head.safetensors`, `calibration.json` and `judge_config.json` from `dir`.
+    pub fn load(dir: &Path) -> Result<Self, JevError> {
+        let cfg = read_json(&dir.join("judge_config.json"))?;
+        let slots = cfg
+            .get("slots")
+            .ok_or_else(|| load_err("judge_config.json: missing slots"))?;
+        if slots.get("num_slots").and_then(Value::as_u64) != Some(NUM_SLOTS as u64) {
+            return Err(load_err("judge_config.json: slots.num_slots must be 24"));
+        }
+        check_range(slots, "noul", [0, 2])?;
+        check_range(slots, "score", [2, 8])?;
+        check_range(slots, "choice", [8, 24])?;
+        if slots.get("template_version").and_then(Value::as_str) != Some("bare-v1") {
+            return Err(load_err(
+                "judge_config.json: slots.template_version must be \"bare-v1\"",
+            ));
+        }
+        let hidden = cfg
+            .get("hidden_size")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| load_err("judge_config.json: missing hidden_size"))?
+            as usize;
+
+        let file = SafeTensorsFile::open(dir.join("head.safetensors"))
+            .map_err(|e| load_err(format!("head.safetensors: {e}")))?;
+        let w_shape = file
+            .tensor_info("proj.weight")
+            .map(|i| i.shape.clone())
+            .ok_or_else(|| load_err("head.safetensors: missing tensor proj.weight"))?;
+        if w_shape != [NUM_SLOTS, hidden] {
+            return Err(load_err(format!(
+                "judge_config.json: hidden_size {hidden} does not match proj.weight shape {w_shape:?}"
+            )));
+        }
+        let weight = f32_tensor(&file, "proj.weight", &[NUM_SLOTS, hidden])?;
+        let bias = f32_tensor(&file, "proj.bias", &[NUM_SLOTS])?;
+
+        let cal = read_json(&dir.join("calibration.json"))?;
+        let temp = |k: &str| -> Result<f32, JevError> {
+            let t = cal
+                .pointer(&format!("/per_kind/{k}"))
+                .and_then(Value::as_f64)
+                .ok_or_else(|| load_err(format!("calibration.json: missing per_kind.{k}")))?;
+            if !(t.is_finite() && t > 0.0) {
+                return Err(load_err(format!(
+                    "calibration.json: per_kind.{k} must be positive"
+                )));
+            }
+            Ok(t as f32)
+        };
+        let temps = KindTemperatures {
+            noul: temp("noul")?,
+            choice: temp("choice")?,
+            score: temp("score")?,
+        };
+        Ok(Self::from_parts(weight, bias, hidden, temps))
+    }
+
+    /// Build a head from raw parts (`weight` is `[24 * hidden]` row-major).
+    pub fn from_parts(
+        weight: Vec<f32>,
+        bias: Vec<f32>,
+        hidden: usize,
+        temps: KindTemperatures,
+    ) -> Self {
+        Self {
+            weight,
+            bias,
+            hidden,
+            temps,
+        }
+    }
+
+    /// Hidden size the head expects.
+    pub fn hidden_size(&self) -> usize {
+        self.hidden
+    }
+
+    /// Softmax over the first `n_options` slots of `kind`, temperature-scaled.
+    ///
+    /// Returns an empty vector if `hidden` has the wrong length or the slot
+    /// range would exceed 24 slots.
+    pub fn probabilities(&self, kind: Kind, hidden: &[f32], n_options: usize) -> Vec<f64> {
+        let start = slot_start(kind);
+        if hidden.len() != self.hidden || n_options == 0 || start + n_options > NUM_SLOTS {
+            return Vec::new();
+        }
+        let t = f64::from(self.temps.get(kind));
+        let z: Vec<f64> = (start..start + n_options)
+            .map(|s| {
+                let row = &self.weight[s * self.hidden..(s + 1) * self.hidden];
+                let dot: f64 = row
+                    .iter()
+                    .zip(hidden)
+                    .map(|(&w, &h)| f64::from(w) * f64::from(h))
+                    .sum();
+                (dot + f64::from(self.bias[s])) / t
+            })
+            .collect();
+        let max = z.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exps: Vec<f64> = z.iter().map(|&v| (v - max).exp()).collect();
+        let sum: f64 = exps.iter().sum();
+        exps.into_iter().map(|e| e / sum).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35/hf_reference")
+    }
+
+    fn reference() -> Value {
+        read_json(&fixture().join("reference.json")).unwrap()
+    }
+
+    fn vec_f64(v: &Value) -> Vec<f64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_f64().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn head_matches_hf_reference_probs() {
+        let head = DecisionHead::load(&fixture()).unwrap();
+        let r = reference();
+        let h: Vec<f32> = vec_f64(&r["merged_last_hidden"])
+            .iter()
+            .map(|&x| x as f32)
+            .collect();
+        assert_eq!(head.hidden_size(), h.len());
+        for (kind, key, n) in [
+            (Kind::Noul, "noul", 2),
+            (Kind::Score, "score", 6),
+            (Kind::Choice, "choice4", 4),
+        ] {
+            let want = vec_f64(&r["probs"][key]);
+            let got = head.probabilities(kind, &h, n);
+            assert_eq!(got.len(), want.len());
+            for (g, w) in got.iter().zip(&want) {
+                assert!((g - w).abs() < 1e-5, "{key}: {g} vs {w}");
+            }
+        }
+    }
+
+    /// Copy the fixture into a temp dir with a modified judge_config.
+    fn load_modified(tag: &str, edit: impl Fn(&mut Value)) -> Result<DecisionHead, JevError> {
+        let dir = std::env::temp_dir().join(format!("jev-head-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["head.safetensors", "calibration.json"] {
+            std::fs::copy(fixture().join(f), dir.join(f)).unwrap();
+        }
+        let mut cfg = read_json(&fixture().join("judge_config.json")).unwrap();
+        edit(&mut cfg);
+        std::fs::write(dir.join("judge_config.json"), cfg.to_string()).unwrap();
+        let res = DecisionHead::load(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        res
+    }
+
+    #[test]
+    fn head_load_rejects_bad_judge_config() {
+        type Case = (&'static str, &'static str, Box<dyn Fn(&mut Value)>);
+        let cases: Vec<Case> = vec![
+            (
+                "num_slots",
+                "num_slots",
+                Box::new(|c| c["slots"]["num_slots"] = 23.into()),
+            ),
+            (
+                "ranges",
+                "ranges.score",
+                Box::new(|c| c["slots"]["ranges"]["score"] = serde_json::json!([2, 7])),
+            ),
+            (
+                "tv",
+                "template_version",
+                Box::new(|c| c["slots"]["template_version"] = "bare-v2".into()),
+            ),
+            (
+                "hs",
+                "hidden_size",
+                Box::new(|c| c["hidden_size"] = 65.into()),
+            ),
+        ];
+        for (tag, field, edit) in cases {
+            let err = load_modified(tag, edit).expect_err(tag);
+            assert!(err.to_string().contains(field), "{tag}: {err}");
+        }
+    }
+}
