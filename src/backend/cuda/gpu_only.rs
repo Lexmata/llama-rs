@@ -1672,6 +1672,7 @@ impl GpuOnlyInference {
         let kl = attn.key_length;
         let vl = attn.value_length;
         let rope_dims = attn.rope_dims;
+        let rope_partial_at_end = attn.rope_partial_at_end;
         let scale = attn.scale;
         let use_neox = attn.use_neox_rope;
         let has_gate = attn.has_attention_gate;
@@ -1824,6 +1825,12 @@ impl GpuOnlyInference {
 
         // 4. RoPE (full or partial)
         if rope_dims > 0 && rope_dims < kl {
+            // Same leading/trailing choice as the host forward.
+            let rope_offset = if rope_partial_at_end {
+                kl - rope_dims
+            } else {
+                0
+            };
             let total_blocks = (num_heads + num_kv_heads) as u32;
             let half_rope = (rope_dims / 2) as u32;
             let config = LaunchConfig {
@@ -1841,6 +1848,7 @@ impl GpuOnlyInference {
                 &(num_kv_heads as i32),
                 &(kl as i32),
                 &(rope_dims as i32),
+                &(rope_offset as i32),
                 &(pos as i32),
                 &freq_base,
                 &freq_scale,

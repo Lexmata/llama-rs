@@ -1638,12 +1638,16 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     }
 }
 
-// Partial RoPE: apply RoPE only to the last rope_dims dimensions of each head
+// Partial RoPE: apply RoPE only to `rope_dims` dimensions of each head,
+// starting at `rope_offset` within the head (0 = the leading section, the
+// HF convention; `kl - rope_dims` = the trailing section). Mirrors the host
+// `Attention::forward` partial-RoPE branch, which takes the same offset from
+// `rope_partial_at_end`.
 // q: [num_q_heads * kl], k: [num_kv_heads * kl], both in-place
 // Dispatch: (num_q_heads + num_kv_heads) blocks
 __global__ void partial_rope(float* q, float* k,
                               int num_q_heads, int num_kv_heads,
-                              int kl, int rope_dims,
+                              int kl, int rope_dims, int rope_offset,
                               int pos, float freq_base, float freq_scale,
                               int use_neox) {
     int block = blockIdx.x;
@@ -1652,14 +1656,13 @@ __global__ void partial_rope(float* q, float* k,
     if (tid >= half_dim) return;
 
     float* head_ptr;
-    int nope_dims = kl - rope_dims;
 
     if (block < num_q_heads) {
-        head_ptr = q + block * kl + nope_dims;
+        head_ptr = q + block * kl + rope_offset;
     } else {
         int kv_head = block - num_q_heads;
         if (kv_head >= num_kv_heads) return;
-        head_ptr = k + kv_head * kl + nope_dims;
+        head_ptr = k + kv_head * kl + rope_offset;
     }
 
     float freq = 1.0f / powf(freq_base, (float)(2 * tid) / (float)rope_dims);
@@ -3411,13 +3414,24 @@ pub struct CudaKernels {
 impl CudaKernels {
     /// Compile and load all CUDA kernels
     pub fn new(ctx: Arc<CudaContext>) -> BackendResult<Self> {
+        // NVRTC needs `cuda_fp16.h`. An explicit `CUDA_HOME` / `CUDA_PATH`
+        // (the toolkit root, as nvcc and most CUDA tooling read it) wins over
+        // the conventional install locations, so a toolkit outside them
+        // (a pip `nvidia-cuda-runtime` wheel, a versioned
+        // `/usr/local/cuda-12.x`) can still be used.
+        let env_roots: Vec<String> = ["CUDA_HOME", "CUDA_PATH"]
+            .iter()
+            .filter_map(|var| std::env::var(var).ok())
+            .filter(|root| !root.is_empty())
+            .map(|root| format!("{root}/include"))
+            .collect();
         let mut include_paths = Vec::new();
-        for candidate in &[
+        for candidate in env_roots.iter().map(String::as_str).chain([
             "/usr/local/cuda/include",
             "/opt/cuda/targets/x86_64-linux/include",
             "/opt/cuda/include",
             "/usr/include",
-        ] {
+        ]) {
             if std::path::Path::new(candidate).join("cuda_fp16.h").exists() {
                 include_paths.push(candidate.to_string());
                 break;
@@ -5224,11 +5238,77 @@ mod tests {
         }
     }
 
+    /// `partial_rope` (the generic fused engine's partial RoPE) must rotate
+    /// exactly the `rope_dims` starting at `rope_offset`: offset 0 is the
+    /// leading section HF Qwen3Next / Qwen3.5 rotate, and must equal the
+    /// host leading rotation; offset `head_dim - rope_dims` must equal the
+    /// same rotation applied to the trailing section. The kernel previously
+    /// had no offset and always rotated the trailing dims.
+    #[test]
+    fn device_partial_rope_honours_offset() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("partial_rope offset") else {
+            return;
+        };
+        let (nh, nkv, head_dim, rope_dims) = (3usize, 2usize, 10usize, 4usize);
+        let (pos, base) = (5usize, 10_000.0f32);
+        let half = rope_dims / 2;
+        let inv_freq: Vec<f32> = (0..half)
+            .map(|i| 1.0f32 / base.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+        let q0 = rnd(nh * head_dim, 41);
+        let k0 = rnd(nkv * head_dim, 42);
+
+        for offset in [0usize, head_dim - rope_dims] {
+            // Host: rotate the leading section of each head shifted by
+            // `offset` (treat the head as starting at `offset`).
+            let host = |src: &[f32], rows: usize| {
+                let mut out = src.to_vec();
+                for r in 0..rows {
+                    let start = r * head_dim + offset;
+                    let mut head = out[start..start + rope_dims].to_vec();
+                    host_rope_leading(&mut head, 1, rope_dims, rope_dims, pos, &inv_freq);
+                    out[start..start + rope_dims].copy_from_slice(&head);
+                }
+                out
+            };
+            let (expect_q, expect_k) = (host(&q0, nh), host(&k0, nkv));
+
+            let mut d_q = htod(&stream, &q0);
+            let mut d_k = htod(&stream, &k0);
+            let cfg = LaunchConfig {
+                grid_dim: ((nh + nkv) as u32, 1, 1),
+                block_dim: (half as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            crate::launch_kernel!(
+                stream,
+                kernels.partial_rope,
+                cfg,
+                &mut d_q,
+                &mut d_k,
+                &(nh as i32),
+                &(nkv as i32),
+                &(head_dim as i32),
+                &(rope_dims as i32),
+                &(offset as i32),
+                &(pos as i32),
+                &base,
+                &1.0f32,
+                &1i32
+            )
+            .expect("device partial_rope");
+            let dq = max_diff(&dtoh(&stream, &d_q.slice(..nh * head_dim)), &expect_q);
+            let dk = max_diff(&dtoh(&stream, &d_k.slice(..nkv * head_dim)), &expect_k);
+            assert!(dq < 1e-5, "offset {offset}: Q max diff {dq}");
+            assert!(dk < 1e-5, "offset {offset}: K max diff {dk}");
+        }
+    }
+
     /// The new leading-section RoPE must match the host `rope_leading_neox`
     /// exactly, including when `rope_dims < head_dim` (the real checkpoint's
-    /// 64-of-256 geometry). A trailing-section rotation (the existing
-    /// `partial_rope`) must NOT reproduce it, so the test is sensitive to the
-    /// leading-vs-trailing distinction.
+    /// 64-of-256 geometry). A trailing-section rotation (`partial_rope` with
+    /// `rope_offset = head_dim - rope_dims`) must NOT reproduce it, so the
+    /// test is sensitive to the leading-vs-trailing distinction.
     #[test]
     fn device_rope_leading_matches_host() {
         let Some((_ctx, stream, kernels)) = cuda_or_skip("rope_leading parity") else {

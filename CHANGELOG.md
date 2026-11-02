@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Qwen3Next / Qwen3-Coder-Next from SafeTensors.** A `qwen3_next` HuggingFace checkpoint (e.g. `Qwen/Qwen3-Coder-Next`) now loads directly, on CPU and on the fused CUDA engine, with no GGUF conversion. The Gated DeltaNet's fused `in_proj_qkvz` / `in_proj_ba` are de-grouped from per-key-head order into the flat `attn_qkv` / `attn_gate` / `ssm_beta` / `ssm_alpha` the builder reads, the zero-centred RMSNorm gammas load as `1 + w`, `A_log` as `-exp(A_log)`, and both expert layouts are accepted: the hub's per-expert tensors and the fused `mlp.experts.gate_up_proj` that transformers 5 saves. Parity is pinned against transformers' own `Qwen3NextForCausalLM` on a tiny seeded model (`tests/fixtures/qwen3next/hf_reference/`, `tests/qwen3next_safetensors.rs`): every-position, incremental and batched-prefill logits plus a 16-token greedy stream match HF on CPU (worst 1.2e-5) and on the fused CUDA engine (worst 1.1e-5), for both expert layouts. `--streaming` works with both layouts: each expert's gate/up/down slice of the fused tensors is one contiguous byte range, so it is streamed exactly like a separate per-expert tensor.
+- NVRTC kernel compilation honours `CUDA_HOME` / `CUDA_PATH` (`$root/include`) before the fixed install locations when looking for `cuda_fp16.h`.
+
+### Fixed
+
+- **Partial RoPE rotated the wrong dims for Qwen3Next and Qwen3.5-MoE (GGUF and CUDA).** These models rotate the *leading* `rope_dims` of each head (HF `q[..., :rotary_dim]`), but the loader set `rope_partial_at_end` for `qwen3next` / `qwen35moe`, and the fused CUDA `partial_rope` kernel always rotated the trailing dims. The official Qwen3-Coder-Next GGUF stores head dims in HF order (its q/k-norm gammas and `attn_q` rows match the SafeTensors original element for element), so GGUF Qwen3Next decoded with RoPE applied to 64 un-trained dims from position 1 on. The flag is no longer set, and `partial_rope` takes the same leading/trailing offset as the host forward.
+- **SafeTensors (HF) checkpoints used interleaved RoPE.** `HfConfig::to_model_config` assigned `Normal` (interleaved-pair) RoPE to every architecture except Qwen2, but every HF checkpoint served by the generic attention path pairs half-split dims (`rotate_half`; probed per class against transformers for llama, mistral, mixtral, the Qwen2/3/3-MoE/3-Next/4Exp family, gemma 1-4, hunyuan, hy_v3, phi3 and glm4_moe). LLaMA, Qwen3, Qwen2-MoE and Qwen3-MoE loaded from SafeTensors therefore diverged from HF from position 1 on (0.3-2.4 on tiny fixtures); they now match to ~1e-6 (`tests/safetensors_hf_parity.rs`). MLA families carry their own RoPE handling and are unaffected.
+- A transformers-5 Qwen3-MoE `config.json` (`num_local_experts` instead of `num_experts`) loaded as a dense model and failed to build; `num_local_experts` is now read as a fallback.
+- `qwen4exp_warns_when_attention_layers_have_no_qsa_schedule` could miss its warning under parallel test threads (tracing callsite interest cached as "never" by a concurrent registration); it now rebuilds the interest cache once its scoped subscriber is installed.
+
 ## [0.23.1] - 2026-09-21
 
 ### Fixed

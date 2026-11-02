@@ -552,8 +552,9 @@ impl Attention {
 
         // Partial RoPE: rotate only `rope_dims` dimensions per head.
         // Two layouts:
-        //   rope_partial_at_end=true  (Qwen3Next): [nope | rope] - rotate LAST dims
-        //   rope_partial_at_end=false (Phi-2, etc): [rope | nope] - rotate FIRST dims
+        //   rope_partial_at_end=false (default; Qwen3Next, Qwen3.5, Phi-2, ...):
+        //       [rope | nope] - rotate FIRST dims
+        //   rope_partial_at_end=true: [nope | rope] - rotate LAST dims
         //
         // Frequency computation uses `rope_freq_dim` (not `rope_dims`) as the
         // denominator: freq[i] = 1 / freq_base^(2i / rope_freq_dim).

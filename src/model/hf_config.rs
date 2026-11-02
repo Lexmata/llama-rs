@@ -175,6 +175,12 @@ pub struct HfConfig {
     /// (plain scalar, unlike DeepSeek's `n_routed_experts`).
     #[serde(default)]
     pub num_experts: Option<usize>,
+
+    /// Number of routed experts as transformers 5 serialises it for
+    /// Qwen3-MoE (`num_local_experts`, replacing the hub checkpoints'
+    /// `num_experts`). Read only as a fallback for `num_experts`.
+    #[serde(default)]
+    pub num_local_experts: Option<usize>,
     /// Number of shared experts (V2-Lite: 2, Kimi K2: 1). Hy3's config.json
     /// spells this `num_shared_experts` instead.
     #[serde(default, alias = "num_shared_experts")]
@@ -956,6 +962,9 @@ impl HfConfig {
             // Qwen2/Qwen3 MoE family (non-MLA, per-layer softmax router).
             Some("qwen3_moe") => Architecture::Qwen3Moe,
             Some("qwen2_moe") => Architecture::Qwen2Moe,
+            // Qwen3-Next / Qwen3-Coder-Next: hybrid Gated DeltaNet + gated
+            // full attention with a Qwen-style MoE.
+            Some("qwen3_next") => Architecture::Qwen3Next,
             // Qwen4Exp (Qwen3.8-Flash-Next). The text config reports
             // `qwen4_exp_text`; a multimodal wrapper reports `qwen4_exp`, so
             // accept both.
@@ -1036,12 +1045,19 @@ impl HfConfig {
         let norm_eps = self.rms_norm_eps.unwrap_or(1e-5);
         let vocab_size = self.vocab_size.unwrap_or(32000);
 
-        // Determine RoPE type from architecture
+        // RoPE pairing. Every HuggingFace checkpoint this path loads through
+        // the generic attention builder rotates half-split pairs
+        // (x[i], x[i + d/2]) -- transformers' `rotate_half` -- including the
+        // LLaMA family. (GGUF LLaMA files are `Normal` only because the GGUF
+        // conversion permutes their Q/K rows into interleaved order; HF
+        // SafeTensors are never permuted.) Probed per class against
+        // transformers: llama, mistral, mixtral, qwen2, qwen2_moe, qwen3,
+        // qwen3_moe, qwen3_next, qwen4_exp, gemma 1-4, hunyuan_v1_dense/moe,
+        // hy_v3, phi3 and glm4_moe all pair (i, i + d/2). The MLA families
+        // (DeepSeek V2/V3/V4, Kimi K2, GLM-5.2) carry their own RoPE handling
+        // and do not read this field.
         let architecture = self.architecture();
-        let rope_type = match architecture {
-            Architecture::Qwen2 => RopeType::NeoX,
-            _ => RopeType::Normal,
-        };
+        let rope_type = RopeType::NeoX;
 
         let mut freq_base = self.rope_theta.unwrap_or(10000.0);
         let rope_factor = self
@@ -1214,6 +1230,23 @@ impl HfConfig {
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
             num_nextn_predict_layers: 0,
         };
+
+        if self.architecture() == Architecture::Qwen3Next {
+            // DeltaNet geometry, validated (and bounded) by the same
+            // geometry the SafeTensors loader de-groups the fused
+            // projections with, so the two cannot disagree.
+            let g = crate::safetensors::qwen3next::Qwen3NextGeometry::from_hf(self)?;
+            let v_heads = g.num_k_heads * g.kv_ratio;
+            config.ssm_conv_kernel = self.linear_conv_kernel_dim.unwrap_or(0);
+            config.ssm_d_inner = v_heads * g.head_v_dim;
+            config.ssm_d_state = g.head_k_dim;
+            config.ssm_n_group = g.num_k_heads;
+            config.ssm_dt_rank = v_heads;
+            // Partial RoPE: the attention reads `n_dims` as the rotated
+            // width, not the head width (real checkpoints rotate 64 of 256).
+            config.rope_config.n_dims =
+                (config.head_dim as f32 * self.partial_rotary_factor.unwrap_or(1.0)) as usize;
+        }
 
         if self.architecture() == Architecture::Qwen4Exp {
             // The canonical ssm.* keys come from these generic fields.
@@ -1394,7 +1427,11 @@ impl HfConfig {
             // HunyuanMoe: they use `moe_topk`/booleans instead of
             // `num_experts_per_tok`, and are populated by their own dedicated
             // blocks below instead.
-            let n_experts = self.num_experts.or(self.n_routed_experts).unwrap_or(0);
+            let n_experts = self
+                .num_experts
+                .or(self.num_local_experts)
+                .or(self.n_routed_experts)
+                .unwrap_or(0);
             if n_experts > 0 {
                 Self::apply_common_moe_fields(&mut config, n_experts, self.moe_intermediate_size);
                 config.num_experts_per_token = match self.num_experts_per_tok {
@@ -4116,5 +4153,67 @@ mod glm5_next_tests {
         }"#;
         let cfg = HfConfig::from_json(json).unwrap();
         assert_eq!(cfg.sliding_window_pattern, Some(vec![true, false, true]));
+    }
+
+    /// The published `Qwen/Qwen3-Coder-Next` `config.json` (verbatim apart
+    /// from dropping inert training keys): `qwen3_next` maps to Qwen3Next,
+    /// the DeltaNet geometry lands in the `ssm_*` fields, the MoE routes 10 of
+    /// 512 with renormalised top-k, and the top-level
+    /// `partial_rotary_factor` makes RoPE rotate 64 of the 256 head dims with
+    /// the NeoX (half-split) pairing HF uses.
+    #[test]
+    fn qwen3_coder_next_hub_config_maps_to_qwen3next() {
+        let json = r#"{
+          "architectures": ["Qwen3NextForCausalLM"],
+          "attention_bias": false,
+          "decoder_sparse_step": 1,
+          "eos_token_id": 151645,
+          "full_attention_interval": 4,
+          "head_dim": 256,
+          "hidden_act": "silu",
+          "hidden_size": 2048,
+          "intermediate_size": 5120,
+          "linear_conv_kernel_dim": 4,
+          "linear_key_head_dim": 128,
+          "linear_num_key_heads": 16,
+          "linear_num_value_heads": 32,
+          "linear_value_head_dim": 128,
+          "max_position_embeddings": 262144,
+          "mlp_only_layers": [],
+          "model_type": "qwen3_next",
+          "moe_intermediate_size": 512,
+          "norm_topk_prob": true,
+          "num_attention_heads": 16,
+          "num_experts": 512,
+          "num_experts_per_tok": 10,
+          "num_hidden_layers": 48,
+          "num_key_value_heads": 2,
+          "partial_rotary_factor": 0.25,
+          "rms_norm_eps": 1e-06,
+          "rope_scaling": null,
+          "rope_theta": 5000000,
+          "shared_expert_intermediate_size": 512,
+          "tie_word_embeddings": false,
+          "torch_dtype": "bfloat16",
+          "vocab_size": 151936
+        }"#;
+        let hf = HfConfig::from_json(json).unwrap();
+        assert_eq!(hf.architecture(), Architecture::Qwen3Next);
+        let cfg = hf.to_model_config().unwrap();
+        assert_eq!(cfg.num_layers, 48);
+        assert_eq!(cfg.head_dim, 256);
+        assert_eq!(cfg.num_kv_heads, 2);
+        assert_eq!(cfg.ssm_n_group, 16);
+        assert_eq!(cfg.ssm_dt_rank, 32);
+        assert_eq!(cfg.ssm_d_state, 128);
+        assert_eq!(cfg.ssm_d_inner, 32 * 128);
+        assert_eq!(cfg.ssm_conv_kernel, 4);
+        assert_eq!(cfg.num_experts, 512);
+        assert_eq!(cfg.num_experts_per_token, 10);
+        assert_eq!(cfg.expert_intermediate_size, 512);
+        assert!(cfg.moe_renormalize_topk);
+        assert_eq!(cfg.rope_config.n_dims, 64);
+        assert_eq!(cfg.rope_config.rope_type, RopeType::NeoX);
+        assert!((cfg.rope_config.freq_base - 5_000_000.0).abs() < 1.0);
     }
 }

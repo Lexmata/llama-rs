@@ -3884,10 +3884,13 @@ fn load_full_attention(
         attention.set_attn_logit_softcap(config.attn_logit_softcap);
     }
 
-    // Qwen3Next/Qwen35Moe use [nope | rope] layout; all others use [rope | nope]
-    if matches!(arch, Architecture::Qwen3Next | Architecture::Qwen35Moe) {
-        attention.set_rope_partial_at_end(true);
-    }
+    // Partial RoPE rotates the LEADING `rope_dims` of each head ([rope |
+    // nope]) for every architecture loaded here, Qwen3Next and Qwen3.5
+    // included: the HF reference rotates `q[..., :rotary_dim]`, and the
+    // official Qwen3-Coder-Next GGUF stores head dims in HF order (its
+    // q/k-norm gammas and `attn_q` rows match the SafeTensors original
+    // element for element), so no converter reordering moves them to the
+    // end. `rope_partial_at_end` is therefore left at its default.
 
     // Hunyuan applies per-head QK-norm AFTER RoPE (Qwen3-style is before).
     if matches!(arch, Architecture::HunyuanDense | Architecture::HunyuanMoe) {
@@ -9210,6 +9213,12 @@ mod plan_tests {
         let flag = Arc::new(AtomicBool::new(false));
         let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
         let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
+            // Callsite interest is process-global: a parallel test that
+            // registers this `warn!` while no subscriber wants it can cache
+            // "never" over the top of this scoped subscriber's registration
+            // (observed once in ~80 full `--lib` runs). Recompute it now
+            // that `Flag` is installed.
+            tracing::callsite::rebuild_interest_cache();
             ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
         });
         assert!(
