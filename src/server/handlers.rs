@@ -493,6 +493,7 @@ pub async fn embeddings(
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
     };
 
+    let snap = ModelSnapshot::take(&state).await;
     let ModelSnapshot {
         model,
         tokenizer,
@@ -500,10 +501,10 @@ pub async fn embeddings(
         backend,
         model_name,
         ..
-    } = ModelSnapshot::take(&state).await;
+    } = &snap;
 
     let embed_config = EmbeddingConfig::default();
-    let extractor = EmbeddingExtractor::new(embed_config, &config);
+    let extractor = EmbeddingExtractor::new(embed_config, config);
 
     let mut results = Vec::with_capacity(texts.len());
     let mut total_prompt_tokens = 0usize;
@@ -522,8 +523,8 @@ pub async fn embeddings(
         total_prompt_tokens += tokens.len();
 
         // One sequence per text, released as soon as its embedding is out.
-        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-        match extractor.embed_text(model.as_ref(), &tokenizer, &mut ctx, text) {
+        let mut ctx = SequenceGuard::new(Arc::clone(model), backend.clone());
+        match extractor.embed_text(model.as_ref(), tokenizer, &mut ctx, text) {
             Ok(embedding) => {
                 results.push(EmbeddingData {
                     object: "embedding".to_string(),
@@ -949,6 +950,14 @@ async fn reload_model_locked(
     // the replacement loads and uploads. Blocking work (it waits for a
     // forward in progress and synchronizes the device), so off the async
     // executor.
+    //
+    // Open and parse the checkpoint first (cheap: header and tensor index):
+    // a reload that fails that — a mistyped path, not a GGUF — fails
+    // without having flushed the serving model's warm cache.
+    let probe_path = model_path.to_string();
+    tokio::task::spawn_blocking(move || crate::gguf::GgufFile::open(&probe_path).map(drop))
+        .await
+        .map_err(|e| format!("model reload check failed: {e}"))??;
     let current = state.model.read().await.clone();
     run_blocking_on_model(&current, |m| m.release_device_caches()).await;
 
@@ -1244,7 +1253,7 @@ fn extract_json_from_text(text: &str) -> Option<String> {
 /// queued behind it, `/health` included) waits for snapshots, never for a
 /// generation.
 struct ModelSnapshot {
-    model: Arc<dyn Model>,
+    model: BlockingDrop,
     tokenizer: Arc<Tokenizer>,
     config: ModelConfig,
     backend: Arc<dyn Backend>,
@@ -1253,11 +1262,37 @@ struct ModelSnapshot {
     model_name: String,
 }
 
+/// A model handle whose drop, when it is the last one, runs on tokio's
+/// blocking pool: a request that outlives a reload holds the last handle to
+/// the model the reload replaced, and dropping that frees the whole engine
+/// (device buffers, host weights) — blocking work, kept off the executor.
+struct BlockingDrop(Option<Arc<dyn Model>>);
+
+impl std::ops::Deref for BlockingDrop {
+    type Target = Arc<dyn Model>;
+    fn deref(&self) -> &Arc<dyn Model> {
+        self.0
+            .as_ref()
+            .expect("a BlockingDrop holds its model until dropped")
+    }
+}
+
+impl Drop for BlockingDrop {
+    fn drop(&mut self) {
+        if let Some(model) = self.0.take()
+            && Arc::strong_count(&model) == 1
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || drop(model));
+        }
+    }
+}
+
 impl ModelSnapshot {
     async fn take(state: &AppState) -> Self {
         let _swap = state.swap_lock.read().await;
         Self {
-            model: state.model.read().await.clone(),
+            model: BlockingDrop(Some(state.model.read().await.clone())),
             tokenizer: state.tokenizer.read().await.clone(),
             config: state.config.read().await.clone(),
             backend: state.backend.read().await.clone(),
@@ -1287,7 +1322,7 @@ async fn generate_response(
         ..
     } = snap;
 
-    let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
+    let mut ctx = SequenceGuard::new(Arc::clone(model), backend.clone());
     let mut sampler = Sampler::new(sampler_config, config.vocab_size);
 
     // Optional grammar sampler for structured JSON output
@@ -3517,6 +3552,26 @@ pub(in crate::server) mod tests {
             reload_model_from_path(&state, &path).await.unwrap();
             assert_eq!(*calls.lock().unwrap(), ["release"]);
             assert!(!Arc::ptr_eq(&*state.model.read().await, &recorder));
+        }
+
+        /// A reload of a checkpoint that cannot even be opened fails before
+        /// touching the serving model: its warm device caches stay as they
+        /// were (no release, nothing to restore).
+        #[tokio::test]
+        async fn a_reload_of_an_unopenable_checkpoint_leaves_the_caches_alone() {
+            let (state, recorder, calls, _path, dir) = recorded_state().await;
+            let missing = dir.path().join("no-such-model.gguf");
+            assert!(
+                reload_model_from_path(&state, &missing.to_string_lossy())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "{:?}",
+                calls.lock().unwrap()
+            );
+            assert!(Arc::ptr_eq(&*state.model.read().await, &recorder));
         }
 
         /// When the replacement's GPU engine fails to initialise, the reload

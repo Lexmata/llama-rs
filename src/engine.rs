@@ -2643,7 +2643,7 @@ impl Engine {
                 .as_ref()
                 .filter(|s| s.enabled)
                 .and_then(|s| s.vram_budget);
-            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model(
+            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model_with_vram_budget(
                 &v4_model,
                 gpu_seq_len,
                 expert_store.map(Arc::clone),

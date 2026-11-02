@@ -29,6 +29,19 @@ pub(crate) struct PrefetchRequest {
     pub priority: Priority,
 }
 
+/// What `LoaderPool::submit` did with a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubmitOutcome {
+    /// A brand-new key was queued: a new job.
+    Queued,
+    /// A still-queued speculative job for the same key was promoted to
+    /// demand. The job already existed, so this is not a new submission.
+    Upgraded,
+    /// The request duplicated a job already queued or running and was
+    /// dropped.
+    Duplicate,
+}
+
 struct PoolState {
     demand: VecDeque<(usize, usize)>,
     speculative: VecDeque<PrefetchRequest>,
@@ -216,14 +229,16 @@ impl LoaderPool {
     /// popped it and is running the callback) is a true no-op — the fetch is
     /// already happening and can't be reordered or un-cancelled after the
     /// fact.
-    /// Returns whether the request was queued (a new key, or a speculative
-    /// one upgraded to demand) — `false` when it duplicated a job already
-    /// queued or running, which is dropped.
-    pub(crate) fn submit(&self, req: PrefetchRequest) -> bool {
+    /// Returns what happened to the request: `Queued` for a brand-new key,
+    /// `Upgraded` when it promoted a still-queued speculative job of the
+    /// same key to demand (the job already existed, so this is NOT a new
+    /// submission), `Duplicate` when it duplicated a job already queued or
+    /// running, which is dropped.
+    pub(crate) fn submit(&self, req: PrefetchRequest) -> SubmitOutcome {
         let key = (req.layer, req.expert);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
 
-        let mut should_notify = false;
+        let mut outcome = SubmitOutcome::Duplicate;
         match guard.queued.get(&key).copied() {
             None => {
                 // Brand-new key: enqueue as requested.
@@ -232,7 +247,7 @@ impl LoaderPool {
                     Priority::Demand => guard.demand.push_back(key),
                     Priority::Speculative => guard.speculative.push_back(req),
                 }
-                should_notify = true;
+                outcome = SubmitOutcome::Queued;
             }
             Some(Priority::Speculative) if req.priority == Priority::Demand => {
                 // Priority upgrade — but only possible if the request is
@@ -247,7 +262,7 @@ impl LoaderPool {
                     guard.speculative.remove(pos);
                     guard.demand.push_back(key);
                     guard.queued.insert(key, Priority::Demand);
-                    should_notify = true;
+                    outcome = SubmitOutcome::Upgraded;
                 }
             }
             Some(_) => {
@@ -258,10 +273,10 @@ impl LoaderPool {
         }
 
         drop(guard);
-        if should_notify {
+        if outcome != SubmitOutcome::Duplicate {
             self.cond.notify_one();
         }
-        should_notify
+        outcome
     }
 
     /// Advance the pool's epoch. Speculative requests still queued whose
@@ -387,13 +402,31 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
-        assert!(
+        assert_eq!(
             pool.submit(req(2, 1, Priority::Speculative)),
+            SubmitOutcome::Queued,
             "a new key is queued"
         );
-        assert!(
-            !pool.submit(req(2, 1, Priority::Speculative)),
+        assert_eq!(
+            pool.submit(req(2, 1, Priority::Speculative)),
+            SubmitOutcome::Duplicate,
             "a duplicate of a queued job is dropped (and reported so)"
+        );
+        // A demand resubmission of a still-queued guess upgrades the
+        // existing job — it is not a new one (the store counts only
+        // `Queued` as a submission) — and a further demand resubmission is
+        // a plain duplicate.
+        assert_eq!(
+            pool.submit(req(5, 7, Priority::Speculative)),
+            SubmitOutcome::Queued
+        );
+        assert_eq!(
+            pool.submit(req(5, 7, Priority::Demand)),
+            SubmitOutcome::Upgraded
+        );
+        assert_eq!(
+            pool.submit(req(5, 7, Priority::Demand)),
+            SubmitOutcome::Duplicate
         );
         pool.submit(req(3, 1, Priority::Speculative));
         pool.submit(req(4, 1, Priority::Speculative));
@@ -403,15 +436,19 @@ mod tests {
         // stale and dropped; layer 3's and 4's stay; demand work is untouched.
         assert_eq!(pool.drop_speculative_before_layer(3), 2);
         // A dropped key can be submitted again (its dedup entry is gone).
-        assert!(pool.submit(req(2, 2, Priority::Speculative)));
+        assert_eq!(
+            pool.submit(req(2, 2, Priority::Speculative)),
+            SubmitOutcome::Queued
+        );
         gate.store(true, Ordering::Release);
         let t0 = std::time::Instant::now();
-        while ran.lock().unwrap().len() < 5 && t0.elapsed().as_secs() < 10 {
+        while ran.lock().unwrap().len() < 6 && t0.elapsed().as_secs() < 10 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         let mut got = ran.lock().unwrap().clone();
         got.sort_unstable();
-        assert_eq!(got, vec![(1, 5), (2, 2), (3, 1), (4, 1), (9, 9)]);
+        // The upgraded (5, 7) runs exactly once.
+        assert_eq!(got, vec![(1, 5), (2, 2), (3, 1), (4, 1), (5, 7), (9, 9)]);
     }
 
     #[test]

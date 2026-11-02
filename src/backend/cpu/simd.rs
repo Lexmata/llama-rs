@@ -1258,7 +1258,8 @@ pub fn dot_q4_k(weights: &[BlockQ4K], x: &[f32], x_sums: &[f32]) -> f32 {
 }
 
 /// `dmin * min[sb]` for a block's eight sub-blocks, ready to dot with that
-/// block's eight [`kquant_x_sums`].
+/// block's eight [`kquant_x_sums`]. Only the SIMD kernels use it.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[inline(always)]
 fn kquant_min_factors(dmin: f32, mins: &[u8; 8]) -> [f32; 8] {
     std::array::from_fn(|i| dmin * mins[i] as f32)

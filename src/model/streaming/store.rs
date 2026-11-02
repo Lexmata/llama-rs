@@ -12,6 +12,7 @@ use crate::model::moe::MoeExpert;
 use crate::tensor::{DType, Tensor, TensorStorage};
 
 use super::config::{CacheMode, PrefetchMode, RequantMode, StreamingConfig};
+use super::prefetch::SubmitOutcome;
 use super::spec::{ExpertSpec, TensorSpec};
 use super::usage::UsageFile;
 use super::{LoaderPool, PrefetchRequest, Priority};
@@ -218,6 +219,16 @@ fn settle_pin_read(
     }
 }
 
+/// The bytes `spec`'s expert will occupy once materialized (before any
+/// requant, so an upper bound under `--streaming-requant`): what the pinned
+/// tier is charged, as opposed to the on-disk length `bytes_read` counts.
+fn spec_resident_bytes(spec: &ExpertSpec) -> u64 {
+    spec.gate
+        .resident_bytes()
+        .saturating_add(spec.up.resident_bytes())
+        .saturating_add(spec.down.resident_bytes()) as u64
+}
+
 /// Remove `key`'s `Landed` marker if it holds `entry` (a marker for another
 /// copy, or a newer `Reading` claim, belongs to someone else). Called by
 /// whoever makes `entry` resident, after which the marker is not needed.
@@ -229,16 +240,21 @@ fn retire_landed(cache: &mut CacheState, key: (usize, usize), entry: &Arc<Cached
     }
 }
 
-/// Run `op` in an in-place scope of `pool`, or — when the store has no
-/// dedicated I/O pool (see [`select_io_pool`]) — of the global rayon pool,
-/// so `get_many_lru`'s read fan-out works unchanged either way.
+/// Run `op` in an in-place scope of `pool`, handing it that scope to spawn
+/// reads into. When the store has no dedicated I/O pool (see
+/// [`select_io_pool`]) `op` gets `None` and must run its reads inline on
+/// the calling thread: spawning them onto the GLOBAL rayon pool instead
+/// could hang a `get_many*` called from a global worker, which then blocks
+/// in a plain channel receive (no work stealing) while the reads it is
+/// waiting for sit queued behind it — forever on a one-thread pool, or
+/// whenever every worker is inside such a fetch.
 fn io_scope<'scope, R>(
     pool: Option<&rayon::ThreadPool>,
-    op: impl FnOnce(&rayon::Scope<'scope>) -> R,
+    op: impl FnOnce(Option<&rayon::Scope<'scope>>) -> R,
 ) -> R {
     match pool {
-        Some(pool) => pool.in_place_scope(op),
-        None => rayon::in_place_scope(op),
+        Some(pool) => pool.in_place_scope(|io| op(Some(io))),
+        None => op(None),
     }
 }
 
@@ -453,11 +469,13 @@ pub struct StoreStats {
     /// callers in the forward loop go through). Bumped once per key that is
     /// neither resident (LRU or pinned) nor already in flight (in
     /// `CacheState::inflight`, whether still `Reading` or `Landed` awaiting
-    /// insertion), and that the pool actually queues — `LoaderPool::submit`
-    /// drops a duplicate of a job already queued or running (e.g. the same
-    /// lookahead guess for a layer made on two consecutive tokens before a
-    /// worker picked up the first), and that submission is not counted
-    /// either.
+    /// insertion), and that the pool actually queues as a NEW job —
+    /// `LoaderPool::submit` drops a duplicate of a job already queued or
+    /// running (e.g. the same lookahead guess for a layer made on two
+    /// consecutive tokens before a worker picked up the first), and that
+    /// submission is not counted either; nor is a `Demand` resubmission
+    /// that only upgrades a still-queued `Speculative` job of the same key
+    /// (one job, counted once when first queued).
     ///
     /// This is deliberately distinct from `prefetch_loads`: `prefetch_
     /// submitted` increments synchronously, on the calling thread, the
@@ -1203,13 +1221,17 @@ impl ExpertStore {
                 // background pool's queue here, synchronously, rather than
                 // when a pool worker lands it — see the field doc on
                 // `prefetch_submitted`. A submission the pool drops as a
-                // duplicate of a job already queued is not one.
-                if pool.submit(PrefetchRequest {
+                // duplicate of a job already queued is not one, and neither
+                // is a demand resubmission that merely upgrades a still-
+                // queued speculative job of the same key (that job was
+                // already counted when it was first queued).
+                let outcome = pool.submit(PrefetchRequest {
                     layer: layer_idx,
                     expert: e,
                     epoch,
                     priority,
-                }) {
+                });
+                if outcome == SubmitOutcome::Queued {
                     cache.stats.prefetch_submitted += 1;
                 }
             }
@@ -1512,7 +1534,12 @@ impl ExpertStoreInner {
     ///   (auto-derived cap) or an empty pinned tier ever get populated by
     ///   live repin alone, rather than only ever swapping within an
     ///   already-full tier.
-    /// - **Swap**: once the tier is full (no room), fall back to the
+    ///   Grow is chosen only when the hottest unpinned expert's estimated
+    ///   resident size (from its spec) actually fits in the room left: with
+    ///   the auto-derived cap the room is normally a fraction of one expert,
+    ///   and choosing Grow there would fail every time and never swap.
+    /// - **Swap**: once the hottest unpinned expert no longer fits in the
+    ///   room left (the tier is full, or nearly so), fall back to the
     ///   original coldest-pinned ↔ hottest-unpinned swap, gated by
     ///   `REPIN_HYSTERESIS` (finding 5: the coldest-pinned heat is clamped to
     ///   at least the decay-prune floor `1e-3` so a fully-decayed pin — which
@@ -1542,6 +1569,9 @@ impl ExpertStoreInner {
         }
 
         let decision = {
+            // Lock order: `layers` before `cache` (no path takes `layers`
+            // while holding `cache`).
+            let layers = self.layers.read().unwrap_or_else(|p| p.into_inner());
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             let hottest_unpinned = cache
                 .heats
@@ -1551,7 +1581,12 @@ impl ExpertStoreInner {
                 .map(|(&k, &h)| (k, h));
 
             let room = cap.saturating_sub(cache.stats.pinned_bytes);
-            if room > 0 {
+            // Grow only if the hot expert would fit; otherwise (or if its
+            // spec is unknown) a swap is the only way it can get in.
+            let hot_fits = hottest_unpinned
+                .and_then(|((layer, e), _)| layers.get(&layer).and_then(|s| s.get(e)))
+                .is_some_and(|spec| spec_resident_bytes(spec) <= room);
+            if room > 0 && hot_fits {
                 hottest_unpinned.map(|(hot_key, _)| Decision::Grow(hot_key))
             } else {
                 let coldest_pinned = cache
@@ -1687,11 +1722,7 @@ impl ExpertStoreInner {
             .len
             .saturating_add(spec.up.len)
             .saturating_add(spec.down.len) as u64;
-        let resident_bytes = spec
-            .gate
-            .resident_bytes()
-            .saturating_add(spec.up.resident_bytes())
-            .saturating_add(spec.down.resident_bytes()) as u64;
+        let resident_bytes = spec_resident_bytes(spec);
 
         {
             let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -1748,6 +1779,11 @@ impl ExpertStoreInner {
     /// `pinned_bytes` ratchet past the cap on every such repin over a long
     /// generation. If it doesn't fit, the swap is skipped entirely (the cold
     /// expert stays pinned — never unpin without installing a replacement).
+    ///
+    /// The fit is checked twice: BEFORE the read, with the spec's estimated
+    /// resident size, so a hot expert that cannot fit is never read off disk
+    /// only to be discarded; and again after it, with the materialized size,
+    /// since the tier may have changed meanwhile.
     fn repin_swap(&self, hot_key: (usize, usize), cold_key: (usize, usize), cap: u64) -> bool {
         let (layer_idx, e) = hot_key;
         let specs = {
@@ -1760,6 +1796,12 @@ impl ExpertStoreInner {
         let Some(spec) = specs.get(e) else {
             return false;
         };
+        {
+            let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.swap_still_holds(&cache, hot_key, cold_key, spec_resident_bytes(spec), cap) {
+                return false;
+            }
+        }
         let mut claims = InflightClaims::new(&self.cache);
         let (entry, own_read) = match self.read_for_pin(hot_key, spec, &mut claims) {
             Ok(read) => read,
@@ -2599,20 +2641,33 @@ impl ExpertStoreInner {
             // callbacks, `io` (I/O pool) for the reads. The receive loop
             // runs here, on the calling thread, which is what lets a
             // `Ready::Serial` callback hold non-`Send` `&mut` state.
+            // Without an I/O pool, reads are queued here and performed
+            // inline by the receive loop below, one at a time, each one's
+            // claim resolved as soon as it lands (see `io_scope`).
+            let inline_reads = std::cell::RefCell::new(std::collections::VecDeque::new());
             rayon::in_place_scope(|cs| {
                 io_scope(self.io_pool.as_ref(), |io| {
-                    // Issue a read on the I/O pool. It ALWAYS sends exactly
-                    // one message (a panicking read is caught and sent as an
-                    // error), which the counted receive loop relies on.
-                    let spawn_read = |key: (usize, usize)| {
-                        let tx = tx.clone();
-                        io.spawn(move |_| {
-                            let res = catch_fetch_panic(|| self.materialize_owned(&specs[key.1]))
-                                .and_then(|r| r);
-                            // The receiver lives until every expected
-                            // message has arrived, so this cannot fail.
-                            let _ = tx.send((key, res, false));
-                        });
+                    // One expert read; a panicking read is caught and
+                    // returned as an error.
+                    let read = |key: (usize, usize)| {
+                        catch_fetch_panic(|| self.materialize_owned(&specs[key.1])).and_then(|r| r)
+                    };
+                    // Issue a read: on the I/O pool, where it ALWAYS sends
+                    // exactly one message, which the counted receive loop
+                    // relies on — or, with no pool, onto `inline_reads`,
+                    // which the receive loop drains, yielding exactly one
+                    // result per queued key.
+                    let spawn_read = |key: (usize, usize)| match io {
+                        Some(io) => {
+                            let tx = tx.clone();
+                            io.spawn(move |_| {
+                                let res = read(key);
+                                // The receiver lives until every expected
+                                // message has arrived, so this cannot fail.
+                                let _ = tx.send((key, res, false));
+                            });
+                        }
+                        None => inline_reads.borrow_mut().push_back(key),
                     };
                     for &key in &miss_keys {
                         spawn_read(key);
@@ -2626,11 +2681,26 @@ impl ExpertStoreInner {
                     }
                     let mut remaining = expected;
                     while remaining > 0 {
+                        // Messages that already arrived first, then a
+                        // pending inline read (no I/O pool), and only then a
+                        // blocking receive — which therefore never waits on
+                        // a read of our own that has not been performed.
                         // We hold a `tx` ourselves, so the channel never
                         // disconnects; every expected message is guaranteed
                         // by `spawn_read` and `InflightClaims`.
-                        let Ok((key, res, was_awaited)) = rx.recv() else {
-                            break;
+                        let arrived = rx.try_recv().ok();
+                        let (key, res, was_awaited) = if let Some(msg) = arrived {
+                            msg
+                        } else {
+                            let pending = inline_reads.borrow_mut().pop_front();
+                            if let Some(key) = pending {
+                                (key, read(key), false)
+                            } else {
+                                let Ok(msg) = rx.recv() else {
+                                    break;
+                                };
+                                msg
+                            }
                         };
                         remaining -= 1;
                         if was_awaited && res.is_err() {
@@ -6480,5 +6550,193 @@ mod tests {
         assert!(cache.evicted_pending.is_empty());
         let entries: u64 = cache.entries.values().map(|e| e.expert.bytes as u64).sum();
         assert_eq!(s.resident_bytes, entries, "{s:?}");
+    }
+
+    /// Finding (live repin stall): with the pinned tier nearly full — room
+    /// left, but less than one expert — a hotter unpinned expert is SWAPPED
+    /// in rather than the repin trying (and failing) to grow every time,
+    /// while a hot expert that does fit in the room still grows the tier.
+    #[test]
+    fn repin_swaps_when_the_room_left_is_smaller_than_the_hot_expert() {
+        let (_fdir, f, specs) = test_fixture_n(4);
+        let per_expert = (specs[0].gate.len + specs[0].up.len + specs[0].down.len) as u64;
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // cap = 2·S + S/2: two slots plus a fraction of a third.
+                pin_budget: Some(2 * per_expert + per_expert / 2),
+                repin: 4,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.pin_experts(&[(0, 0)], u64::MAX).unwrap();
+
+        // Room 1.5·S: the hot expert fits, so the tier grows.
+        store.record_routed(0, &[3; 10], false);
+        store.on_generation_end();
+        {
+            let cache = store.inner.cache.lock().unwrap();
+            assert!(cache.pinned.contains_key(&(0, 0)));
+            assert!(cache.pinned.contains_key(&(0, 3)), "grown into the room");
+            assert_eq!(cache.stats.pinned_bytes, 2 * per_expert);
+            assert_eq!(cache.stats.repin_swaps, 1);
+        }
+
+        // Room S/2 > 0, but less than one expert: growing can never
+        // succeed, so the far hotter (0, 2) must replace the coldest pin
+        // (0, 0) — which has no heat at all — instead.
+        store.record_routed(0, &[2; 30], false);
+        store.on_generation_end();
+        let cache = store.inner.cache.lock().unwrap();
+        assert!(cache.pinned.contains_key(&(0, 2)), "swapped in");
+        assert!(cache.pinned.contains_key(&(0, 3)), "the hot pin stays");
+        assert!(!cache.pinned.contains_key(&(0, 0)), "the cold pin is out");
+        assert_eq!(cache.stats.pinned_bytes, 2 * per_expert);
+        assert_eq!(cache.stats.repin_swaps, 2, "{:?}", cache.stats);
+    }
+
+    /// A repin swap whose hot expert cannot fit in the cap even after the
+    /// cold one is unpinned is rejected BEFORE the hot expert is read:
+    /// nothing is read off disk only to be discarded.
+    #[test]
+    fn repin_swap_does_not_read_a_hot_expert_too_large_to_fit() {
+        let (_fdir, f, mut specs) = test_fixture_n(4);
+        let per_expert = (specs[0].gate.len + specs[0].up.len + specs[0].down.len) as u64;
+        // Expert 1's spec spans experts 1 and 2 of the fused tensors (real,
+        // readable bytes): twice the size of every other expert.
+        let big = &mut specs[1];
+        for ts in [&mut big.gate, &mut big.up, &mut big.down] {
+            ts.len *= 2;
+            ts.shape[1] *= 2;
+        }
+        let store = ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                pin_budget: Some(per_expert), // exactly one slot
+                repin: 4,
+                ..Default::default()
+            },
+        );
+        store.register_layer(0, specs);
+        store.pin_experts(&[(0, 0)], u64::MAX).unwrap();
+        // Heat without a fetch, so the hot expert is not resident either.
+        store.record_routed(0, &[1; 10], false);
+        let before = store.stats();
+        store.on_generation_end();
+        let after = store.stats();
+        assert_eq!(after.bytes_read, before.bytes_read, "{after:?}");
+        assert_eq!(after.repin_swaps, 0);
+        assert_eq!(after.pinned_bytes, per_expert);
+        let cache = store.inner.cache.lock().unwrap();
+        assert!(cache.pinned.contains_key(&(0, 0)), "the cold pin stays");
+        assert!(cache.inflight.is_empty());
+    }
+
+    /// With no dedicated I/O pool, a `get_many*` called from a rayon worker
+    /// — here the only worker of a one-thread pool — reads inline and
+    /// completes, instead of queueing its reads behind itself and hanging.
+    /// Run on a separate thread and joined with a timeout, so a regression
+    /// fails the test rather than hanging it.
+    #[test]
+    fn a_store_without_an_io_pool_reads_from_inside_a_one_thread_rayon_pool() {
+        let (_dir, f, specs) = test_fixture_n(4);
+        let mut store = lru_store(f, 1 << 20);
+        Arc::get_mut(&mut store.inner)
+            .expect("no prefetch pool holds the inner")
+            .io_pool = None;
+        store.register_layer(0, specs);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .expect("a one-thread pool");
+            let res = pool.install(|| {
+                let got = store.get_many(0, &[0, 1, 2])?;
+                let first = got[1].expert.gate_proj.as_f32().unwrap()[0];
+                let with = store.get_many_with(0, &[3, 1], false, &|_, _| {})?;
+                let second = with[0].expert.gate_proj.as_f32().unwrap()[0];
+                Ok::<_, String>((first, second, store.stats()))
+            });
+            let _ = done_tx.send(res);
+        });
+        let (first, second, s) = done_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("get_many from inside a one-thread rayon pool hung")
+            .expect("the fetches succeed");
+        assert_eq!(first, 1000.0);
+        assert_eq!(second, 3000.0);
+        assert_eq!((s.hits, s.misses), (1, 4), "{s:?}");
+    }
+
+    /// A speculative prefetch then a demand prefetch of the same still-
+    /// queued key is ONE job: the demand submission only upgrades it, so
+    /// `prefetch_submitted` counts it once.
+    #[test]
+    fn a_prefetch_upgraded_to_demand_is_counted_once() {
+        use std::sync::atomic::AtomicBool;
+        let (_dir, f, specs) = test_fixture_n(4);
+        let gate = Arc::new(AtomicBool::new(false));
+        // Opens the gate on drop. Its guard is declared after the store, so
+        // it drops first: an assertion failing before the gate is opened
+        // still releases the held worker before the pool joins it.
+        struct OpenOnDrop(Arc<AtomicBool>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let worker_gate = Arc::clone(&gate);
+        let store = ExpertStore::with_loader_pool(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                io_threads: 1,
+                prefetch: crate::model::streaming::PrefetchMode::Lookahead,
+                ..Default::default()
+            },
+            move |n, job| {
+                LoaderPool::with_spawner(n, job, move |_, body| {
+                    let g = Arc::clone(&worker_gate);
+                    std::thread::Builder::new().spawn(move || {
+                        // Hold the worker back so submissions stay queued;
+                        // bounded so it can never wedge the pool's join.
+                        let deadline =
+                            std::time::Instant::now() + std::time::Duration::from_secs(30);
+                        while !g.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                            std::thread::sleep(std::time::Duration::from_micros(50));
+                        }
+                        body();
+                    })
+                })
+            },
+        );
+        let _open_gate = OpenOnDrop(Arc::clone(&gate));
+        assert!(store.pool.is_some());
+        store.register_layer(0, specs);
+        store.prefetch(0, &[2], Priority::Speculative);
+        store.prefetch(0, &[2], Priority::Demand);
+        store.prefetch(0, &[2], Priority::Demand);
+        assert_eq!(store.stats().prefetch_submitted, 1);
+        gate.store(true, Ordering::Release);
+        let t0 = std::time::Instant::now();
+        while store.inner.prefetch_jobs_run.load(Ordering::SeqCst) < 1 {
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(10),
+                "the upgraded job never ran"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(store.inner.prefetch_jobs_run.load(Ordering::SeqCst), 1);
+        assert_eq!(store.stats().prefetch_submitted, 1);
     }
 }

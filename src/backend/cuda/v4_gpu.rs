@@ -420,7 +420,21 @@ impl V4GpuInference {
     /// Refuses loudly (no silent fallback) when the checkpoint needs
     /// paths this engine does not implement: non-sqrtsoftplus scoring,
     /// grouped routing, or a layer with neither hash table nor bias.
+    ///
+    /// The streamed-expert VRAM cache gets the default budget (derived from
+    /// free VRAM); [`Self::from_v4_model_with_vram_budget`] takes an
+    /// explicit one.
     pub fn from_v4_model(
+        model: &crate::model::deepseek_v4::DeepSeekV4Model,
+        max_seq: usize,
+        expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
+    ) -> BackendResult<Self> {
+        Self::from_v4_model_with_vram_budget(model, max_seq, expert_store, None)
+    }
+
+    /// [`Self::from_v4_model`] with the streamed-expert VRAM cache's budget
+    /// given explicitly (`--streaming-vram-budget`); `None` = the default.
+    pub fn from_v4_model_with_vram_budget(
         model: &crate::model::deepseek_v4::DeepSeekV4Model,
         max_seq: usize,
         expert_store: Option<Arc<crate::model::streaming::ExpertStore>>,
@@ -2700,17 +2714,18 @@ mod tests {
         }
         let store = loader.expert_store();
         let model = build_deepseek_v4_model(&loader).unwrap();
-        let mut engine = match V4GpuInference::from_v4_model(&model, 64, store.clone(), vram) {
-            Ok(e) => e,
-            Err(e) => {
-                assert!(
-                    std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
-                    "LLAMA_RS_REQUIRE_CUDA=1 but the V4 fused engine failed: {e}"
-                );
-                eprintln!("skipping: no usable CUDA device ({e})");
-                return None;
-            }
-        };
+        let mut engine =
+            match V4GpuInference::from_v4_model_with_vram_budget(&model, 64, store.clone(), vram) {
+                Ok(e) => e,
+                Err(e) => {
+                    assert!(
+                        std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
+                        "LLAMA_RS_REQUIRE_CUDA=1 but the V4 fused engine failed: {e}"
+                    );
+                    eprintln!("skipping: no usable CUDA device ({e})");
+                    return None;
+                }
+            };
         let (tokens, logits) = greedy(&mut engine);
         Some(Decoded {
             tokens,
