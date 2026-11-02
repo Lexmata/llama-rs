@@ -3521,6 +3521,14 @@ pub(in crate::server) mod tests {
                 let state = Arc::clone(&state);
                 async move { reload_current_model(&state).await }
             });
+            // Let the reload run until it parks on the held lock (this is a
+            // current-thread runtime: a yield runs every ready task to its
+            // next await). A path read before taking the lock would have
+            // happened by now, and would see the old path.
+            for _ in 0..16 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!reload.is_finished(), "the reload waits for the lock");
             // A reload holding the lock moved the server to `other`.
             *state.model_path.write().await = other.to_string_lossy().into_owned();
             drop(held);

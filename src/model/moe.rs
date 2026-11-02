@@ -769,7 +769,9 @@ impl ExpertBank {
 
     /// Resolve the selected expert ids once, up front. For the streamed
     /// bank this performs the `get_many` fetch; for the resident bank it
-    /// borrows in place (no allocation).
+    /// borrows in place (no allocation). Public API for callers that run
+    /// the experts themselves; the crate's own forward paths use
+    /// [`Self::forward_routed`], which overlaps the fetch with compute.
     pub fn resolve(
         &self,
         ids: &[usize],
@@ -2382,12 +2384,12 @@ mod tests {
         );
     }
 
-    /// Phase 7 (CAI-44) CPU-path seam: `ExpertBank::resolve_speculative` must
+    /// Phase 7 (CAI-44): the public `ExpertBank::resolve_speculative` must
     /// fetch through `get_many_speculative` (no heat) while `resolve` fetches
-    /// through `get_many` (heat). This is the exact line the MTP draft's CPU
-    /// chain (DeepSeekMoe::forward_speculative -> resolve_speculative) depends
-    /// on; the store-level unit tests cover the primitive, but nothing else
-    /// pins that the bank threads the speculative flag to the right store call.
+    /// through `get_many` (heat). The forward paths no longer resolve (they
+    /// run `forward_routed`, pinned by
+    /// `forward_routed_speculative_does_not_record_heat`); this keeps the
+    /// public resolve pair honest.
     #[test]
     fn expert_bank_resolve_speculative_does_not_record_heat() {
         use crate::model::streaming::{
@@ -2435,6 +2437,81 @@ mod tests {
             None,
             "an expert touched only by resolve_speculative() must record no heat"
         );
+    }
+
+    /// Phase 7 (CAI-44), on the path the forwards actually take: the MTP
+    /// draft's CPU chain (`DeepSeekMoeLayer::forward_speculative` ->
+    /// `forward_selected(speculative = true)` -> `ExpertBank::forward_routed`)
+    /// must reach the store without recording routing heat, while a
+    /// committed `forward_routed` records it. A dropped or inverted flag
+    /// anywhere on that chain would let every draft pollute the persisted
+    /// usage profile.
+    #[test]
+    fn forward_routed_speculative_does_not_record_heat() {
+        use crate::model::streaming::{
+            CacheMode, ExpertStore, StreamingConfig, WeightSource, store::test_fixture_n,
+        };
+        use std::sync::Arc;
+
+        let (_dir, f, specs) = test_fixture_n(4);
+        let store = Arc::new(ExpertStore::new(
+            Arc::new(WeightSource::Gguf(f)),
+            StreamingConfig {
+                enabled: true,
+                cache: CacheMode::Lru,
+                budget_bytes: Some(1 << 20),
+                // repin > 0 activates the learning cache so heat is recorded.
+                repin: 1,
+                ..Default::default()
+            },
+        ));
+        store.register_layer(0, specs);
+        let bank = ExpertBank::Streamed {
+            store: Arc::clone(&store),
+            layer_idx: 0,
+            num_experts: 4,
+        };
+        let backend = CpuBackend::new();
+        // The fixture's experts are hidden = 4.
+        let x = Tensor::from_f32(&[0.1f32, -0.2, 0.3, 0.05], vec![4]).unwrap();
+
+        bank.forward_routed(&[0], &x, &backend, false).unwrap();
+        bank.forward_routed(&[1], &x, &backend, true).unwrap();
+        bank.forward_routed(&[0], &x, &backend, true).unwrap();
+
+        let heats: std::collections::HashMap<_, _> = store.heat_snapshot().into_iter().collect();
+        assert_eq!(
+            heats.get(&(0, 0)).copied(),
+            Some(1.0),
+            "a committed forward_routed earns heat; a speculative one of the \
+             same expert must not raise it"
+        );
+        assert_eq!(
+            heats.get(&(0, 1)).copied(),
+            None,
+            "an expert run only speculatively must record no heat"
+        );
+    }
+
+    /// A shared expert whose forward fails makes `MoeLayer::forward` return
+    /// `Err` (like a routed one) instead of panicking.
+    #[test]
+    fn a_failing_shared_expert_is_an_error_not_a_panic() {
+        let backend = CpuBackend::new();
+        let config = MoeConfig {
+            num_experts: 4,
+            num_experts_per_token: 2,
+            expert_hidden_dim: 16,
+            num_shared_experts: 1,
+            aux_loss_coef: 0.0,
+            normalize_router_logits: true,
+            renormalize_topk: true,
+        };
+        let mut layer = MoeLayer::new(8, config);
+        // A down projection of the wrong width: [3, 5] instead of [16, 8].
+        layer.shared_experts[0].down_proj = Tensor::from_f32(&[0.0f32; 15], vec![3, 5]).unwrap();
+        let input = Tensor::from_f32(&[0.1f32; 8], vec![8]).unwrap();
+        assert!(layer.forward(&input, &backend).is_err());
     }
 
     /// Task 4 (V41 MoE): `ExpertExecutor` is object-safe — Plan 3's remote

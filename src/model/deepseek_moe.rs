@@ -451,11 +451,6 @@ impl DeepSeekMoeLayer {
     ) -> ModelResult<Tensor> {
         // -----------------------------------------------------------------
         // 7. Run picked experts and weighted-sum into the output.
-        //
-        // Resolve the selected experts once, up front: `Resident` borrows
-        // them in place; `Streamed` fetches them via `ExpertStore::get_many`
-        // (spec Task 9). `fetched` keeps the streamed Arcs alive across the
-        // loop below.
         // -----------------------------------------------------------------
         // Experts run in parallel; for the streamed bank their compute
         // overlaps the fetch (`ExpertBank::forward_routed`). Outputs come

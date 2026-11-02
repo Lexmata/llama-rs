@@ -82,7 +82,7 @@ impl LoaderPool {
     /// [`Self::new`] with the thread creation supplied by the caller, so a
     /// test can make it fail. `spawn(i, body)` starts worker `i` running
     /// `body`.
-    fn with_spawner<F, S>(n_workers: usize, run: F, mut spawn: S) -> Option<Self>
+    pub(super) fn with_spawner<F, S>(n_workers: usize, run: F, mut spawn: S) -> Option<Self>
     where
         F: Fn(usize, usize) + Send + Sync + 'static,
         S: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> std::io::Result<JoinHandle<()>>,
@@ -347,13 +347,26 @@ mod tests {
         let pool = LoaderPool::new(1, move |layer, expert| {
             if (layer, expert) == (9, 9) {
                 st.store(true, Ordering::Release);
-                while !g.load(Ordering::Acquire) {
+                // Bounded: a test that never opens the gate must not wedge
+                // this worker (and `LoaderPool::drop`'s join) forever.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !g.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_micros(50));
                 }
             }
             r.lock().unwrap().push((layer, expert));
         })
         .expect("one worker spawns");
+        // Declared after `pool`, so it drops first: an assertion failing
+        // before the gate is opened below still releases the parked worker
+        // before `LoaderPool::drop` joins it.
+        struct OpenOnDrop(Arc<AtomicBool>);
+        impl Drop for OpenOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _open_gate = OpenOnDrop(Arc::clone(&gate));
         let req = |layer, expert, priority| PrefetchRequest {
             layer,
             expert,
@@ -362,7 +375,12 @@ mod tests {
         };
         // Park the only worker so everything below stays queued.
         pool.submit(req(9, 9, Priority::Demand));
+        let t0 = std::time::Instant::now();
         while !started.load(Ordering::Acquire) {
+            assert!(
+                t0.elapsed().as_secs() < 10,
+                "the worker never picked up the parking job"
+            );
             std::thread::sleep(std::time::Duration::from_micros(50));
         }
         pool.submit(req(2, 1, Priority::Speculative));

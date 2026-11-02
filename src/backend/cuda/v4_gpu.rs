@@ -273,7 +273,6 @@ fn comp_state_len(ratio: usize, wide: usize) -> BackendResult<usize> {
         .ok_or_else(|| BackendError::OperationFailed("V4 comp state len overflow".into()))
 }
 
-/// Indexer state lengths `(kv_row_elems, cache_row_elems)`; `(0, 0)` off CSA.
 /// Bytes of one sequence's per-layer attention state — what `reset_buffers`
 /// allocates (a second copy of, transiently) on every reset. The default
 /// expert budget leaves this much on top of its headroom, so a full expert
@@ -297,6 +296,7 @@ fn sequence_state_bytes(layers: &[V4LayerGpu]) -> BackendResult<u64> {
     Ok(floats as u64 * 4)
 }
 
+/// Indexer state lengths `(kv_row_elems, cache_row_elems)`; `(0, 0)` off CSA.
 fn idx_state_lens(
     ratio: usize,
     idx_dim: usize,
