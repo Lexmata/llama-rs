@@ -682,43 +682,45 @@ impl InferenceContext {
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
-        // The TurboQuant cache stores keys and values with one head width; a
-        // model whose value heads differ from its key heads keeps the f32
-        // cache instead.
-        let cache_type = if config.key_length != config.value_length
-            && cache_type.to_tq_config(config.key_length).is_some()
-        {
+        Self::new(config, backend).with_turboquant(config, cache_type)
+    }
+
+    /// Attach a TurboQuant KV cache for `cache_type` (no-op for `F32`).
+    ///
+    /// Only a context on the generic KV path gets one: a context carrying
+    /// MLA, V4/V4.1 or Qwen4Exp attention state, or with no generic KV
+    /// layers at all, is returned unchanged, since its model never reads
+    /// `kv_cache`. The TurboQuant cache stores keys and values with one
+    /// head width, so a model whose value heads differ from its key heads
+    /// keeps the f32 cache alone.
+    pub fn with_turboquant(mut self, config: &ModelConfig, cache_type: KVCacheType) -> Self {
+        let Some(tq_config) = cache_type.to_tq_config(config.key_length) else {
+            return self;
+        };
+        let generic_kv = self.kv_cache.num_layers > 0
+            && self.mla_cache.is_none()
+            && self.mla_v4_cache.is_none()
+            && self.v41_cache.is_none()
+            && self.qwen4exp_state.is_none();
+        if !generic_kv {
+            return self;
+        }
+        if config.key_length != config.value_length {
             tracing::warn!(
                 key_length = config.key_length,
                 value_length = config.value_length,
                 "TurboQuant KV cache needs key_length == value_length; using the f32 cache"
             );
-            KVCacheType::F32
-        } else {
-            cache_type
-        };
-        let tq_cache = cache_type.to_tq_config(config.key_length).map(|tq_config| {
-            TurboQuantKVCache::new(
-                config.num_layers,
-                config.num_kv_heads,
-                config.max_seq_len,
-                config.key_length,
-                tq_config,
-            )
-        });
-
-        Self {
-            kv_cache: build_kv_cache(config),
-            backend,
-            position: 0,
-            recurrent_state: None,
-            tq_cache,
-            mla_cache: None,
-            mla_v4_cache: None,
-            v41_cache: None,
-            sequence_id: next_sequence_id(),
-            qwen4exp_state: None,
+            return self;
         }
+        self.tq_cache = Some(TurboQuantKVCache::new(
+            config.num_layers,
+            config.num_kv_heads,
+            config.max_seq_len,
+            config.key_length,
+            tq_config,
+        ));
+        self
     }
 
     /// Create an inference context with **no** generic KV cache and no
@@ -1037,6 +1039,45 @@ mod tests {
             .map(|t| t.data().len() as u64)
             .sum();
         assert_eq!(kv_cache_bytes(&config, &[true, false, true]), allocated);
+    }
+
+    /// TurboQuant attaches to a generic-KV context (recurrent state kept)
+    /// and leaves a no-KV or mismatched-width context alone.
+    #[test]
+    fn with_turboquant_keeps_model_state_and_skips_non_generic_contexts() {
+        let tq = KVCacheType::TurboQuantMSE { bits: 3 };
+        let config = ModelConfig {
+            num_layers: 3,
+            num_kv_heads: 2,
+            max_seq_len: 8,
+            key_length: 4,
+            value_length: 4,
+            ..Default::default()
+        };
+        let backend = || std::sync::Arc::from(crate::backend::default_backend());
+        let ctx = InferenceContext::new_with_recurrent(
+            &config,
+            backend(),
+            &[true, false, true],
+            &tiny_deltanet_recurrent_config(),
+        )
+        .with_turboquant(&config, tq);
+        assert!(ctx.tq_cache.is_some());
+        assert!(
+            ctx.recurrent_state.is_some(),
+            "recurrent state must survive"
+        );
+        let ctx = InferenceContext::new_no_kv(&config, backend()).with_turboquant(&config, tq);
+        assert!(ctx.tq_cache.is_none(), "no generic KV, nothing to quantize");
+        let wide_v = ModelConfig {
+            value_length: 8,
+            ..config.clone()
+        };
+        let ctx = InferenceContext::new(&wide_v, backend()).with_turboquant(&wide_v, tq);
+        assert!(ctx.tq_cache.is_none(), "K/V widths differ");
+        let ctx =
+            InferenceContext::new(&config, backend()).with_turboquant(&config, KVCacheType::F32);
+        assert!(ctx.tq_cache.is_none());
     }
 
     #[test]

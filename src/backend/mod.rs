@@ -398,8 +398,9 @@ pub trait GpuInference: Send {
     }
 
     /// Build the per-sequence [`crate::model::InferenceContext`] the wrapper
-    /// hands back to callers, or `None` to take the generic
-    /// `InferenceContext::new(config, backend)`.
+    /// hands back to callers, or `None` to take a no-KV context
+    /// (`InferenceContext::new_no_kv(config, backend)`): no wrapped engine
+    /// reads the host KV cache.
     ///
     /// Default `None`. A backend that owns its attention state — Qwen4Exp
     /// keeps its QSA caches in `qwen4exp_state` and never reads
@@ -415,13 +416,6 @@ pub trait GpuInference: Send {
     ) -> Option<crate::model::InferenceContext> {
         None
     }
-
-    /// Whether the engine reads the host `ctx.kv_cache`. Engines that keep
-    /// their KV in device memory return `false`, so callers never allocate a
-    /// host cache for them. Queried once, when the engine is wrapped.
-    fn uses_host_kv_cache(&self) -> bool {
-        true
-    }
 }
 
 /// Generic wrapper that adapts any [`GpuInference`] engine into a `Model`.
@@ -432,9 +426,6 @@ pub struct GpuModelWrapper<T: GpuInference> {
     gpu: std::sync::Mutex<T>,
     config: crate::model::ModelConfig,
     architecture: crate::model::Architecture,
-    /// [`GpuInference::uses_host_kv_cache`], read once at construction so
-    /// callers can ask without taking the engine lock.
-    uses_host_kv: bool,
 }
 
 impl<T: GpuInference> GpuModelWrapper<T> {
@@ -443,12 +434,10 @@ impl<T: GpuInference> GpuModelWrapper<T> {
         config: crate::model::ModelConfig,
         architecture: crate::model::Architecture,
     ) -> Self {
-        let uses_host_kv = gpu.uses_host_kv_cache();
         Self {
             gpu: std::sync::Mutex::new(gpu),
             config,
             architecture,
-            uses_host_kv,
         }
     }
 }
@@ -613,15 +602,10 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     }
 
     /// Ask the wrapped engine for its per-sequence context, falling back to
-    /// the generic one. See [`GpuInference::create_context`]: an engine that
-    /// owns its attention state (Qwen4Exp) returns a no-KV context, so the
-    /// wrapper does not reserve a KV cache no fused engine reads. A lock
-    /// failure is not fatal here — the generic context still satisfies the
+    /// a no-KV one. See [`GpuInference::create_context`]: an engine with
+    /// extra per-sequence state (Qwen4Exp) supplies its own. A lock failure
+    /// is not fatal here: the no-KV context still satisfies the
     /// `position`/`kv_cache.seq_len` the wrapper touches.
-    fn uses_host_kv_cache(&self) -> bool {
-        self.uses_host_kv
-    }
-
     fn create_context(
         &self,
         backend: std::sync::Arc<dyn Backend>,
@@ -631,7 +615,17 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
             .lock()
             .ok()
             .and_then(|gpu| gpu.create_context(&self.config, backend.clone()));
-        engine_ctx.unwrap_or_else(|| crate::model::InferenceContext::new(&self.config, backend))
+        // No engine reads the host KV (`GpuInference::forward` takes only a
+        // token id), so the fallback, including a poisoned lock, is a no-KV
+        // context rather than a full host cache.
+        engine_ctx
+            .unwrap_or_else(|| crate::model::InferenceContext::new_no_kv(&self.config, backend))
+    }
+
+    /// Always `false`: a wrapped engine keeps its KV on the device and only
+    /// ever sees token ids, never the host context.
+    fn uses_host_kv_cache(&self) -> bool {
+        false
     }
 
     /// Delegates to the wrapped `GpuInference`'s VRAM cache counters (see
@@ -724,39 +718,21 @@ mod tests {
         }
     }
 
-    /// An engine that keeps KV on the device.
-    struct DeviceKvEngine;
-    impl GpuInference for DeviceKvEngine {
-        fn forward(&mut self, _token_id: u32) -> BackendResult<Vec<f32>> {
-            Ok(vec![0.0])
-        }
-        fn prefill_token(&mut self, _token_id: u32) -> BackendResult<()> {
-            Ok(())
-        }
-        fn reset(&mut self) {}
-        fn position(&self) -> usize {
-            0
-        }
-        fn uses_host_kv_cache(&self) -> bool {
-            false
-        }
-    }
-
     #[test]
-    fn wrapper_reports_whether_its_engine_reads_the_host_kv_cache() {
-        assert!(
-            wrapper().uses_host_kv_cache(),
-            "the default is a host cache"
-        );
-        let device = GpuModelWrapper::new(
-            DeviceKvEngine,
-            crate::model::ModelConfig::default(),
+    fn wrapper_never_allocates_a_host_kv_cache() {
+        let config = crate::model::ModelConfig {
+            num_layers: 4,
+            max_seq_len: 64,
+            ..Default::default()
+        };
+        let w = GpuModelWrapper::new(
+            SpyEngine::default(),
+            config,
             crate::model::Architecture::Llama,
         );
-        // Answered from the value cached at construction, even while the
-        // engine is busy (its lock held).
-        let _busy = device.gpu.lock().unwrap();
-        assert!(!device.uses_host_kv_cache());
+        assert!(!w.uses_host_kv_cache());
+        let ctx = w.create_context(std::sync::Arc::from(crate::backend::default_backend()));
+        assert!(ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty());
     }
 
     fn wrapper() -> GpuModelWrapper<SpyEngine> {

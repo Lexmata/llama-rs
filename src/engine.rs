@@ -2506,30 +2506,16 @@ impl Engine {
     ///
     /// Create an InferenceContext respecting the configured KV cache type.
     pub fn create_inference_context(&self) -> InferenceContext {
-        // Qwen4Exp owns its per-sequence attention state (`qwen4exp_state`)
-        // and never reads `ctx.kv_cache`, so route it straight through the
-        // model's own context. Both the generic cache and a TurboQuant cache
-        // are dead weight for it, so the `kv_cache_type` branch below is
-        // deliberately skipped; the fused tier's wrapper delegates to the
-        // engine's no-KV context.
-        if matches!(self.model.architecture(), Architecture::Qwen4Exp) {
-            return self.model.create_context(self.backend.clone());
-        }
-        // A fused GPU engine keeps its KV in VRAM and never reads a host
-        // cache, TurboQuant or not; its own (no-KV) context is the only one
-        // that is not dead weight.
+        // Always the model's own context, so model-specific state (recurrent,
+        // MLA, V4/V4.1, Qwen4Exp) is never lost. A TurboQuant cache is added
+        // only for a model that reads the host KV cache on the generic path;
+        // a device engine, a sharded model or Qwen4Exp keeps its attention
+        // state elsewhere and gets its own no-KV context unchanged.
+        let ctx = self.model.create_context(self.backend.clone());
         if !self.model.uses_host_kv_cache() {
-            return self.model.create_context(self.backend.clone());
+            return ctx;
         }
-        if self.engine_config.kv_cache_type.is_turboquant() {
-            InferenceContext::new_with_cache_type(
-                &self.config,
-                self.backend.clone(),
-                self.engine_config.kv_cache_type,
-            )
-        } else {
-            self.model.create_context(self.backend.clone())
-        }
+        ctx.with_turboquant(&self.config, self.engine_config.kv_cache_type)
     }
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`

@@ -106,6 +106,25 @@ impl SpeculativeStats {
     }
 }
 
+/// Refuse a model whose KV lives outside the host context. Draft/verify
+/// rollback here rewinds `ctx.position` and `ctx.kv_cache.seq_len`; a device
+/// engine (CUDA, Metal, ...) or a sharded model cannot be rewound that way,
+/// so verification would run over the rejected draft tokens' KV. Those
+/// models speculate through [`Model::mtp_generate`] instead.
+fn require_host_kv(model: &dyn Model, role: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if model.uses_host_kv_cache() {
+        Ok(())
+    } else {
+        Err(format!(
+            "speculative decoding needs a {role} model whose KV cache is the host \
+             context's ({:?} keeps its KV on the device or on shards); use \
+             Model::mtp_generate for it",
+            model.architecture()
+        )
+        .into())
+    }
+}
+
 /// Speculative decoder combining draft and target models
 pub struct SpeculativeDecoder {
     /// Configuration
@@ -161,6 +180,12 @@ impl SpeculativeDecoder {
         max_tokens: usize,
         eos_token: u32,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        require_host_kv(draft_model, "draft")?;
+        require_host_kv(target_model, "target")?;
+        let context_limit = draft_model
+            .config()
+            .max_seq_len
+            .min(target_model.config().max_seq_len);
         let mut output_tokens = input_tokens.to_vec();
         let mut generated = 0;
 
@@ -170,10 +195,9 @@ impl SpeculativeDecoder {
             let mut draft_probs = Vec::with_capacity(self.config.num_speculative);
 
             for _ in 0..self.config.num_speculative {
-                // The model's own context bound, not `kv_cache.max_seq_len`:
-                // an engine that keeps KV on the device hands back a no-KV
-                // context whose host cache is zero-length.
-                if output_tokens.len() + draft_tokens.len() >= draft_model.config().max_seq_len {
+                // Every draft token is also forwarded through the target, so
+                // the bound is the smaller of the two models' contexts.
+                if output_tokens.len() + draft_tokens.len() >= context_limit {
                     break;
                 }
 
@@ -309,6 +333,7 @@ impl SpeculativeDecoder {
         eos_token: u32,
         draft_layers: usize,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        require_host_kv(model, "model")?;
         let mut output_tokens = input_tokens.to_vec();
         let mut generated = 0;
 
@@ -756,8 +781,61 @@ pub struct DsparkStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::ModelConfig;
     use crate::sampling::SamplerConfig;
     use crate::tensor::DType;
+
+    /// A model whose KV is not the host context's (a device engine or a
+    /// sharded model). Its forward must never run under speculation.
+    struct DeviceKvModel(ModelConfig);
+    impl Model for DeviceKvModel {
+        fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+            panic!("speculation must refuse before running a device-KV model");
+        }
+        fn config(&self) -> &ModelConfig {
+            &self.0
+        }
+        fn architecture(&self) -> crate::model::Architecture {
+            crate::model::Architecture::Llama
+        }
+        fn uses_host_kv_cache(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn speculation_refuses_models_whose_kv_it_cannot_rewind() {
+        let model = DeviceKvModel(ModelConfig {
+            max_seq_len: 64,
+            vocab_size: 4,
+            ..Default::default()
+        });
+        let backend: std::sync::Arc<dyn crate::backend::Backend> =
+            std::sync::Arc::from(crate::backend::default_backend());
+        let mut ctx = InferenceContext::new_no_kv(model.config(), backend.clone());
+        let mut ctx2 = InferenceContext::new_no_kv(model.config(), backend);
+        let mut s1 = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut s2 = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
+        let err = dec
+            .generate_self_speculative(&model, &mut ctx, &mut s1, &mut s2, &[1], 4, 0, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("mtp_generate"), "{err}");
+        let err = dec
+            .generate(
+                &model,
+                &model,
+                &mut ctx,
+                &mut ctx2,
+                &mut s1,
+                &mut s2,
+                &[1],
+                4,
+                0,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("draft"), "{err}");
+    }
 
     /// A minimal [`SpeculativeBackend`] whose only interesting behavior is
     /// a hard position ceiling — `forward_batch`/`prefill` refuse once

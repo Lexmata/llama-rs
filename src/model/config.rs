@@ -875,11 +875,31 @@ impl ModelConfig {
                 self.num_layers
             ));
         }
+        if let Some(layers) = self.attention_layer_configs.as_ref()
+            && layers.len() != mapping.len()
+        {
+            return Err(format!(
+                "kv_source_layer has {} entries for {} attention layer configs",
+                mapping.len(),
+                layers.len()
+            ));
+        }
         for (i, &src) in mapping.iter().enumerate() {
             if src >= mapping.len() || mapping[src] != src {
                 return Err(format!(
                     "kv_source_layer[{i}] = {src} does not name a layer that owns its KV slot"
                 ));
+            }
+            // A layer reading another layer's slot must agree on its shape.
+            if let Some(layers) = self.attention_layer_configs.as_ref() {
+                let (reader, owner) = (&layers[i], &layers[src]);
+                if (reader.num_kv_heads, reader.head_dim) != (owner.num_kv_heads, owner.head_dim) {
+                    return Err(format!(
+                        "kv_source_layer[{i}] = {src}: layer {i} has {} KV heads of {} dims \
+                         but its source has {} of {}",
+                        reader.num_kv_heads, reader.head_dim, owner.num_kv_heads, owner.head_dim
+                    ));
+                }
             }
         }
         Ok(())
@@ -1579,6 +1599,32 @@ mod tests {
             cfg.validate_kv_source_layer()
                 .unwrap_err()
                 .contains("2 entries for 4")
+        );
+        // Heterogeneous: a shared slot must have the reader's geometry.
+        let layer = |heads, dim| AttentionLayerConfig {
+            layer_type: AttentionLayerType::Global,
+            head_dim: dim,
+            num_kv_heads: heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: dim,
+            sliding_window: 0,
+        };
+        cfg.attention_layer_configs =
+            Some(vec![layer(2, 8), layer(2, 8), layer(1, 4), layer(2, 8)]);
+        cfg.kv_source_layer = Some(vec![0, 0, 2, 0]);
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(vec![0, 0, 0, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("kv_source_layer[2] = 0")
+        );
+        cfg.attention_layer_configs = Some(vec![layer(2, 8); 3]);
+        cfg.kv_source_layer = Some(vec![0, 1, 2, 3]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("3 attention layer configs")
         );
     }
 

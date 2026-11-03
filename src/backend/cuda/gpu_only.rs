@@ -3950,20 +3950,6 @@ impl crate::backend::GpuInference for GpuOnlyInference {
     fn position(&self) -> usize {
         GpuOnlyInference::position(self)
     }
-    /// The engine keeps its KV caches (and recurrent state) in VRAM and never
-    /// reads the host context, so hand the wrapper a no-KV context: a generic
-    /// one would reserve a full host f32 KV cache for every layer that no
-    /// code path touches.
-    fn create_context(
-        &self,
-        config: &crate::model::ModelConfig,
-        backend: std::sync::Arc<dyn crate::backend::Backend>,
-    ) -> Option<crate::model::InferenceContext> {
-        Some(crate::model::InferenceContext::new_no_kv(config, backend))
-    }
-    fn uses_host_kv_cache(&self) -> bool {
-        false
-    }
 }
 
 #[cfg(test)]
