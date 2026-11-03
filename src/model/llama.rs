@@ -57,6 +57,9 @@ pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
 pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// Rows converted per batch by `LlamaModel::embed_rows` for non-F32 tables.
+const EMBED_BATCH_ROWS: usize = 64;
+
 /// LLaMA model implementation
 pub struct LlamaModel {
     /// Model configuration
@@ -259,7 +262,12 @@ impl LlamaModel {
     ///
     /// If a row is not a whole number of quantization blocks (unsupported
     /// hidden size for that dtype), falls back to dequantizing the full table.
-    fn embed_rows(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<f32>> {
+    ///
+    /// The table lives in host memory, so conversion always runs on the CPU
+    /// backend (never a device backend per row), in batches of
+    /// [`EMBED_BATCH_ROWS`] rows through two reused scratch tensors.
+    fn embed_rows(&self, tokens: &[u32]) -> ModelResult<Vec<f32>> {
+        let backend = crate::backend::cpu::CpuBackend::new();
         let hidden_size = self.config.hidden_size;
         let vocab_size = self.config.vocab_size;
         let dtype = self.token_embedding.dtype();
@@ -323,16 +331,37 @@ impl LlamaModel {
 
         let row_bytes = hidden_size / block * dtype.block_bytes();
         let data = self.token_embedding.data();
-        for &token in tokens {
-            let start = token as usize * row_bytes;
-            let end = start + row_bytes;
-            let bytes = data
-                .get(start..end)
-                .ok_or_else(|| bounds_err(token, end, data.len()))?;
-            let row = Tensor::new(bytes.to_vec(), vec![hidden_size], dtype)?;
-            let mut dequant = Tensor::zeros(vec![hidden_size], DType::F32);
-            backend.dequantize(&row, &mut dequant)?;
-            output.extend_from_slice(dequant.as_f32()?);
+        // Scratch pair sized for the current batch; reallocated only when
+        // the batch size changes (at most once, for the final short batch).
+        let mut scratch: Option<(Tensor, Tensor)> = None;
+        for batch in tokens.chunks(EMBED_BATCH_ROWS) {
+            let rows = batch.len();
+            if scratch
+                .as_ref()
+                .is_some_and(|(src, _)| src.numel() != rows * hidden_size)
+            {
+                scratch = None;
+            }
+            let (src, dst) = scratch.get_or_insert_with(|| {
+                (
+                    Tensor::zeros(vec![rows * hidden_size], dtype),
+                    Tensor::zeros(vec![rows * hidden_size], DType::F32),
+                )
+            });
+            let src_bytes = src.data_mut().ok_or_else(|| ModelError::InvalidMetadata {
+                key: "embedding".into(),
+                message: "embedding scratch buffer is not writable".into(),
+            })?;
+            for (slot, &token) in src_bytes.chunks_exact_mut(row_bytes).zip(batch) {
+                let start = token as usize * row_bytes;
+                let end = start + row_bytes;
+                let bytes = data
+                    .get(start..end)
+                    .ok_or_else(|| bounds_err(token, end, data.len()))?;
+                slot.copy_from_slice(bytes);
+            }
+            backend.dequantize(src, dst)?;
+            output.extend_from_slice(dst.as_f32()?);
         }
         Ok(output)
     }
@@ -466,11 +495,14 @@ impl LlamaModel {
     }
 
     /// Get token embedding for given token IDs (public for testing)
-    pub fn embed_tokens(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Tensor> {
+    ///
+    /// `_backend` is unused: the embedding table is host memory and its rows
+    /// are always converted on the CPU (see `embed_rows`).
+    pub fn embed_tokens(&self, tokens: &[u32], _backend: &dyn Backend) -> ModelResult<Tensor> {
         let hidden_size = self.config.hidden_size;
         let seq_len = tokens.len();
 
-        let output = self.embed_rows(tokens, backend)?;
+        let output = self.embed_rows(tokens)?;
 
         if seq_len == 1 {
             Tensor::from_f32(&output, vec![hidden_size])
@@ -536,7 +568,7 @@ impl LlamaModel {
         }
 
         let hidden_size = self.config.hidden_size;
-        let embedding_data = self.embed_rows(tokens, backend)?;
+        let embedding_data = self.embed_rows(tokens)?;
 
         // Build per-token hidden states from the gathered embedding rows
         let mut hiddens: Vec<Tensor> = Vec::with_capacity(num_tokens);
@@ -860,7 +892,7 @@ mod tests {
             .unwrap();
         let full = full.as_f32().unwrap().to_vec();
 
-        let got = model.embed_rows(&[7, 0, 7], &backend).unwrap();
+        let got = model.embed_rows(&[7, 0, 7]).unwrap();
         let mut want = Vec::new();
         for t in [7usize, 0, 7] {
             want.extend_from_slice(&full[t * 8..(t + 1) * 8]);
@@ -871,9 +903,113 @@ mod tests {
     #[test]
     fn embed_rows_rejects_out_of_range_token() {
         let (model, _) = bf16_table_model();
-        let backend = CpuBackend::new();
-        assert!(model.embed_rows(&[10], &backend).is_err());
-        assert!(model.embed_rows(&[0, u32::MAX], &backend).is_err());
+        assert!(model.embed_rows(&[10]).is_err());
+        assert!(model.embed_rows(&[0, u32::MAX]).is_err());
+    }
+
+    fn table_model(vocab: usize, hidden: usize, table: Tensor) -> LlamaModel {
+        let mut model = tiny_llama();
+        model.config.vocab_size = vocab;
+        model.config.hidden_size = hidden;
+        model.token_embedding = table;
+        model
+    }
+
+    fn gather(vals: &[f32], hidden: usize, tokens: &[u32]) -> Vec<f32> {
+        tokens
+            .iter()
+            .flat_map(|&t| vals[t as usize * hidden..(t as usize + 1) * hidden].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn embed_rows_f32_copies_rows() {
+        let (vocab, hidden) = (5usize, 4usize);
+        let vals: Vec<f32> = (0..vocab * hidden).map(|i| i as f32 - 7.5).collect();
+        let table = Tensor::from_f32(&vals, vec![vocab, hidden]).unwrap();
+        let model = table_model(vocab, hidden, table);
+        let tokens = [4u32, 1, 4, 0];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    #[test]
+    fn embed_rows_f16_converts_rows() {
+        let (vocab, hidden) = (6usize, 8usize);
+        // Values exactly representable in f16.
+        let vals: Vec<f32> = (0..vocab * hidden)
+            .map(|i| i as f32 * 0.125 - 3.0)
+            .collect();
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let table = Tensor::new(bytes, vec![vocab, hidden], DType::F16).unwrap();
+        let model = table_model(vocab, hidden, table);
+        let tokens = [5u32, 2, 0, 2];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    /// Q8_0 table built by hand (block = f16 scale + 32 i8), one block per
+    /// row, checked against independently computed `d * q` values.
+    fn q8_0_table(vocab: usize, hidden: usize) -> (Tensor, Vec<f32>) {
+        let mut bytes = Vec::new();
+        let mut vals = Vec::new();
+        for b in 0..vocab * hidden / 32 {
+            let d = 0.5f32 + b as f32 * 0.25;
+            bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for i in 0..32 {
+                let q = i as i8 - 16 + b as i8;
+                bytes.push(q as u8);
+                vals.push(d * q as f32);
+            }
+        }
+        let table = Tensor::new(bytes, vec![vocab, hidden], DType::Q8_0).unwrap();
+        (table, vals)
+    }
+
+    #[test]
+    fn embed_rows_q8_0_dequantizes_rows() {
+        let (vocab, hidden) = (4usize, 32usize);
+        let (table, vals) = q8_0_table(vocab, hidden);
+        let model = table_model(vocab, hidden, table);
+        let tokens = [3u32, 0, 3, 1];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    /// Rows that are not whole blocks take the whole-table fallback.
+    #[test]
+    fn embed_rows_q8_0_partial_block_rows_fall_back() {
+        let (vocab, hidden) = (4usize, 16usize);
+        let (table, vals) = q8_0_table(vocab, hidden);
+        let model = table_model(vocab, hidden, table);
+        let tokens = [1u32, 3, 2, 0];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    /// More tokens than one batch: full batches plus a short tail reuse and
+    /// then resize the scratch pair without mixing rows up.
+    #[test]
+    fn embed_rows_spans_multiple_batches() {
+        let (model, vals) = bf16_table_model();
+        let tokens: Vec<u32> = (0..EMBED_BATCH_ROWS * 2 + 7)
+            .map(|i| ((i * 7) % 10) as u32)
+            .collect();
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, 8, &tokens)
+        );
     }
 
     #[test]
