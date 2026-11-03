@@ -49,8 +49,8 @@ pub struct ServerConfig {
     /// ignored. `max_context_len` and `use_gpu` feed the Jev runtime.
     pub jev: Option<String>,
     /// Requests allowed to wait behind the running one in Jev mode. `None`
-    /// (or `0`) means [`crate::config::DEFAULT_JEV_QUEUE_DEPTH`]; the chat
-    /// queue's `max_queue_depth` does not apply to Jev.
+    /// means [`crate::config::DEFAULT_JEV_QUEUE_DEPTH`] and `0` means none
+    /// (503 while busy); the chat queue's `max_queue_depth` does not apply.
     pub jev_max_queue_depth: Option<usize>,
     #[cfg(feature = "rag")]
     pub rag_database_url: Option<String>,

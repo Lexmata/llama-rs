@@ -59,6 +59,8 @@ pub use config::{
     RopeScalingType, RopeType, ScoringFunc, SwigluClampConfig, TokenMixer, TopkMethod,
     V4AttnConfig, V41AttnConfig,
 };
+#[cfg(test)]
+pub(crate) use config::{QsaConfig, Qwen4ExpConfig};
 pub use csa2::{
     Csa2Compressor, Csa2CompressorState, Csa2Indexer, Csa2IndexerConfig, Csa2WindowCache,
     SharedAttentionRuntime, csa2_attend, csa2_grouped_o, csa2_rope_in_place,
@@ -182,21 +184,17 @@ impl KVCache {
         max_seq_len: usize,
         kv_source_layer: Vec<usize>,
     ) -> Self {
+        let plan = plan_kv_slots(layer_configs.len(), &kv_source_layer, &[], |i| {
+            layer_configs.get(i).map(heterogeneous_kv_dims)
+        });
         let first = &layer_configs[0];
-        let defaults = (first.num_kv_heads, first.head_dim);
-        let dims = |i: usize| {
-            (kv_source_layer[i] == i).then(|| {
-                let cfg = &layer_configs[i];
-                (cfg.num_kv_heads, cfg.head_dim, cfg.head_dim)
-            })
-        };
-        let owned: Vec<_> = (0..layer_configs.len()).map(dims).collect();
+        let defaults = first_allocated(&plan).unwrap_or((first.num_kv_heads, first.head_dim));
         Self::allocate(
             layer_configs.len(),
             max_seq_len,
             kv_source_layer,
             defaults,
-            |i| owned[i],
+            |i| plan[i],
         )
     }
 
@@ -496,6 +494,29 @@ fn kv_slot_plan(config: &ModelConfig, skip: &[bool]) -> Vec<Option<(usize, usize
         .attention_layer_configs
         .as_ref()
         .map_or(config.num_layers, Vec::len);
+    plan_kv_slots(layers, &mapping, skip, |i| {
+        match config.attention_layer_configs {
+            Some(ref l) => l.get(i).map(heterogeneous_kv_dims),
+            None => Some((config.num_kv_heads, config.key_length, config.value_length)),
+        }
+    })
+}
+
+/// `(num_kv_heads, key_dim, value_dim)` of a heterogeneous layer: V is the
+/// layer's `head_dim` wide, as `load_full_attention` builds it.
+fn heterogeneous_kv_dims(l: &AttentionLayerConfig) -> (usize, usize, usize) {
+    (l.num_kv_heads, l.head_dim, l.head_dim)
+}
+
+/// The slot rule behind every KV cache: slot `i` gets `dims(i)` when layer
+/// `i` owns it (`mapping[i] == i`) and some layer reading it is not marked
+/// in `skip`; otherwise `None`. One pass over `mapping`.
+fn plan_kv_slots(
+    layers: usize,
+    mapping: &[usize],
+    skip: &[bool],
+    dims: impl Fn(usize) -> Option<(usize, usize, usize)>,
+) -> Vec<Option<(usize, usize, usize)>> {
     let mut needed = vec![false; layers];
     for (j, &slot) in mapping.iter().enumerate().take(layers) {
         if !skip.get(j).copied().unwrap_or(false)
@@ -506,15 +527,21 @@ fn kv_slot_plan(config: &ModelConfig, skip: &[bool]) -> Vec<Option<(usize, usize
     }
     (0..layers)
         .map(|i| {
-            if mapping.get(i).copied() != Some(i) || !needed[i] {
-                return None;
-            }
-            match config.attention_layer_configs {
-                Some(ref l) => l.get(i).map(|l| (l.num_kv_heads, l.head_dim, l.head_dim)),
-                None => Some((config.num_kv_heads, config.key_length, config.value_length)),
+            if mapping.get(i).copied() == Some(i) && needed[i] {
+                dims(i)
+            } else {
+                None
             }
         })
         .collect()
+}
+
+/// `(num_kv_heads, key_dim)` of the first slot in `plan` that allocates.
+fn first_allocated(plan: &[Option<(usize, usize, usize)>]) -> Option<(usize, usize)> {
+    plan.iter()
+        .flatten()
+        .next()
+        .map(|&(heads, k, _)| (heads, k))
 }
 
 /// Bytes the f32 KV cache [`build_kv_cache_skipping`] allocates per
@@ -560,12 +587,7 @@ fn build_kv_cache_skipping(config: &ModelConfig, skip: &[bool]) -> KVCache {
     let plan = kv_slot_plan(config, skip);
     // Uniform parameters come from the first slot that allocates (layer 0
     // may be a recurrent placeholder), else from the config.
-    let defaults = plan
-        .iter()
-        .flatten()
-        .next()
-        .map(|&(heads, k, _)| (heads, k))
-        .unwrap_or((config.num_kv_heads, config.key_length));
+    let defaults = first_allocated(&plan).unwrap_or((config.num_kv_heads, config.key_length));
     KVCache::allocate(
         plan.len(),
         config.max_seq_len,

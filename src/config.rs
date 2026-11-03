@@ -234,8 +234,8 @@ pub struct ServerSection {
 
     /// Requests allowed to wait behind the running one in `--jev` mode
     /// before the server answers 503. Separate from `max_queue_depth`, which
-    /// sizes the chat queue: `None` (or `0`) means
-    /// [`DEFAULT_JEV_QUEUE_DEPTH`].
+    /// sizes the chat queue: `None` means [`DEFAULT_JEV_QUEUE_DEPTH`], `0`
+    /// means no waiting (503 whenever a request is running).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub jev_max_queue_depth: Option<usize>,
 }
@@ -588,16 +588,23 @@ pub fn resolve_max_queue_depth(cli_value: Option<usize>, cfg: &Config) -> usize 
 }
 
 /// Resolve the `--jev` wait queue depth: `--max-queue-depth`, else
-/// `[server].jev_max_queue_depth`, else [`DEFAULT_JEV_QUEUE_DEPTH`]. As in
-/// [`resolve_max_queue_depth`], `0` from either source means the default.
-/// The chat key `[server].max_queue_depth` is deliberately not consulted:
-/// configs written from earlier templates set it to 64 explicitly, which
-/// would silently widen the Jev queue.
+/// `[server].jev_max_queue_depth`, else [`DEFAULT_JEV_QUEUE_DEPTH`].
+///
+/// Unlike the chat queue, `0` is honoured as given: Jev answers `503` at once
+/// instead of queueing, a real back-pressure mode behind a load balancer
+/// (the chat server's 429-everything failure does not apply, since the
+/// running request still completes). The chat key `[server].max_queue_depth`
+/// is deliberately not consulted: configs written from earlier templates set
+/// it to 64 explicitly, which would silently widen the Jev queue.
 pub fn resolve_jev_queue_depth(cli_value: Option<usize>, cfg: &Config) -> usize {
-    match cli_value.or(cfg.server.jev_max_queue_depth) {
-        None | Some(0) => DEFAULT_JEV_QUEUE_DEPTH,
-        Some(n) => n,
-    }
+    jev_queue_depth_or_default(cli_value.or(cfg.server.jev_max_queue_depth))
+}
+
+/// The one Jev queue-depth rule: a given value as is, `None` as
+/// [`DEFAULT_JEV_QUEUE_DEPTH`]. Shared by [`resolve_jev_queue_depth`] and the
+/// library's `ServerConfig::jev_max_queue_depth`.
+pub fn jev_queue_depth_or_default(value: Option<usize>) -> usize {
+    value.unwrap_or(DEFAULT_JEV_QUEUE_DEPTH)
 }
 
 /// Return the first default config file that exists on disk — the file
@@ -827,12 +834,10 @@ mod tests {
         cfg.server.jev_max_queue_depth = Some(2);
         assert_eq!(resolve_jev_queue_depth(None, &cfg), 2);
         assert_eq!(resolve_jev_queue_depth(Some(5), &cfg), 5);
-        assert_eq!(
-            resolve_jev_queue_depth(Some(0), &cfg),
-            DEFAULT_JEV_QUEUE_DEPTH
-        );
+        // An explicit 0 means "no waiters" from either source.
+        assert_eq!(resolve_jev_queue_depth(Some(0), &cfg), 0);
         cfg.server.jev_max_queue_depth = Some(0);
-        assert_eq!(resolve_jev_queue_depth(None, &cfg), DEFAULT_JEV_QUEUE_DEPTH);
+        assert_eq!(resolve_jev_queue_depth(None, &cfg), 0);
         // The shipped template parses, keeps the chat key and leaves the Jev
         // key unset.
         let parsed: Config = toml::from_str(example_config()).unwrap();

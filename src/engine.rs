@@ -142,15 +142,39 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 /// attention caches windowed slots that are cheaper than dense. V4 is therefore
 /// under-granted context rather than over-granted — the safe direction, but not
 /// exact. Making it exact means teaching this function the V4 cache shape.
-pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig, recurrent: &[bool]) -> u64 {
+pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig, recurrent: &[bool], use_gpu: bool) -> u64 {
+    const F32: u64 = 4;
     if cfg.mla.is_active() {
-        const F32: u64 = 4;
         let per_layer =
             cfg.num_heads as u64 * (cfg.mla.qk_head_dim() + cfg.mla.v_head_dim) as u64 * F32;
         return per_layer * cfg.num_layers as u64;
     }
+    if let Some(q) = &cfg.qwen4exp {
+        // Qwen4Exp never allocates the generic KV cache: each attention
+        // (non-recurrent) layer owns a `Qwen4ExpCache` with K, V and the QSA
+        // indexer keys (`[max_seq, index_head_dim]`, width 1 on a dense layer).
+        let index_head_dim = cfg.qsa.as_ref().map_or(1, |qsa| qsa.index_head_dim.max(1));
+        return (0..cfg.num_layers)
+            .filter(|&i| !q.recurrent_layers.get(i).copied().unwrap_or(false))
+            .map(|i| {
+                let idx = if q.compress_ratios.get(i).copied().unwrap_or(0) != 0 {
+                    index_head_dim
+                } else {
+                    1
+                };
+                (cfg.num_kv_heads * (cfg.key_length + cfg.value_length) + idx) as u64 * F32
+            })
+            .sum();
+    }
     // Dense caches (uniform and heterogeneous) are sized by the same plan the
-    // allocator uses, so the estimate cannot drift from the allocation.
+    // CPU allocator uses. The CUDA engine allocates a K/V pair for every
+    // attention layer and does not share slots, so on the GPU path the
+    // `kv_source_layer` sharing is dropped from the plan.
+    if use_gpu && cfg.kv_source_layer.is_some() {
+        let mut unshared = cfg.clone();
+        unshared.kv_source_layer = None;
+        return crate::model::kv_cache_bytes_per_position(&unshared, recurrent);
+    }
     crate::model::kv_cache_bytes_per_position(cfg, recurrent)
 }
 
@@ -246,6 +270,7 @@ fn clamp_context_len<S: crate::model::ModelSource>(
         requested,
         available_memory_for_kv(use_gpu),
         &recurrent,
+        use_gpu,
     );
     Ok(())
 }
@@ -260,9 +285,10 @@ fn clamp_context_len_with(
     requested: Option<usize>,
     available: u64,
     recurrent: &[bool],
+    use_gpu: bool,
 ) {
     let model_max = cfg.max_seq_len;
-    let per_position = kv_bytes_per_position(cfg, recurrent);
+    let per_position = kv_bytes_per_position(cfg, recurrent, use_gpu);
     let effective = effective_context_len(requested, model_max, per_position, available);
     if effective < model_max {
         tracing::info!(
@@ -4019,7 +4045,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            kv_bytes_per_position(&cfg, &[]),
+            kv_bytes_per_position(&cfg, &[], false),
             32 * 2 * 8 * 128 * 4,
             "must size on key_length (128), not head_dim (64)"
         );
@@ -4036,16 +4062,74 @@ mod tests {
             value_length: 256,
             ..Default::default()
         };
-        assert_eq!(kv_bytes_per_position(&cfg, &[]), 4 * 2 * (128 + 256) * 4);
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], false),
+            4 * 2 * (128 + 256) * 4
+        );
         let hybrid = [true, true, true, false];
-        assert_eq!(kv_bytes_per_position(&cfg, &hybrid), 2 * (128 + 256) * 4);
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &hybrid, false),
+            2 * (128 + 256) * 4
+        );
         // The estimate is exactly what a context of that length allocates.
         let mut one = cfg.clone();
         one.max_seq_len = 1;
         assert_eq!(
-            kv_bytes_per_position(&cfg, &hybrid),
+            kv_bytes_per_position(&cfg, &hybrid, false),
             crate::model::kv_cache_bytes(&one, &hybrid)
         );
+    }
+
+    /// The CUDA engine allocates every attention layer's K/V and ignores
+    /// `kv_source_layer`, so the GPU estimate must not discount shared slots.
+    #[test]
+    fn the_gpu_estimate_prices_shared_slots() {
+        let layer = |kv_heads: usize, head_dim: usize| crate::model::AttentionLayerConfig {
+            layer_type: crate::model::AttentionLayerType::Global,
+            head_dim,
+            num_kv_heads: kv_heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: head_dim,
+            sliding_window: 0,
+        };
+        let cfg = ModelConfig {
+            num_layers: 3,
+            attention_layer_configs: Some(vec![layer(8, 128), layer(8, 128), layer(4, 64)]),
+            kv_source_layer: Some(vec![0, 0, 2]),
+            ..Default::default()
+        };
+        let cpu = 2 * 8 * 128 * 4 + 2 * 4 * 64 * 4;
+        assert_eq!(kv_bytes_per_position(&cfg, &[], false), cpu);
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], true),
+            cpu + 2 * 8 * 128 * 4
+        );
+    }
+
+    /// Qwen4Exp keeps K, V and the QSA indexer keys per attention layer in
+    /// its own cache; recurrent layers have none.
+    #[test]
+    fn the_qwen4exp_estimate_prices_its_own_attention_cache() {
+        let cfg = ModelConfig {
+            num_layers: 4,
+            num_kv_heads: 2,
+            key_length: 16,
+            value_length: 16,
+            qsa: Some(crate::model::QsaConfig {
+                index_n_heads: 4,
+                index_head_dim: 32,
+                index_top_k: 64,
+            }),
+            qwen4exp: Some(crate::model::Qwen4ExpConfig {
+                recurrent_layers: vec![true, false, true, false],
+                compress_ratios: vec![0, 4, 0, 0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Layer 1: K+V plus a 32-wide indexer; layer 3: K+V plus width 1.
+        let expect = ((2 * 32 + 32) + (2 * 32 + 1)) * 4;
+        assert_eq!(kv_bytes_per_position(&cfg, &[], false), expect);
     }
 
     /// A heterogeneous cache allocates only for layers that OWN their slot
@@ -4070,7 +4154,7 @@ mod tests {
             ..Default::default()
         };
         let expect = 2 * 8 * 128 * 4 + 2 * 4 * 64 * 4;
-        assert_eq!(kv_bytes_per_position(&cfg, &[]), expect);
+        assert_eq!(kv_bytes_per_position(&cfg, &[], false), expect);
     }
 
     /// A degenerate config (no layers, or no KV dims) yields a zero
@@ -4108,7 +4192,7 @@ mod tests {
             key_length: 128,
             ..Default::default()
         };
-        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB, &[]);
+        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB, &[], false);
         assert_eq!(
             cfg.max_seq_len, 4096,
             "an explicit request must be written back"
@@ -4118,7 +4202,7 @@ mod tests {
             max_seq_len: MILLION_CTX,
             ..Default::default()
         };
-        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4, &[]);
+        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4, &[], false);
         assert_eq!(
             opted_out.max_seq_len, MILLION_CTX,
             "--ctx-len 0 must leave the model maximum untouched"
@@ -4154,8 +4238,8 @@ mod tests {
         );
         assert!(!dense.mla.is_active(), "dense fixture must not be MLA");
 
-        let dense_cost = kv_bytes_per_position(&dense, &[]);
-        let mla_cost = kv_bytes_per_position(&mla, &[]);
+        let dense_cost = kv_bytes_per_position(&dense, &[], false);
+        let mla_cost = kv_bytes_per_position(&mla, &[], false);
         assert_eq!(dense_cost, 32 * 2 * 8 * 128 * 4);
         assert_eq!(mla_cost, 32 * 128 * (192 + 128) * 4);
         assert!(
