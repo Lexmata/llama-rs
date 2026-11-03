@@ -1329,10 +1329,8 @@ impl GpuOnlyInference {
         let deltanet_config = if layer_meta.iter().any(|m| m.is_deltanet) {
             crate::model::deltanet_config_from_source(source)
                 .map(crate::model::deltanet::RecurrentConfig::DeltaNet)
-        } else if let Some(m2) = mamba2_config {
-            Some(crate::model::deltanet::RecurrentConfig::Mamba2(m2))
         } else {
-            None
+            mamba2_config.map(crate::model::deltanet::RecurrentConfig::Mamba2)
         };
 
         let mut engine = Self::assemble(
@@ -4045,8 +4043,10 @@ mod tests {
     fn gguf_f32(file: &crate::gguf::GgufFile, name: &str) -> Vec<f32> {
         file.tensor_data(name)
             .unwrap_or_else(|| panic!("missing {name}"))
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
             .collect()
     }
 
