@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Local Jev-compatible endpoint.** `llama-rs-server --jev [REPO_OR_DIR]` (default `autotrust/JEV-9B`) serves `POST /v1/systemone` and `GET /health` instead of the chat API. It answers `noul`, `choice` and `score` questions from one prefill pass per question: the last token's final-norm hidden state goes through the checkpoint's 24-slot decision head (`head.safetensors`), the slots for the question kind are divided by the fitted per-kind temperature from `calibration.json`, and a softmax gives the probabilities. Prompts use the model card's `bare-v1` template (no chat template, no BOS); prompts over 1,024 tokens are truncated in the state only (first 60 % / last 40 %). Answers come back both nested under `answers` (the published SystemOne shape) and copied to the top level under each question name; the names `id`, `object`, `created`, `model`, `answers` and `usage` are reserved and rejected with a 400. Score questions with a level count other than 6 rescale the model's 0–5 distribution linearly onto the caller's levels (an approximation). Any API key is accepted. `--gpu` and `--ctx-len` apply. JEV-9B is an independent community distillation, not TypeSafe's Jev. Library API: `llama_rs::jev` (`JevRuntime::load`, `protocol`, `prompt`, `head`, `answer`).
+- **Qwen3.5 SafeTensors** (`model_type` `qwen3_5_text`, `Qwen3_5ForCausalLM`): hybrid gated DeltaNet + gated full attention with partial RoPE that rotates the *first* `partial_rotary_factor` of each head (read from `rope_parameters` when the top-level key is null). Parity-tested against HuggingFace `transformers` on a tiny committed fixture (`tests/fixtures/qwen35/hf_reference/`).
+- **PEFT LoRA merge at load** (`model::lora_merge`: `PeftLora`, `LoraMergedSource`): a PEFT `adapter/` (`adapter_config.json` + `adapter_model.safetensors`) is merged into the base weights as they load, `W += (alpha / r) · B @ A`, rounded once to the base dtype. rsLoRA, DoRA and bias adapters are refused. Matches `transformers` + `peft` on the fixture.
+- **CUDA bf16-resident weights** with `matvec_bf16` / batched `matvec_bf16_rows` kernels, and a **streaming, hidden-only CUDA engine** (`GpuOnlyInference::from_source` with `GpuOnlyOptions { keep_bf16, hidden_only }`): layers are merged and uploaded one at a time so the host never holds the whole model, no LM head is uploaded, and prompts are prefilled in 16-token chunks (batched bf16 matvec, `flash_attention_rows` for causal attention over a chunk, and a block-parallel `deltanet_recurrent`).
+
+### Changed
+
+- **`llama-rs download` / `HfClient::download_safetensors_bundle` fetches only root-level files.** Only the root `.safetensors` shards, the sharding index and the root `config.json` / tokenizer files are downloaded; files in sub-directories (for example a PEFT `adapter/` or `original/` duplicates) are no longer pulled in by the bundle. Fetch those explicitly with `download_file`.
+- **CUDA partial RoPE now rotates the same side as the CPU path for every model.** The device kernels previously always rotated the trailing dimensions; they now follow the model's `rope_partial_at_end` like the CPU forward does. This changes CUDA output for Phi-2-style and other non-Qwen3Next partial-RoPE models (it now matches CPU).
+- CPU embedding lookup gathers only the requested token rows instead of dequantizing the whole table on each call.
+- NVRTC finds `cuda_fp16.h` under `$CUDA_HOME/include`, then `$CUDA_PATH/include`, before the built-in toolkit locations, so kernels compile against a non-standard CUDA install.
+
+### Fixed
+
+- CUDA dense FFN: the `ffn_down` scratch buffer was sized to the hidden size but holds the intermediate-size gate·up product, so any dense FFN with `intermediate_size > hidden_size` wrote past it. It is now sized to the larger of the two.
+- CUDA engine: Mamba2 recurrent state is cleared on `reset`, so a new sequence no longer starts from the previous one's state.
+
 ## [0.23.1] - 2026-09-21
 
 ### Fixed

@@ -287,6 +287,7 @@ llama-rs info model.onnx
 | Qwen3 | ✅ | Dense model with QK norm, partial RoPE |
 | Qwen3Moe | ✅ | MoE with top-k expert routing |
 | Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers |
+| Qwen3.5 (`qwen3_5_text`) | ✅ | Gated DeltaNet + gated attention hybrid, partial RoPE; SafeTensors with optional PEFT LoRA merge at load; CPU and CUDA (streaming hidden-only bf16 engine). Used by `llama-rs-server --jev` (JEV-9B) |
 | Mixtral | ✅ | MoE with top-2 expert routing |
 | TinyLlama | ✅ | GQA support |
 | DeepSeek-Coder | ✅ | Linear RoPE scaling |
@@ -667,6 +668,31 @@ Prompts are rendered through the model's own GGUF chat template, and tool calls 
 `-n`/`--n-predict`, `-t`/`--temperature`, `--top-k`, `--top-p`, and `--repeat-penalty` take no CLI-level default — each is `Option<T>` in clap. The value actually used comes from this precedence: **CLI flag** (if passed) → **config file** (`[generation]` section, or `llama-rs init-config` for the template) → **built-in fallback** if no config file is loaded either. The built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_k` 40, `top_p` 0.95, `repeat_penalty` 1.1. `bench` follows the same precedence for its own options (`n_prompt` 512, `n_gen` 128, `repetitions` 3). There are no `-k` or `-s` short flags — `--top-k` and `--seed` are long-only.
 
 `chat` follows the same precedence with one exception: when connecting to a remote server with `--server` and no `[chat]` overrides in the config file, the built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_p` 0.9 (not 0.95) — a separate, narrower code path used only for remote chat.
+
+### Local Jev (`/v1/systemone`)
+
+`llama-rs-server --jev` serves a local, Jev-compatible `POST /v1/systemone` classification endpoint (plus `GET /health`) instead of the chat API. It needs the `server` feature, and `cuda` for `--gpu`:
+
+```bash
+cargo build --release --features "server cuda" --bin llama-rs-server
+llama-rs-server --jev --gpu --port 8787                 # default repo: autotrust/JEV-9B
+llama-rs-server --jev /path/to/JEV-9B --gpu --port 8787 # or a local checkpoint directory
+
+curl -s http://127.0.0.1:8787/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "Customer says the parcel arrived damaged and wants their money back.",
+  "questions": {"refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}}
+}'
+```
+
+`--jev` takes an optional Hugging Face repo id or local directory (default `autotrust/JEV-9B`). On first use the checkpoint (about 18 GB: the root-level SafeTensors shards, config and tokenizer, plus `adapter/`, `head.safetensors`, `calibration.json` and `judge_config.json`) is downloaded into the llama-rs cache (`~/.cache/llama-rs/models/autotrust--JEV-9B` on Linux) and reused afterwards. The PEFT adapter is merged into the base weights at load. With `--gpu` the merged layers are streamed to the GPU one at a time and kept in bf16 without the LM head; measured on an RTX 5090 Laptop (24 GB) this used about 13.2 GB of VRAM and a peak host RSS of 6.4 GiB during load (about 2.2 GiB once serving), and a warm request took about 2.2 s at ~250 prompt tokens and about 9 s (8.5–10.6 s) at the 1,024-token cap. Without `--gpu` the backbone runs on the CPU and needs at least the checkpoint's ~18 GB in free RAM (it does not fit on a 15 GB machine, so that path was not measured there). `--ctx-len` sets the inference context (at least 1,024). The model loads before the port binds; loading took about 2 minutes on the machine above.
+
+What to know:
+
+- **JEV-9B is not TypeSafe's Jev.** It is an independent community distillation published as `autotrust/JEV-9B` (a Qwen3.5 base, a LoRA adapter and a small decision head); answers approximate the hosted service and are not guaranteed to match it.
+- All three question types are supported: `noul` (yes/no probability), `choice` (2–16 options) and `score` (2–10 levels). JEV-9B was trained on 6-level scores; for any other level count the model's 0–5 distribution is rescaled linearly onto the caller's levels, which is an **approximation**.
+- Answers come back in **both shapes**: nested under `answers` (the published SystemOne shape) and copied to the top level under each question name. Because of that, the question names `id`, `object`, `created`, `model`, `answers` and `usage` are reserved and rejected with a 400 `invalid_request_error`.
+- Any `Authorization` header (or none) is accepted; keep the server on localhost or behind an authenticating proxy. Responses report `model` as `jev-9b-local`.
+- Prompts longer than 1,024 tokens are truncated in the state only, keeping its first 60 % and last 40 %.
 
 ## Performance
 

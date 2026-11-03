@@ -7,6 +7,10 @@ llama-rs-server \- standalone HTTP server with OpenAI-compatible API
 .B llama-rs-server
 [\fIOPTIONS\fR]
 \fIMODEL\fR
+.br
+.B llama-rs-server
+\fB\-\-jev\fR [\fIREPO_OR_DIR\fR]
+[\fIOPTIONS\fR]
 .SH DESCRIPTION
 Start an HTTP server that provides an OpenAI-compatible API for inference.
 This allows other applications and tools to interact with the model using
@@ -35,6 +39,16 @@ Path to TOML configuration file. Can also be set via the
 \fBLLAMA_CONFIG\fR environment variable. Without an explicit path,
 \fBllama-rs.toml\fR, \fBconfig/llama-rs.toml\fR, and \fB.llama-rs.toml\fR
 are searched in order.
+.TP
+.BR \-\-jev " [" \fIREPO_OR_DIR\fR ]
+Serve the Jev-compatible \fBPOST /v1/systemone\fR classification endpoint
+(and \fBGET /health\fR) instead of the chat API; no \fIMODEL\fR is needed.
+The optional value is a Hugging Face repo id or a local checkpoint
+directory; the default is \fBautotrust/JEV-9B\fR, downloaded (about 18 GB)
+into the llama-rs cache on first use. \fB--gpu\fR runs the backbone on CUDA
+(streamed bf16 layers, no LM head); \fB--ctx-len\fR sets the inference
+context (at least 1024). Conflicts with \fB--distributed\fR. See
+\fBJEV ENDPOINT\fR below.
 .TP
 .BR \-\-distributed " " \fICLUSTER_TOML\fR
 Serve the model pipeline-parallel across the gRPC shards named in
@@ -137,6 +151,20 @@ holds it. The model cannot be swapped afterwards: \fBPOST
 rather than silently doing nothing, because re-pointing a live cluster at
 a different checkpoint means re-loading every shard. Restart the server
 with a different cluster TOML or model instead.
+.SH JEV ENDPOINT
+With \fB--jev\fR the server loads a JEV checkpoint (Qwen3.5 base, PEFT
+adapter merged at load, 24-slot decision head) and answers
+\fBPOST /v1/systemone\fR requests: a \fBstate\fR and 1\(en10 named
+\fBquestions\fR of type \fBnoul\fR, \fBchoice\fR (2\(en16 options) or
+\fBscore\fR (2\(en10 levels), one prefill pass per question.
+JEV-9B is an independent community distillation, not TypeSafe's Jev.
+Score questions with a level count other than 6 are rescaled from the
+model's 6 levels, which is an approximation. Answers are returned both
+nested under \fBanswers\fR and copied to the top level under each question
+name, so the names \fBid\fR, \fBobject\fR, \fBcreated\fR, \fBmodel\fR,
+\fBanswers\fR and \fBusage\fR are reserved (400 invalid_request_error).
+Any API key is accepted. Prompts over 1024 tokens are truncated in the
+state only (first 60%, last 40%).
 .SH API ENDPOINTS
 .TP
 .B POST /v1/chat/completions
@@ -212,6 +240,19 @@ Use with curl:
 curl http://localhost:8080/v1/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+.fi
+.RE
+.PP
+Serve the local Jev endpoint on the GPU:
+.PP
+.RS
+.nf
+llama-rs-server --jev --gpu --port 8787
+curl http://127.0.0.1:8787/v1/systemone \\
+  -H "Content-Type: application/json" \\
+  -d '{"state":"Customer wants a refund.",
+       "questions":{"refund":{"type":"noul",
+       "instructions":"Is the customer asking for a refund?"}}}'
 .fi
 .RE
 .SH SEE ALSO
