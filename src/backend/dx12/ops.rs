@@ -473,6 +473,14 @@ pub fn attention_cached(
     scale: f32,
     kv_len: usize,
 ) -> BackendResult<()> {
+    // The shader holds a 256-wide head and reads V with the key stride, so
+    // wider heads and a value width different from the key width take the
+    // exact host kernel instead.
+    if q.shape().last().copied().unwrap_or(0) > 256
+        || v_cache.shape().last() != k_cache.shape().last()
+    {
+        return crate::backend::cpu::ops::attention_cached(q, k_cache, v_cache, out, scale, kv_len);
+    }
     let q_data = q.as_f32()?;
     let k_data = k_cache.as_f32()?;
     let v_data = v_cache.as_f32()?;

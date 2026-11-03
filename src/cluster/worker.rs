@@ -301,7 +301,6 @@ impl Peer for WorkerService {
             tokio::sync::mpsc::channel::<Result<proto::TokenChunk, Status>>(CHUNK_BUFFER);
 
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
             let mut emit = |id: u32| -> bool {
                 tokens_generated.fetch_add(1, Ordering::Relaxed);
                 tx.blocking_send(Ok(proto::TokenChunk {
@@ -312,7 +311,12 @@ impl Peer for WorkerService {
                 .is_ok()
             };
 
-            match engine.generate_ids(&req.token_ids, sampling, &mut emit) {
+            let outcome = engine.generate_ids(&req.token_ids, sampling, &mut emit);
+            // Free the single sequence slot BEFORE the final chunk: the
+            // router releases its permit as soon as it sees `done`, so a
+            // guard still held here would refuse the next request it sends.
+            drop(guard);
+            match outcome {
                 Ok(reason) => {
                     let _ = tx.blocking_send(Ok(proto::TokenChunk {
                         token_id: 0,

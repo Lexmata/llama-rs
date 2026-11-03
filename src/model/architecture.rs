@@ -784,22 +784,27 @@ impl Architecture {
     pub fn uses_gelu(&self) -> bool {
         matches!(
             self,
+            // Phi-3, PhiMoE and StableLM default to `silu` in transformers.
             Self::Phi2
-                | Self::Phi3
-                | Self::PhiMoe
                 | Self::GPT2
                 | Self::GPTJ
                 | Self::GPTNeoX
                 | Self::BLOOM
                 | Self::OPT
                 | Self::Falcon
-                | Self::StableLM
                 | Self::Bert
                 | Self::ModernBert
                 | Self::StarCoder
                 | Self::StarCoder2
                 | Self::CodeShell
                 | Self::Refact
+                // Every Gemma generation's transformers config defaults to
+                // `gelu_pytorch_tanh` (checked by instantiating each class).
+                | Self::Gemma
+                | Self::Gemma2
+                | Self::Gemma3
+                | Self::Gemma3N
+                | Self::GemmaEmbedding
                 | Self::Gemma4
         )
     }

@@ -17,8 +17,9 @@ fn is_batched_expert_internal(internal_name: &str) -> bool {
 ///
 /// Scoped deliberately narrow: the MLA family (DeepSeek V2/V3, Kimi K2) plus
 /// the specific non-MLA Qwen-MoE variants verified to share this exact HF
-/// naming (Qwen2-MoE, Qwen3-MoE). Do NOT widen this to `architecture.is_moe()`
-/// generally — that set also includes Mixtral, Dbrx, GLM4Moe, and others
+/// naming (Qwen2-MoE, Qwen3-MoE, and Qwen3Next, whose hub checkpoints use
+/// the same per-expert / `shared_expert` / `shared_expert_gate` names). Do NOT
+/// widen this to `architecture.is_moe()` generally — that set also includes Mixtral, Dbrx, GLM4Moe, and others
 /// with their own (different) HF naming conventions that were never
 /// correctly served by `map_deepseek_expert` and would silently mismatch if
 /// routed through it.
@@ -26,7 +27,7 @@ fn uses_deepseek_style_expert_naming(architecture: Architecture) -> bool {
     architecture.uses_mla()
         || matches!(
             architecture,
-            Architecture::Qwen2Moe | Architecture::Qwen3Moe
+            Architecture::Qwen2Moe | Architecture::Qwen3Moe | Architecture::Qwen3Next
         )
 }
 
@@ -108,6 +109,21 @@ impl TensorNameMapper {
                 // deliberately skipped rather than falling through to the
                 // generic matcher, which could map them onto an unrelated
                 // internal slot.
+                continue;
+            }
+
+            // Qwen3Next's DeltaNet block and transformers-5 fused experts.
+            // The fused sources register their split companion against the
+            // same HF name so `to_hf` resolves either half; the hub's
+            // per-expert names fall through to the DeepSeek arm below.
+            if architecture == Architecture::Qwen3Next
+                && let Some(internal) = crate::safetensors::qwen3next::map_hf_to_internal(hf_name)
+            {
+                if let Some(extra) = crate::safetensors::qwen3next::companion(&internal) {
+                    internal_to_hf.insert(extra, hf_name.clone());
+                }
+                hf_to_internal.insert(hf_name.clone(), internal.clone());
+                internal_to_hf.insert(internal, hf_name.clone());
                 continue;
             }
 
