@@ -60,6 +60,16 @@ pub trait ModelSource {
     /// reporting a missing tensor the checkpoint never lacked.
     fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>>;
 
+    /// Whether the checkpoint has `name`, without reading its data.
+    ///
+    /// The default loads the tensor and drops it, which is correct but
+    /// costly; sources that can answer from a header or index override it.
+    /// Like [`ModelSource::try_load_tensor`], `Err` means the question could
+    /// not be answered, never "absent".
+    fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+        Ok(self.try_load_tensor(name)?.is_some())
+    }
+
     /// Streaming configuration for this source. Defaults to a disabled
     /// static config; formats that don't support streaming never need to
     /// override this.
@@ -3349,6 +3359,10 @@ impl ModelSource for ModelLoader {
         // GGUF has no block-scale companions, so absence is the only way
         // this can fail to produce a tensor.
         self.gguf_try_load_tensor(name)
+    }
+
+    fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+        Ok(self.gguf.data.get_tensor_resolved(name).is_some())
     }
 
     fn streaming_config(&self) -> &StreamingConfig {

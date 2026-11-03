@@ -130,6 +130,15 @@ impl PeftLora {
                     "adapter key {key} (base tensor {hf_name}) maps to no internal tensor"
                 ))
             })?;
+            if is_routed_expert(&internal) {
+                // Routed experts are served through lazy per-expert specs and
+                // the expert store, which never pass through the merge; many
+                // HF expert tensors also collapse into one batched tensor.
+                return Err(cfg_err(format!(
+                    "adapter key {key} targets routed-expert tensor {internal}; \
+                     LoRA on MoE experts is not supported"
+                )));
+            }
             let info = st
                 .tensor_info(key)
                 .ok_or_else(|| cfg_err(format!("adapter tensor {key} has no header entry")))?;
@@ -214,6 +223,12 @@ impl PeftLora {
             None => Ok(base),
         }
     }
+}
+
+/// Whether `internal` is a batched routed-expert tensor
+/// (`blk.L.ffn_{gate,up,down,gate_up}_exps.weight` and friends).
+fn is_routed_expert(internal: &str) -> bool {
+    internal.contains("_exps.") || internal.ends_with("_exps")
 }
 
 /// Split `base_model.model.<hf>.lora_{A,B}.weight` into (is_a, `<hf>.weight`).
@@ -316,9 +331,12 @@ pub struct LoraMergedSource<'a> {
 
 impl<'a> LoraMergedSource<'a> {
     /// Wrap `inner`, verifying every adapter target exists in it.
+    ///
+    /// Existence is checked with [`ModelSource::has_tensor`], so no weight
+    /// data is read here; each target is loaded once, when the model asks.
     pub fn new(inner: &'a dyn ModelSource, lora: &'a PeftLora) -> ModelResult<Self> {
         for name in lora.target_names() {
-            if inner.try_load_tensor(name)?.is_none() {
+            if !inner.has_tensor(name)? {
                 return Err(ModelError::MissingTensor(format!(
                     "adapter targets {name}, which the base model does not have"
                 )));
@@ -357,10 +375,16 @@ impl ModelSource for LoraMergedSource<'_> {
         }
     }
 
+    fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+        self.inner.has_tensor(name)
+    }
+
     fn streaming_config(&self) -> &super::streaming::StreamingConfig {
         self.inner.streaming_config()
     }
 
+    // Delegating the expert paths cannot bypass the merge: `PeftLora::load`
+    // refuses adapters that target routed-expert tensors.
     fn expert_store(&self) -> Option<std::sync::Arc<super::streaming::ExpertStore>> {
         self.inner.expert_store()
     }
@@ -435,7 +459,20 @@ mod tests {
     struct Mock {
         config: ModelConfig,
         w: Tensor,
+        loads: std::cell::Cell<usize>,
     }
+
+    impl Mock {
+        fn new(w: Tensor) -> Self {
+            Self {
+                config: ModelConfig::default(),
+                w,
+                loads: std::cell::Cell::new(0),
+            }
+        }
+    }
+
+    const Q_NAME: &str = "blk.0.attn_q.weight";
 
     impl ModelSource for Mock {
         fn config(&self) -> &ModelConfig {
@@ -452,12 +489,21 @@ mod tests {
                 .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
         }
         fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
-            if name == "blk.0.attn_q.weight" {
+            self.loads.set(self.loads.get() + 1);
+            if name == Q_NAME {
                 Ok(Some(self.w.clone()))
             } else {
                 Ok(None)
             }
         }
+        fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+            Ok(name == Q_NAME)
+        }
+    }
+
+    fn bf16_tensor(vals: &[f32], shape: Vec<usize>) -> Tensor {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| bf(*v)).collect();
+        Tensor::new(bytes, shape, DType::BF16).unwrap()
     }
 
     #[test]
@@ -470,12 +516,7 @@ mod tests {
 
         // HF [out=2, in=3] bytes, internal shape [in=3, out=2].
         let w = [0.1f32, -0.2, 0.3, 0.4, -0.5, 0.6];
-        let bytes: Vec<u8> = w.iter().flat_map(|v| bf(*v)).collect();
-        let base = Tensor::new(bytes, vec![3, 2], DType::BF16).unwrap();
-        let src = Mock {
-            config: ModelConfig::default(),
-            w: base,
-        };
+        let src = Mock::new(bf16_tensor(&w, vec![3, 2]));
         let merged_src = LoraMergedSource::new(&src, &lora).unwrap();
         let got = merged_src.load_tensor("blk.0.attn_q.weight").unwrap();
         assert_eq!(got.shape(), &[3, 2]);
@@ -500,6 +541,121 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// One element where rounding once (`bf16(w + delta)`) and rounding the
+    /// delta first (`bf16(w + bf16(delta))`) disagree: at w = 1 the bf16 ulp
+    /// is 2^-7, and delta = 2^-8 + 2^-17 is just over half an ulp, but
+    /// bf16(delta) = 2^-8 is exactly half, which ties to even (back to 1).
+    #[test]
+    fn merge_rounds_once_not_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        // scale = alpha / r = 2; delta = 2 * b * a.
+        let b = 2f32.powi(-9) + 2f32.powi(-18);
+        write_adapter(
+            dir.path(),
+            &cfg(""),
+            &[(Q_A, vec![1, 1], vec![1.0]), (Q_B, vec![1, 1], vec![b])],
+        );
+        let lora = PeftLora::load(dir.path(), Architecture::Qwen35).unwrap();
+        let src = Mock::new(bf16_tensor(&[1.0], vec![1, 1]));
+        let merged = LoraMergedSource::new(&src, &lora).unwrap();
+        let got = bf16_to_f32(merged.load_tensor(Q_NAME).unwrap().data())[0];
+
+        let delta = 2.0 * b;
+        let single = bf16::from_f32(1.0 + delta).to_f32();
+        let double = bf16::from_f32(1.0 + bf16::from_f32(delta).to_f32()).to_f32();
+        assert_ne!(single, double, "test values must separate the two rules");
+        assert_eq!(single, 1.0 + 2f32.powi(-7));
+        assert_eq!(got, single);
+    }
+
+    /// Construction checks target existence from metadata only; each target
+    /// is read once, when the model loads it.
+    #[test]
+    fn new_does_not_load_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        simple_adapter(dir.path(), "");
+        let lora = PeftLora::load(dir.path(), Architecture::Qwen35).unwrap();
+        let src = Mock::new(bf16_tensor(&[0.0; 6], vec![3, 2]));
+        let merged = LoraMergedSource::new(&src, &lora).unwrap();
+        assert_eq!(src.loads.get(), 0, "new() must not read tensor data");
+        assert!(merged.has_tensor(Q_NAME).unwrap());
+        assert_eq!(src.loads.get(), 0);
+        merged.load_tensor(Q_NAME).unwrap();
+        assert_eq!(src.loads.get(), 1);
+    }
+
+    #[test]
+    fn new_rejects_missing_target() {
+        let dir = tempfile::tempdir().unwrap();
+        write_adapter(
+            dir.path(),
+            &cfg(""),
+            &[
+                (
+                    "base_model.model.model.layers.0.self_attn.k_proj.lora_A.weight",
+                    vec![1, 3],
+                    vec![1.0; 3],
+                ),
+                (
+                    "base_model.model.model.layers.0.self_attn.k_proj.lora_B.weight",
+                    vec![2, 1],
+                    vec![1.0; 2],
+                ),
+            ],
+        );
+        let lora = PeftLora::load(dir.path(), Architecture::Qwen35).unwrap();
+        let src = Mock::new(bf16_tensor(&[0.0; 6], vec![3, 2]));
+        let err = LoraMergedSource::new(&src, &lora).err().unwrap();
+        assert!(err.to_string().contains("blk.0.attn_k.weight"), "{err}");
+        assert_eq!(src.loads.get(), 0);
+    }
+
+    #[test]
+    fn load_rejects_adapter_bias() {
+        for bias in ["all", "lora_only"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_adapter(
+                dir.path(),
+                &format!(r#"{{"r":1,"lora_alpha":2,"bias":"{bias}"}}"#),
+                &[
+                    (Q_A, vec![1, 3], vec![0.5, -1.25, 2.0]),
+                    (Q_B, vec![2, 1], vec![0.75, -0.3]),
+                ],
+            );
+            let err = PeftLora::load(dir.path(), Architecture::Qwen35)
+                .err()
+                .unwrap_or_else(|| panic!("bias {bias} must be rejected"));
+            assert!(err.to_string().contains("bias"), "{err}");
+        }
+    }
+
+    /// Routed experts load through lazy per-expert specs that bypass the
+    /// merge, so an adapter targeting them is refused up front.
+    #[test]
+    fn load_rejects_expert_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        write_adapter(
+            dir.path(),
+            &cfg(""),
+            &[
+                (
+                    "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_A.weight",
+                    vec![1, 3],
+                    vec![1.0; 3],
+                ),
+                (
+                    "base_model.model.model.layers.0.mlp.experts.0.gate_proj.lora_B.weight",
+                    vec![2, 1],
+                    vec![1.0; 2],
+                ),
+            ],
+        );
+        let err = PeftLora::load(dir.path(), Architecture::Qwen3Moe)
+            .err()
+            .expect("expert-target adapter must be rejected");
+        assert!(err.to_string().contains("expert"), "{err}");
     }
 
     #[test]

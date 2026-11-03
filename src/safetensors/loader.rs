@@ -876,6 +876,20 @@ impl ModelSource for SafeTensorsLoader {
         }
     }
 
+    fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+        // Qwen4Exp splits fused sources and batched experts gather many HF
+        // tensors; neither is a plain header lookup, so ask the full path.
+        if self.architecture == Architecture::Qwen4Exp || self.is_batched_expert_tensor(name) {
+            return Ok(self.try_load_tensor(name)?.is_some());
+        }
+        // Every other tensor (the Qwen3.5 transformed ones included) is
+        // resolved exactly as `load_tensor` does: name map, then header.
+        Ok(self
+            .name_mapper
+            .to_hf(name)
+            .is_some_and(|hf| self.files.tensor_info(hf).is_some()))
+    }
+
     fn streaming_config(&self) -> &StreamingConfig {
         &self.streaming
     }
@@ -1515,6 +1529,40 @@ pub(crate) mod tests {
 
         let loader = SafeTensorsLoader::load(dir_path).unwrap();
         assert!(loader.load_tensor("nonexistent.weight").is_err());
+    }
+
+    /// `has_tensor` answers from the header alone and agrees with
+    /// `try_load_tensor` on presence and absence.
+    #[test]
+    fn has_tensor_matches_try_load_without_reading() {
+        let dir = TempDir::new().unwrap();
+        write_config_json(dir.path(), "llama");
+        write_safetensors_file(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", vec![8, 64], &vec![0.0; 512]),
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    vec![64, 64],
+                    &vec![0.0; 64 * 64],
+                ),
+            ],
+        );
+        let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+        for name in [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "nonexistent.weight",
+        ] {
+            assert_eq!(
+                loader.has_tensor(name).unwrap(),
+                loader.try_load_tensor(name).unwrap().is_some(),
+                "{name}"
+            );
+        }
+        assert!(loader.has_tensor("blk.0.attn_q.weight").unwrap());
+        assert!(!loader.has_tensor("blk.0.attn_k.weight").unwrap());
     }
 
     #[test]
