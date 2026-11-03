@@ -47,8 +47,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint q_base = head * (uint)head_dim;
 
     for (uint kv_pos = 0; kv_pos < (uint)kv_len; kv_pos++) {
-        // Sliding-window masking: the current token is at kv_len - 1.
-        if (sliding_window > 0 && (int)(kv_len - 1 - kv_pos) > sliding_window) {
+        // Sliding-window masking: the current token is at kv_len - 1; a
+        // window of w keeps the last w keys, the current one included.
+        if (sliding_window > 0 && (int)(kv_len - 1 - kv_pos) >= sliding_window) {
             continue;
         }
         float local_dot = 0.0;

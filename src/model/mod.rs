@@ -84,6 +84,7 @@ pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 pub use llama::LlamaModel;
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
+pub(crate) use loader::gguf_rope_type;
 pub(crate) use loader::resolve_deepseek4_arch;
 pub use loader::{
     HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
@@ -140,12 +141,25 @@ pub struct KVCache {
 }
 
 impl KVCache {
-    /// Create a new KV cache
+    /// Create a new KV cache whose V heads are as wide as its K heads.
     pub fn new(
         num_layers: usize,
         num_kv_heads: usize,
         max_seq_len: usize,
         head_dim: usize,
+    ) -> Self {
+        Self::with_value_dim(num_layers, num_kv_heads, max_seq_len, head_dim, head_dim)
+    }
+
+    /// Create a new KV cache with K heads `head_dim` wide and V heads
+    /// `value_dim` wide (they differ for a layer whose value width is not its
+    /// key width; the attention writes and reads V with `value_dim`).
+    pub fn with_value_dim(
+        num_layers: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        value_dim: usize,
     ) -> Self {
         use crate::tensor::DType;
 
@@ -154,7 +168,7 @@ impl KVCache {
             .collect();
 
         let v_cache: Vec<Tensor> = (0..num_layers)
-            .map(|_| Tensor::zeros(vec![num_kv_heads, max_seq_len, head_dim], DType::F32))
+            .map(|_| Tensor::zeros(vec![num_kv_heads, max_seq_len, value_dim], DType::F32))
             .collect();
 
         Self {
@@ -170,6 +184,10 @@ impl KVCache {
     }
 
     /// Create a KV cache with per-layer dimensions and optional KV sharing.
+    ///
+    /// V is allocated at each layer's `head_dim`: `AttentionLayerConfig`
+    /// carries one width, and the loaders that build it (Gemma 4) set a
+    /// layer's value width equal to its key width.
     pub fn new_heterogeneous(
         layer_configs: &[AttentionLayerConfig],
         max_seq_len: usize,
@@ -288,11 +306,19 @@ impl KVCache {
                 }
             }
 
-            if let Ok(v_data) = self.v_cache[layer_idx].as_f32_mut() {
-                for head in 0..num_heads {
-                    let base = head * row_stride;
-                    let src_start = base + amount * dim;
-                    v_data.copy_within(src_start..src_start + copy_elems, base);
+            // V has its own width (`with_value_dim`), so shift it with its
+            // own geometry rather than K's.
+            let v_shape = self.v_cache[layer_idx].shape().to_vec();
+            if v_shape.len() >= 3 {
+                let (v_heads, v_max_seq, v_dim) = (v_shape[0], v_shape[1], v_shape[2]);
+                let v_row_stride = v_max_seq * v_dim;
+                let v_copy_elems = new_len * v_dim;
+                if let Ok(v_data) = self.v_cache[layer_idx].as_f32_mut() {
+                    for head in 0..v_heads {
+                        let base = head * v_row_stride;
+                        let src_start = base + amount * v_dim;
+                        v_data.copy_within(src_start..src_start + v_copy_elems, base);
+                    }
                 }
             }
         }
@@ -455,6 +481,13 @@ fn next_sequence_id() -> u64 {
     }
 }
 
+/// [`build_kv_cache`] for tests outside this module that pin what the
+/// forward's cache actually allocates.
+#[cfg(test)]
+pub(crate) fn build_kv_cache_for_test(config: &ModelConfig) -> KVCache {
+    build_kv_cache(config)
+}
+
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
     if let Some(ref layer_configs) = config.attention_layer_configs {
         let kv_mapping = config
@@ -463,11 +496,18 @@ fn build_kv_cache(config: &ModelConfig) -> KVCache {
             .unwrap_or_else(|| (0..config.num_layers).collect());
         KVCache::new_heterogeneous(layer_configs, config.max_seq_len, kv_mapping)
     } else {
-        KVCache::new(
+        KVCache::with_value_dim(
             config.num_layers,
             config.num_kv_heads,
             config.max_seq_len,
             config.key_length,
+            // A config that leaves the value width unset means V is as wide
+            // as K (the attention layers fall back the same way).
+            if config.value_length > 0 {
+                config.value_length
+            } else {
+                config.key_length
+            },
         )
     }
 }
@@ -504,6 +544,10 @@ impl InferenceContext {
     }
 
     /// Create inference context with a specific KV cache type.
+    #[deprecated(
+        note = "only distributed shards read a TurboQuant cache, and this context carries no \
+                recurrent state for DeltaNet / Mamba layers; use `Model::create_context`"
+    )]
     pub fn new_with_cache_type(
         config: &ModelConfig,
         backend: Arc<dyn Backend>,
@@ -791,6 +835,40 @@ pub trait Model: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shift_left` must move V by V's own width: with V narrower than K it
+    /// used K's row stride and ran past the V buffer; wider, it moved the
+    /// wrong rows.
+    #[test]
+    fn shift_left_moves_v_with_its_own_width() {
+        for vl in [2usize, 6] {
+            let (heads, max_seq, kl) = (2usize, 4usize, 4usize);
+            let mut cache = KVCache::with_value_dim(1, heads, max_seq, kl, vl);
+            // V[h, p, d] = 100 h + 10 p + d.
+            let v: Vec<f32> = (0..heads * max_seq * vl)
+                .map(|i| {
+                    let (h, rem) = (i / (max_seq * vl), i % (max_seq * vl));
+                    (100 * h + 10 * (rem / vl) + rem % vl) as f32
+                })
+                .collect();
+            cache.v_cache[0] = Tensor::from_f32(&v, vec![heads, max_seq, vl]).unwrap();
+            cache.seq_len = 3;
+            cache.shift_left(1);
+            let got = cache.v_cache[0].as_f32().unwrap();
+            for h in 0..heads {
+                for p in 0..2 {
+                    for d in 0..vl {
+                        let want = (100 * h + 10 * (p + 1) + d) as f32;
+                        assert_eq!(
+                            got[h * max_seq * vl + p * vl + d],
+                            want,
+                            "vl {vl} h {h} p {p}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn tiny_deltanet_recurrent_config() -> RecurrentConfig {
         RecurrentConfig::DeltaNet(DeltaNetConfig {

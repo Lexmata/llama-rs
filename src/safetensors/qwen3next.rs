@@ -17,8 +17,8 @@
 //!   `r = num_v_heads / num_k_heads`. The builder wants the flat
 //!   `attn_qkv = [q_all | k_all | v_all]`, `attn_gate = z_all`,
 //!   `ssm_beta = b_all`, `ssm_alpha = a_all` layout (value heads in natural
-//!   order, `g * r + i`), so the loader gathers rows with [`qkvz_rows`] /
-//!   [`ba_rows`].
+//!   order, `g * r + i`), so the loader copies the contiguous row ranges
+//!   that [`qkvz_rows`] / [`ba_rows`] return.
 //! * The transformers-5 fused routed experts (`mlp.experts.gate_up_proj`,
 //!   `mlp.experts.down_proj`), which a `save_pretrained` from transformers 5
 //!   writes instead of the per-expert names the hub checkpoints use.
@@ -28,14 +28,22 @@
 //!   stored as `A_log` and loads as `-exp(A_log)`. The gated output norm
 //!   (`linear_attn.norm`) multiplies its weight directly and is copied.
 
+use std::ops::Range;
+
 use crate::model::hf_config::HfConfig;
 use crate::model::{ModelError, ModelResult};
 
 /// Ceiling on any single DeltaNet head-geometry value read from
-/// `config.json`. The values size row-index vectors below, so an unbounded
-/// one is a memory-amplification vector (CWE-789). Real Qwen3-Coder-Next:
-/// 16 key heads, 32 value heads, head dims 128.
+/// `config.json`. Real Qwen3-Coder-Next: 16 key heads, 32 value heads, head
+/// dims 128.
 const MAX_LINEAR_DIM: usize = 1 << 16;
+
+/// Ceiling on the rows of a fused DeltaNet projection implied by the config
+/// (the product of the fields above, which each pass on their own). The
+/// loader sizes its output from the source tensor, which must carry these
+/// rows, but bounding the product keeps the config itself from describing an
+/// absurd model (CWE-789). Real Qwen3-Coder-Next: 12288 rows.
+const MAX_FUSED_ROWS: usize = 1 << 22;
 
 /// Per-key-head grouping of the fused DeltaNet projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,10 +78,26 @@ impl Qwen3NextGeometry {
                  linear_num_key_heads {num_k_heads}"
             )));
         }
+        let kv_ratio = num_v_heads / num_k_heads;
+        let total = kv_ratio
+            .checked_mul(head_v_dim)
+            .and_then(|vr| vr.checked_add(head_k_dim))
+            .and_then(|g| g.checked_mul(2))
+            .and_then(|g| g.checked_mul(num_k_heads));
+        match total {
+            Some(t) if t <= MAX_FUSED_ROWS => {}
+            _ => {
+                return Err(ModelError::ConfigError(format!(
+                    "qwen3_next: DeltaNet geometry ({num_k_heads} key heads x {head_k_dim}, \
+                     {num_v_heads} value heads x {head_v_dim}) exceeds {MAX_FUSED_ROWS} \
+                     fused projection rows"
+                )));
+            }
+        }
         Ok(Self {
             num_k_heads,
             head_k_dim,
-            kv_ratio: num_v_heads / num_k_heads,
+            kv_ratio,
             head_v_dim,
         })
     }
@@ -94,40 +118,41 @@ impl Qwen3NextGeometry {
     }
 }
 
-/// Source rows of `in_proj_qkvz` that make up `attn_qkv` (`[q_all | k_all |
-/// v_all]`) and `attn_gate` (`z_all`), in output order.
-pub(crate) fn qkvz_rows(g: &Qwen3NextGeometry) -> (Vec<usize>, Vec<usize>) {
+/// Source row ranges of `in_proj_qkvz` that make up `attn_qkv` (`[q_all |
+/// k_all | v_all]`) and `attn_gate` (`z_all`), in output order. Ranges, not
+/// row indices, so the cost is `O(num_k_heads)` whatever the head dims.
+pub(crate) fn qkvz_rows(g: &Qwen3NextGeometry) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let dk = g.head_k_dim;
     let vr = g.kv_ratio * g.head_v_dim;
     let group = g.qkvz_group_rows();
     let base = |h: usize| h * group;
-    let mut qkv = Vec::with_capacity(g.num_k_heads * (2 * dk + vr));
-    for h in 0..g.num_k_heads {
-        qkv.extend(base(h)..base(h) + dk);
-    }
-    for h in 0..g.num_k_heads {
-        qkv.extend(base(h) + dk..base(h) + 2 * dk);
-    }
-    for h in 0..g.num_k_heads {
-        qkv.extend(base(h) + 2 * dk..base(h) + 2 * dk + vr);
-    }
-    let mut z = Vec::with_capacity(g.num_k_heads * vr);
-    for h in 0..g.num_k_heads {
-        z.extend(base(h) + 2 * dk + vr..base(h) + group);
-    }
+    let heads = 0..g.num_k_heads;
+    let qkv = heads
+        .clone()
+        .map(|h| base(h)..base(h) + dk)
+        .chain(heads.clone().map(|h| base(h) + dk..base(h) + 2 * dk))
+        .chain(
+            heads
+                .clone()
+                .map(|h| base(h) + 2 * dk..base(h) + 2 * dk + vr),
+        )
+        .collect();
+    let z = heads
+        .map(|h| base(h) + 2 * dk + vr..base(h) + group)
+        .collect();
     (qkv, z)
 }
 
-/// Source rows of `in_proj_ba` that make up `ssm_beta` and `ssm_alpha`, in
-/// output (natural value-head) order.
-pub(crate) fn ba_rows(g: &Qwen3NextGeometry) -> (Vec<usize>, Vec<usize>) {
+/// Source row ranges of `in_proj_ba` that make up `ssm_beta` and
+/// `ssm_alpha`, in output (natural value-head) order.
+pub(crate) fn ba_rows(g: &Qwen3NextGeometry) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     let r = g.kv_ratio;
-    let mut beta = Vec::with_capacity(g.num_k_heads * r);
-    let mut alpha = Vec::with_capacity(g.num_k_heads * r);
-    for h in 0..g.num_k_heads {
-        beta.extend(h * 2 * r..h * 2 * r + r);
-        alpha.extend(h * 2 * r + r..(h + 1) * 2 * r);
-    }
+    let beta = (0..g.num_k_heads)
+        .map(|h| h * 2 * r..h * 2 * r + r)
+        .collect();
+    let alpha = (0..g.num_k_heads)
+        .map(|h| h * 2 * r + r..(h + 1) * 2 * r)
+        .collect();
     (beta, alpha)
 }
 
@@ -199,6 +224,10 @@ pub(crate) fn transform_for(internal: &str) -> Transform {
 mod tests {
     use super::*;
 
+    fn flat(ranges: &[Range<usize>]) -> Vec<usize> {
+        ranges.iter().flat_map(Clone::clone).collect()
+    }
+
     fn geom(nk: usize, dk: usize, r: usize, dv: usize) -> Qwen3NextGeometry {
         Qwen3NextGeometry {
             num_k_heads: nk,
@@ -213,6 +242,7 @@ mod tests {
     #[test]
     fn qkvz_rows_degroup_per_key_head() {
         let (qkv, z) = qkvz_rows(&geom(2, 1, 2, 1));
+        let (qkv, z) = (flat(&qkv), flat(&z));
         assert_eq!(qkv, vec![0, 6, 1, 7, 2, 3, 8, 9]);
         assert_eq!(z, vec![4, 5, 10, 11]);
     }
@@ -221,6 +251,7 @@ mod tests {
     fn qkvz_rows_cover_every_source_row_once() {
         let g = geom(3, 4, 2, 5);
         let (qkv, z) = qkvz_rows(&g);
+        let (qkv, z) = (flat(&qkv), flat(&z));
         let mut all: Vec<usize> = qkv.iter().chain(&z).copied().collect();
         all.sort_unstable();
         assert_eq!(all, (0..g.qkvz_rows_total()).collect::<Vec<_>>());
@@ -232,6 +263,7 @@ mod tests {
     fn ba_rows_degroup_per_key_head() {
         let g = geom(2, 4, 3, 4);
         let (beta, alpha) = ba_rows(&g);
+        let (beta, alpha) = (flat(&beta), flat(&alpha));
         assert_eq!(beta, vec![0, 1, 2, 6, 7, 8]);
         assert_eq!(alpha, vec![3, 4, 5, 9, 10, 11]);
         assert_eq!(g.ba_rows_total(), 12);

@@ -4,12 +4,16 @@ For each architecture, builds a 2-layer random model with transformers
 (seeded, every parameter perturbed so zero/one-initialised norms carry real
 values), writes `<arch>/config.json`, `<arch>/model.safetensors` (routed
 experts in the per-expert hub layout) and `<arch>/reference.json` with HF's
-every-position logits for a 5-token prompt.
+every-position logits for an 8-token prompt.
 
 The probes pin the RoPE pairing the SafeTensors path assigns: HF checkpoints
 rotate half-split pairs (`rotate_half`), so a wrong interleaved pairing is
 invisible at position 0 and wrong from position 1 on. Qwen3-MoE also pins the
-transformers-5 `num_local_experts` key.
+transformers-5 `num_local_experts` key. Mistral, Gemma and Hunyuan v1 dense
+pin the half-split pairing for the other HF families whose RoPE pairing the
+SafeTensors/ONNX config path sets; Gemma also pins the zero-centred `1 + w`
+norm gammas, and Mistral (`sliding_window=3`) pins that a window of `w` keeps
+the last `w` keys, the query's own included.
 
     python -W ignore make_fixtures.py
 """
@@ -22,7 +26,7 @@ import transformers as T
 from safetensors.torch import save_file
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PROMPT = [1, 2, 3, 4, 5]
+PROMPT = [1, 2, 3, 4, 5, 6, 7, 8]
 
 COMMON = dict(
     vocab_size=32,
@@ -37,7 +41,11 @@ COMMON = dict(
 )
 MOE = dict(num_experts=4, num_experts_per_tok=2, moe_intermediate_size=8)
 SPECS = {
-    "llama": (T.LlamaConfig, T.LlamaForCausalLM, {}),
+    # head_dim 8: with 8 rotated dims the converter's two RoPE reorder
+    # directions are different permutations (at 4 they coincide).
+    "llama": (T.LlamaConfig, T.LlamaForCausalLM, dict(head_dim=8)),
+    # Gated-FFN biases (`mlp_bias`) on every projection.
+    "llama_mlp_bias": (T.LlamaConfig, T.LlamaForCausalLM, dict(head_dim=8, mlp_bias=True)),
     "qwen2": (T.Qwen2Config, T.Qwen2ForCausalLM, {}),
     "qwen3": (T.Qwen3Config, T.Qwen3ForCausalLM, dict(head_dim=8)),
     "qwen2_moe": (
@@ -49,6 +57,14 @@ SPECS = {
         T.Qwen3MoeConfig,
         T.Qwen3MoeForCausalLM,
         dict(head_dim=8, decoder_sparse_step=1, mlp_only_layers=[], norm_topk_prob=True, **MOE),
+    ),
+    # A 3-key window over the 8-token prompt, so the window is exercised.
+    "mistral": (T.MistralConfig, T.MistralForCausalLM, dict(head_dim=4, sliding_window=3)),
+    "gemma": (T.GemmaConfig, T.GemmaForCausalLM, dict(head_dim=4)),
+    "hunyuan_v1_dense": (
+        T.HunYuanDenseV1Config,
+        T.HunYuanDenseV1ForCausalLM,
+        dict(head_dim=8),
     ),
 }
 

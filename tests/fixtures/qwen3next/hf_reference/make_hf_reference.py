@@ -9,6 +9,9 @@ weights (no hub download), runs a few probe prompts, and writes:
                         tensor per expert, as Qwen/Qwen3-Coder-Next ships)
     fused_experts/    - the same weights as transformers 5 saves them
                         (`mlp.experts.gate_up_proj` / `mlp.experts.down_proj`)
+    bf16/             - the fused layout rounded to bfloat16 (the published
+                        checkpoint's dtype), with its own reference.json:
+                        HF's every-position logits for the rounded weights
     reference.json    - every-position logits, per-layer outputs, incremental
                         (cached) decode logits and a greedy decode
 
@@ -24,8 +27,10 @@ zero/one default.
 Geometry: 4 layers (full_attention_interval=4 -> layers 0-2 Gated DeltaNet,
 layer 3 gated full attention), hidden 16, 4 query heads / 2 KV heads,
 head_dim 8 with partial_rotary_factor 0.5 (4 rotated + 4 pass-through dims,
-so a rotate-first vs rotate-last mix-up is visible), DeltaNet 2 key heads /
-4 value heads (kv_ratio 2), 4 experts top-2 plus a gated shared expert.
+so a rotate-first vs rotate-last mix-up is visible), DeltaNet 2 key heads x 4
+/ 6 value heads x 6 (kv_ratio 3), 4 experts of width 6 (2F = 12 != hidden 16)
+top-2 plus a gated shared expert of width 8. The DeltaNet and expert dims are asymmetric so a
+swapped key/value, head-count/ratio or gate_up axis cannot cancel out.
 """
 
 import json
@@ -56,11 +61,11 @@ CONFIG_KWARGS = dict(
     full_attention_interval=4,
     linear_conv_kernel_dim=4,
     linear_key_head_dim=4,
-    linear_value_head_dim=4,
+    linear_value_head_dim=6,
     linear_num_key_heads=2,
-    linear_num_value_heads=4,
+    linear_num_value_heads=6,
     decoder_sparse_step=1,
-    moe_intermediate_size=8,
+    moe_intermediate_size=6,
     shared_expert_intermediate_size=8,
     num_experts=4,
     num_experts_per_tok=2,
@@ -220,6 +225,31 @@ def main():
     }
     with open(os.path.join(HERE, "reference.json"), "w") as f:
         json.dump(reference, f)
+
+    # BF16: the 2-byte row gather, the bf16 element transforms and bf16
+    # fused-expert streaming. HF runs the bf16-rounded weights in f32, which
+    # is what the port computes from a bf16 file.
+    bf16_dir = os.path.join(HERE, "bf16")
+    os.makedirs(bf16_dir, exist_ok=True)
+    bf16_state = {k: v.to(torch.bfloat16).contiguous() for k, v in state.items()}
+    save_file(bf16_state, os.path.join(bf16_dir, "model.safetensors"), metadata={"format": "pt"})
+    with open(os.path.join(bf16_dir, "config.json"), "w") as f:
+        json.dump(config.to_dict(), f, indent=2, sort_keys=True)
+    _, rounded = build_model()
+    rounded.load_state_dict({k: v.to(torch.float32) for k, v in bf16_state.items()})
+    rounded.eval()
+    with torch.no_grad():
+        bf16_probes = [
+            {
+                "input_ids": seq,
+                "logits": _nested(
+                    rounded(input_ids=torch.tensor([seq]), use_cache=False).logits[0]
+                ),
+            }
+            for seq in PROBE_SEQUENCES
+        ]
+    with open(os.path.join(bf16_dir, "reference.json"), "w") as f:
+        json.dump({"probes": bf16_probes}, f)
 
     _, model2 = build_model()
     model2.load_state_dict(load_file(os.path.join(HERE, "fused_experts", "model.safetensors")))

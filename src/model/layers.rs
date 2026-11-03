@@ -313,13 +313,24 @@ pub struct Attention {
     pub attn_logit_softcap: f32,
     /// If true, partial RoPE applies to the LAST rope_dims per head [nope|rope].
     /// If false (default), partial RoPE applies to the FIRST rope_dims [rope|nope].
+    /// No loader sets it today (Qwen3Next and Qwen 3.5 / 3.6 both rotate the
+    /// leading dims, in HF and in their GGUFs); it is kept, and honoured by
+    /// the CPU, CUDA and DX12 paths, for a layout that does store the rotated
+    /// slice last.
     pub rope_partial_at_end: bool,
     /// Sliding window size for local attention (0 = full attention).
     pub sliding_window: usize,
     /// Apply raw RMS norm to V values (Gemma 4). No learned weights, just normalization.
     pub normalize_v: bool,
-    /// MRoPE dimension sections (pairs per axis). When present, frequency index
-    /// resets per section rather than using a global index.
+    /// MRoPE dimension sections (pairs per position axis), as Qwen 3.5 / 3.6
+    /// GGUFs record them. They choose which position axis (temporal, height,
+    /// width) drives each rotary pair; every pair keeps the standard
+    /// frequency `1 / base^(2i / rope_dims)`. This runtime feeds text only,
+    /// where all axes carry the same position, so MRoPE equals plain RoPE
+    /// and the sections do not change the forward (HF's
+    /// `Qwen3_5MoeTextRotaryEmbedding` gives identical cos/sin to standard
+    /// RoPE for text positions). Kept for the distributed protocol and for
+    /// backends that refuse what they cannot place.
     pub mrope_sections: Option<Vec<usize>>,
 }
 
@@ -423,7 +434,61 @@ impl Attention {
         self.rope_freq_dim = dim;
     }
 
-    /// Set whether partial RoPE applies to the end of each head (Qwen3Next)
+    /// Why the TurboQuant KV path cannot run this layer faithfully, if it
+    /// cannot. That path attends over every cached key with a plain softmax
+    /// and rotates through the backend's compact RoPE, so it has no logit
+    /// softcap, sliding-window mask, `rope_freq_dim` denominator or V norm.
+    /// A window no shorter than the cache (`max_seq_len`) never masks a key
+    /// and is accepted. The cache also holds one geometry for K, V and every
+    /// layer (`head_dim` wide, `num_kv_heads` heads), so a layer that differs
+    /// is refused rather than sliced past the end or truncated.
+    pub fn turboquant_unsupported(
+        &self,
+        max_seq_len: usize,
+        head_dim: usize,
+        num_kv_heads: usize,
+    ) -> Option<String> {
+        if self.key_length != self.value_length {
+            return Some(format!(
+                "a value width ({}) different from the key width ({})",
+                self.value_length, self.key_length
+            ));
+        }
+        if self.key_length != head_dim || self.num_kv_heads != num_kv_heads {
+            return Some(format!(
+                "a layer geometry ({} KV heads x {}) different from the cache's ({} x {})",
+                self.num_kv_heads, self.key_length, num_kv_heads, head_dim
+            ));
+        }
+        if self.attn_logit_softcap > 0.0 {
+            return Some(format!(
+                "attention logit softcapping ({})",
+                self.attn_logit_softcap
+            ));
+        }
+        if self.sliding_window > 0 && self.sliding_window < max_seq_len {
+            return Some(format!(
+                "sliding-window attention ({})",
+                self.sliding_window
+            ));
+        }
+        if self.rope_dims > 0
+            && self.rope_dims < self.key_length
+            && self.rope_freq_dim != self.rope_dims
+        {
+            return Some(format!(
+                "a RoPE frequency dimension ({}) other than the rotated width ({})",
+                self.rope_freq_dim, self.rope_dims
+            ));
+        }
+        if self.normalize_v {
+            return Some("value normalization".to_string());
+        }
+        None
+    }
+
+    /// Set whether partial RoPE applies to the end of each head (see
+    /// `rope_partial_at_end`).
     pub fn set_rope_partial_at_end(&mut self, at_end: bool) {
         self.rope_partial_at_end = at_end;
     }
@@ -567,12 +632,13 @@ impl Attention {
             } else {
                 0
             };
-            let needs_inline =
-                self.rope_freq_dim != self.rope_dims || self.mrope_sections.is_some();
+            // MRoPE sections do not change text-position RoPE (see
+            // `mrope_sections`), so only a frequency denominator other than
+            // the rotated width needs the inline loop.
+            let needs_inline = self.rope_freq_dim != self.rope_dims;
 
             if needs_inline {
-                // Inline RoPE: needed when freq_dim != rope_dims (Gemma 4 global)
-                // or when MRoPE sections are present (Qwen 3.6).
+                // Inline RoPE: needed when freq_dim != rope_dims (Gemma 4 global).
                 let freq_dim = self.rope_freq_dim;
                 let half_rope = self.rope_dims / 2;
                 let position = pos as f32 / freq_scale;
@@ -582,15 +648,7 @@ impl Attention {
                 let k_out = k_reshaped.as_f32_mut()?;
 
                 for i in 0..half_rope {
-                    let freq = if let Some(ref sections) = self.mrope_sections {
-                        let n_axes = sections.len();
-                        let axis = i % n_axes;
-                        let local_i = i / n_axes;
-                        let section_size = sections[axis] * 2;
-                        1.0 / freq_base.powf((2 * local_i) as f32 / section_size as f32)
-                    } else {
-                        1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32)
-                    };
+                    let freq = 1.0 / freq_base.powf((2 * i) as f32 / freq_dim as f32);
                     let theta = position * freq;
                     let cos_t = theta.cos();
                     let sin_t = theta.sin();
@@ -734,10 +792,14 @@ impl Attention {
         let kv_len = pos + 1;
         let mut attn_out = Tensor::zeros(vec![self.num_heads, 1, vl], DType::F32);
 
-        if self.attn_logit_softcap > 0.0 || self.sliding_window > 0 {
+        // A window no shorter than the context so far masks nothing, so the
+        // fast path stays exact until a key actually falls outside it.
+        let window_active = self.sliding_window > 0 && kv_len > self.sliding_window;
+        if self.attn_logit_softcap > 0.0 || window_active {
             // Manual attention loop: required for logit softcapping (Gemma2)
-            // and/or sliding window masking (Gemma4). The fast
-            // backend.attention_cached path doesn't support either.
+            // and/or an active sliding window (Gemma 4, Mistral). The fast
+            // backend.attention_cached path doesn't support either. Parallel
+            // over heads and limited to the window's keys.
             let cap = self.attn_logit_softcap;
             let num_queries_per_kv = self.num_heads / self.num_kv_heads;
             let max_seq_len = k_cache.shape()[1];
@@ -749,60 +811,67 @@ impl Attention {
 
             let k_head_stride = max_seq_len * kl;
             let v_head_stride = max_seq_len * vl;
+            // A sliding window of `w` keeps the last `w` keys, the query's own
+            // position included (HF's convention; the windowed mistral
+            // HF-parity fixture pins it), so only `kv_start..=pos` is scored.
+            let kv_start = if self.sliding_window > 0 {
+                (pos + 1).saturating_sub(self.sliding_window)
+            } else {
+                0
+            };
+            let scale = self.scale;
 
-            for head in 0..self.num_heads {
-                let kv_head = head / num_queries_per_kv;
-                let q_offset = head * kl;
-                let q_vec = &q_data[q_offset..q_offset + kl];
+            {
+                use rayon::prelude::*;
+                out_data[..self.num_heads * vl]
+                    .par_chunks_mut(vl)
+                    .enumerate()
+                    // One score buffer per worker thread, reused across the
+                    // heads it handles (no per-head allocation).
+                    .for_each_init(Vec::new, |scores: &mut Vec<f32>, (head, out_vec)| {
+                        let kv_head = head / num_queries_per_kv;
+                        let q_vec = &q_data[head * kl..(head + 1) * kl];
+                        let k_base = kv_head * k_head_stride;
+                        let v_base = kv_head * v_head_stride;
 
-                let mut scores = vec![0.0f32; kv_len];
-                let k_base = kv_head * k_head_stride;
-                let v_base = kv_head * v_head_stride;
+                        scores.clear();
+                        scores.extend((kv_start..=pos).map(|kv_pos| {
+                            let k_offset = k_base + kv_pos * kl;
+                            let dot = crate::backend::cpu::simd::dot_f32(
+                                q_vec,
+                                &k_data[k_offset..k_offset + kl],
+                            );
+                            let score = dot * scale;
+                            if cap > 0.0 {
+                                cap * (score / cap).tanh()
+                            } else {
+                                score
+                            }
+                        }));
 
-                for (kv_pos, score) in scores.iter_mut().enumerate() {
-                    if kv_pos > pos
-                        || (self.sliding_window > 0 && pos - kv_pos > self.sliding_window)
-                    {
-                        *score = f32::NEG_INFINITY;
-                        continue;
-                    }
-                    let k_offset = k_base + kv_pos * kl;
-                    let k_vec = &k_data[k_offset..k_offset + kl];
-                    let mut dot = 0.0f32;
-                    for d in 0..kl {
-                        dot += q_vec[d] * k_vec[d];
-                    }
-                    *score = dot * self.scale;
-                    if cap > 0.0 {
-                        *score = cap * (*score / cap).tanh();
-                    }
-                }
-
-                // Softmax
-                let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0f32;
-                for s in &mut scores {
-                    *s = (*s - max_score).exp();
-                    sum += *s;
-                }
-                let inv_sum = 1.0 / sum;
-                for s in &mut scores {
-                    *s *= inv_sum;
-                }
-
-                // Weighted sum of values
-                let out_offset = head * vl;
-                let out_vec = &mut out_data[out_offset..out_offset + vl];
-                out_vec.fill(0.0);
-                for (kv_pos, &score_val) in scores.iter().enumerate() {
-                    if score_val > 1e-8 {
-                        let v_offset = v_base + kv_pos * vl;
-                        let v_vec = &v_data[v_offset..v_offset + vl];
-                        for d in 0..vl {
-                            out_vec[d] += score_val * v_vec[d];
+                        // Softmax
+                        let max_score = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                        let mut sum = 0.0f32;
+                        for s in scores.iter_mut() {
+                            *s = (*s - max_score).exp();
+                            sum += *s;
                         }
-                    }
-                }
+                        let inv_sum = 1.0 / sum;
+
+                        // Weighted sum of values
+                        out_vec.fill(0.0);
+                        for (i, &score_val) in scores.iter().enumerate() {
+                            let w = score_val * inv_sum;
+                            if w > 1e-8 {
+                                let v_offset = v_base + (kv_start + i) * vl;
+                                crate::backend::cpu::simd::axpy_f32(
+                                    w,
+                                    &v_data[v_offset..v_offset + vl],
+                                    out_vec,
+                                );
+                            }
+                        }
+                    });
             }
         } else {
             backend.attention_cached(
@@ -895,6 +964,15 @@ impl Attention {
         freq_scale: f32,
         backend: &dyn Backend,
     ) -> ModelResult<Tensor> {
+        if let Some(reason) = self.turboquant_unsupported(
+            tq_cache.max_seq_len(),
+            tq_cache.head_dim(),
+            tq_cache.num_kv_heads(),
+        ) {
+            return Err(ModelError::ConfigError(format!(
+                "layer {layer_idx}: TurboQuant KV does not support {reason}"
+            )));
+        }
         let hidden_size = x.shape().last().copied().unwrap_or(0);
         let seq_len = if x.ndim() == 1 { 1 } else { x.shape()[0] };
         let kl = self.key_length;
@@ -2015,7 +2093,12 @@ impl TransformerLayer {
                 tq_cache,
                 cache_layer_idx,
                 pos,
-                freq_base,
+                // Per-layer RoPE base, as `forward_attention` applies it.
+                if self.rope_freq_base_override > 0.0 {
+                    self.rope_freq_base_override
+                } else {
+                    freq_base
+                },
                 freq_scale,
                 backend,
             )?,
@@ -2418,6 +2501,185 @@ mod tests {
             before_data, after_data,
             "forward_turboquant: qk_norm_after_rope=false and true must produce different output with a non-uniform norm weight"
         );
+    }
+
+    /// MRoPE sections (Qwen 3.5 / 3.6 GGUFs: `[11, 11, 10]`) only pick the
+    /// position axis per rotary pair; for text every axis carries the same
+    /// position, so the forward must equal plain partial RoPE. (HF's
+    /// `Qwen3_5MoeTextRotaryEmbedding` produces cos/sin identical to standard
+    /// RoPE for text positions; the old section-local frequency formula was
+    /// off by up to ~1.9 in cos.)
+    #[test]
+    fn mrope_sections_leave_text_positions_as_plain_rope() {
+        let (d, rope) = (8usize, 4usize);
+        let lin = |seed: f32| {
+            let m: Vec<f32> = (0..d * d)
+                .map(|i| ((i as f32 * 0.37 + seed).sin()) * 0.5)
+                .collect();
+            Linear::new(Tensor::from_f32(&m, vec![d, d]).unwrap(), None).unwrap()
+        };
+        let run = |sections: Option<Vec<usize>>| -> Vec<f32> {
+            let mut attn = Attention::with_kv_dims(
+                lin(0.1),
+                lin(0.2),
+                lin(0.3),
+                lin(0.4),
+                1,
+                1,
+                d,
+                d,
+                d,
+                rope,
+                true,
+                false,
+            );
+            attn.mrope_sections = sections;
+            let backend = crate::backend::cpu::CpuBackend::new();
+            let mut k_cache = Tensor::zeros(vec![1, 8, d], DType::F32);
+            let mut v_cache = Tensor::zeros(vec![1, 8, d], DType::F32);
+            let mut out = Vec::new();
+            for pos in 0..5 {
+                let x: Vec<f32> = (0..d)
+                    .map(|i| ((pos * d + i) as f32 * 0.61).cos())
+                    .collect();
+                let x = Tensor::from_f32(&x, vec![d]).unwrap();
+                out = attn
+                    .forward(
+                        &x,
+                        &mut k_cache,
+                        &mut v_cache,
+                        pos,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        false,
+                    )
+                    .unwrap()
+                    .as_f32()
+                    .unwrap()
+                    .to_vec();
+            }
+            out
+        };
+        let plain = run(None);
+        let mrope = run(Some(vec![1, 1]));
+        let diff = plain
+            .iter()
+            .zip(&mrope)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(diff < 1e-5, "MRoPE sections changed text RoPE by {diff}");
+    }
+
+    /// A layer whose value width differs from its key width runs end to end
+    /// on a cache built with that value width (`KVCache::with_value_dim`):
+    /// the V write, the host attention kernel and the output all use `vl`.
+    #[test]
+    fn attention_with_value_width_different_from_key_width_runs() {
+        let (hidden, kl) = (8usize, 4usize);
+        for vl in [2usize, 6] {
+            let lin = |rows: usize, cols: usize, seed: f32| {
+                let m: Vec<f32> = (0..rows * cols)
+                    .map(|i| ((i as f32 * 0.29 + seed).sin()) * 0.5)
+                    .collect();
+                Linear::new(Tensor::from_f32(&m, vec![rows, cols]).unwrap(), None).unwrap()
+            };
+            // One head: Q/K project to kl, V to vl, the output from vl.
+            let attn = Attention::with_kv_dims(
+                lin(hidden, kl, 0.1),
+                lin(hidden, kl, 0.2),
+                lin(hidden, vl, 0.3),
+                lin(vl, hidden, 0.4),
+                1,
+                1,
+                kl,
+                kl,
+                vl,
+                kl,
+                true,
+                false,
+            );
+            let cache = crate::model::KVCache::with_value_dim(1, 1, 8, kl, vl);
+            let (mut k_cache, mut v_cache) = (cache.k_cache[0].clone(), cache.v_cache[0].clone());
+            let backend = crate::backend::cpu::CpuBackend::new();
+            for pos in 0..4 {
+                let x: Vec<f32> = (0..hidden)
+                    .map(|i| ((pos * hidden + i) as f32 * 0.37).cos())
+                    .collect();
+                let x = Tensor::from_f32(&x, vec![hidden]).unwrap();
+                let out = attn
+                    .forward(
+                        &x,
+                        &mut k_cache,
+                        &mut v_cache,
+                        pos,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        false,
+                    )
+                    .unwrap_or_else(|e| panic!("vl {vl} pos {pos}: {e}"));
+                assert_eq!(out.as_f32().unwrap().len(), hidden, "vl {vl} pos {pos}");
+            }
+        }
+    }
+
+    /// A sliding window of `w` keeps the last `w` keys, the query's own
+    /// included (HF Mistral / Qwen2 / Gemma 2-4, established by running each
+    /// transformers model): at position 3 with `w = 2` only keys 2 and 3 are
+    /// attended. The mask used to admit `w + 1` keys.
+    #[test]
+    fn sliding_window_keeps_exactly_window_keys() {
+        let d = 4usize;
+        let eye = || {
+            let mut m = vec![0.0f32; d * d];
+            for i in 0..d {
+                m[i * d + i] = 1.0;
+            }
+            Linear::new(Tensor::from_f32(&m, vec![d, d]).unwrap(), None).unwrap()
+        };
+        let run = |tokens: &[[f32; 4]]| -> Vec<f32> {
+            let mut attn = Attention::with_rope_type(eye(), eye(), eye(), eye(), 1, 1, d, false);
+            attn.set_sliding_window(2);
+            let backend = crate::backend::cpu::CpuBackend::new();
+            let mut k_cache = Tensor::zeros(vec![1, 8, d], DType::F32);
+            let mut v_cache = Tensor::zeros(vec![1, 8, d], DType::F32);
+            let mut out = Vec::new();
+            for (pos, t) in tokens.iter().enumerate() {
+                let x = Tensor::from_f32(t, vec![d]).unwrap();
+                out = attn
+                    .forward(
+                        &x,
+                        &mut k_cache,
+                        &mut v_cache,
+                        pos,
+                        10000.0,
+                        1.0,
+                        &backend,
+                        false,
+                    )
+                    .unwrap()
+                    .as_f32()
+                    .unwrap()
+                    .to_vec();
+            }
+            out
+        };
+        let base = [
+            [1.0, 0.0, 0.5, 0.2],
+            [0.3, 2.0, -1.0, 0.4],
+            [-0.5, 0.7, 1.5, 0.1],
+            [0.2, -0.3, 0.8, 1.0],
+        ];
+        let reference = run(&base);
+        // Position 1 is outside a 2-key window at position 3.
+        let mut outside = base;
+        outside[1] = [5.0, -4.0, 3.0, 9.0];
+        assert_eq!(run(&outside), reference, "key 1 leaked into a 2-key window");
+        // Position 2 is inside it.
+        let mut inside = base;
+        inside[2] = [5.0, -4.0, 3.0, 9.0];
+        assert_ne!(run(&inside), reference, "key 2 must be attended");
     }
 
     #[test]

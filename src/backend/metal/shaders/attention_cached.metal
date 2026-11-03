@@ -8,6 +8,7 @@ struct AttentionCachedParams {
     int max_seq_len;
     int head_dim;
     float scale;
+    float softcap; // 0 = off, > 0 = softcap * tanh(score / softcap)
 };
 
 // Online-softmax cached attention for single-token generation with GQA
@@ -62,6 +63,9 @@ kernel void attention_cached_f32(
         }
 
         float score = reduction[0] * p.scale;
+        if (p.softcap > 0.0f) {
+            score = p.softcap * tanh(score / p.softcap);
+        }
 
         if (tid == 0) {
             float old_max = s_max_score;

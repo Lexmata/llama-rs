@@ -43,6 +43,23 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
 // Application State
 // =============================================================================
 
+/// Decrement `counter` unless it is already zero (a plain CAS loop, so it
+/// needs neither `fetch_update`, deprecated, nor its newer replacement).
+fn saturating_decrement(counter: &std::sync::atomic::AtomicUsize) {
+    let mut current = counter.load(Ordering::Acquire);
+    while current > 0 {
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Shared application state.
 ///
 /// `#[non_exhaustive]`: only [`build_app_state`](super::api::build_app_state)
@@ -62,6 +79,14 @@ pub struct AppState {
     /// just at startup) because a hot-swap rebuilds the model and must make
     /// the same choice the first load did.
     pub use_gpu: bool,
+    /// The context cap the server was started with (`0` = the model's own),
+    /// applied again on a hot-swap so a reload allocates what the first
+    /// load did rather than the model's full native context.
+    pub max_context_len: usize,
+    /// Serializes hot-swaps: two concurrent reloads would otherwise
+    /// interleave their field writes and serve one model's weights with the
+    /// other's tokenizer.
+    pub reload_lock: tokio::sync::Mutex<()>,
     /// The cluster TOML this server was started with, when its model runs
     /// across gRPC shards. `None` for a locally loaded model.
     ///
@@ -216,9 +241,7 @@ impl RequestQueue {
     /// Give back a queue slot. Saturating, so a double release can never
     /// wrap the counter to `usize::MAX` and wedge the server.
     fn release_slot(&self) {
-        let _ = self
-            .queue_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+        saturating_decrement(&self.queue_depth);
     }
 
     fn promote_to_active(&self) {
@@ -226,9 +249,7 @@ impl RequestQueue {
     }
 
     fn release_active(&self) {
-        let _ = self
-            .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+        saturating_decrement(&self.active);
     }
 
     /// Try to enqueue a request, returning the guard that owns the slot.
@@ -847,12 +868,34 @@ pub async fn reload_model_from_path(
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     let chat_template = ChatTemplate::detect(&gguf);
     let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    let loader = ModelLoader::load(model_path)?;
-    let model_config = loader.config().clone();
-    let model = loader.build_model()?;
-
-    let (gpu_model, backend) =
-        super::api::select_model_and_backend(model, &model_config, state.use_gpu);
+    // One reload at a time, held until the swap below completes.
+    let _reload = state.reload_lock.lock().await;
+    let mut loader = ModelLoader::load(model_path)?;
+    // The same context cap the first load applied.
+    if state.max_context_len > 0 {
+        let native = loader.config().max_seq_len;
+        loader.config_mut().max_seq_len = state.max_context_len.min(native);
+    }
+    // Architectures with their own builder (qwen4exp) have no `build_model`
+    // arm; route them through `Engine::load` as the first load does.
+    let (gpu_model, backend, model_config) =
+        if loader.architecture() == crate::model::Architecture::Qwen4Exp {
+            let parts = crate::engine::Engine::load(crate::engine::EngineConfig {
+                model_path: model_path.to_string(),
+                use_gpu: state.use_gpu,
+                max_context_len: (state.max_context_len > 0).then_some(state.max_context_len),
+                ..crate::engine::EngineConfig::default()
+            })
+            .map_err(|e| e.to_string())?
+            .into_parts();
+            (parts.model, parts.backend, parts.config)
+        } else {
+            let model_config = loader.config().clone();
+            let model = loader.build_model()?;
+            let (gpu_model, backend) =
+                super::api::select_model_and_backend(model, &model_config, state.use_gpu)?;
+            (gpu_model, backend, model_config)
+        };
 
     let name = std::path::Path::new(model_path)
         .file_stem()
@@ -861,7 +904,9 @@ pub async fn reload_model_from_path(
         .to_string();
     let ctx_size = model_config.max_seq_len;
 
-    // Swap atomically
+    // Swap under `reload_lock` (no other reload interleaves). A request that
+    // starts mid-swap can still read a mix of old and new fields; the fields
+    // are separate locks.
     *state.model.write().await = gpu_model;
     *state.tokenizer.write().await = Arc::new(tokenizer);
     *state.config.write().await = model_config;
@@ -2874,6 +2919,8 @@ pub(in crate::server) mod tests {
             chat_template: RwLock::new(chat_template),
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
             use_gpu: false,
+            max_context_len: 0,
+            reload_lock: tokio::sync::Mutex::new(()),
             distributed_cluster: None,
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),

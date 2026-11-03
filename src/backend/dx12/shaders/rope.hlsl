@@ -24,44 +24,46 @@ RWStructuredBuffer<float> kk : register(u1);
 [numthreads(256, 1, 1)]
 void main(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID) {
     uint head_idx = gid.x;
-    uint pair_idx = gtid.x;
 
     int rot = (rope_dims > 0 && rope_dims < head_dim) ? rope_dims : head_dim;
     int fdim = (rope_freq_dim > 0) ? rope_freq_dim : rot;
     uint half = (uint)(rot / 2);
-    if (pair_idx >= half) return;
-
-    // Linear scaling: positions are divided by the scale factor.
-    float freq = 1.0 / pow(freq_base, float(2 * pair_idx) / float(fdim));
-    float angle = (float(position) / freq_scale) * freq;
-    float cos_val = cos(angle);
-    float sin_val = sin(angle);
-
     uint base_off = head_idx * (uint)head_dim + (uint)rope_offset;
-    uint i0, i1;
-    if (use_neox != 0) {
-        // NeoX: first half paired with second half of the rotated slice.
-        i0 = base_off + pair_idx;
-        i1 = base_off + pair_idx + half;
-    } else {
-        // Normal: consecutive pairs.
-        i0 = base_off + 2 * pair_idx;
-        i1 = base_off + 2 * pair_idx + 1;
-    }
 
-    // Apply RoPE to query (if within q head count)
-    if (head_idx < (uint)num_q_heads) {
-        float q0 = q[i0];
-        float q1 = q[i1];
-        q[i0] = q0 * cos_val - q1 * sin_val;
-        q[i1] = q0 * sin_val + q1 * cos_val;
-    }
+    // Strided over the pairs, so a head wider than 512 dims is fully rotated
+    // by the 256-thread group.
+    for (uint pair_idx = gtid.x; pair_idx < half; pair_idx += 256) {
+        // Linear scaling: positions are divided by the scale factor.
+        float freq = 1.0 / pow(freq_base, float(2 * pair_idx) / float(fdim));
+        float angle = (float(position) / freq_scale) * freq;
+        float cos_val = cos(angle);
+        float sin_val = sin(angle);
 
-    // Apply RoPE to key (if within k head count)
-    if (head_idx < (uint)num_k_heads) {
-        float k0 = kk[i0];
-        float k1 = kk[i1];
-        kk[i0] = k0 * cos_val - k1 * sin_val;
-        kk[i1] = k0 * sin_val + k1 * cos_val;
+        uint i0, i1;
+        if (use_neox != 0) {
+            // NeoX: first half paired with second half of the rotated slice.
+            i0 = base_off + pair_idx;
+            i1 = base_off + pair_idx + half;
+        } else {
+            // Normal: consecutive pairs.
+            i0 = base_off + 2 * pair_idx;
+            i1 = base_off + 2 * pair_idx + 1;
+        }
+
+        // Apply RoPE to query (if within q head count)
+        if (head_idx < (uint)num_q_heads) {
+            float q0 = q[i0];
+            float q1 = q[i1];
+            q[i0] = q0 * cos_val - q1 * sin_val;
+            q[i1] = q0 * sin_val + q1 * cos_val;
+        }
+
+        // Apply RoPE to key (if within k head count)
+        if (head_idx < (uint)num_k_heads) {
+            float k0 = kk[i0];
+            float k1 = kk[i1];
+            kk[i0] = k0 * cos_val - k1 * sin_val;
+            kk[i1] = k0 * sin_val + k1 * cos_val;
+        }
     }
 }

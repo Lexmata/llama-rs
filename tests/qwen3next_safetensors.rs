@@ -23,6 +23,12 @@ use llama_rs::model::{Architecture, Model, ModelSource, build_llama_model};
 use llama_rs::safetensors::SafeTensorsLoader;
 use serde_json::Value;
 
+/// `f32::max` that propagates NaN, so a NaN logit fails `< TOL` instead of
+/// being folded away as 0.
+fn nan_max(acc: f32, d: f32) -> f32 {
+    if d.is_nan() || d > acc { d } else { acc }
+}
+
 /// Worst `|port - HF|` tolerated on any logit. The fixture is f32 end to
 /// end; the observed error is ~1.2e-5 on CPU and ~1.1e-5 on CUDA, which
 /// leaves room for summation order without admitting a real layout,
@@ -52,7 +58,7 @@ fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
     a.iter()
         .zip(b)
         .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max)
+        .fold(0.0f32, nan_max)
 }
 
 fn argmax(v: &[f32]) -> u32 {
@@ -98,7 +104,7 @@ fn assert_matches_reference(dir: &Path) {
             );
             let inc = max_abs_diff(got, &as_f32s(&steps[t]));
             assert!(inc < TOL, "position {t}: incremental mismatch {inc}");
-            worst = worst.max(d);
+            worst = nan_max(worst, d);
         }
 
         // Whole-prompt prefill must land on the same last-position logits.
@@ -153,9 +159,10 @@ fn config_maps_deltanet_moe_and_partial_rope() {
     let loader = SafeTensorsLoader::load(&fixture_dir()).unwrap();
     let cfg = loader.config();
     assert_eq!(cfg.ssm_n_group, 2);
-    assert_eq!(cfg.ssm_dt_rank, 4);
+    assert_eq!(cfg.ssm_dt_rank, 6);
     assert_eq!(cfg.ssm_d_state, 4);
-    assert_eq!(cfg.ssm_d_inner, 16);
+    assert_eq!(cfg.ssm_d_inner, 36);
+    assert_eq!(cfg.expert_intermediate_size, 6);
     assert_eq!(cfg.ssm_conv_kernel, 4);
     assert_eq!(cfg.num_experts, 4);
     assert_eq!(cfg.num_experts_per_token, 2);
@@ -173,6 +180,10 @@ fn cuda_gpu_only_matches_hf_reference() {
     use llama_rs::backend::cuda::gpu_only::GpuOnlyInference;
 
     if let Err(e) = llama_rs::backend::cuda::CudaBackend::new() {
+        assert!(
+            std::env::var("LLAMA_RS_REQUIRE_CUDA").as_deref() != Ok("1"),
+            "LLAMA_RS_REQUIRE_CUDA=1 but no usable CUDA device ({e})"
+        );
         eprintln!("skipping: no usable CUDA device ({e})");
         return;
     }
@@ -193,7 +204,7 @@ fn cuda_gpu_only_matches_hf_reference() {
                     "{}: CUDA position {t}: max |gpu - HF| = {d}",
                     dir.display()
                 );
-                worst = worst.max(d);
+                worst = nan_max(worst, d);
             }
         }
         eprintln!("{}: CUDA worst |gpu - HF| = {worst:e}", dir.display());
@@ -239,5 +250,57 @@ fn streaming_both_expert_layouts_match_hf_reference() {
             "{}: experts must actually stream",
             dir.display()
         );
+    }
+}
+
+/// The published checkpoint is bf16. The `bf16/` fixture (fused-expert
+/// layout, every tensor bf16) exercises the 2-byte DeltaNet row gather, the
+/// bf16 `1 + w` / `-exp(A_log)` transforms and 2-byte fused-expert streaming
+/// offsets, eagerly and streamed, against HF run on the same rounded weights.
+#[test]
+fn bf16_checkpoint_matches_hf_reference() {
+    use llama_rs::model::streaming::{CacheMode, StreamingConfig};
+    let dir = fixture_dir().join("bf16");
+    let reference: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("reference.json")).unwrap())
+            .unwrap();
+    for streaming in [false, true] {
+        let mut loader = SafeTensorsLoader::load(&dir).unwrap();
+        if streaming {
+            loader
+                .set_streaming(StreamingConfig {
+                    enabled: true,
+                    cache: CacheMode::ViewOnly,
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        let store = loader.expert_store();
+        let model = build_llama_model(&loader).unwrap();
+        let backend: Arc<dyn Backend> = Arc::new(CpuBackend::default());
+        let mut worst = 0.0f32;
+        for probe in reference["probes"].as_array().unwrap() {
+            let rows = probe["logits"].as_array().unwrap();
+            let mut ctx = model.create_context(backend.clone());
+            for (t, tok) in probe["input_ids"].as_array().unwrap().iter().enumerate() {
+                let got = model
+                    .forward(&[tok.as_u64().unwrap() as u32], &mut ctx)
+                    .unwrap();
+                let d = max_abs_diff(got.as_f32().unwrap(), &as_f32s(&rows[t]));
+                assert!(
+                    d < TOL,
+                    "bf16 (streaming={streaming}) position {t}: max |port - HF| = {d}"
+                );
+                worst = nan_max(worst, d);
+            }
+        }
+        if streaming {
+            let store = store.expect("streaming constructs an expert store");
+            assert!(
+                store.stats().misses > 0,
+                "bf16 experts must actually stream"
+            );
+        }
+        eprintln!("bf16 (streaming={streaming}): worst |port - HF| = {worst:e}");
     }
 }

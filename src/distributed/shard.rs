@@ -459,6 +459,37 @@ enum ShardLayers {
     },
 }
 
+/// The shard's KV cache is one geometry for K, V and every layer (the wire
+/// carries a single head width and KV head count), so a dense layer that
+/// differs is refused rather than written past its cache. Unknown geometry
+/// (not configured yet) is checked again when the first sequence arrives.
+fn check_dense_layers_fit(
+    layers: &[crate::model::layers::TransformerLayer],
+    kv_geometry: Option<(usize, usize, usize, usize)>,
+    shard: &str,
+) -> Result<(), Status> {
+    let Some((_, cache_kv_heads, _, cache_head_dim)) = kv_geometry else {
+        return Ok(());
+    };
+    if let Some((idx, a)) = layers
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| l.attention().map(|a| (i, a)))
+        .find(|(_, a)| {
+            a.key_length != a.value_length
+                || a.key_length != cache_head_dim
+                || a.num_kv_heads != cache_kv_heads
+        })
+    {
+        return Err(Status::failed_precondition(format!(
+            "shard '{shard}': local layer {idx} ({} KV heads, key width {}, value width {}) \
+             does not fit this shard's KV cache ({cache_kv_heads} heads x {cache_head_dim})",
+            a.num_kv_heads, a.key_length, a.value_length
+        )));
+    }
+    Ok(())
+}
+
 impl ShardLayers {
     fn none() -> Self {
         ShardLayers::Dense {
@@ -990,6 +1021,24 @@ fn forward_on(
     let mut row_tensors;
     match layers {
         ShardLayers::Dense { layers, sequences } => {
+            check_dense_layers_fit(layers, kv_geometry, shard)?;
+            // Refuse before admitting a TurboQuant cache for layers it would
+            // mis-compute, rather than mid-forward.
+            if kv_cache_type.is_turboquant() {
+                // Unknown geometry means the shard is not configured yet;
+                // refuse rather than check against a guessed cache.
+                let (_, kv_heads, max_seq, head_dim) = kv_geometry
+                    .ok_or_else(|| Status::failed_precondition("shard not configured"))?;
+                if let Some((idx, reason)) = layers.iter().enumerate().find_map(|(i, l)| {
+                    l.attention()
+                        .and_then(|a| a.turboquant_unsupported(max_seq, head_dim, kv_heads))
+                        .map(|r| (i, r))
+                }) {
+                    return Err(Status::failed_precondition(format!(
+                        "shard '{shard}': TurboQuant KV does not support {reason} (local layer {idx})"
+                    )));
+                }
+            }
             row_tensors = split_rows(&hidden, width)?;
             let kv_cache = sequences.admit(seq_id, position, tick, max_sequences, shard, |_| {
                 DenseKvCache::build(kv_geometry, kv_cache_type)
@@ -1504,6 +1553,7 @@ impl ShardService for ShardServer {
         // Install atomically: a failure above leaves the previous layers in
         // place rather than a half-loaded set. Sort for execution order.
         built.sort_by_key(|l| l.layer_idx);
+        check_dense_layers_fit(&built, state.kv_geometry, &self.name)?;
         state.layers = ShardLayers::Dense {
             layers: built,
             sequences: SequenceTable::new(),
@@ -1832,6 +1882,7 @@ impl ShardService for ShardServer {
         let n = match loaded {
             Loaded::Dense { layers, config } => {
                 let n = layers.len() as u32;
+                check_dense_layers_fit(&layers, state.kv_geometry, &self.name)?;
                 state.layers = ShardLayers::Dense {
                     layers,
                     sequences: SequenceTable::new(),

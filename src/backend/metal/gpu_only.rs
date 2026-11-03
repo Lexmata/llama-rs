@@ -198,6 +198,14 @@ fn bytes_of_f32(n: usize) -> u64 {
 
 impl MetalGpuInference {
     pub fn from_model(model: LlamaModel, max_seq_len: usize) -> BackendResult<Self> {
+        if let Some(reason) = crate::backend::generic_gpu_unsupported(
+            &model,
+            "Metal",
+            crate::backend::GenericGpuCaps::METAL,
+            max_seq_len,
+        ) {
+            return Err(BackendError::InitializationFailed(reason));
+        }
         let (
             model_config,
             token_embedding,
@@ -290,7 +298,10 @@ impl MetalGpuInference {
         let residual = ctx.create_output_buffer(config.hidden_size)?;
         let ffn_gate = ctx.create_output_buffer(config.intermediate_size)?;
         let ffn_up = ctx.create_output_buffer(config.intermediate_size)?;
-        let ffn_down = ctx.create_output_buffer(config.intermediate_size)?;
+        // Used both as the gate*up product (intermediate wide) and as
+        // hidden-size scratch.
+        let ffn_down =
+            ctx.create_output_buffer(config.intermediate_size.max(config.hidden_size))?;
         let logits = ctx.create_output_buffer(config.vocab_size)?;
         let dequant_scratch = ctx.create_output_buffer(dequant_scratch_floats)?;
 
@@ -344,14 +355,31 @@ impl MetalGpuInference {
 
         // MoE scratch
         let moe_hidden = ctx.create_output_buffer(config.hidden_size)?;
-        let moe_expert_gate = ctx.create_output_buffer(expert_intermediate)?;
-        let moe_expert_up = ctx.create_output_buffer(expert_intermediate)?;
-        let moe_expert_down = ctx.create_output_buffer(config.hidden_size)?;
+        // One expert's gate / up / gate*up activations: sized for the widest
+        // routed or shared expert in any layer, not the first routed one.
+        let widest_expert = layers
+            .iter()
+            .filter_map(|l| l.moe())
+            .flat_map(|m| {
+                m.experts
+                    .as_resident()
+                    .into_iter()
+                    .flatten()
+                    .chain(m.shared_experts.iter())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
+            .max()
+            .unwrap_or(0)
+            .max(expert_intermediate);
+        let moe_expert_gate = ctx.create_output_buffer(widest_expert)?;
+        let moe_expert_up = ctx.create_output_buffer(widest_expert)?;
+        let moe_expert_down = ctx.create_output_buffer(widest_expert.max(config.hidden_size))?;
         let moe_expert_out = ctx.create_output_buffer(config.hidden_size)?;
         let scratch_size = config
             .hidden_size
             .max(config.intermediate_size)
-            .max(expert_intermediate);
+            .max(expert_intermediate)
+            .max(widest_expert);
         let moe_temp = ctx.create_output_buffer(scratch_size)?;
 
         // RMS norm partial sums buffer
@@ -805,7 +833,6 @@ impl MetalGpuInference {
     fn moe_forward(&mut self, layer_idx: usize) -> BackendResult<()> {
         let prefix = format!("blk.{}", layer_idx);
         let hs = self.config.hidden_size;
-        let expert_inter = self.config.expert_intermediate;
 
         let moe = self.layers[layer_idx]
             .moe()
@@ -863,7 +890,7 @@ impl MetalGpuInference {
                 .upload_auto(&self.ctx, &down_name, &expert.down_proj)?;
 
             self.linear_gpu(&gate_name, None, BufRef::HiddenNorm, BufRef::MoeGate)?;
-            self.dispatch_silu(&self.moe_expert_gate, expert_inter)?;
+            self.dispatch_silu(&self.moe_expert_gate, expert.gate_proj.shape()[1])?;
 
             self.linear_gpu(&up_name, None, BufRef::HiddenNorm, BufRef::MoeUp)?;
 
@@ -871,7 +898,7 @@ impl MetalGpuInference {
                 &self.moe_expert_gate,
                 &self.moe_expert_up,
                 &self.moe_expert_down,
-                expert_inter,
+                expert.gate_proj.shape()[1],
             )?;
 
             self.linear_gpu(&down_name, None, BufRef::MoeDown, BufRef::MoeOut)?;
@@ -908,13 +935,16 @@ impl MetalGpuInference {
                 let dn = format!("{}.ffn_down_shexp.{}.weight", prefix, se_idx);
 
                 self.linear_gpu(&gn, None, BufRef::HiddenNorm, BufRef::MoeGate)?;
-                self.dispatch_silu(&self.moe_expert_gate, expert_inter)?;
+                self.dispatch_silu(
+                    &self.moe_expert_gate,
+                    moe.shared_experts[se_idx].gate_proj.shape()[1],
+                )?;
                 self.linear_gpu(&un, None, BufRef::HiddenNorm, BufRef::MoeUp)?;
                 self.dispatch_mul(
                     &self.moe_expert_gate,
                     &self.moe_expert_up,
                     &self.moe_expert_down,
-                    expert_inter,
+                    moe.shared_experts[se_idx].gate_proj.shape()[1],
                 )?;
                 self.linear_gpu(&dn, None, BufRef::MoeDown, BufRef::MoeOut)?;
 
@@ -1084,13 +1114,17 @@ impl MetalGpuInference {
             let num_blocks = num_elements / block_size;
             let mut push = Vec::with_capacity(4);
             push.extend_from_slice(&(num_blocks as u32).to_le_bytes());
-            let grid = MTLSize::new(num_blocks as u64, 1, 1);
-            let tg = MTLSize::new(256, 1, 1);
-            self.ctx.dispatch(
+            // One threadgroup per quant block, one thread per element, as the
+            // dequant shaders index (and as the per-op path launches them);
+            // `dispatch` with a `num_blocks`-thread grid ran only
+            // `num_blocks / 256` groups.
+            let groups = MTLSize::new(num_blocks as u64, 1, 1);
+            let tg = MTLSize::new(block_size as u64, 1, 1);
+            self.ctx.dispatch_threadgroups(
                 shader,
                 &[&qw.buffer, &self.dequant_scratch],
                 Some((&push, 2)),
-                grid,
+                groups,
                 tg,
             )?;
 
@@ -1216,6 +1250,12 @@ impl MetalGpuInference {
         use_neox: bool,
         rope_dims: usize,
     ) -> BackendResult<()> {
+        // 0 (or anything past the head) means full-head RoPE.
+        let rope_dims = if rope_dims == 0 || rope_dims > head_dim {
+            head_dim
+        } else {
+            rope_dims
+        };
         let mut push = Vec::with_capacity(32);
         push.extend_from_slice(&(num_q_heads as u32).to_le_bytes());
         push.extend_from_slice(&(num_k_heads as u32).to_le_bytes());
@@ -1226,14 +1266,17 @@ impl MetalGpuInference {
         push.extend_from_slice(&(if use_neox { 1u32 } else { 0u32 }).to_le_bytes());
         push.extend_from_slice(&(rope_dims as u32).to_le_bytes());
 
+        // One threadgroup per head; the shader strides its pairs over the
+        // threadgroup (previously `dispatch_threads` launched `max_heads`
+        // threads in total, so only head 0's first pairs were rotated).
         let max_heads = num_q_heads.max(num_k_heads);
-        let grid = MTLSize::new(max_heads as u64, 1, 1);
-        let tg = MTLSize::new(max_heads.min(256) as u64, 1, 1);
-        self.ctx.dispatch(
+        let groups = MTLSize::new(max_heads as u64, 1, 1);
+        let tg = MTLSize::new((rope_dims / 2).clamp(1, 256) as u64, 1, 1);
+        self.ctx.dispatch_threadgroups(
             "rope",
             &[&self.attn_q, &self.attn_k],
             Some((&push, 2)),
-            grid,
+            groups,
             tg,
         )
     }
@@ -1265,13 +1308,16 @@ impl MetalGpuInference {
         push.extend_from_slice(&scale.to_le_bytes());
         push.extend_from_slice(&softcap.to_le_bytes());
 
-        let grid = MTLSize::new(num_heads as u64, 1, 1);
-        let tg = MTLSize::new(num_heads.min(256) as u64, 1, 1);
-        self.ctx.dispatch(
+        // One 256-thread threadgroup per head, as the shader expects
+        // (`dispatch_threads` launched `num_heads` threads in total, so only
+        // head 0 was computed, from a partly unwritten reduction).
+        let groups = MTLSize::new(num_heads as u64, 1, 1);
+        let tg = MTLSize::new(256, 1, 1);
+        self.ctx.dispatch_threadgroups(
             "attention_cached",
             &[&self.attn_q, k_cache, v_cache, &self.attn_out],
             Some((&push, 4)),
-            grid,
+            groups,
             tg,
         )
     }

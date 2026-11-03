@@ -308,6 +308,7 @@ fn write_shard(
         );
     }
 
+    let rope_reorder = super::rope_order::RopeReorderPlan::for_loader(loader);
     for planned in plan.shard(shard_idx) {
         let tensor = loader
             .load_tensor(&planned.source.name)
@@ -317,7 +318,7 @@ fn write_shard(
         // -- while the encoders take f32, so widen when needed rather than
         // requiring the loader to have picked F32 (which would quadruple its
         // resident footprint).
-        let f32_data: Vec<f32> = match tensor.dtype() {
+        let mut f32_data: Vec<f32> = match tensor.dtype() {
             crate::tensor::DType::F32 => tensor
                 .as_f32()
                 .map_err(|e| GgufError::InvalidData(format!("{}: {e}", planned.source.name)))?
@@ -344,6 +345,9 @@ fn write_shard(
                 )));
             }
         };
+        // Store the rotated Q/K dims in the order the GGUF loader will pair
+        // them (see `rope_order`).
+        rope_reorder.apply(&planned.source.name, tensor.shape(), &mut f32_data)?;
         // F32, F16 and BF16 are storage dtypes, not quantizations, so they
         // are written as raw little-endian elements; `quantize_from_f32`
         // only handles the block-quantized targets.
