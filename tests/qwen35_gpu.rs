@@ -125,7 +125,6 @@ fn real_dims_two_layer_cpu_cuda_parity() {
 
     let config = loader.config().clone();
     let mut engine = GpuOnlyInference::from_source(&loader, &config, 64, opts()).unwrap();
-    tracing::info!(vram_bytes = engine.vram_usage(), "real-dims fixture");
     eprintln!(
         "real-dims fixture weight VRAM: {} bytes",
         engine.vram_usage()

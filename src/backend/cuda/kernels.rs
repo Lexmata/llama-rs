@@ -965,25 +965,27 @@ __global__ void attention_single_head(const float* q,        // [head_dim]
     }
 }
 
-// Copy a single KV pair to the cache at position pos
-// k, v: [num_kv_heads * head_dim]
-// k_cache, v_cache: [num_kv_heads * max_seq_len * head_dim]
+// Copy a single KV pair to the cache at position pos. Keys and values may
+// have different per-head widths (k_dim, v_dim).
+// k: [num_kv_heads * k_dim], v: [num_kv_heads * v_dim]
+// k_cache: [num_kv_heads, max_seq_len, k_dim]
+// v_cache: [num_kv_heads, max_seq_len, v_dim]
+// Dispatch: at least num_kv_heads * max(k_dim, v_dim) threads.
 __global__ void update_kv_cache(const float* k, const float* v,
                                  float* k_cache, float* v_cache,
-                                 int num_kv_heads, int head_dim,
+                                 int num_kv_heads, int k_dim, int v_dim,
                                  int max_seq_len, int pos) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = num_kv_heads * head_dim;
-    
-    if (idx < total) {
-        int head = idx / head_dim;
-        int d = idx % head_dim;
-        
-        // Cache layout: [num_kv_heads, max_seq_len, head_dim]
-        int cache_idx = head * max_seq_len * head_dim + pos * head_dim + d;
-        
-        k_cache[cache_idx] = k[idx];
-        v_cache[cache_idx] = v[idx];
+
+    if (idx < num_kv_heads * k_dim) {
+        int head = idx / k_dim;
+        int d = idx % k_dim;
+        k_cache[((size_t)head * max_seq_len + pos) * k_dim + d] = k[idx];
+    }
+    if (idx < num_kv_heads * v_dim) {
+        int head = idx / v_dim;
+        int d = idx % v_dim;
+        v_cache[((size_t)head * max_seq_len + pos) * v_dim + d] = v[idx];
     }
 }
 
@@ -1299,9 +1301,11 @@ __global__ void deltanet_recurrent(
 // DeltaNet: pack beta/alpha into the group-interleaved recurrent layout
 // ============================================================================
 //
-// beta/alpha: [num_v_heads] each, in value-head order.
-// ba: [num_k_heads * 2 * kv_ratio], grouped as [kh][beta_r..][alpha_r..].
-// One block per k-head group; `kv_ratio` lanes (looped if wider than a block).
+// beta/alpha: [rows, num_v_heads] each, in value-head order.
+// ba: [rows, num_k_heads * 2 * kv_ratio], each row grouped as
+// [kh][beta_r..][alpha_r..].
+// Grid (num_k_heads, rows): one block per k-head group of one row;
+// `kv_ratio` lanes (looped if wider than a block).
 __global__ void deltanet_ba_pack(
     const float* beta,
     const float* alpha,
@@ -1312,12 +1316,16 @@ __global__ void deltanet_ba_pack(
 ) {
     int kh = blockIdx.x;
     if (kh >= num_k_heads) return;
+    size_t row = blockIdx.y;
+    const float* beta_r = beta + row * (size_t)num_v_heads;
+    const float* alpha_r = alpha + row * (size_t)num_v_heads;
+    float* ba_r = ba + row * (size_t)num_k_heads * 2 * (size_t)kv_ratio;
     int group = kh * 2 * kv_ratio;
     for (int r = threadIdx.x; r < kv_ratio; r += blockDim.x) {
         int vh = kh * kv_ratio + r;
         if (vh >= num_v_heads) continue;
-        ba[group + r] = beta[vh];
-        ba[group + kv_ratio + r] = alpha[vh];
+        ba_r[group + r] = beta_r[vh];
+        ba_r[group + kv_ratio + r] = alpha_r[vh];
     }
 }
 
@@ -1930,36 +1938,38 @@ __global__ void rms_norm_f16(const half* x, const half* weight,
     }
 }
 
-// Flash Attention (cached) — O(head_dim) shared memory, supports any kv_len
+// Flash Attention (cached) — O(v_dim) shared memory, supports any kv_len
 // Replaces attention_multihead for generation (single query per head)
 // Uses online softmax: no materialization of full score array
-// Dispatch: grid(num_heads), block(256)
+// Query/key heads are head_dim wide; value heads are v_dim wide.
+// Dispatch: grid(num_heads), block(256),
+// shared (v_dim + blockDim.x + 4) floats
 __global__ void flash_attention_cached(
     const float* q,         // [num_heads * head_dim]
     const float* k_cache,   // [num_kv_heads * max_seq_len * head_dim]
-    const float* v_cache,   // [num_kv_heads * max_seq_len * head_dim]
-    float* out,             // [num_heads * head_dim]
+    const float* v_cache,   // [num_kv_heads * max_seq_len * v_dim]
+    float* out,             // [num_heads * v_dim]
     int num_heads, int num_kv_heads,
-    int head_dim, int max_seq_len,
+    int head_dim, int v_dim, int max_seq_len,
     int kv_len, float scale
 ) {
     extern __shared__ float smem[];
-    float* accum   = smem;                         // [head_dim]
-    float* reduce  = smem + head_dim;              // [blockDim.x]
-    float* s_vals  = smem + head_dim + blockDim.x; // [4]: max, sum, weight, correction
+    float* accum   = smem;                      // [v_dim]
+    float* reduce  = smem + v_dim;              // [blockDim.x]
+    float* s_vals  = smem + v_dim + blockDim.x; // [4]: max, sum, weight, correction
 
     int head = blockIdx.x;
     int tid  = threadIdx.x;
     int nt   = blockDim.x;
     int kv_head = head / (num_heads / num_kv_heads);
 
-    for (int d = tid; d < head_dim; d += nt) accum[d] = 0.0f;
+    for (int d = tid; d < v_dim; d += nt) accum[d] = 0.0f;
     if (tid == 0) { s_vals[0] = -CUDART_INF_F; s_vals[1] = 0.0f; }
     __syncthreads();
 
     const float* q_head = q + head * head_dim;
-    int k_off = kv_head * max_seq_len * head_dim;
-    int v_off = kv_head * max_seq_len * head_dim;
+    size_t k_off = (size_t)kv_head * max_seq_len * head_dim;
+    size_t v_off = (size_t)kv_head * max_seq_len * v_dim;
 
     for (int pos = 0; pos < kv_len; pos++) {
         float local_dot = 0.0f;
@@ -1988,14 +1998,14 @@ __global__ void flash_attention_cached(
         __syncthreads();
 
         float w = s_vals[2], c = s_vals[3];
-        for (int d = tid; d < head_dim; d += nt)
-            accum[d] = accum[d] * c + w * v_cache[v_off + pos * head_dim + d];
+        for (int d = tid; d < v_dim; d += nt)
+            accum[d] = accum[d] * c + w * v_cache[v_off + (size_t)pos * v_dim + d];
         __syncthreads();
     }
 
     float inv = (s_vals[1] > 0.0f) ? 1.0f / s_vals[1] : 0.0f;
-    int out_base = head * head_dim;
-    for (int d = tid; d < head_dim; d += nt)
+    int out_base = head * v_dim;
+    for (int d = tid; d < v_dim; d += nt)
         out[out_base + d] = accum[d] * inv;
 }
 
@@ -4456,29 +4466,71 @@ impl CudaKernels {
         num_v_heads: usize,
         kv_ratio: usize,
     ) -> BackendResult<()> {
-        if num_k_heads == 0 || num_v_heads == 0 || kv_ratio == 0 {
+        self.deltanet_ba_pack_rows(
+            stream,
+            beta,
+            alpha,
+            ba,
+            num_k_heads,
+            num_v_heads,
+            kv_ratio,
+            1,
+        )
+    }
+
+    /// [`Self::deltanet_ba_pack`] over `rows` consecutive tokens in one
+    /// launch: `beta`/`alpha` are `[rows, num_v_heads]` and `ba` is
+    /// `[rows, num_k_heads * 2 * kv_ratio]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_ba_pack_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        beta: &CudaView<'_, f32>,
+        alpha: &CudaView<'_, f32>,
+        ba: &mut CudaViewMut<'_, f32>,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        kv_ratio: usize,
+        rows: usize,
+    ) -> BackendResult<()> {
+        if num_k_heads == 0 || num_v_heads == 0 || kv_ratio == 0 || rows == 0 {
             return Err(BackendError::OperationFailed(
-                "deltanet_ba_pack: num_k_heads, num_v_heads and kv_ratio must be nonzero".into(),
+                "deltanet_ba_pack: num_k_heads, num_v_heads, kv_ratio and rows must be nonzero"
+                    .into(),
             ));
         }
-        let ba_len = num_k_heads * 2 * kv_ratio;
-        if beta.len() < num_v_heads || alpha.len() < num_v_heads || ba.len() < ba_len {
+        let overflow =
+            || BackendError::OperationFailed("deltanet_ba_pack: geometry overflows usize".into());
+        let in_need = rows.checked_mul(num_v_heads).ok_or_else(overflow)?;
+        let ba_need = num_k_heads
+            .checked_mul(2 * kv_ratio)
+            .and_then(|l| l.checked_mul(rows))
+            .ok_or_else(overflow)?;
+        if beta.len() < in_need || alpha.len() < in_need || ba.len() < ba_need {
             return Err(BackendError::OperationFailed(format!(
                 "deltanet_ba_pack: short buffer (beta {}, alpha {}, ba {}; need {} / {} / {})",
                 beta.len(),
                 alpha.len(),
                 ba.len(),
-                num_v_heads,
-                num_v_heads,
-                ba_len
+                in_need,
+                in_need,
+                ba_need
             )));
         }
+        let rows_u32 = u32::try_from(rows)
+            .ok()
+            .filter(|&r| r <= 65_535)
+            .ok_or_else(|| {
+                BackendError::OperationFailed(format!(
+                    "deltanet_ba_pack: {rows} rows exceeds the grid's y limit (65535)"
+                ))
+            })?;
         let block = kv_ratio.clamp(1, 256) as u32;
         crate::launch_kernel!(
             stream,
             self.deltanet_ba_pack,
             LaunchConfig {
-                grid_dim: (num_k_heads as u32, 1, 1),
+                grid_dim: (num_k_heads as u32, rows_u32, 1),
                 block_dim: (block, 1, 1),
                 shared_mem_bytes: 0,
             },
@@ -4635,8 +4687,14 @@ impl CudaKernels {
         let overflow =
             || BackendError::OperationFailed("matvec_bf16: geometry overflows usize".into());
         let w_need = out.checked_mul(inp).ok_or_else(overflow)?;
-        let x_need = (x_row_offset + t).checked_mul(inp).ok_or_else(overflow)?;
-        let y_need = (y_row_offset + t).checked_mul(out).ok_or_else(overflow)?;
+        let x_need = x_row_offset
+            .checked_add(t)
+            .and_then(|rows| rows.checked_mul(inp))
+            .ok_or_else(overflow)?;
+        let y_need = y_row_offset
+            .checked_add(t)
+            .and_then(|rows| rows.checked_mul(out))
+            .ok_or_else(overflow)?;
         if w.len() < w_need || x.len() < x_need || y.len() < y_need {
             return Err(BackendError::OperationFailed(format!(
                 "matvec_bf16: short buffer (w {}, x {}, y {}; need {w_need} / {x_need} / {y_need})",
@@ -5228,6 +5286,59 @@ mod tests {
             max_diff(&got, &expected),
             0.0,
             "ba pack must be an exact permute"
+        );
+
+        // Row-strided form: one launch over several tokens equals packing
+        // each token on its own.
+        let rows = 4usize;
+        let beta_rows = rnd(rows * num_v_heads, 33);
+        let alpha_rows = rnd(rows * num_v_heads, 34);
+        let mut expected_rows = vec![0.0f32; rows * ba_len];
+        for t in 0..rows {
+            for kh in 0..num_k_heads {
+                for r in 0..kv_ratio {
+                    let vh = kh * kv_ratio + r;
+                    let group = t * ba_len + kh * 2 * kv_ratio;
+                    expected_rows[group + r] = beta_rows[t * num_v_heads + vh];
+                    expected_rows[group + kv_ratio + r] = alpha_rows[t * num_v_heads + vh];
+                }
+            }
+        }
+        let d_beta_rows = htod(&stream, &beta_rows);
+        let d_alpha_rows = htod(&stream, &alpha_rows);
+        let mut d_ba_rows = alloc(&stream, rows * ba_len);
+        kernels
+            .deltanet_ba_pack_rows(
+                &stream,
+                &d_beta_rows.slice(..),
+                &d_alpha_rows.slice(..),
+                &mut d_ba_rows.slice_mut(..),
+                num_k_heads,
+                num_v_heads,
+                kv_ratio,
+                rows,
+            )
+            .expect("device deltanet_ba_pack_rows");
+        let got_rows = dtoh(&stream, &d_ba_rows.slice(..));
+        assert_eq!(
+            max_diff(&got_rows, &expected_rows),
+            0.0,
+            "row-strided ba pack must equal per-row packing"
+        );
+        assert!(
+            kernels
+                .deltanet_ba_pack_rows(
+                    &stream,
+                    &d_beta_rows.slice(..),
+                    &d_alpha_rows.slice(..),
+                    &mut d_ba_rows.slice_mut(..rows * ba_len - 1),
+                    num_k_heads,
+                    num_v_heads,
+                    kv_ratio,
+                    rows,
+                )
+                .is_err(),
+            "a ba buffer short of rows * ba_len must be rejected"
         );
 
         // kv_ratio == 0 would divide by zero / size a zero grid.
@@ -6079,10 +6190,136 @@ mod tests {
         assert!(!fallback.contains(&inc(&bare)));
     }
 
-    /// Shapes the bf16 matvec tests cover: an odd, non-multiple-of-8 `in`
-    /// (scalar tail path, row count not a multiple of the block's rows) and
-    /// the real Qwen3.5-9B MLP geometry (vectorised path).
-    const BF16_SHAPES: [(usize, usize); 2] = [(37, 300), (8192, 4096)];
+    /// Host reference for `partial_rope`, written from the RoPE definition:
+    /// rotate `rope_dims` of each `kl`-wide head (the leading section, or
+    /// the trailing one when `at_end`), pair `(i, i + rope_dims/2)` for NeoX
+    /// or `(2i, 2i + 1)` otherwise, angle `pos / freq_scale *
+    /// freq_base^(-2i / rope_dims)`. Other dims are left untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn host_partial_rope(
+        x: &mut [f32],
+        heads: usize,
+        kl: usize,
+        rope_dims: usize,
+        pos: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        neox: bool,
+        at_end: bool,
+    ) {
+        let half = rope_dims / 2;
+        let off = if at_end { kl - rope_dims } else { 0 };
+        for h in 0..heads {
+            let head = &mut x[h * kl + off..h * kl + off + rope_dims];
+            for i in 0..half {
+                let freq = 1.0 / freq_base.powf((2 * i) as f32 / rope_dims as f32);
+                let theta = pos as f32 / freq_scale * freq;
+                let (sin, cos) = theta.sin_cos();
+                let (a, b) = if neox {
+                    (i, i + half)
+                } else {
+                    (2 * i, 2 * i + 1)
+                };
+                let (x0, x1) = (head[a], head[b]);
+                head[a] = x0 * cos - x1 * sin;
+                head[b] = x1 * cos + x0 * sin;
+            }
+        }
+    }
+
+    /// `partial_rope` matches the host reference for both section placements
+    /// (`rotate_at_end` 0 and 1) and both pair layouts, on Q and K heads, and
+    /// leaves the unrotated dims bit-identical.
+    #[test]
+    fn device_partial_rope_matches_host_both_ends() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("partial_rope parity") else {
+            return;
+        };
+        let (nq, nkv, kl, rope_dims) = (4usize, 2usize, 32usize, 8usize);
+        let (pos, freq_base, freq_scale) = (37usize, 10000.0f32, 1.0f32);
+        for at_end in [false, true] {
+            for neox in [false, true] {
+                let q0 = rnd(nq * kl, 900 + at_end as u64 * 2 + neox as u64);
+                let k0 = rnd(nkv * kl, 950 + at_end as u64 * 2 + neox as u64);
+                let mut d_q = htod(&stream, &q0);
+                let mut d_k = htod(&stream, &k0);
+                crate::launch_kernel!(
+                    stream,
+                    kernels.partial_rope,
+                    LaunchConfig {
+                        grid_dim: ((nq + nkv) as u32, 1, 1),
+                        block_dim: ((rope_dims / 2) as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut d_q,
+                    &mut d_k,
+                    &(nq as i32),
+                    &(nkv as i32),
+                    &(kl as i32),
+                    &(rope_dims as i32),
+                    &(pos as i32),
+                    &freq_base,
+                    &freq_scale,
+                    &i32::from(neox),
+                    &i32::from(at_end)
+                )
+                .expect("partial_rope launch");
+                let got_q = dtoh(&stream, &d_q.slice(..));
+                let got_k = dtoh(&stream, &d_k.slice(..));
+
+                let mut want_q = q0.clone();
+                let mut want_k = k0.clone();
+                host_partial_rope(
+                    &mut want_q,
+                    nq,
+                    kl,
+                    rope_dims,
+                    pos,
+                    freq_base,
+                    freq_scale,
+                    neox,
+                    at_end,
+                );
+                host_partial_rope(
+                    &mut want_k,
+                    nkv,
+                    kl,
+                    rope_dims,
+                    pos,
+                    freq_base,
+                    freq_scale,
+                    neox,
+                    at_end,
+                );
+                let what = format!("at_end={at_end} neox={neox}");
+                assert!(max_diff(&got_q, &want_q) <= 1e-5, "{what}: q differs");
+                assert!(max_diff(&got_k, &want_k) <= 1e-5, "{what}: k differs");
+
+                // The section really moved: some rotated dim changed, and
+                // every dim outside the section is untouched.
+                let off = if at_end { kl - rope_dims } else { 0 };
+                let section = |d: usize| d >= off && d < off + rope_dims;
+                let mut rotated_changed = false;
+                for (i, (&g, &o)) in got_q.iter().zip(&q0).enumerate() {
+                    if section(i % kl) {
+                        rotated_changed |= g != o;
+                    } else {
+                        assert_eq!(g, o, "{what}: q dim {} outside the section changed", i % kl);
+                    }
+                }
+                assert!(
+                    rotated_changed,
+                    "{what}: nothing in the section was rotated"
+                );
+            }
+        }
+    }
+
+    /// Shapes the bf16 matvec tests cover: a non-multiple-of-8 `in`
+    /// (scalar tail path, row count not a multiple of the block's rows), a
+    /// tiny odd `in` shorter than a warp's second stride (5 x 33), and the
+    /// real Qwen3.5-9B MLP geometry (vectorised path).
+    const BF16_SHAPES: [(usize, usize); 3] = [(37, 300), (5, 33), (8192, 4096)];
 
     #[test]
     fn device_matvec_bf16_matches_host() {
@@ -6180,6 +6417,73 @@ mod tests {
                 .is_err(),
             "a weight shorter than out*in must be rejected"
         );
+
+        // Activations / outputs one element short of t rows.
+        let short_x = alloc(&stream, 2 * inp - 1);
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &short_x, &mut d_y, out, inp, 2)
+                .is_err(),
+            "an x shorter than t*in must be rejected"
+        );
+        let mut short_y = alloc(&stream, 2 * out - 1);
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &d_x, &mut short_y, out, inp, 2)
+                .is_err(),
+            "a y shorter than t*out must be rejected"
+        );
+
+        // Row offsets: the last row in range is fine, one more is not.
+        let x_rows = d_x.len() / inp;
+        let y_rows = d_y.len() / out;
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, x_rows - 1, 0, 1)
+                .is_ok(),
+            "the last whole x row must be accepted"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, x_rows, 0, 1)
+                .is_err(),
+            "an x row offset past the buffer must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, 0, y_rows, 1)
+                .is_err(),
+            "a y row offset past the buffer must be rejected"
+        );
+        // An offset so large that offset + t overflows usize must be an
+        // error, not a wrap-around (or a debug-build panic).
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, usize::MAX, 0, 1)
+                .is_err(),
+            "an x row offset that overflows must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, 0, usize::MAX, 1)
+                .is_err(),
+            "a y row offset that overflows must be rejected"
+        );
+
+        // Degenerate geometry.
+        assert!(
+            kernels
+                .matvec_bf16(&stream, &d_w, &d_x, &mut d_y, 0, inp)
+                .is_err(),
+            "out == 0 must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16(&stream, &d_w, &d_x, &mut d_y, out, 0)
+                .is_err(),
+            "in == 0 must be rejected"
+        );
+        stream.synchronize().expect("sync");
     }
 
     /// Timing probe for the decode-shaped bf16 matvec (out=8192, in=4096).

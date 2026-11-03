@@ -1561,6 +1561,7 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                     &mut state.v_cache,
                     &(nkv as i32),
                     &(hd as i32),
+                    &(hd as i32),
                     &(state.max_seq as i32),
                     &(pos as i32)
                 )
@@ -1590,6 +1591,7 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                     &mut state.attn,
                     &(nh as i32),
                     &(nkv as i32),
+                    &(hd as i32),
                     &(hd as i32),
                     &(state.max_seq as i32),
                     &((pos + 1) as i32),
