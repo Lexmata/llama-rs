@@ -320,22 +320,30 @@ pub async fn serve_jev(
     Ok(())
 }
 
+/// The Jev wait queue depth for `config`: `jev_max_queue_depth`, with `None`
+/// or `0` meaning [`DEFAULT_JEV_QUEUE_DEPTH`].
+pub fn jev_queue_depth(config: &ServerConfig) -> usize {
+    match config.jev_max_queue_depth {
+        None | Some(0) => DEFAULT_JEV_QUEUE_DEPTH,
+        Some(n) => n,
+    }
+}
+
 /// Load the Jev model and serve it until the process ends.
 ///
 /// The model loads inside `spawn_blocking` before the listener binds, so a
 /// bad model fails fast and a client never connects to a half-ready server.
-/// `config.max_queue_depth` is the number of requests allowed to wait, used
-/// as given: the `llama-rs-server` binary resolves it from
-/// `--max-queue-depth`, then `[server].jev_max_queue_depth`, then
-/// [`DEFAULT_JEV_QUEUE_DEPTH`], while a library caller gets whatever its
-/// `ServerConfig` holds (64 by default).
+/// `config.jev_max_queue_depth` is the number of requests allowed to wait
+/// (`None` or `0` = [`DEFAULT_JEV_QUEUE_DEPTH`]); the chat queue's
+/// `max_queue_depth` is not used. The `llama-rs-server` binary resolves it
+/// from `--max-queue-depth`, then `[server].jev_max_queue_depth`.
 pub async fn run_jev_server(
     source: String,
     config: &ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Loading Jev model from {source}");
     let start = Instant::now();
-    let state = load_jev_state(source, jev_load_options(config), config.max_queue_depth).await?;
+    let state = load_jev_state(source, jev_load_options(config), jev_queue_depth(config)).await?;
     tracing::info!(
         "Jev model ready: {} ({:.1}s)",
         state.model_id,
@@ -863,5 +871,19 @@ mod tests {
             assert_eq!(w.await.unwrap().0, StatusCode::OK);
         }
         assert_eq!(state.in_flight(), 0);
+    }
+
+    #[test]
+    fn library_jev_queue_depth_ignores_the_chat_queue() {
+        let mut config = ServerConfig::default();
+        assert_eq!(
+            config.max_queue_depth,
+            crate::config::DEFAULT_MAX_QUEUE_DEPTH
+        );
+        assert_eq!(jev_queue_depth(&config), DEFAULT_JEV_QUEUE_DEPTH);
+        config.jev_max_queue_depth = Some(0);
+        assert_eq!(jev_queue_depth(&config), DEFAULT_JEV_QUEUE_DEPTH);
+        config.jev_max_queue_depth = Some(3);
+        assert_eq!(jev_queue_depth(&config), 3);
     }
 }

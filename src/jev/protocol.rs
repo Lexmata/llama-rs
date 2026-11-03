@@ -351,7 +351,7 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
                 format!("questions.{name}"),
             )
         })?;
-        q_chars += serialized_chars(&Value::String(name.clone())) + 1 + serialized_chars(&value);
+        q_chars += serialized_chars(name.as_str()) + 1 + serialized_chars(&value);
     }
     if q_chars > MAX_SERIALIZED_CHARS {
         return Err(rerr(
@@ -388,7 +388,7 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
 
 /// Characters in the compact JSON serialization of `value`, counted while it
 /// is written rather than by building the string.
-fn serialized_chars(value: &Value) -> usize {
+fn serialized_chars<T: serde::Serialize + ?Sized>(value: &T) -> usize {
     struct CharCount(usize);
     impl std::io::Write for CharCount {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

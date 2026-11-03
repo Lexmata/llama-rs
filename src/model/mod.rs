@@ -475,71 +475,104 @@ fn kv_slot_mapping(config: &ModelConfig) -> Vec<usize> {
     }
 }
 
-/// `(num_kv_heads, key_dim, value_dim)` of the cache slot layer `i` owns, or
-/// `None` when it allocates nothing: it reads another layer's slot, or no
-/// layer reading slot `i` (itself included) needs the KV cache because
-/// `skip` marks each of them (recurrent layers). A recurrent owner whose
-/// slot an attention layer shares still allocates it.
+/// Per-slot KV geometry: `Some((num_kv_heads, key_dim, value_dim))` for a
+/// slot that allocates, `None` for one that does not. A slot allocates when
+/// its layer owns it (`kv_source_layer[i] == i`) and at least one layer
+/// reading it is not marked in `skip` (recurrent layers never read their KV
+/// slot), so a recurrent owner whose slot an attention layer shares still
+/// allocates it.
+///
+/// Heterogeneous layers size V with the layer's `head_dim`, as the attention
+/// loader does (`load_full_attention` takes `vl = head_dim` from
+/// `attention_layer_configs`).
 ///
 /// The one place KV geometry is decided, shared by
-/// [`build_kv_cache_skipping`] and [`kv_cache_bytes`] so an allocation and
-/// its estimate cannot drift apart.
-fn kv_slot_dims(
-    config: &ModelConfig,
-    mapping: &[usize],
-    skip: &[bool],
-    i: usize,
-) -> Option<(usize, usize, usize)> {
-    if mapping.get(i).copied() != Some(i) {
-        return None;
-    }
-    let needed = mapping
-        .iter()
-        .enumerate()
-        .any(|(j, &slot)| slot == i && !skip.get(j).copied().unwrap_or(false));
-    if !needed {
-        return None;
-    }
-    match config.attention_layer_configs {
-        // Heterogeneous layers size V with the layer's head_dim.
-        Some(ref layers) => layers
-            .get(i)
-            .map(|l| (l.num_kv_heads, l.head_dim, l.head_dim)),
-        None => Some((config.num_kv_heads, config.key_length, config.value_length)),
-    }
-}
-
-/// Bytes of the f32 KV cache [`build_kv_cache_skipping`] allocates for
-/// `config` with the same `skip` mask.
-pub fn kv_cache_bytes(config: &ModelConfig, skip: &[bool]) -> u64 {
+/// [`build_kv_cache_skipping`], [`kv_cache_bytes`] and
+/// [`kv_cache_bytes_per_position`] so an allocation and its estimates cannot
+/// drift apart.
+fn kv_slot_plan(config: &ModelConfig, skip: &[bool]) -> Vec<Option<(usize, usize, usize)>> {
     let mapping = kv_slot_mapping(config);
     let layers = config
         .attention_layer_configs
         .as_ref()
         .map_or(config.num_layers, Vec::len);
+    let mut needed = vec![false; layers];
+    for (j, &slot) in mapping.iter().enumerate().take(layers) {
+        if !skip.get(j).copied().unwrap_or(false)
+            && let Some(n) = needed.get_mut(slot)
+        {
+            *n = true;
+        }
+    }
     (0..layers)
-        .filter_map(|i| kv_slot_dims(config, &mapping, skip, i))
-        .map(|(heads, k, v)| (heads * (k + v)) as u64 * config.max_seq_len as u64 * 4)
+        .map(|i| {
+            if mapping.get(i).copied() != Some(i) || !needed[i] {
+                return None;
+            }
+            match config.attention_layer_configs {
+                Some(ref l) => l.get(i).map(|l| (l.num_kv_heads, l.head_dim, l.head_dim)),
+                None => Some((config.num_kv_heads, config.key_length, config.value_length)),
+            }
+        })
+        .collect()
+}
+
+/// Bytes the f32 KV cache [`build_kv_cache_skipping`] allocates per
+/// sequence position for `config` with the same `skip` mask (K and V of
+/// every allocating slot).
+pub fn kv_cache_bytes_per_position(config: &ModelConfig, skip: &[bool]) -> u64 {
+    kv_slot_plan(config, skip)
+        .into_iter()
+        .flatten()
+        .map(|(heads, k, v)| (heads * (k + v)) as u64 * 4)
         .sum()
+}
+
+/// Bytes of the f32 KV cache [`build_kv_cache_skipping`] allocates for
+/// `config` (at `config.max_seq_len`) with the same `skip` mask.
+pub fn kv_cache_bytes(config: &ModelConfig, skip: &[bool]) -> u64 {
+    kv_cache_bytes_per_position(config, skip) * config.max_seq_len as u64
+}
+
+/// Which layers of `source` are recurrent (DeltaNet / Mamba / Mamba2), read
+/// from tensor metadata without loading any weight. A layer counts as
+/// recurrent only when the model has SSM hyperparameters, the layer carries
+/// the `ssm_a` tensor every recurrent mixer loads, and it has no `attn_q`
+/// projection; anything else is treated as attention, so a misread can only
+/// over-estimate KV memory, never under-estimate it.
+pub fn recurrent_layer_mask(source: &dyn ModelSource) -> ModelResult<Vec<bool>> {
+    let config = source.config();
+    if !config.has_ssm() {
+        return Ok(vec![false; config.num_layers]);
+    }
+    (0..config.num_layers)
+        .map(|i| {
+            Ok(source.has_tensor(&format!("blk.{i}.ssm_a"))?
+                && !source.has_tensor(&format!("blk.{i}.attn_q.weight"))?)
+        })
+        .collect()
 }
 
 /// Build the generic KV cache, giving layers marked in `skip` (and layers
 /// that share another layer's slot) a zero-length placeholder instead of a
 /// `[num_kv_heads, max_seq_len, dim]` buffer.
 fn build_kv_cache_skipping(config: &ModelConfig, skip: &[bool]) -> KVCache {
-    let mapping = kv_slot_mapping(config);
-    let layers = config
-        .attention_layer_configs
-        .as_ref()
-        .map_or(config.num_layers, Vec::len);
-    let defaults = match config.attention_layer_configs {
-        Some(ref l) if !l.is_empty() => (l[0].num_kv_heads, l[0].head_dim),
-        _ => (config.num_kv_heads, config.key_length),
-    };
-    let owned: Vec<_> = (0..layers)
-        .map(|i| kv_slot_dims(config, &mapping, skip, i))
-        .collect();
-    KVCache::allocate(layers, config.max_seq_len, mapping, defaults, |i| owned[i])
+    let plan = kv_slot_plan(config, skip);
+    // Uniform parameters come from the first slot that allocates (layer 0
+    // may be a recurrent placeholder), else from the config.
+    let defaults = plan
+        .iter()
+        .flatten()
+        .next()
+        .map(|&(heads, k, _)| (heads, k))
+        .unwrap_or((config.num_kv_heads, config.key_length));
+    KVCache::allocate(
+        plan.len(),
+        config.max_seq_len,
+        kv_slot_mapping(config),
+        defaults,
+        |i| plan[i],
+    )
 }
 
 /// Build the generic KV cache for a model with recurrent layers, or an

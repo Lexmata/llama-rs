@@ -17,7 +17,7 @@ use crate::backend::cpu::CpuBackend;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
 use crate::model::{
     InferenceContext, LlamaModel, Model, ModelSource, build_llama_model, kv_cache_bytes,
-    recurrent_config_for,
+    recurrent_config_for, recurrent_layer_mask,
 };
 use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader};
 use crate::tokenizer::Tokenizer;
@@ -303,23 +303,13 @@ pub fn effective_max_seq_len(requested: usize, model_max: usize) -> Result<usize
 /// f32 KV cache for every attention layer at `max_seq_len`, plus the
 /// conv/SSM state of every recurrent layer.
 ///
-/// Layer kinds come from tensor metadata, the same test the layer builder
-/// applies (`attn_q`, or `attn_qkv` without SSM hyperparameters, means
-/// attention), so nothing is loaded; the sizes come from the helpers the
-/// context itself is allocated with.
+/// Layer kinds come from tensor metadata ([`recurrent_layer_mask`]), so
+/// nothing is loaded; the sizes come from the helpers the context itself is
+/// allocated with.
 pub fn cpu_context_bytes(source: &dyn ModelSource) -> Result<u64, JevError> {
     let config = source.config();
-    let has = |name: String| {
-        source
-            .has_tensor(&name)
-            .map_err(|e| load_err(format!("base model: {e}")))
-    };
-    let mut recurrent = Vec::with_capacity(config.num_layers);
-    for i in 0..config.num_layers {
-        let attention = has(format!("blk.{i}.attn_q.weight"))?
-            || (!config.has_ssm() && has(format!("blk.{i}.attn_qkv.weight"))?);
-        recurrent.push(!attention);
-    }
+    let mut recurrent =
+        recurrent_layer_mask(source).map_err(|e| load_err(format!("base model: {e}")))?;
     let state = match recurrent_config_for(config, source.architecture()) {
         Some(rc) if recurrent.iter().any(|&r| r) => {
             recurrent.iter().filter(|&&r| r).count() as u64 * rc.layer_state_bytes()
@@ -341,9 +331,11 @@ pub fn cpu_context_bytes(source: &dyn ModelSource) -> Result<u64, JevError> {
 pub fn cpu_prefill_bytes(config: &crate::model::ModelConfig) -> u64 {
     let t = config.max_seq_len as u64;
     let hidden = config.hidden_size as u64;
-    let per_token = 3 * config.intermediate_size as u64
-        + config.num_heads as u64 * t
-        + 4 * hidden.max((config.num_heads * config.head_dim) as u64);
+    // Query projection width, doubled for gated attention (q_proj also
+    // emits the gate) and taken at the widest of head_dim / key_length.
+    let q_width = 2 * (config.num_heads * config.head_dim.max(config.key_length)) as u64;
+    let per_token =
+        3 * config.intermediate_size as u64 + config.num_heads as u64 * t + 4 * hidden.max(q_width);
     4 * (3 * t * hidden + per_token)
 }
 

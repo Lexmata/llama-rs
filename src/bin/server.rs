@@ -445,7 +445,7 @@ fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     server_config.host = o.host.to_string();
     server_config.port = o.port;
     server_config.max_context_len = o.max_context_len;
-    server_config.max_queue_depth = o.max_waiting;
+    server_config.jev_max_queue_depth = Some(o.max_waiting);
     server_config.use_gpu = o.use_gpu;
     server_config.jev = Some(o.source.clone());
     let mut opts = jev_load_options(&server_config);

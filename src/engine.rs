@@ -120,15 +120,13 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 ///   v_head_dim]` per layer. For a 78-layer model this runs to megabytes per
 ///   position, which is why DeepSeek-V2/V3 and GLM-5.x exhaust memory at large
 ///   contexts.
-/// - **Heterogeneous dense** (`KVCache::new_heterogeneous`) allocates only for
-///   layers owning their slot (`kv_source_layer[i] == i`); sharing layers index
-///   into another layer's tensors, so counting every layer over-counts.
-/// - **Uniform dense** (`KVCache::new`, via `build_kv_cache`) allocates
-///   `[num_kv_heads, max_seq, key_length]` for K and again for V. Note
-///   `key_length`, NOT `head_dim`: it is read independently from GGUF metadata
-///   (`{arch}.attention.key_length`) and the two differ on real models. Sizing
-///   on `head_dim` under-counts, which over-grants context and allocates a
-///   cache too large for memory — the exact failure this module prevents.
+/// - **Dense** (uniform or heterogeneous) is priced by
+///   [`crate::model::kv_cache_bytes_per_position`], the same per-slot plan the
+///   allocator uses: K at `key_length` and V at `value_length` (not
+///   `head_dim`, which differs on real models), only layers owning their slot
+///   (`kv_source_layer[i] == i`), and no slot for recurrent layers
+///   (`recurrent`, from [`crate::model::recurrent_layer_mask`]), which keep
+///   their state outside the KV cache on both the CPU and CUDA paths.
 ///
 /// f32 is exact here rather than merely conservative: `build_kv_cache`
 /// allocates `DType::F32` unconditionally and never consults `kv_cache_type`.
@@ -144,38 +142,16 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 /// attention caches windowed slots that are cheaper than dense. V4 is therefore
 /// under-granted context rather than over-granted — the safe direction, but not
 /// exact. Making it exact means teaching this function the V4 cache shape.
-pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
-    const F32: u64 = 4;
-    /// K and V, each allocated at the same shape.
-    const KV: u64 = 2;
-
+pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig, recurrent: &[bool]) -> u64 {
     if cfg.mla.is_active() {
+        const F32: u64 = 4;
         let per_layer =
             cfg.num_heads as u64 * (cfg.mla.qk_head_dim() + cfg.mla.v_head_dim) as u64 * F32;
         return per_layer * cfg.num_layers as u64;
     }
-
-    if let Some(layer_configs) = &cfg.attention_layer_configs {
-        // Mirror of `KVCache::new_heterogeneous` (`crate::model`), which indexes
-        // `kv_source_layer[i]` UNCHECKED for `i in 0..layer_configs.len()`. The
-        // two are only truly equivalent when
-        // `attention_layer_configs.len() == num_layers == kv_source_layer.len()`
-        // (the loader guarantees this); this estimate degrades gracefully via
-        // `.get()` where the allocator would panic, so a length mismatch surfaces
-        // there, not as a silently wrong budget here.
-        let owners = cfg
-            .kv_source_layer
-            .clone()
-            .unwrap_or_else(|| (0..cfg.num_layers).collect());
-        return layer_configs
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| owners.get(*i).copied() == Some(*i))
-            .map(|(_, c)| KV * c.num_kv_heads as u64 * c.head_dim as u64 * F32)
-            .sum();
-    }
-
-    KV * cfg.num_kv_heads as u64 * cfg.key_length as u64 * F32 * cfg.num_layers as u64
+    // Dense caches (uniform and heterogeneous) are sized by the same plan the
+    // allocator uses, so the estimate cannot drift from the allocation.
+    crate::model::kv_cache_bytes_per_position(cfg, recurrent)
 }
 
 /// Resolve the context length to actually allocate for.
@@ -259,8 +235,19 @@ fn available_memory_for_kv(use_gpu: bool) -> u64 {
 /// `load_distributed` honours an explicit `max_context_len` but applies no
 /// memory-derived bound, because the shards' memory is not this node's to
 /// measure.
-fn clamp_context_len(cfg: &mut ModelConfig, requested: Option<usize>, use_gpu: bool) {
-    clamp_context_len_with(cfg, requested, available_memory_for_kv(use_gpu));
+fn clamp_context_len<S: crate::model::ModelSource>(
+    source: &mut S,
+    requested: Option<usize>,
+    use_gpu: bool,
+) -> Result<(), EngineError> {
+    let recurrent = crate::model::recurrent_layer_mask(&*source)?;
+    clamp_context_len_with(
+        source.config_mut(),
+        requested,
+        available_memory_for_kv(use_gpu),
+        &recurrent,
+    );
+    Ok(())
 }
 
 /// [`clamp_context_len`] with the memory figure supplied.
@@ -268,9 +255,14 @@ fn clamp_context_len(cfg: &mut ModelConfig, requested: Option<usize>, use_gpu: b
 /// Split out so the write-back is testable: the bound is only useful if it
 /// actually lands in `cfg.max_seq_len`, and probing real host memory or a CUDA
 /// device inside a unit test is neither deterministic nor available on CI.
-fn clamp_context_len_with(cfg: &mut ModelConfig, requested: Option<usize>, available: u64) {
+fn clamp_context_len_with(
+    cfg: &mut ModelConfig,
+    requested: Option<usize>,
+    available: u64,
+    recurrent: &[bool],
+) {
     let model_max = cfg.max_seq_len;
-    let per_position = kv_bytes_per_position(cfg);
+    let per_position = kv_bytes_per_position(cfg, recurrent);
     let effective = effective_context_len(requested, model_max, per_position, available);
     if effective < model_max {
         tracing::info!(
@@ -1470,7 +1462,7 @@ impl Engine {
         // This path builds a RESIDENT local CPU model whose MLA cache is sized
         // from `max_seq_len`, so it needs the same bound as the single-node
         // paths. `--gpu` is rejected above, hence `use_gpu: false`.
-        clamp_context_len(loader.config_mut(), config.max_context_len, false);
+        clamp_context_len(&mut loader, config.max_context_len, false)?;
         let model_config = loader.config().clone();
         for remote in &remotes {
             if remote.num_layers() as usize != model_config.num_layers {
@@ -1639,7 +1631,7 @@ impl Engine {
             config.streaming = Some(effective);
         }
         // Bound the context before the config is cloned; see clamp_context_len.
-        clamp_context_len(loader.config_mut(), config.max_context_len, config.use_gpu);
+        clamp_context_len(&mut loader, config.max_context_len, config.use_gpu)?;
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         tracing::info!(
@@ -1824,7 +1816,7 @@ impl Engine {
         }
 
         // Bound the context before the config is cloned; see clamp_context_len.
-        clamp_context_len(loader.config_mut(), config.max_context_len, config.use_gpu);
+        clamp_context_len(&mut loader, config.max_context_len, config.use_gpu)?;
 
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
@@ -4027,9 +4019,32 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            kv_bytes_per_position(&cfg),
+            kv_bytes_per_position(&cfg, &[]),
             32 * 2 * 8 * 128 * 4,
             "must size on key_length (128), not head_dim (64)"
+        );
+    }
+
+    /// V is priced at `value_length`, which can differ from `key_length`, and
+    /// recurrent layers, which never allocate a KV slot, are not priced.
+    #[test]
+    fn the_dense_estimate_prices_value_length_and_skips_recurrent_layers() {
+        let cfg = ModelConfig {
+            num_layers: 4,
+            num_kv_heads: 2,
+            key_length: 128,
+            value_length: 256,
+            ..Default::default()
+        };
+        assert_eq!(kv_bytes_per_position(&cfg, &[]), 4 * 2 * (128 + 256) * 4);
+        let hybrid = [true, true, true, false];
+        assert_eq!(kv_bytes_per_position(&cfg, &hybrid), 2 * (128 + 256) * 4);
+        // The estimate is exactly what a context of that length allocates.
+        let mut one = cfg.clone();
+        one.max_seq_len = 1;
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &hybrid),
+            crate::model::kv_cache_bytes(&one, &hybrid)
         );
     }
 
@@ -4055,7 +4070,7 @@ mod tests {
             ..Default::default()
         };
         let expect = 2 * 8 * 128 * 4 + 2 * 4 * 64 * 4;
-        assert_eq!(kv_bytes_per_position(&cfg), expect);
+        assert_eq!(kv_bytes_per_position(&cfg, &[]), expect);
     }
 
     /// A degenerate config (no layers, or no KV dims) yields a zero
@@ -4093,7 +4108,7 @@ mod tests {
             key_length: 128,
             ..Default::default()
         };
-        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB);
+        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB, &[]);
         assert_eq!(
             cfg.max_seq_len, 4096,
             "an explicit request must be written back"
@@ -4103,7 +4118,7 @@ mod tests {
             max_seq_len: MILLION_CTX,
             ..Default::default()
         };
-        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4);
+        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4, &[]);
         assert_eq!(
             opted_out.max_seq_len, MILLION_CTX,
             "--ctx-len 0 must leave the model maximum untouched"
@@ -4139,8 +4154,8 @@ mod tests {
         );
         assert!(!dense.mla.is_active(), "dense fixture must not be MLA");
 
-        let dense_cost = kv_bytes_per_position(&dense);
-        let mla_cost = kv_bytes_per_position(&mla);
+        let dense_cost = kv_bytes_per_position(&dense, &[]);
+        let mla_cost = kv_bytes_per_position(&mla, &[]);
         assert_eq!(dense_cost, 32 * 2 * 8 * 128 * 4);
         assert_eq!(mla_cost, 32 * 128 * (192 + 128) * 4);
         assert!(
