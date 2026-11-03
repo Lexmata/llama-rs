@@ -1181,7 +1181,9 @@ __global__ void deltanet_recurrent(
     int kv_ratio    = config_buf[4];
 
     int vh = blockIdx.x;
-    if (vh >= num_v_heads) return;
+    if (vh >= num_v_heads) {
+        return;
+    }
 
     // Beta/alpha uses interleaved group layout for the packed ba_raw buffer
     int ba_kh = vh / kv_ratio;
@@ -1197,8 +1199,11 @@ __global__ void deltanet_recurrent(
     // Gate: softplus(alpha + dt_bias) * ssm_a
     float gate_val = alpha_raw + dt_bias[vh];
     float gate;
-    if (gate_val > 20.0f) gate = gate_val;
-    else gate = logf(1.0f + expf(gate_val));
+    if (gate_val > 20.0f) {
+        gate = gate_val;
+    } else {
+        gate = logf(1.0f + expf(gate_val));
+    }
     gate *= ssm_a[vh];
 
     // Q, K, V offsets into conv_out
@@ -1234,7 +1239,9 @@ __global__ void deltanet_recurrent(
     float* s = ssm_state + s_offset;
 
     float decay = expf(gate);
-    if (decay > 1e10f) decay = 1e10f;
+    if (decay > 1e10f) {
+        decay = 1e10f;
+    }
 
     int o_offset = vh * head_v_dim;
     for (int vi = threadIdx.x; vi < head_v_dim; vi += blockDim.x) {
@@ -2042,7 +2049,9 @@ __global__ void flash_attention_rows(
         #pragma unroll
         for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
             int d = lane + 32 * j;
-            if (j < per_lane && d < head_dim) dot += qr[j] * kr[d];
+            if (j < per_lane && d < head_dim) {
+                dot += qr[j] * kr[d];
+            }
         }
         for (int off = 16; off > 0; off >>= 1) {
             dot += __shfl_xor_sync(0xffffffff, dot, off);
@@ -2056,7 +2065,9 @@ __global__ void flash_attention_rows(
         #pragma unroll
         for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
             int d = lane + 32 * j;
-            if (j < per_lane && d < head_dim) acc[j] = acc[j] * corr + p * vr[d];
+            if (j < per_lane && d < head_dim) {
+                acc[j] = acc[j] * corr + p * vr[d];
+            }
         }
         m = m_new;
     }
@@ -2064,7 +2075,9 @@ __global__ void flash_attention_rows(
     #pragma unroll
     for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
         int d = lane + 32 * j;
-        if (j < per_lane && d < head_dim) w_acc[warp * head_dim + d] = acc[j];
+        if (j < per_lane && d < head_dim) {
+            w_acc[warp * head_dim + d] = acc[j];
+        }
     }
     if (lane == 0) {
         w_max[warp] = m;
@@ -2073,7 +2086,9 @@ __global__ void flash_attention_rows(
     __syncthreads();
 
     float gmax = -CUDART_INF_F;
-    for (int w = 0; w < n_warps; w++) gmax = fmaxf(gmax, w_max[w]);
+    for (int w = 0; w < n_warps; w++) {
+        gmax = fmaxf(gmax, w_max[w]);
+    }
     float* o = out + ((size_t)row * num_heads + head) * head_dim;
     for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
         float total = 0.0f;

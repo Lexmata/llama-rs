@@ -2182,6 +2182,8 @@ impl GpuOnlyInference {
         let (_, v_n) = linear_dims(&self.weights, &v_name)?;
         let (o_k, _) = linear_dims(&self.weights, &o_name)?;
         expect_linear_dims(&self.weights, &q_name, h, q_n)?;
+        expect_linear_dims(&self.weights, &k_name, h, k_n)?;
+        expect_linear_dims(&self.weights, &v_name, h, v_n)?;
         expect_linear_dims(&self.weights, &o_name, o_k, h)?;
         if q_n > self.attn_q_raw.len()
             || k_n > self.attn_k.len()
