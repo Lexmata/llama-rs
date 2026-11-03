@@ -884,4 +884,25 @@ mod tests {
         config.jev_max_queue_depth = Some(3);
         assert_eq!(jev_queue_depth(&config), 3);
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zero_waiters_runs_one_and_refuses_the_rest() {
+        let (encoder, h) = gate();
+        let state = Arc::new(JevState::new(runtime_with(encoder), 0));
+        let router = build_jev_router(Arc::clone(&state));
+        let first = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(1))).await }
+        });
+        // The first request is still admitted (capacity is 0 waiting + 1).
+        wait_entered(&h).await;
+        let (status, body) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["error"]["type"], "overloaded_error");
+        h.release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().0, StatusCode::OK);
+        assert_eq!(state.in_flight(), 0);
+        assert_eq!(h.calls.load(Ordering::SeqCst), 1);
+    }
 }

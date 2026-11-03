@@ -1356,6 +1356,17 @@ pub struct Qwen4ExpCache {
 }
 
 impl Qwen4ExpCache {
+    /// Bytes one cache cell (sequence position) takes across `k`, `v` and
+    /// `indexer_k`, all f32: the geometry [`Self::new`] allocates.
+    pub fn bytes_per_position(
+        num_kv_heads: usize,
+        key_length: usize,
+        value_length: usize,
+        index_head_dim: usize,
+    ) -> u64 {
+        (num_kv_heads * (key_length + value_length) + index_head_dim) as u64 * 4
+    }
+
     /// Allocate caches for one sequence. `max_seq_len` fixes the number of
     /// cells; `n_kv` starts at zero.
     pub fn new(
@@ -1416,6 +1427,37 @@ impl Qwen4ExpCache {
     pub fn reset(&mut self) {
         self.n_kv = 0;
     }
+}
+
+/// Bytes per sequence position of every [`Qwen4ExpCache`] a `qwen4exp`
+/// model with `config` allocates: one per attention (non-recurrent) layer,
+/// with QSA indexer keys `qsa.index_head_dim` wide on a compressed layer
+/// (`compress_ratios[i] != 0`, the layers that carry an indexer) and the
+/// 1-wide placeholder on a dense one. `0` for any other architecture.
+pub fn kv_bytes_per_position(config: &ModelConfig) -> u64 {
+    let Some(q) = config.qwen4exp.as_ref() else {
+        return 0;
+    };
+    let index_head_dim = config
+        .qsa
+        .as_ref()
+        .map_or(1, |qsa| qsa.index_head_dim.max(1));
+    (0..config.num_layers)
+        .filter(|&i| !q.recurrent_layers.get(i).copied().unwrap_or(false))
+        .map(|i| {
+            let idx = if q.compress_ratios.get(i).copied().unwrap_or(0) != 0 {
+                index_head_dim
+            } else {
+                1
+            };
+            Qwen4ExpCache::bytes_per_position(
+                config.num_kv_heads,
+                config.key_length,
+                config.value_length,
+                idx,
+            )
+        })
+        .sum()
 }
 
 /// The QSA indexer for one attention layer: the query/key projections and
@@ -5300,6 +5342,20 @@ pub(crate) mod tests {
     /// The cached indexer key is the raw projection: no norm, no RoPE. The
     /// norm weight is 10 (not 1) and RoPE is on, so a cache that stored a
     /// normed or rotated key could not hold the raw `[1, 2, 3, 4]`.
+    #[test]
+    fn cache_bytes_per_position_matches_the_allocation() {
+        let seq = 8;
+        let cache = Qwen4ExpCache::new(2, 4, 6, 3, seq).unwrap();
+        let allocated: u64 = [&cache.k, &cache.v, &cache.indexer_k]
+            .iter()
+            .map(|t| t.data().len() as u64)
+            .sum();
+        assert_eq!(
+            Qwen4ExpCache::bytes_per_position(2, 4, 6, 3) * seq as u64,
+            allocated
+        );
+    }
+
     #[test]
     fn qsa_cached_indexer_keys_are_raw() {
         let backend = default_backend();

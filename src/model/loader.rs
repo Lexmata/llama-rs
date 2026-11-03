@@ -1978,8 +1978,9 @@ impl ModelLoader {
         // the indexer keys alone: a global `indexer_compress_ratio` is not part
         // of this format). Dense is a valid mode -- the unit fixtures rely on it
         // -- so warn rather than refuse, but make the divergence visible.
-        let attention_layers = (0..n_layers).filter(|&i| !recurrent_layers[i]).count();
-        if attention_layers > 0 && compress_ratios.iter().take(n_layers).all(|&r| r == 0) {
+        if let Some(attention_layers) =
+            dense_qsa_attention_layers(&recurrent_layers[..n_layers], &compress_ratios)
+        {
             tracing::warn!(
                 arch = arch,
                 attention_layers = attention_layers,
@@ -3332,6 +3333,19 @@ impl ModelLoader {
 
         Ok(tensor)
     }
+}
+
+/// When a `qwen4exp` schedule has full-attention layers but no QSA block
+/// size anywhere (every `compress_ratios` entry 0, so the indexer never
+/// engages), the number of those attention layers; `None` otherwise. The
+/// loader warns exactly when this is `Some`.
+fn dense_qsa_attention_layers(recurrent_layers: &[bool], compress_ratios: &[u32]) -> Option<usize> {
+    let attention_layers = recurrent_layers.iter().filter(|&&r| !r).count();
+    let all_dense = compress_ratios
+        .iter()
+        .take(recurrent_layers.len())
+        .all(|&r| r == 0);
+    (attention_layers > 0 && all_dense).then_some(attention_layers)
 }
 
 impl ModelSource for ModelLoader {
@@ -9182,63 +9196,39 @@ mod plan_tests {
 
     /// The dense-QSA schedule (attention layers present, every
     /// `compress_ratios` entry 0) is accepted -- the indexer weights load and
-    /// are never used -- but must be announced. Capture the warning with a
-    /// scoped subscriber so the guard cannot regress to silence.
+    /// are never used -- but must be announced. The loader warns exactly when
+    /// `dense_qsa_attention_layers` is `Some`; testing that predicate on the
+    /// parsed fixture is deterministic, where capturing the event through a
+    /// scoped subscriber raced other test threads over tracing's global
+    /// callsite-interest cache.
     #[test]
     fn qwen4exp_warns_when_attention_layers_have_no_qsa_schedule() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct Flag(Arc<AtomicBool>);
-        impl tracing::Subscriber for Flag {
-            fn register_callsite(
-                &self,
-                _: &'static tracing::Metadata<'static>,
-            ) -> tracing::subscriber::Interest {
-                tracing::subscriber::Interest::always()
-            }
-            fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-                true
-            }
-            fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-                tracing::span::Id::from_u64(1)
-            }
-            fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-            fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-            fn event(&self, event: &tracing::Event<'_>) {
-                struct V<'a>(&'a AtomicBool);
-                impl tracing::field::Visit for V<'_> {
-                    fn record_debug(
-                        &mut self,
-                        field: &tracing::field::Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        if field.name() == "message"
-                            && format!("{value:?}").contains("QSA is not engaged")
-                        {
-                            self.0.store(true, Ordering::SeqCst);
-                        }
-                    }
-                }
-                let mut v = V(&self.0);
-                event.record(&mut v);
-            }
-            fn enter(&self, _: &tracing::span::Id) {}
-            fn exit(&self, _: &tracing::span::Id) {}
-        }
-
-        let flag = Arc::new(AtomicBool::new(false));
         let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
-        let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
-            // Another test thread can register the warning's callsite while
-            // no subscriber is interested, caching `Interest::never`; rebuild
-            // the cache with this scoped subscriber installed.
-            tracing::callsite::rebuild_interest_cache();
-            ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
-        });
+        let config = ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap();
+        let q = config.qwen4exp.as_ref().expect("qwen4exp config");
+        let attention = q.recurrent_layers.iter().filter(|&&r| !r).count();
+        assert!(attention > 0, "fixture must have full-attention layers");
         assert!(
-            flag.load(Ordering::SeqCst),
+            q.compress_ratios.iter().all(|&r| r == 0),
+            "fixture schedule is dense"
+        );
+        assert_eq!(
+            dense_qsa_attention_layers(&q.recurrent_layers, &q.compress_ratios),
+            Some(attention),
             "a full-attention layer with no QSA block must warn"
+        );
+        // Any QSA block, or no attention layer at all, silences it.
+        let mut ratios = q.compress_ratios.clone();
+        let first_attn = q.recurrent_layers.iter().position(|&r| !r).unwrap();
+        ratios[first_attn] = 4;
+        assert_eq!(
+            dense_qsa_attention_layers(&q.recurrent_layers, &ratios),
+            None
+        );
+        let all_recurrent = vec![true; q.recurrent_layers.len()];
+        assert_eq!(
+            dense_qsa_attention_layers(&all_recurrent, &q.compress_ratios),
+            None
         );
     }
 

@@ -87,7 +87,9 @@ struct Cli {
     #[arg(long)]
     max_concurrent: Option<usize>,
 
-    /// Requests allowed to wait for a slot before answering 429 [default: 64]
+    /// Requests allowed to wait for a slot before answering 429 [default: 64;
+    /// 0 = the default]. With --jev: requests allowed to wait behind the
+    /// running one before answering 503 [default: 8; 0 = no waiting]
     #[arg(long)]
     max_queue_depth: Option<usize>,
 

@@ -184,6 +184,24 @@ impl KVCache {
         max_seq_len: usize,
         kv_source_layer: Vec<usize>,
     ) -> Self {
+        // Attention indexes `kv_source_layer[i]` and that slot's tensors for
+        // every layer, so a malformed mapping must fail here, at load, rather
+        // than as a zero-length slot mid-inference.
+        assert!(
+            !layer_configs.is_empty(),
+            "heterogeneous KV cache needs at least one layer config"
+        );
+        assert_eq!(
+            kv_source_layer.len(),
+            layer_configs.len(),
+            "kv_source_layer must map every layer"
+        );
+        assert!(
+            kv_source_layer
+                .iter()
+                .all(|&src| src < layer_configs.len() && kv_source_layer[src] == src),
+            "kv_source_layer must point at layers that own their slot: {kv_source_layer:?}"
+        );
         let plan = plan_kv_slots(layer_configs.len(), &kv_source_layer, &[], |i| {
             layer_configs.get(i).map(heterogeneous_kv_dims)
         });
@@ -489,7 +507,22 @@ fn kv_slot_mapping(config: &ModelConfig) -> Vec<usize> {
 /// [`kv_cache_bytes_per_position`] so an allocation and its estimates cannot
 /// drift apart.
 fn kv_slot_plan(config: &ModelConfig, skip: &[bool]) -> Vec<Option<(usize, usize, usize)>> {
-    let mapping = kv_slot_mapping(config);
+    kv_slot_plan_with(config, skip, true)
+}
+
+/// [`kv_slot_plan`], optionally ignoring `kv_source_layer` sharing
+/// (`share = false`: every layer owns its own slot), for engines that
+/// allocate a K/V pair per attention layer regardless of sharing.
+fn kv_slot_plan_with(
+    config: &ModelConfig,
+    skip: &[bool],
+    share: bool,
+) -> Vec<Option<(usize, usize, usize)>> {
+    let mapping = if share {
+        kv_slot_mapping(config)
+    } else {
+        (0..config.num_layers).collect()
+    };
     let layers = config
         .attention_layer_configs
         .as_ref()
@@ -548,8 +581,17 @@ fn first_allocated(plan: &[Option<(usize, usize, usize)>]) -> Option<(usize, usi
 /// sequence position for `config` with the same `skip` mask (K and V of
 /// every allocating slot).
 pub fn kv_cache_bytes_per_position(config: &ModelConfig, skip: &[bool]) -> u64 {
-    kv_slot_plan(config, skip)
-        .into_iter()
+    plan_bytes(kv_slot_plan(config, skip))
+}
+
+/// [`kv_cache_bytes_per_position`] for an engine that does not share KV
+/// slots between layers: every non-skipped attention layer is priced.
+pub fn kv_cache_bytes_per_position_unshared(config: &ModelConfig, skip: &[bool]) -> u64 {
+    plan_bytes(kv_slot_plan_with(config, skip, false))
+}
+
+fn plan_bytes(plan: Vec<Option<(usize, usize, usize)>>) -> u64 {
+    plan.into_iter()
         .flatten()
         .map(|(heads, k, v)| (heads * (k + v)) as u64 * 4)
         .sum()

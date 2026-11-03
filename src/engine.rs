@@ -120,18 +120,32 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 ///   v_head_dim]` per layer. For a 78-layer model this runs to megabytes per
 ///   position, which is why DeepSeek-V2/V3 and GLM-5.x exhaust memory at large
 ///   contexts.
-/// - **Dense** (uniform or heterogeneous) is priced by
-///   [`crate::model::kv_cache_bytes_per_position`], the same per-slot plan the
-///   allocator uses: K at `key_length` and V at `value_length` (not
-///   `head_dim`, which differs on real models), only layers owning their slot
-///   (`kv_source_layer[i] == i`), and no slot for recurrent layers
-///   (`recurrent`, from [`crate::model::recurrent_layer_mask`]), which keep
-///   their state outside the KV cache on both the CPU and CUDA paths.
+/// - **Qwen4Exp** never allocates the generic cache; each attention layer owns
+///   a `Qwen4ExpCache` (K, V and the QSA indexer keys), priced by
+///   [`crate::model::qwen4exp::kv_bytes_per_position`] from the same geometry
+///   `Qwen4ExpCache::new` allocates.
+/// - **Dense** (uniform or heterogeneous) is priced by the per-slot plan the
+///   CPU allocator uses: K at `key_length` and V at `value_length` (not
+///   `head_dim`, which differs on real models), and no slot for recurrent
+///   layers (`recurrent`, from [`crate::model::recurrent_layer_mask`]), which
+///   keep their state outside the KV cache on both the CPU and CUDA paths.
+///   On the CPU (`use_gpu == false`) only layers owning their slot
+///   (`kv_source_layer[i] == i`) are counted
+///   ([`crate::model::kv_cache_bytes_per_position`]). With `use_gpu` every
+///   attention layer is counted
+///   ([`crate::model::kv_cache_bytes_per_position_unshared`]), because the
+///   CUDA engine does not share slots; on the other GPU backends, which do,
+///   that over-counts, the safe direction.
 ///
-/// f32 is exact here rather than merely conservative: `build_kv_cache`
-/// allocates `DType::F32` unconditionally and never consults `kv_cache_type`.
-/// The quantized cache types live on paths that do not route through
+/// f32 is exact for the dense CPU cache: `build_kv_cache` allocates
+/// `DType::F32` unconditionally and never consults `kv_cache_type`. The
+/// quantized cache types live on paths that do not route through
 /// `clamp_context_len_with`.
+///
+/// Known limits of the GPU budget (both pre-date this estimate): free VRAM is
+/// read before the weights upload, so the 25 % share is of a pool the weights
+/// then shrink; and Qwen4Exp QSA layers (and every layer on a fallback tier)
+/// keep their caches in host RAM while the budget is VRAM.
 ///
 /// One known omission: the DSA indexer's per-layer `[max_seq_len,
 /// index_head_dim]` buffer is not counted, absorbed by
@@ -149,31 +163,18 @@ pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig, recurrent: &[bool], use_g
             cfg.num_heads as u64 * (cfg.mla.qk_head_dim() + cfg.mla.v_head_dim) as u64 * F32;
         return per_layer * cfg.num_layers as u64;
     }
-    if let Some(q) = &cfg.qwen4exp {
-        // Qwen4Exp never allocates the generic KV cache: each attention
-        // (non-recurrent) layer owns a `Qwen4ExpCache` with K, V and the QSA
-        // indexer keys (`[max_seq, index_head_dim]`, width 1 on a dense layer).
-        let index_head_dim = cfg.qsa.as_ref().map_or(1, |qsa| qsa.index_head_dim.max(1));
-        return (0..cfg.num_layers)
-            .filter(|&i| !q.recurrent_layers.get(i).copied().unwrap_or(false))
-            .map(|i| {
-                let idx = if q.compress_ratios.get(i).copied().unwrap_or(0) != 0 {
-                    index_head_dim
-                } else {
-                    1
-                };
-                (cfg.num_kv_heads * (cfg.key_length + cfg.value_length) + idx) as u64 * F32
-            })
-            .sum();
+    if cfg.qwen4exp.is_some() {
+        // Qwen4Exp never allocates the generic KV cache: each attention layer
+        // owns a `Qwen4ExpCache` (K, V and QSA indexer keys).
+        return crate::model::qwen4exp::kv_bytes_per_position(cfg);
     }
-    // Dense caches (uniform and heterogeneous) are sized by the same plan the
-    // CPU allocator uses. The CUDA engine allocates a K/V pair for every
-    // attention layer and does not share slots, so on the GPU path the
-    // `kv_source_layer` sharing is dropped from the plan.
-    if use_gpu && cfg.kv_source_layer.is_some() {
-        let mut unshared = cfg.clone();
-        unshared.kv_source_layer = None;
-        return crate::model::kv_cache_bytes_per_position(&unshared, recurrent);
+    // Dense caches (uniform and heterogeneous) are sized by the same slot
+    // plan the CPU allocator uses. The CUDA engine allocates a K/V pair for
+    // every attention layer and does not share slots, so the GPU estimate
+    // prices shared layers too (an over-count on the other GPU backends,
+    // which share like the CPU: the safe direction).
+    if use_gpu {
+        return crate::model::kv_cache_bytes_per_position_unshared(cfg, recurrent);
     }
     crate::model::kv_cache_bytes_per_position(cfg, recurrent)
 }
