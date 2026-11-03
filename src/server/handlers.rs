@@ -218,7 +218,7 @@ impl RequestQueue {
     fn release_slot(&self) {
         let _ = self
             .queue_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
     }
 
     fn promote_to_active(&self) {
@@ -228,7 +228,7 @@ impl RequestQueue {
     fn release_active(&self) {
         let _ = self
             .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
     }
 
     /// Try to enqueue a request, returning the guard that owns the slot.

@@ -6347,7 +6347,8 @@ pub(crate) mod tests {
     /// As [`write_qwen4exp_model_gguf`], plus a real `tokenizer.chat_template`
     /// and the special-token metadata a Jinja-rendering caller needs. Separate
     /// from the ID-parity fixture so nothing that loads the plain checkpoint
-    /// changes shape.
+    /// changes shape. Only the cluster router tests use it.
+    #[cfg(feature = "cluster")]
     pub(crate) fn write_qwen4exp_model_gguf_with_chat_template(
         path: &std::path::Path,
         ple_rows: u64,
