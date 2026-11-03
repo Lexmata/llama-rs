@@ -219,11 +219,7 @@ fn main() {
             host: &host,
             port,
             max_context_len: resolve_ctx_len(cli.dist.ctx_len, &cfg),
-            max_waiting: resolve_jev_queue_depth(
-                cli.max_queue_depth,
-                &cfg,
-                llama_rs::server::jev::DEFAULT_JEV_QUEUE_DEPTH,
-            ),
+            max_waiting: resolve_jev_queue_depth(cli.max_queue_depth, &cfg),
             use_gpu: resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
         }) {
             eprintln!("Error: {e}");

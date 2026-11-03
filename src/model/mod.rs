@@ -165,78 +165,74 @@ impl KVCache {
         head_dim: usize,
         value_dim: usize,
     ) -> Self {
-        use crate::tensor::DType;
-
-        let k_cache: Vec<Tensor> = (0..num_layers)
-            .map(|_| Tensor::zeros(vec![num_kv_heads, max_seq_len, head_dim], DType::F32))
-            .collect();
-
-        let v_cache: Vec<Tensor> = (0..num_layers)
-            .map(|_| Tensor::zeros(vec![num_kv_heads, max_seq_len, value_dim], DType::F32))
-            .collect();
-
-        Self {
-            k_cache,
-            v_cache,
-            seq_len: 0,
-            max_seq_len,
-            num_kv_heads,
-            head_dim,
+        Self::allocate(
             num_layers,
-            kv_source_layer: (0..num_layers).collect(),
-        }
+            max_seq_len,
+            (0..num_layers).collect(),
+            (num_kv_heads, head_dim),
+            |_| Some((num_kv_heads, head_dim, value_dim)),
+        )
     }
 
     /// Create a KV cache with per-layer dimensions and optional KV sharing.
+    /// Only layers that own their slot (`kv_source_layer[i] == i`) allocate;
+    /// shared layers get a zero-length placeholder and index the owner's.
     pub fn new_heterogeneous(
         layer_configs: &[AttentionLayerConfig],
         max_seq_len: usize,
         kv_source_layer: Vec<usize>,
     ) -> Self {
+        let first = &layer_configs[0];
+        let defaults = (first.num_kv_heads, first.head_dim);
+        let dims = |i: usize| {
+            (kv_source_layer[i] == i).then(|| {
+                let cfg = &layer_configs[i];
+                (cfg.num_kv_heads, cfg.head_dim, cfg.head_dim)
+            })
+        };
+        let owned: Vec<_> = (0..layer_configs.len()).map(dims).collect();
+        Self::allocate(
+            layer_configs.len(),
+            max_seq_len,
+            kv_source_layer,
+            defaults,
+            |i| owned[i],
+        )
+    }
+
+    /// The single KV allocator: slot `i` gets `[heads, max_seq_len, k]` and
+    /// `[heads, max_seq_len, v]` f32 buffers when `dims(i)` is
+    /// `Some((heads, k, v))`, and a zero-length placeholder otherwise.
+    /// `defaults` is the `(num_kv_heads, head_dim)` reported for callers that
+    /// need uniform parameters.
+    fn allocate(
+        num_layers: usize,
+        max_seq_len: usize,
+        kv_source_layer: Vec<usize>,
+        defaults: (usize, usize),
+        dims: impl Fn(usize) -> Option<(usize, usize, usize)>,
+    ) -> Self {
         use crate::tensor::DType;
 
-        let num_layers = layer_configs.len();
-
-        // Only allocate cache for layers that own their slot (kv_source_layer[i] == i).
-        // Shared layers will index into another layer's cache.
-        let k_cache: Vec<Tensor> = (0..num_layers)
-            .map(|i| {
-                if kv_source_layer[i] == i {
-                    let cfg = &layer_configs[i];
-                    Tensor::zeros(
-                        vec![cfg.num_kv_heads, max_seq_len, cfg.head_dim],
-                        DType::F32,
-                    )
-                } else {
-                    // Placeholder — this layer uses another layer's cache
-                    Tensor::zeros(vec![0], DType::F32)
-                }
+        let (k_cache, v_cache): (Vec<Tensor>, Vec<Tensor>) = (0..num_layers)
+            .map(|i| match dims(i) {
+                Some((heads, k, v)) => (
+                    Tensor::zeros(vec![heads, max_seq_len, k], DType::F32),
+                    Tensor::zeros(vec![heads, max_seq_len, v], DType::F32),
+                ),
+                None => (
+                    Tensor::zeros(vec![0], DType::F32),
+                    Tensor::zeros(vec![0], DType::F32),
+                ),
             })
-            .collect();
-
-        let v_cache: Vec<Tensor> = (0..num_layers)
-            .map(|i| {
-                if kv_source_layer[i] == i {
-                    let cfg = &layer_configs[i];
-                    Tensor::zeros(
-                        vec![cfg.num_kv_heads, max_seq_len, cfg.head_dim],
-                        DType::F32,
-                    )
-                } else {
-                    Tensor::zeros(vec![0], DType::F32)
-                }
-            })
-            .collect();
-
-        // Use first layer's config as the default for methods that need uniform params
-        let first = &layer_configs[0];
+            .unzip();
         Self {
             k_cache,
             v_cache,
             seq_len: 0,
             max_seq_len,
-            num_kv_heads: first.num_kv_heads,
-            head_dim: first.head_dim,
+            num_kv_heads: defaults.0,
+            head_dim: defaults.1,
             num_layers,
             kv_source_layer,
         }
@@ -480,8 +476,10 @@ fn kv_slot_mapping(config: &ModelConfig) -> Vec<usize> {
 }
 
 /// `(num_kv_heads, key_dim, value_dim)` of the cache slot layer `i` owns, or
-/// `None` when it allocates nothing: it reads another layer's slot, or
-/// `skip[i]` says it never touches the KV cache (a recurrent layer).
+/// `None` when it allocates nothing: it reads another layer's slot, or no
+/// layer reading slot `i` (itself included) needs the KV cache because
+/// `skip` marks each of them (recurrent layers). A recurrent owner whose
+/// slot an attention layer shares still allocates it.
 ///
 /// The one place KV geometry is decided, shared by
 /// [`build_kv_cache_skipping`] and [`kv_cache_bytes`] so an allocation and
@@ -492,7 +490,14 @@ fn kv_slot_dims(
     skip: &[bool],
     i: usize,
 ) -> Option<(usize, usize, usize)> {
-    if skip.get(i).copied().unwrap_or(false) || mapping.get(i).copied() != Some(i) {
+    if mapping.get(i).copied() != Some(i) {
+        return None;
+    }
+    let needed = mapping
+        .iter()
+        .enumerate()
+        .any(|(j, &slot)| slot == i && !skip.get(j).copied().unwrap_or(false));
+    if !needed {
         return None;
     }
     match config.attention_layer_configs {
@@ -522,40 +527,19 @@ pub fn kv_cache_bytes(config: &ModelConfig, skip: &[bool]) -> u64 {
 /// that share another layer's slot) a zero-length placeholder instead of a
 /// `[num_kv_heads, max_seq_len, dim]` buffer.
 fn build_kv_cache_skipping(config: &ModelConfig, skip: &[bool]) -> KVCache {
-    use crate::tensor::DType;
-
     let mapping = kv_slot_mapping(config);
     let layers = config
         .attention_layer_configs
         .as_ref()
         .map_or(config.num_layers, Vec::len);
-    let seq = config.max_seq_len;
-    let (k_cache, v_cache): (Vec<Tensor>, Vec<Tensor>) = (0..layers)
-        .map(|i| match kv_slot_dims(config, &mapping, skip, i) {
-            Some((heads, k, v)) => (
-                Tensor::zeros(vec![heads, seq, k], DType::F32),
-                Tensor::zeros(vec![heads, seq, v], DType::F32),
-            ),
-            None => (
-                Tensor::zeros(vec![0], DType::F32),
-                Tensor::zeros(vec![0], DType::F32),
-            ),
-        })
-        .unzip();
-    let (num_kv_heads, head_dim) = match config.attention_layer_configs {
+    let defaults = match config.attention_layer_configs {
         Some(ref l) if !l.is_empty() => (l[0].num_kv_heads, l[0].head_dim),
         _ => (config.num_kv_heads, config.key_length),
     };
-    KVCache {
-        k_cache,
-        v_cache,
-        seq_len: 0,
-        max_seq_len: seq,
-        num_kv_heads,
-        head_dim,
-        num_layers: layers,
-        kv_source_layer: mapping,
-    }
+    let owned: Vec<_> = (0..layers)
+        .map(|i| kv_slot_dims(config, &mapping, skip, i))
+        .collect();
+    KVCache::allocate(layers, config.max_seq_len, mapping, defaults, |i| owned[i])
 }
 
 /// Build the generic KV cache for a model with recurrent layers, or an
@@ -994,6 +978,13 @@ mod tests {
         let built = build_kv_cache_skipping(&config, &[]);
         assert_eq!(kv_cache_bytes(&config, &[]), sum(&built));
         assert_eq!(kv_cache_bytes(&config, &[]), (2 * 16 + 4 * 2) * 16 * 4);
+        // A recurrent owner whose slot an attention layer reads still
+        // allocates it; a slot only recurrent layers read does not.
+        let skip = [true, true, false];
+        let built = build_kv_cache_skipping(&config, &skip);
+        assert_eq!(built.k_cache[0].shape(), &[2, 16, 8]);
+        assert_eq!(built.k_cache[1].shape(), &[0]);
+        assert_eq!(kv_cache_bytes(&config, &skip), sum(&built));
     }
 
     /// Qwen4Exp owns its attention state (`qwen4exp_state`); the generic KV

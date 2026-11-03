@@ -333,9 +333,24 @@ pub fn cpu_context_bytes(source: &dyn ModelSource) -> Result<u64, JevError> {
     Ok(kv_cache_bytes(config, &recurrent) + state)
 }
 
+/// Upper estimate of the transient f32 activations one CPU forward over a
+/// `max_seq_len`-token prompt allocates on top of the context: the per-token
+/// hidden states the layer loop carries (three `[T, hidden]` copies at the
+/// widest point) plus one token's per-layer temporaries (gate/up/activation
+/// rows, attention scores over the whole prompt, projections).
+pub fn cpu_prefill_bytes(config: &crate::model::ModelConfig) -> u64 {
+    let t = config.max_seq_len as u64;
+    let hidden = config.hidden_size as u64;
+    let per_token = 3 * config.intermediate_size as u64
+        + config.num_heads as u64 * t
+        + 4 * hidden.max((config.num_heads * config.head_dim) as u64);
+    4 * (3 * t * hidden + per_token)
+}
+
 /// Estimated host RAM, in bytes, for the CPU backbone weights of the
 /// checkpoint in `dir`. [`JevRuntime::load_dir`] adds
-/// [`cpu_context_bytes`] for the inference context on top.
+/// [`cpu_context_bytes`] for the inference context and
+/// [`cpu_prefill_bytes`] for the forward's activations on top.
 ///
 /// The CPU loader keeps 2-D half-precision weights native (2 bytes per
 /// element) and widens everything else to f32 (4 bytes). On top of the
@@ -543,7 +558,9 @@ impl JevRuntime {
         let max_seq_len = effective_max_seq_len(opts.max_seq_len, loader.config().max_seq_len)?;
         loader.config_mut().max_seq_len = max_seq_len;
         if !opts.use_gpu {
-            let required = estimate_cpu_footprint(dir)? + cpu_context_bytes(&loader)?;
+            let required = estimate_cpu_footprint(dir)?
+                + cpu_context_bytes(&loader)?
+                + cpu_prefill_bytes(loader.config());
             check_host_ram(required, available_host_ram())?;
         }
         let hidden_size = loader.config().hidden_size;
@@ -731,6 +748,19 @@ mod tests {
             err.contains("effective context length 512") && err.contains("2048"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn cpu_prefill_bytes_scales_with_context_and_width() {
+        let mut loader = SafeTensorsLoader::load(&fixture()).unwrap();
+        loader.config_mut().max_seq_len = 1024;
+        let short = cpu_prefill_bytes(loader.config());
+        loader.config_mut().max_seq_len = 2048;
+        let long = cpu_prefill_bytes(loader.config());
+        let c = loader.config();
+        assert!(long > short);
+        // At least the three carried `[T, hidden]` f32 copies.
+        assert!(long >= 3 * 2048 * c.hidden_size as u64 * 4);
     }
 
     #[test]

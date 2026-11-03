@@ -37,8 +37,8 @@ use super::api::ServerConfig;
 pub const DEFAULT_JEV_CTX: usize = 2048;
 
 /// Requests allowed to wait behind the running one when neither
-/// `--max-queue-depth` nor `[server].max_queue_depth` sets it.
-pub const DEFAULT_JEV_QUEUE_DEPTH: usize = 8;
+/// `--max-queue-depth` nor `[server].jev_max_queue_depth` sets it.
+pub use crate::config::DEFAULT_JEV_QUEUE_DEPTH;
 
 /// Largest accepted request body. The validated limits are 128 000
 /// characters each for `state` and `questions`; this leaves room for those
@@ -326,7 +326,7 @@ pub async fn serve_jev(
 /// bad model fails fast and a client never connects to a half-ready server.
 /// `config.max_queue_depth` is the number of requests allowed to wait, used
 /// as given: the `llama-rs-server` binary resolves it from
-/// `--max-queue-depth`, then `[server].max_queue_depth`, then
+/// `--max-queue-depth`, then `[server].jev_max_queue_depth`, then
 /// [`DEFAULT_JEV_QUEUE_DEPTH`], while a library caller gets whatever its
 /// `ServerConfig` holds (64 by default).
 pub async fn run_jev_server(
@@ -840,6 +840,10 @@ mod tests {
             waiters.push(spawn());
             let probe = Arc::clone(&state);
             wait_until(move || probe.in_flight() == n).await;
+            // `in_flight` rises at admission, a moment before the handler
+            // reaches the semaphore; give it time to park there so the next
+            // waiter really arrives later.
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         h.release.send(()).unwrap();
         assert_eq!(running.await.unwrap().0, StatusCode::OK);
