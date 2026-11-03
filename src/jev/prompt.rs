@@ -2,7 +2,9 @@
 
 use serde_json::Value;
 
-use super::protocol::{ChoiceCriterion, Question, RequestError, SystemOneRequest};
+use super::protocol::{
+    ChoiceCriterion, MAX_CHOICE_OPTIONS, Question, RequestError, SystemOneRequest,
+};
 use crate::tokenizer::Tokenizer;
 
 /// Maximum prompt length in tokens; longer inputs have their state truncated.
@@ -94,11 +96,19 @@ pub fn render_state(req: &SystemOneRequest) -> String {
     render_state_raw(&req.state_text)
 }
 
+/// Collapse line breaks to spaces: every prompt line the caller fills in
+/// (`[question]`, each option) must stay a single line.
 fn one_line(s: &str) -> String {
     s.replace("\r\n", " ").replace(['\n', '\r'], " ")
 }
 
+// Request validation caps choice options at `MAX_CHOICE_OPTIONS`, one letter
+// each; keep the two in step so `choice_line` always has a letter.
+const _: () = assert!(CHOICE_LETTERS.len() == MAX_CHOICE_OPTIONS);
+
 fn choice_line(index: usize, name: &str, crit: &Option<ChoiceCriterion>) -> String {
+    // `index < MAX_CHOICE_OPTIONS == CHOICE_LETTERS.len()` once a request has
+    // passed validation, so the `'?'` fallback is unreachable from the server.
     let letter = CHOICE_LETTERS.chars().nth(index).unwrap_or('?');
     let name = one_line(name);
     let desc = match crit {
@@ -140,14 +150,15 @@ pub fn render_question(q: &Question) -> RenderedQuestion {
             let mut parts: Vec<String> = Vec::new();
             if let Some(c) = criteria {
                 if let Some(t) = &c.when_true {
-                    parts.push(format!("true: {t}"));
+                    parts.push(format!("true: {}", one_line(t)));
                 }
                 if let Some(f) = &c.when_false {
-                    parts.push(format!("false: {f}"));
+                    parts.push(format!("false: {}", one_line(f)));
                 }
             }
+            let instructions = one_line(instructions);
             let question = if parts.is_empty() {
-                instructions.clone()
+                instructions
             } else {
                 format!("{instructions} ({})", parts.join("; "))
             };
@@ -163,7 +174,7 @@ pub fn render_question(q: &Question) -> RenderedQuestion {
             criteria,
         } => RenderedQuestion {
             kind: Kind::Choice,
-            question: instructions.clone(),
+            question: one_line(instructions),
             option_lines: criteria
                 .iter()
                 .enumerate()
@@ -176,20 +187,36 @@ pub fn render_question(q: &Question) -> RenderedQuestion {
             criteria,
         } => RenderedQuestion {
             kind: Kind::Score,
-            question: instructions.clone(),
+            question: one_line(instructions),
             option_lines: (0..6).map(|i| i.to_string()).collect(),
             labels: criteria.clone(),
         },
     }
 }
 
+/// Prompt text before the state: `[kind] <kind>\n[state]`.
+///
+/// The space that separates `[state]` from the state is NOT part of the
+/// prefix: a byte-level BPE pre-tokenizer attaches a leading space to the
+/// word after it (`" SKU"`), so the space belongs to the state segment.
 fn prompt_prefix(kind: Kind) -> String {
-    format!("[kind] {}\n[state] ", kind.as_str())
+    format!("[kind] {}\n[state]", kind.as_str())
 }
 
+/// The state segment: `" <state>\n"`.
+///
+/// The newline that ends the `[state]` line belongs here, not to the suffix:
+/// the pre-tokenizer glues a line break onto trailing punctuation (`"}\n"`,
+/// `".\n"`), so splitting before it would tokenize the boundary differently
+/// from the whole prompt.
+fn state_segment(state: &str) -> String {
+    format!(" {state}\n")
+}
+
+/// Prompt text after the state: `[question] ...` through `[decision]:`.
 fn prompt_suffix(question: &str, option_lines: &[String]) -> String {
     format!(
-        "\n[question] {question}\n[options]\n{}\n[decision]:",
+        "[question] {question}\n[options]\n{}\n[decision]:",
         option_lines.join("\n")
     )
 }
@@ -197,8 +224,9 @@ fn prompt_suffix(question: &str, option_lines: &[String]) -> String {
 /// Assemble the full bare-v1 prompt text.
 pub fn prompt_text(kind: Kind, state: &str, question: &str, option_lines: &[String]) -> String {
     format!(
-        "{}{state}{}",
+        "{}{}{}",
         prompt_prefix(kind),
+        state_segment(state),
         prompt_suffix(question, option_lines)
     )
 }
@@ -206,6 +234,11 @@ pub fn prompt_text(kind: Kind, state: &str, question: &str, option_lines: &[Stri
 /// Tokenize a prompt (no BOS). Over [`MAX_PROMPT_TOKENS`], only the state is
 /// truncated, keeping the first 60% and last 40% of its token budget.
 /// `name` is the caller's question name, used for error reporting.
+///
+/// The truncated prompt is `prefix ++ head ++ tail ++ suffix`, each piece
+/// encoded on its own. The pieces are cut where the pre-tokenizer splits the
+/// whole prompt anyway (see [`prompt_prefix`] and [`state_segment`]), so for
+/// a state that fits, the concatenation equals the whole-prompt encoding.
 pub fn encode_prompt(
     tok: &Tokenizer,
     name: &str,
@@ -236,15 +269,28 @@ pub fn encode_prompt(
             param: Some(format!("questions.{name}")),
         });
     }
-    let st = tok.encode(state, false).map_err(|e| enc_err(&e))?;
-    let head = budget * 6 / 10;
-    let tail = budget - head;
+    let st = tok
+        .encode(&state_segment(state), false)
+        .map_err(|e| enc_err(&e))?;
     let mut out = Vec::with_capacity(MAX_PROMPT_TOKENS);
     out.extend_from_slice(&prefix);
-    out.extend_from_slice(&st[..head.min(st.len())]);
-    out.extend_from_slice(&st[st.len().saturating_sub(tail)..]);
+    out.extend_from_slice(&truncate_middle(&st, budget));
     out.extend_from_slice(&suffix);
     Ok(out)
+}
+
+/// Keep the first 60% and last 40% of `budget` tokens of `st`; a segment
+/// that already fits is returned whole (never overlapping head and tail).
+fn truncate_middle(st: &[u32], budget: usize) -> Vec<u32> {
+    if st.len() <= budget {
+        return st.to_vec();
+    }
+    let head = budget * 6 / 10;
+    let tail = budget - head;
+    let mut out = Vec::with_capacity(budget);
+    out.extend_from_slice(&st[..head]);
+    out.extend_from_slice(&st[st.len() - tail..]);
+    out
 }
 
 #[cfg(test)]
@@ -407,11 +453,202 @@ mod tests {
         assert_eq!(&ids[..prefix.len()], &prefix[..]);
         assert_eq!(&ids[ids.len() - suffix.len()..], &suffix[..]);
         let mid = &ids[prefix.len()..ids.len() - suffix.len()];
-        let h = tok.encode("H", false).expect("h")[0];
-        let t = tok.encode("T", false).expect("t")[0];
+        let one = |s: &str| tok.encode(s, false).expect("enc")[0];
+        let (sp, h, t, nl) = (one(" "), one("H"), one("T"), one("\n"));
         let head = mid.len() * 6 / 10;
-        assert!(mid[..head].iter().all(|&x| x == h));
-        assert!(mid[head..].iter().all(|&x| x == t));
+        // The head keeps the separating space, the tail the closing newline.
+        assert_eq!(mid[0], sp);
+        assert!(mid[1..head].iter().all(|&x| x == h));
+        assert!(mid[head..mid.len() - 1].iter().all(|&x| x == t));
+        assert_eq!(mid[mid.len() - 1], nl);
+    }
+
+    #[test]
+    fn truncate_middle_emits_short_segment_whole() {
+        let st: Vec<u32> = (0..5).collect();
+        assert_eq!(truncate_middle(&st, 5), st);
+        assert_eq!(truncate_middle(&st, 9), st);
+        let long: Vec<u32> = (0..100).collect();
+        let got = truncate_middle(&long, 10);
+        assert_eq!(got, vec![0, 1, 2, 3, 4, 5, 96, 97, 98, 99]);
+    }
+
+    /// The real JEV-9B pre-tokenizer: NFC, then the Qwen `Split` regex, then
+    /// byte-level mapping.
+    const QWEN_PRE_TOKENIZER: &str = r#"{"type":"Sequence","pretokenizers":[{"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":true,"use_regex":false}]}"#;
+
+    /// The fixture's byte vocabulary with the real pre-tokenizer and a few
+    /// merges that only fire when a boundary is tokenized like the whole
+    /// prompt: a space glued to the next word or brace, and a line break
+    /// glued to trailing punctuation.
+    fn boundary_tok() -> Tokenizer {
+        let raw = std::fs::read_to_string("tests/fixtures/qwen35/hf_reference/tokenizer.json")
+            .expect("fixture tokenizer.json");
+        let mut v: Value = serde_json::from_str(&raw).expect("json");
+        v["normalizer"] = json!({"type": "NFC"});
+        v["pre_tokenizer"] = serde_json::from_str(QWEN_PRE_TOKENIZER).expect("pre");
+        let pairs = [
+            ("Ġ", "S"),
+            ("Ġ", "{"),
+            ("Ġ", "s"),
+            ("}", "Ċ"),
+            (".", "Ċ"),
+            ("Ġ", "Ġ"),
+            ("Ċ", "Ċ"),
+            ("S", "K"),
+        ];
+        let vocab = v["model"]["vocab"].as_object_mut().expect("vocab");
+        let first_id = vocab.len() as u64;
+        for (id, (a, b)) in (first_id..).zip(pairs) {
+            assert!(vocab.contains_key(a) && vocab.contains_key(b), "{a} {b}");
+            vocab.insert(format!("{a}{b}"), json!(id));
+        }
+        v["model"]["merges"] = json!(
+            pairs
+                .iter()
+                .map(|(a, b)| format!("{a} {b}"))
+                .collect::<Vec<_>>()
+        );
+        Tokenizer::from_hf_json_str(&v.to_string()).expect("boundary tokenizer")
+    }
+
+    const BOUNDARY_STATES: [&str; 7] = [
+        "SKU AX-330 stock at 8% of safety level.",
+        r#"{"z":1,"a":{"b":"x"}}"#,
+        "trailing space ",
+        "two\nlines}",
+        "  leading spaces",
+        "ends with newline\n",
+        "s",
+    ];
+
+    fn assert_split_matches_whole(tok: &Tokenizer, states: &[&str]) {
+        let r = rq(
+            json!({"state":"s","questions":{"q":{"type":"noul","instructions":"Is it ok?"}}}),
+            "q",
+        );
+        for state in states {
+            let whole = tok
+                .encode(
+                    &prompt_text(r.kind, state, &r.question, &r.option_lines),
+                    false,
+                )
+                .expect("whole");
+            let mut split = tok.encode(&prompt_prefix(r.kind), false).expect("prefix");
+            split.extend(tok.encode(&state_segment(state), false).expect("state"));
+            split.extend(
+                tok.encode(&prompt_suffix(&r.question, &r.option_lines), false)
+                    .expect("suffix"),
+            );
+            assert_eq!(split, whole, "state {state:?}");
+        }
+    }
+
+    #[test]
+    fn split_encoding_matches_whole_prompt_at_state_boundaries() {
+        let tok = boundary_tok();
+        assert_split_matches_whole(&tok, &BOUNDARY_STATES);
+        // The merges really do see the boundary: cutting at the old places
+        // (trailing space in the prefix, newline in the suffix) differs.
+        let r = rq(
+            json!({"state":"s","questions":{"q":{"type":"noul","instructions":"Is it ok?"}}}),
+            "q",
+        );
+        for state in ["SKU stock.", r#"{"a":1}"#] {
+            let whole = tok
+                .encode(
+                    &prompt_text(r.kind, state, &r.question, &r.option_lines),
+                    false,
+                )
+                .expect("whole");
+            let mut old = tok.encode("[kind] noul\n[state] ", false).expect("p");
+            old.extend(tok.encode(state, false).expect("s"));
+            old.extend(
+                tok.encode(
+                    &format!("\n{}", prompt_suffix(&r.question, &r.option_lines)),
+                    false,
+                )
+                .expect("q"),
+            );
+            assert_ne!(old, whole, "old split should differ for {state:?}");
+        }
+    }
+
+    #[test]
+    fn truncated_prompt_keeps_whole_prompt_boundaries() {
+        let tok = boundary_tok();
+        let r = rq(
+            json!({"state":"s","questions":{"q":{"type":"noul","instructions":"Is it ok?"}}}),
+            "q",
+        );
+        let state = format!("SKU {} end.", "word ".repeat(2000));
+        let ids = encode_prompt(&tok, "q", &r, &state).expect("ok");
+        assert_eq!(ids.len(), MAX_PROMPT_TOKENS);
+        let prefix = tok.encode(&prompt_prefix(r.kind), false).expect("p");
+        let st = tok.encode(&state_segment(&state), false).expect("s");
+        let suffix = tok
+            .encode(&prompt_suffix(&r.question, &r.option_lines), false)
+            .expect("q");
+        let budget = MAX_PROMPT_TOKENS - prefix.len() - suffix.len();
+        let mut want = prefix.clone();
+        want.extend(truncate_middle(&st, budget));
+        want.extend(&suffix);
+        assert_eq!(ids, want);
+        // The head starts with the merged " S" and the tail ends with ".\n",
+        // exactly as in the untruncated encoding.
+        let gs = tok.encode(" S", false).expect("gs");
+        assert_eq!(gs.len(), 1);
+        assert_eq!(ids[prefix.len()], gs[0]);
+        let dot_nl = tok.encode(".\n", false).expect("dn");
+        assert_eq!(dot_nl.len(), 1);
+        assert_eq!(ids[ids.len() - suffix.len() - 1], dot_nl[0]);
+    }
+
+    /// Opt-in: the same boundary property with the real JEV-9B tokenizer.
+    #[test]
+    fn real_tokenizer_split_matches_whole_prompt() {
+        let Ok(dir) = std::env::var("JEV_9B_DIR") else {
+            eprintln!("skipping: JEV_9B_DIR not set");
+            return;
+        };
+        let tok = Tokenizer::from_hf_json(Path::new(&dir).join("tokenizer.json"))
+            .expect("real tokenizer");
+        assert_split_matches_whole(&tok, &BOUNDARY_STATES);
+        let r = rq(
+            json!({"state":"s","questions":{"q":{"type":"noul","instructions":"Is it ok?"}}}),
+            "q",
+        );
+        let state = format!("{{\"log\":\"{}\"}}", "entry ".repeat(3000));
+        let ids = encode_prompt(&tok, "q", &r, &state).expect("ok");
+        assert_eq!(ids.len(), MAX_PROMPT_TOKENS);
+    }
+
+    #[test]
+    fn question_text_is_one_line() {
+        let r = rq(
+            json!({"state":"s","questions":{"q":{"type":"noul","instructions":"Is it\nok?",
+                "criteria":{"true":"yes\r\nreally","false":"no\rway"}}}}),
+            "q",
+        );
+        assert_eq!(r.question, "Is it ok? (true: yes really; false: no way)");
+        let c = rq(
+            json!({"state":"s","questions":{"q":{"type":"choice","instructions":"Pick\none",
+                "criteria":{"a":null,"b":null}}}}),
+            "q",
+        );
+        assert_eq!(c.question, "Pick one");
+        let s = rq(
+            json!({"state":"s","questions":{"q":{"type":"score","instructions":"Rate\nit",
+                "criteria":["lo","hi"]}}}),
+            "q",
+        );
+        assert_eq!(s.question, "Rate it");
+        let text = prompt_text(r.kind, "st", &r.question, &r.option_lines);
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("[question]")).count(),
+            1
+        );
+        assert!(text.contains("[question] Is it ok? (true: yes really; false: no way)\n"));
     }
 
     #[test]
