@@ -333,4 +333,60 @@ mod tests {
         assert!(head.probabilities(Kind::Noul, &[0.0; 3], 2).is_empty());
         assert_eq!(head.probabilities(Kind::Noul, &[0.0; 4], 2).len(), 2);
     }
+
+    #[test]
+    fn probabilities_bad_option_counts_are_empty() {
+        let t = KindTemperatures {
+            noul: 1.0,
+            choice: 1.0,
+            score: 1.0,
+        };
+        let head = DecisionHead::from_parts(vec![0.0; 24 * 4], vec![0.0; 24], 4, t).unwrap();
+        let h = [0.0f32; 4];
+        assert!(head.probabilities(Kind::Choice, &h, 0).is_empty());
+        // Choice slots are [8, 24): 16 fit, 17 run past slot 23.
+        assert_eq!(head.probabilities(Kind::Choice, &h, 16).len(), 16);
+        assert!(head.probabilities(Kind::Choice, &h, 17).is_empty());
+        assert!(head.probabilities(Kind::Score, &h, 23).is_empty());
+    }
+
+    /// Copy the fixture's head files into a temp dir, letting `edit` change
+    /// calibration.json; `edit` returning false leaves the file out.
+    fn load_with_calibration(edit: impl Fn(&mut Value) -> bool) -> Result<DecisionHead, JevError> {
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["head.safetensors", "judge_config.json"] {
+            std::fs::copy(fixture().join(f), dir.path().join(f)).unwrap();
+        }
+        let mut cal = read_json(&fixture().join("calibration.json")).unwrap();
+        if edit(&mut cal) {
+            std::fs::write(dir.path().join("calibration.json"), cal.to_string()).unwrap();
+        }
+        DecisionHead::load(dir.path())
+    }
+
+    #[test]
+    fn missing_calibration_is_load_error() {
+        let err = load_with_calibration(|_| false).expect_err("no calibration");
+        assert!(err.to_string().contains("calibration.json"), "{err}");
+    }
+
+    #[test]
+    fn non_positive_temperature_is_load_error() {
+        for (kind, bad) in [
+            ("noul", serde_json::json!(0.0)),
+            ("choice", serde_json::json!(-1.5)),
+            ("score", serde_json::json!("hot")),
+        ] {
+            let err = load_with_calibration(|c| {
+                c["per_kind"][kind] = bad.clone();
+                true
+            })
+            .expect_err(kind);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("calibration.json") && msg.contains(kind),
+                "{kind}: {msg}"
+            );
+        }
+    }
 }

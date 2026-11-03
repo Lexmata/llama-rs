@@ -160,23 +160,39 @@ pub struct SystemOneResponse {
 }
 
 impl SystemOneResponse {
-    /// Documented shape, plus each answer copied to the top level.
+    /// Documented shape, plus each answer copied to the top level, as a
+    /// `Value`.
+    ///
+    /// A `Value` sorts object keys, so this loses the caller's question and
+    /// option order; use [`SystemOneResponse::to_json_bytes`] for the wire.
     pub fn to_json(&self) -> Value {
-        let answers = serde_json::to_value(&self.answers).unwrap_or(Value::Null);
-        let usage = serde_json::to_value(&self.usage).unwrap_or(Value::Null);
-        let mut out = serde_json::Map::new();
-        out.insert("id".into(), json!(self.id));
-        out.insert("object".into(), json!("systemone.classification"));
-        out.insert("created".into(), json!(self.created));
-        out.insert("model".into(), json!(self.model));
-        out.insert("answers".into(), answers);
-        out.insert("usage".into(), usage);
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// The wire body: answers in the caller's question order and every
+    /// `probabilities` map in the caller's option (or level) order.
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(self).unwrap_or_default()
+    }
+}
+
+/// Serialized field by field (not through a `Value`) so `answers`, the
+/// top-level answer copies and each answer's maps keep their insertion
+/// order, without enabling serde_json's crate-wide `preserve_order`.
+impl Serialize for SystemOneResponse {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(6 + self.answers.len()))?;
+        m.serialize_entry("id", &self.id)?;
+        m.serialize_entry("object", "systemone.classification")?;
+        m.serialize_entry("created", &self.created)?;
+        m.serialize_entry("model", &self.model)?;
+        m.serialize_entry("answers", &self.answers)?;
+        m.serialize_entry("usage", &self.usage)?;
         for (name, answer) in &self.answers {
-            if let Ok(v) = serde_json::to_value(answer) {
-                out.insert(name.clone(), v);
-            }
+            m.serialize_entry(name, answer)?;
         }
-        Value::Object(out)
+        m.end()
     }
 }
 
@@ -207,21 +223,84 @@ fn rerr(message: impl Into<String>, param: impl Into<String>) -> RequestError {
     }
 }
 
-/// Parse and validate a request body, enforcing all limits.
-pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
-    let root: Value = serde_json::from_slice(body).map_err(|e| RequestError {
-        message: e.to_string(),
-        param: None,
-    })?;
-    let obj = root.as_object().ok_or_else(|| RequestError {
-        message: "request body must be a JSON object".into(),
-        param: None,
-    })?;
+/// A JSON object's members in document order, duplicates kept, values unparsed.
+///
+/// `serde_json::Value` sorts keys and keeps only the last of a duplicated
+/// key; this keeps both facts visible so the caller's order is preserved and
+/// an ambiguous duplicate can be refused instead of silently dropped.
+struct RawEntries(Vec<(String, Box<RawValue>)>);
 
-    let state = obj
+impl<'de> Deserialize<'de> for RawEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = RawEntries;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<RawEntries, A::Error> {
+                let mut out = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value: Box<RawValue> = map.next_value()?;
+                    out.push((key, value));
+                }
+                Ok(RawEntries(out))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+impl RawEntries {
+    /// Parse `raw` as an object, or `None` if it is not one.
+    fn parse(raw: &str) -> Option<Self> {
+        serde_json::from_str(raw).ok()
+    }
+
+    /// The first key that appears more than once.
+    fn duplicate(&self) -> Option<&str> {
+        let mut seen = std::collections::HashSet::new();
+        self.0
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .find(|k| !seen.insert(*k))
+    }
+
+    fn get(&self, key: &str) -> Option<&RawValue> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_ref())
+    }
+}
+
+/// Parse and validate a request body, enforcing all limits.
+///
+/// The body is parsed once into its raw top-level members; each field is
+/// then decoded from its own raw text. A duplicated key anywhere it would be
+/// ambiguous (top level, question names, a question's fields, choice
+/// options) is a 400 rather than a silent last-one-wins.
+pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
+    let root: RawEntries = serde_json::from_slice(body).map_err(|e| RequestError {
+        message: if e.is_data() {
+            "request body must be a JSON object".into()
+        } else {
+            e.to_string()
+        },
+        param: None,
+    })?;
+    if let Some(key) = root.duplicate() {
+        return Err(rerr(format!("duplicate key '{key}'"), key));
+    }
+
+    let state_raw = root
         .get("state")
-        .cloned()
         .ok_or_else(|| rerr("state is required", "state"))?;
+    let state: Value = serde_json::from_str(state_raw.get())
+        .map_err(|e| rerr(format!("invalid state: {e}"), "state"))?;
     let state_empty = match &state {
         Value::String(s) => s.trim().is_empty(),
         Value::Object(m) => m.is_empty(),
@@ -239,30 +318,26 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
             "state",
         ));
     }
+    let state_text = state_raw.get().to_string();
 
-    if !obj.get("questions").is_some_and(Value::is_object) {
-        return Err(rerr(
-            "questions is required and must be an object",
-            "questions",
-        ));
-    }
-    // Re-parse with raw values so question and criteria key order is preserved.
-    #[derive(Deserialize)]
-    struct Raw {
-        state: Box<RawValue>,
-        questions: IndexMap<String, Box<RawValue>>,
-    }
-    let raw: Raw = serde_json::from_slice(body)
-        .map_err(|e| rerr(format!("invalid questions: {e}"), "questions"))?;
-    let state_text = raw.state.get().to_string();
-    let raw_q = raw.questions;
-    if raw_q.is_empty() || raw_q.len() > MAX_QUESTIONS {
+    let raw_q = root
+        .get("questions")
+        .and_then(|raw| RawEntries::parse(raw.get()))
+        .ok_or_else(|| rerr("questions is required and must be an object", "questions"))?;
+    if raw_q.0.is_empty() || raw_q.0.len() > MAX_QUESTIONS {
         return Err(rerr(
             format!("questions must contain 1 to {MAX_QUESTIONS} entries"),
             "questions",
         ));
     }
+    if let Some(name) = raw_q.duplicate() {
+        return Err(rerr(
+            format!("duplicate question name '{name}'"),
+            format!("questions.{name}"),
+        ));
+    }
     let q_chars: usize = raw_q
+        .0
         .iter()
         .map(|(k, v)| k.chars().count() + v.get().chars().count())
         .sum();
@@ -273,22 +348,23 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
         ));
     }
 
-    let model = match obj.get("model") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
+    let model = match root.get("model").map(|raw| serde_json::from_str(raw.get())) {
+        None | Some(Ok(Value::Null)) => None,
+        Some(Ok(Value::String(s))) => Some(s),
         Some(_) => return Err(rerr("model must be a string", "model")),
     };
 
     let mut questions = IndexMap::new();
-    for (name, raw) in raw_q {
+    for (name, raw) in raw_q.0 {
         let qp = format!("questions.{name}");
         if RESERVED_QUESTION_NAMES.contains(&name.as_str()) {
             return Err(rerr(format!("question name '{name}' is reserved"), qp));
         }
+        check_question_duplicates(raw.get(), &qp)?;
         let q: Question = serde_json::from_str(raw.get())
             .map_err(|e| rerr(format!("invalid question '{name}': {e}"), qp.clone()))?;
         validate_question(&q, &qp)?;
-        questions.insert(name.clone(), q);
+        questions.insert(name, q);
     }
     Ok(SystemOneRequest {
         state,
@@ -296,6 +372,32 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
         questions,
         model,
     })
+}
+
+/// Refuse a question object with a repeated field, or a `criteria` object
+/// with a repeated option name (which would otherwise collapse to one option).
+fn check_question_duplicates(raw: &str, qp: &str) -> Result<(), RequestError> {
+    let Some(fields) = RawEntries::parse(raw) else {
+        // Not an object: the typed parse reports it.
+        return Ok(());
+    };
+    if let Some(key) = fields.duplicate() {
+        return Err(rerr(
+            format!("duplicate field '{key}'"),
+            format!("{qp}.{key}"),
+        ));
+    }
+    if let Some(criteria) = fields
+        .get("criteria")
+        .and_then(|c| RawEntries::parse(c.get()))
+        && let Some(option) = criteria.duplicate()
+    {
+        return Err(rerr(
+            format!("duplicate criteria key '{option}'"),
+            format!("{qp}.criteria"),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_question(q: &Question, qp: &str) -> Result<(), RequestError> {
@@ -399,7 +501,7 @@ mod tests {
     #[test]
     fn rejects_bad_instructions() {
         let e = err(json!({"state": "s", "questions": {"a": {"type": "noul"}}}));
-        assert!(e.param.is_some() || !e.message.is_empty());
+        assert_eq!(e.param.as_deref(), Some("questions.a"));
         let e =
             err(json!({"state": "s", "questions": {"a": {"type": "noul", "instructions": ""}}}));
         assert_eq!(e.param.as_deref(), Some("questions.a.instructions"));
@@ -507,6 +609,110 @@ mod tests {
         assert_eq!(v["usage"]["output_tokens"], 0);
         assert_eq!(v["q1"]["noul"], 0.75);
         assert!(v["q1"].get("confidence").is_none());
+    }
+
+    #[test]
+    fn rejects_duplicate_question_names() {
+        let body = r#"{"state":"s","questions":{"a":{"type":"noul","instructions":"x"},
+            "b":{"type":"noul","instructions":"y"},"a":{"type":"noul","instructions":"z"}}}"#;
+        let e = parse_request(body.as_bytes()).expect_err("duplicate");
+        assert_eq!(e.param.as_deref(), Some("questions.a"));
+        assert!(e.message.contains("duplicate"), "{}", e.message);
+    }
+
+    #[test]
+    fn rejects_duplicate_choice_options() {
+        let body = r#"{"state":"s","questions":{"a":{"type":"choice","instructions":"x",
+            "criteria":{"yes":null,"no":"n","yes":"again"}}}}"#;
+        let e = parse_request(body.as_bytes()).expect_err("duplicate option");
+        assert_eq!(e.param.as_deref(), Some("questions.a.criteria"));
+        assert!(e.message.contains("yes"), "{}", e.message);
+    }
+
+    #[test]
+    fn rejects_duplicate_fields() {
+        let body =
+            r#"{"state":"s","state":"t","questions":{"a":{"type":"noul","instructions":"x"}}}"#;
+        let e = parse_request(body.as_bytes()).expect_err("duplicate state");
+        assert_eq!(e.param.as_deref(), Some("state"));
+        let body = r#"{"state":"s","questions":{"a":{"type":"noul","instructions":"x","instructions":"y"}}}"#;
+        let e = parse_request(body.as_bytes()).expect_err("duplicate instructions");
+        assert_eq!(e.param.as_deref(), Some("questions.a.instructions"));
+    }
+
+    #[test]
+    fn rejects_non_object_body_and_questions() {
+        let e = parse_request(b"[1,2]").expect_err("array body");
+        assert!(e.message.contains("JSON object"), "{}", e.message);
+        assert!(e.param.is_none());
+        let e = err(json!({"state": "s", "questions": ["a"]}));
+        assert_eq!(e.param.as_deref(), Some("questions"));
+        let e = err(json!({"state": "s", "questions": {"a": q("noul")}, "model": 3}));
+        assert_eq!(e.param.as_deref(), Some("model"));
+    }
+
+    #[test]
+    fn state_text_keeps_caller_key_order() {
+        let body =
+            r#"{"state": {"z":1, "a":2}, "questions":{"q":{"type":"noul","instructions":"x"}}}"#;
+        let r = parse_request(body.as_bytes()).unwrap();
+        assert_eq!(r.state_text, r#"{"z":1, "a":2}"#);
+        assert_eq!(r.state["a"], 2);
+    }
+
+    #[test]
+    fn response_bytes_keep_caller_order() {
+        let mut probs = IndexMap::new();
+        for (k, p) in [("zulu", 0.5), ("alpha", 0.3), ("mike", 0.2)] {
+            probs.insert(k.to_string(), p);
+        }
+        let mut answers = IndexMap::new();
+        answers.insert(
+            "zeta".to_string(),
+            Answer::Choice {
+                choice: "zulu".into(),
+                probabilities: probs,
+                confidence: 0.1,
+            },
+        );
+        answers.insert("beta".to_string(), Answer::Noul { noul: 0.75 });
+        let resp = SystemOneResponse {
+            id: "systemone-1".into(),
+            created: 5,
+            model: "m".into(),
+            answers,
+            usage: Usage {
+                input_tokens: 3,
+                output_tokens: 0,
+            },
+        };
+        let text = String::from_utf8(resp.to_json_bytes()).unwrap();
+        let pos = |needle: &str| {
+            text.find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing in {text}"))
+        };
+        // Top-level fields, then answers in question order.
+        assert!(pos(r#""id""#) < pos(r#""object""#));
+        let (top_zeta, top_beta) = (
+            text.rfind(r#""zeta":{"#).unwrap(),
+            text.rfind(r#""beta":{"#).unwrap(),
+        );
+        assert!(
+            pos(r#""usage""#) < top_zeta && top_zeta < top_beta,
+            "{text}"
+        );
+        let answers_at = pos(r#""answers""#);
+        let zeta = answers_at + text[answers_at..].find(r#""zeta""#).unwrap();
+        let beta = answers_at + text[answers_at..].find(r#""beta""#).unwrap();
+        assert!(zeta < beta, "{text}");
+        // Probabilities in option order, not sorted.
+        let z = pos(r#""zulu":0.5"#);
+        let a = pos(r#""alpha":0.3"#);
+        let m = pos(r#""mike":0.2"#);
+        assert!(z < a && a < m, "{text}");
+        // Same content as the Value form.
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v, resp.to_json());
     }
 
     #[test]
