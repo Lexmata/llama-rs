@@ -656,20 +656,9 @@ fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str
     Some((layer_num, expert_proj_hf_suffix(proj)))
 }
 
-impl ModelSource for SafeTensorsLoader {
-    fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    fn config_mut(&mut self) -> &mut ModelConfig {
-        &mut self.config
-    }
-
-    fn architecture(&self) -> Architecture {
-        self.architecture
-    }
-
-    fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+impl SafeTensorsLoader {
+    /// [`ModelSource::load_tensor`] without releasing the source pages.
+    fn load_tensor_mapped(&self, name: &str) -> ModelResult<Tensor> {
         // Qwen4Exp has its own flat naming, two fused sources and three
         // element transforms; it does not share the generic swap-only path.
         if self.architecture == Architecture::Qwen4Exp {
@@ -861,6 +850,33 @@ impl ModelSource for SafeTensorsLoader {
 
         let mut tensor = Tensor::from_f32(&f32_data, shape)?;
         tensor.set_name(name);
+        Ok(tensor)
+    }
+}
+
+impl ModelSource for SafeTensorsLoader {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn config_mut(&mut self) -> &mut ModelConfig {
+        &mut self.config
+    }
+
+    fn architecture(&self) -> Architecture {
+        self.architecture
+    }
+
+    fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+        let tensor = self.load_tensor_mapped(name)?;
+        // The returned tensor owns a copy of its bytes, so this process's
+        // mapping of the source range can go: without this, a streaming load
+        // keeps every tensor it has read resident as file-backed RSS until
+        // the loader is dropped (~3.8 GB of JEV-9B's 18 GB by the end of the
+        // load on a 15 GB host, more on a host with more free memory).
+        if let Some(hf_name) = self.name_mapper.to_hf(name) {
+            self.files.release_pages(hf_name);
+        }
         Ok(tensor)
     }
 
