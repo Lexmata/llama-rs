@@ -466,9 +466,7 @@ impl JevRuntime {
         }
         tracing::info!(repo, files = wanted.len(), "downloading JEV checkpoint");
         for (file, integrity) in &wanted {
-            if show_progress {
-                eprintln!("Jev: fetching {repo}/{file}");
-            }
+            tracing::info!(repo, file = %file, "fetching JEV checkpoint file");
             client
                 .download_file_verified(repo, file, integrity, show_progress)
                 .map_err(|e| load_err(format!("downloading {repo}/{file}: {e}")))?;

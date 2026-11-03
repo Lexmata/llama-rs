@@ -303,7 +303,10 @@ pub async fn serve_jev(
 ///
 /// The model loads inside `spawn_blocking` before the listener binds, so a
 /// bad model fails fast and a client never connects to a half-ready server.
-/// `config.max_queue_depth` is the number of requests allowed to wait.
+/// `config.max_queue_depth` is the number of requests allowed to wait, used
+/// as given: the `llama-rs-server` binary sets it to
+/// [`DEFAULT_JEV_QUEUE_DEPTH`] unless `--max-queue-depth` is passed, while a
+/// library caller gets whatever its `ServerConfig` holds (64 by default).
 pub async fn run_jev_server(
     source: String,
     config: &ServerConfig,
