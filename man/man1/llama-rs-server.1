@@ -45,9 +45,17 @@ Serve the Jev-compatible \fBPOST /v1/systemone\fR classification endpoint
 (and \fBGET /health\fR) instead of the chat API; no \fIMODEL\fR is needed.
 The optional value is a Hugging Face repo id or a local checkpoint
 directory; the default is \fBautotrust/JEV-9B\fR, downloaded (about 18 GB)
-into the llama-rs cache on first use. \fB--gpu\fR runs the backbone on CUDA
-(streamed bf16 layers, no LM head); \fB--ctx-len\fR sets the inference
-context (default 2048, at least 1024). Conflicts with \fB--distributed\fR. See
+into the llama-rs cache on first use and verified against the published
+sizes and sha256 digests; a fully cached checkpoint starts without network
+access. \fB--gpu\fR runs the backbone on CUDA
+(streamed bf16 layers, no LM head); without it, the server checks the
+available RAM (Linux) before loading and exits suggesting \fB--gpu\fR when
+the CPU backbone would not fit. \fB--ctx-len\fR (or
+\fB[generation].max_context_len\fR) sets the inference context (default
+2048); the smaller of it and the model's maximum must be at least 1024.
+\fB--max-queue-depth\fR sets how many requests may wait (default 8 in this
+mode). Conflicts with \fIMODEL\fR and \fB--distributed\fR; chat-only flags
+such as \fB--max-concurrent\fR are ignored with a warning. See
 \fBJEV ENDPOINT\fR below.
 .TP
 .BR \-\-distributed " " \fICLUSTER_TOML\fR
@@ -164,7 +172,22 @@ nested under \fBanswers\fR and copied to the top level under each question
 name, so the names \fBid\fR, \fBobject\fR, \fBcreated\fR, \fBmodel\fR,
 \fBanswers\fR and \fBusage\fR are reserved (400 invalid_request_error).
 Any API key is accepted. Prompts over 1024 tokens are truncated in the
-state only (first 60%, last 40%).
+state only (first 60%, last 40%), with the state's edges tokenized as in the
+untruncated prompt. Line breaks in \fBinstructions\fR and \fBnoul\fR
+criteria are folded to spaces.
+.PP
+Duplicate keys (question names, choice options, fields) are rejected with
+400 invalid_request_error. Request bodies over 2 MiB get 413 in the same
+JSON error envelope. Responses list answers in question order and
+probabilities in option order.
+.PP
+One request runs at a time; up to \fB--max-queue-depth\fR more wait, and
+further requests get an immediate 503 with error type
+\fBoverloaded_error\fR. A request whose client disconnects stops before its
+next question. \fBGET /health\fR never waits for a running request; it
+returns 503 with \fB"status":"error"\fR after a request panicked, until a
+request succeeds again. Load progress (loading or downloading, load time,
+listening address) is printed to standard error.
 .SH API ENDPOINTS
 .TP
 .B POST /v1/chat/completions
