@@ -31,7 +31,7 @@ __device__ __forceinline__ float half_to_float(unsigned short h) {
     unsigned int mant = h & 0x3FF;
     
     if (exp == 0) {
-        if (mant == 0) return sign ? -0.0f : 0.0f;
+        if (mant == 0) { return sign ? -0.0f : 0.0f; }
         // Denormal
         while ((mant & 0x400) == 0) { mant <<= 1; exp--; }
         exp++; mant &= 0x3FF;
@@ -317,7 +317,7 @@ __global__ void rope_single_pos(float* q, float* k,
     int i = threadIdx.x;  // pair index
     int half_dim = head_dim / 2;
     
-    if (head >= num_heads || i >= half_dim) return;
+    if (head >= num_heads || i >= half_dim) { return; }
     
     // Compute frequency
     float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)head_dim);
@@ -378,7 +378,7 @@ __global__ void vec_mat_q4k(const unsigned char* weight,  // [num_blocks, 144]
                             float* out,                    // [n]
                             int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
     
     int num_blocks = k / 256;
     float sum = 0.0f;
@@ -454,7 +454,7 @@ __global__ void vec_mat_q8_0(const unsigned char* weight,  // [num_blocks, n, 34
                               float* out,                   // [n]
                               int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
     
     int num_blocks = k / 32;
     float sum = 0.0f;
@@ -491,7 +491,7 @@ __global__ void vec_mat_q4_0(const unsigned char* weight,  // [num_blocks, n, 18
                               float* out,                   // [n]
                               int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
     
     int num_blocks = k / 32;
     float sum = 0.0f;
@@ -535,7 +535,7 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
                                float* out,                   // [n]
                                int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     // Doubled E2M1 codebook in nibble order, matching the host
     // `KVALUES_FP4_DOUBLED` and the OCP `kvalues_fp4`: the halved scale
@@ -598,13 +598,13 @@ __global__ void v4_rope(float* data,           // [rows, head_dim] in-place
                         int pos, int inverse) {
     int half = rope_dim / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * half) return;
+    if (idx >= rows * half) { return; }
     int row = idx / half;
     int i = idx % half;
     float theta = (float)pos * inv_freq[i];
     float s = sinf(theta);
     float c = cosf(theta);
-    if (inverse) s = -s;
+    if (inverse) { s = -s; }
     float* base = data + (size_t)row * head_dim + (head_dim - rope_dim);
     float x0 = base[2 * i];
     float x1 = base[2 * i + 1];
@@ -624,7 +624,7 @@ __global__ void v4_scores(const float* q,     // [heads, head_dim]
                           int heads, int head_dim, int n_keys) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = heads * n_keys;
-    if (idx >= total) return;
+    if (idx >= total) { return; }
     int h = idx / n_keys;
     int s = idx % n_keys;
     const float* qh = q + (size_t)h * head_dim;
@@ -646,7 +646,7 @@ __global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
                                  float* out,          // [heads, head_dim]
                                  int heads, int head_dim, int n_keys) {
     int h = blockIdx.x;
-    if (h >= heads) return;
+    if (h >= heads) { return; }
     int tid = threadIdx.x;
     int nt = blockDim.x;
     const float* sc = scores + (size_t)h * n_keys;
@@ -660,7 +660,7 @@ __global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
     sh[tid] = mx;
     __syncthreads();
     for (int stride = nt / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) sh[tid] = fmaxf(sh[tid], sh[tid + stride]);
+        if (tid < stride) { sh[tid] = fmaxf(sh[tid], sh[tid + stride]); }
         __syncthreads();
     }
     float mx_all = sh[0];
@@ -669,14 +669,14 @@ __global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
     // thread (256x). Only thread 0 seeds it; every thread adds its
     // strided key subset.
     float ds = 0.0f;
-    if (tid == 0) ds = expf(sinks[h] - mx_all);
+    if (tid == 0) { ds = expf(sinks[h] - mx_all); }
     for (int s = tid; s < n_keys; s += nt) {
         ds += expf(sc[s] - mx_all);
     }
     sh[tid] = ds;
     __syncthreads();
     for (int stride = nt / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) sh[tid] += sh[tid + stride];
+        if (tid < stride) { sh[tid] += sh[tid + stride]; }
         __syncthreads();
     }
     float inv = 1.0f / sh[0];
@@ -704,7 +704,7 @@ __global__ void v4_pool(const float* k_rows, // [n_rows, d]
                         float* out,          // [d]
                         int n_rows, int d) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= d) return;
+    if (c >= d) { return; }
     float mx = -3.402823466e+38F;
     for (int r = 0; r < n_rows; r++) {
         mx = fmaxf(mx, s_rows[(size_t)r * d + c]);
@@ -726,7 +726,7 @@ __global__ void v4_pool(const float* k_rows, // [n_rows, d]
 // host for a memcpy.
 __global__ void v4_write_row(float* dst, const float* src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = src[i];
+    if (i < n) { dst[i] = src[i]; }
 }
 
 // Strided row-slice gather: dst[row*len + c] = src[idx[row]*stride + off
@@ -737,7 +737,7 @@ __global__ void v4_gather_rows(const float* src, const int* idx,
                                float* dst, int off, int len, int stride,
                                int n_idx) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_idx * len) return;
+    if (i >= n_idx * len) { return; }
     int row = i / len;
     int c = i % len;
     dst[(size_t)row * len + c] = src[(size_t)idx[row] * stride + off + c];
@@ -750,7 +750,7 @@ __global__ void v4_gather_rows(const float* src, const int* idx,
 __global__ void v4_swiglu_clamp_mul(const float* up, const float* gate,
                                     float* out, float limit, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+    if (i >= n) { return; }
     float u = fminf(fmaxf(up[i], -limit), limit);
     float g = fminf(gate[i], limit);
     // SiLU(g) * u, matching the CPU `backend.silu` = g / (1 + exp(-g)).
@@ -773,7 +773,7 @@ __global__ void vec_mat_q6k(const unsigned char* weight,
                             float* out,
                             int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     int num_blocks = k / 256;
     float sum = 0.0f;
@@ -834,7 +834,7 @@ __global__ void vec_mat_q5k(const unsigned char* weight,
                             float* out,
                             int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     int num_blocks = k / 256;
     float sum = 0.0f;
@@ -1113,7 +1113,7 @@ __global__ void deltanet_conv1d_silu(
     int kernel_size
 ) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= channels) return;
+    if (ch >= channels) { return; }
 
     int buf_len = kernel_size - 1;
 
@@ -1315,7 +1315,7 @@ __global__ void deltanet_ba_pack(
     int kv_ratio
 ) {
     int kh = blockIdx.x;
-    if (kh >= num_k_heads) return;
+    if (kh >= num_k_heads) { return; }
     size_t row = blockIdx.y;
     const float* beta_r = beta + row * (size_t)num_v_heads;
     const float* alpha_r = alpha + row * (size_t)num_v_heads;
@@ -1323,7 +1323,7 @@ __global__ void deltanet_ba_pack(
     int group = kh * 2 * kv_ratio;
     for (int r = threadIdx.x; r < kv_ratio; r += blockDim.x) {
         int vh = kh * kv_ratio + r;
-        if (vh >= num_v_heads) continue;
+        if (vh >= num_v_heads) { continue; }
         ba_r[group + r] = beta_r[vh];
         ba_r[group + kv_ratio + r] = alpha_r[vh];
     }
@@ -1347,7 +1347,7 @@ __global__ void mamba2_conv1d_silu(
     int has_bias
 ) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= channels) return;
+    if (ch >= channels) { return; }
 
     int buf_len = kernel_size - 1;
 
@@ -1406,8 +1406,8 @@ __global__ void mamba2_recurrent(
     int has_d    = config_buf[5];
 
     int h = blockIdx.x;
-    if (h >= n_heads) return;
-    if (threadIdx.x != 0) return;
+    if (h >= n_heads) { return; }
+    if (threadIdx.x != 0) { return; }
 
     int conv_ch = d_inner + 2 * n_groups * d_state;
     int group_size = n_heads / n_groups;
@@ -1430,7 +1430,7 @@ __global__ void mamba2_recurrent(
             s[n] = decay * s[n] + dt * b[n] * x;
             acc += c[n] * s[n];
         }
-        if (has_d != 0) acc += ssm_d[h] * x;
+        if (has_d != 0) { acc += ssm_d[h] * x; }
 
         float z = in_proj[idx];
         float silu_z = z / (1.0f + expf(-z));
@@ -1453,7 +1453,7 @@ __global__ void mamba2_group_norm(
     float eps
 ) {
     int g = blockIdx.x;
-    if (threadIdx.x != 0) return;
+    if (threadIdx.x != 0) { return; }
 
     const float* yg = y + g * group_size;
     float* og = out + g * group_size;
@@ -1509,7 +1509,7 @@ __global__ void mla_rope_write(
     int kv_lora
 ) {
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int qk_head = qk_nope + qk_rope;
     int half = qk_rope / 2;
     float pos = (float)position;
@@ -1568,7 +1568,7 @@ __global__ void mla_attn(
     int max_seq
 ) {
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int kv_len = position + 1;
     const float* qh = q + h * qk_head;
     const float* kh = k_cache + (size_t)h * max_seq * qk_head;
@@ -1583,7 +1583,7 @@ __global__ void mla_attn(
         }
         dot *= softmax_scale;
         sh[t] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
     }
     float denom = 0.0f;
     for (int t = 0; t < kv_len; t++) {
@@ -1626,7 +1626,7 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     float* reduce = shared;
 
     int head = blockIdx.x;
-    if (head >= num_heads) return;
+    if (head >= num_heads) { return; }
 
     float* head_data = data + head * kl;
     int tid = threadIdx.x;
@@ -1640,7 +1640,7 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     reduce[tid] = local_ss;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
 
@@ -1666,7 +1666,7 @@ __global__ void partial_rope(float* q, float* k,
     int block = blockIdx.x;
     int tid = threadIdx.x;
     int half_dim = rope_dims / 2;
-    if (tid >= half_dim) return;
+    if (tid >= half_dim) { return; }
 
     float* head_ptr;
     int rope_offset = rotate_at_end ? (kl - rope_dims) : 0;
@@ -1675,7 +1675,7 @@ __global__ void partial_rope(float* q, float* k,
         head_ptr = q + block * kl + rope_offset;
     } else {
         int kv_head = block - num_q_heads;
-        if (kv_head >= num_kv_heads) return;
+        if (kv_head >= num_kv_heads) { return; }
         head_ptr = k + kv_head * kl + rope_offset;
     }
 
@@ -1720,7 +1720,7 @@ __global__ void rope_leading(const float* inv_freq,
         head_ptr = q + block * head_dim;
     } else {
         int kv_head = block - num_q_heads;
-        if (kv_head >= num_kv_heads) return;
+        if (kv_head >= num_kv_heads) { return; }
         head_ptr = k + kv_head * head_dim;
     }
 
@@ -1752,7 +1752,7 @@ __global__ void attention_gate_sigmoid(const float* gate, const float* attn,
 __global__ void split_q_gate(const float* q_raw, float* q_out, float* gate_out,
                               int num_heads, int kl, int vl) {
     int head = blockIdx.x;
-    if (head >= num_heads) return;
+    if (head >= num_heads) { return; }
     int tid = threadIdx.x;
     int nt = blockDim.x;
     int per_head = kl + vl;
@@ -1810,7 +1810,7 @@ __global__ void attention_full(const float* q, const float* k, const float* v,
         reduction[tid] = local_dot;
         __syncthreads();
         for (int stride = nt / 2; stride > 0; stride >>= 1) {
-            if (tid < stride) reduction[tid] += reduction[tid + stride];
+            if (tid < stride) { reduction[tid] += reduction[tid + stride]; }
             __syncthreads();
         }
 
@@ -1871,7 +1871,7 @@ __global__ void vec_mat_f16(const half* x, const half* weight,
     int row = blockIdx.x;
     int tid = threadIdx.x;
     int nt  = blockDim.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim) { return; }
 
     float sum = 0.0f;
     const half* w_row = weight + row * in_dim;
@@ -1881,7 +1881,7 @@ __global__ void vec_mat_f16(const half* x, const half* weight,
     reduce[tid] = sum;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
     if (tid == 0) {
@@ -1929,7 +1929,7 @@ __global__ void rms_norm_f16(const half* x, const half* weight,
     reduce[tid] = local_ss;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
     float rms_inv = rsqrtf(reduce[0] / (float)n + eps);
@@ -1963,7 +1963,7 @@ __global__ void flash_attention_cached(
     int nt   = blockDim.x;
     int kv_head = head / (num_heads / num_kv_heads);
 
-    for (int d = tid; d < v_dim; d += nt) accum[d] = 0.0f;
+    for (int d = tid; d < v_dim; d += nt) { accum[d] = 0.0f; }
     if (tid == 0) { s_vals[0] = -CUDART_INF_F; s_vals[1] = 0.0f; }
     __syncthreads();
 
@@ -1973,12 +1973,13 @@ __global__ void flash_attention_cached(
 
     for (int pos = 0; pos < kv_len; pos++) {
         float local_dot = 0.0f;
-        for (int d = tid; d < head_dim; d += nt)
+        for (int d = tid; d < head_dim; d += nt) {
             local_dot += q_head[d] * k_cache[k_off + pos * head_dim + d];
+        }
         reduce[tid] = local_dot;
         __syncthreads();
         for (int s = nt / 2; s > 0; s >>= 1) {
-            if (tid < s) reduce[tid] += reduce[tid + s];
+            if (tid < s) { reduce[tid] += reduce[tid + s]; }
             __syncthreads();
         }
         float score = reduce[0] * scale;
@@ -1998,15 +1999,17 @@ __global__ void flash_attention_cached(
         __syncthreads();
 
         float w = s_vals[2], c = s_vals[3];
-        for (int d = tid; d < v_dim; d += nt)
+        for (int d = tid; d < v_dim; d += nt) {
             accum[d] = accum[d] * c + w * v_cache[v_off + (size_t)pos * v_dim + d];
+        }
         __syncthreads();
     }
 
     float inv = (s_vals[1] > 0.0f) ? 1.0f / s_vals[1] : 0.0f;
     int out_base = head * v_dim;
-    for (int d = tid; d < v_dim; d += nt)
+    for (int d = tid; d < v_dim; d += nt) {
         out[out_base + d] = accum[d] * inv;
+    }
 }
 
 // Causal attention for a run of query rows at consecutive positions.
@@ -2127,7 +2130,7 @@ __global__ void rope_batch(float* q, float* k,
     int i    = threadIdx.x;
     int half_dim = head_dim / 2;
 
-    if (i >= half_dim) return;
+    if (i >= half_dim) { return; }
 
     int pos = start_pos + s;
     float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)head_dim);
@@ -2180,7 +2183,7 @@ __global__ void update_kv_cache_batch(const float* k_new, const float* v_new,
                                        int start_pos) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = num_kv_heads * seq_len * head_dim;
-    if (idx >= total) return;
+    if (idx >= total) { return; }
 
     int head = idx / (seq_len * head_dim);
     int remainder = idx % (seq_len * head_dim);
@@ -2205,7 +2208,7 @@ __global__ void batched_linear(const float* x, const float* weight,
     int tid = threadIdx.x;
     int nt  = blockDim.x;
 
-    if (row >= out_dim || b >= batch_size) return;
+    if (row >= out_dim || b >= batch_size) { return; }
 
     extern __shared__ float reduce[];
 
@@ -2218,7 +2221,7 @@ __global__ void batched_linear(const float* x, const float* weight,
     reduce[tid] = sum;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
     if (tid == 0) {
@@ -2270,10 +2273,10 @@ __global__ void turboquant_attention_2bit(
         for (int d = 0; d < packed_dim; d++) {
             unsigned char packed = k_entry[d];
             int base_d = d * 4;
-            if (base_d < head_dim) dot += q_head[base_d] * k_centroids[packed & 0x3];
-            if (base_d + 1 < head_dim) dot += q_head[base_d + 1] * k_centroids[(packed >> 2) & 0x3];
-            if (base_d + 2 < head_dim) dot += q_head[base_d + 2] * k_centroids[(packed >> 4) & 0x3];
-            if (base_d + 3 < head_dim) dot += q_head[base_d + 3] * k_centroids[(packed >> 6) & 0x3];
+            if (base_d < head_dim) { dot += q_head[base_d] * k_centroids[packed & 0x3]; }
+            if (base_d + 1 < head_dim) { dot += q_head[base_d + 1] * k_centroids[(packed >> 2) & 0x3]; }
+            if (base_d + 2 < head_dim) { dot += q_head[base_d + 2] * k_centroids[(packed >> 4) & 0x3]; }
+            if (base_d + 3 < head_dim) { dot += q_head[base_d + 3] * k_centroids[(packed >> 6) & 0x3]; }
         }
         scores[pos] = dot * scale;
     }
@@ -2285,14 +2288,16 @@ __global__ void turboquant_attention_2bit(
         local_max = fmaxf(local_max, scores[pos]);
     }
     // Warp reduce max
-    for (int offset = 16; offset > 0; offset >>= 1)
+    for (int offset = 16; offset > 0; offset >>= 1) {
         local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFF, local_max, offset));
-    if (tid % 32 == 0) smem[kv_len + head_dim + (tid / 32)] = local_max;
+    }
+    if (tid % 32 == 0) { smem[kv_len + head_dim + (tid / 32)] = local_max; }
     __syncthreads();
     float global_max = -1e30f;
     int num_warps_actual = (blockDim.x + 31) / 32;
-    for (int w = 0; w < num_warps_actual; w++)
+    for (int w = 0; w < num_warps_actual; w++) {
         global_max = fmaxf(global_max, smem[kv_len + head_dim + w]);
+    }
 
     float local_sum = 0.0f;
     for (int pos = tid; pos < kv_len; pos += blockDim.x) {
@@ -2300,13 +2305,15 @@ __global__ void turboquant_attention_2bit(
         scores[pos] = e;
         local_sum += e;
     }
-    for (int offset = 16; offset > 0; offset >>= 1)
+    for (int offset = 16; offset > 0; offset >>= 1) {
         local_sum += __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
-    if (tid % 32 == 0) smem[kv_len + head_dim + (tid / 32)] = local_sum;
+    }
+    if (tid % 32 == 0) { smem[kv_len + head_dim + (tid / 32)] = local_sum; }
     __syncthreads();
     float total_sum = 0.0f;
-    for (int w = 0; w < num_warps_actual; w++)
+    for (int w = 0; w < num_warps_actual; w++) {
         total_sum += smem[kv_len + head_dim + w];
+    }
     float inv_sum = 1.0f / (total_sum + 1e-8f);
 
     for (int pos = tid; pos < kv_len; pos += blockDim.x) {
@@ -2323,7 +2330,7 @@ __global__ void turboquant_attention_2bit(
 
     for (int pos = 0; pos < kv_len; pos++) {
         float w = scores[pos];
-        if (w < 1e-8f) continue;
+        if (w < 1e-8f) { continue; }
         const unsigned char* v_entry = v_base + pos * packed_dim;
         for (int d = tid; d < head_dim; d += blockDim.x) {
             int byte_idx = d / 4;
@@ -2372,13 +2379,13 @@ __global__ void dsa_rope(
     int position
 ) {
     int r = blockIdx.x;
-    if (r >= num_rows || threadIdx.x != 0) return;
-    if (rope_dims <= 0) return;
+    if (r >= num_rows || threadIdx.x != 0) { return; }
+    if (rope_dims <= 0) { return; }
     // `rope_dims > d_i` would make the offset below negative and this kernel
     // would write *ahead* of `data` — out of bounds with no fault reported.
     // Host-side validation (validate_dsa_supported) rejects that geometry
     // before any device state exists; this is the belt-and-braces device guard.
-    if (rope_dims > d_i) return;
+    if (rope_dims > d_i) { return; }
     int half = rope_dims / 2;
     float* row = data + (size_t)r * d_i + (d_i - rope_dims);
     float pos = (float)position;
@@ -2414,7 +2421,7 @@ __global__ void dsa_scores(
     int d_i
 ) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s >= kv_len) return;
+    if (s >= kv_len) { return; }
     const float* k = keys + (size_t)s * d_i;
     float acc = 0.0f;
     for (int j = 0; j < h_i; j++) {
@@ -2462,13 +2469,13 @@ __global__ void dsa_rope_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int r = blockIdx.x;
-    if (r >= rows_per_token || threadIdx.x != 0) return;
-    if (rope_dims <= 0) return;
+    if (r >= rows_per_token || threadIdx.x != 0) { return; }
+    if (rope_dims <= 0) { return; }
     // Same belt-and-braces guard as `dsa_rope`: `rope_dims > d_i` would make
     // the offset below negative and write *ahead* of `data`.
-    if (rope_dims > d_i) return;
+    if (rope_dims > d_i) { return; }
     int actual_row = row_offset + row;
     int half = rope_dims / 2;
     float* rowp = data
@@ -2510,11 +2517,11 @@ __global__ void dsa_scores_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int actual_row = row_offset + row;
     int kv_len = positions[actual_row] + 1;
     int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s >= kv_len) return;
+    if (s >= kv_len) { return; }
     const float* qr = q + (size_t)actual_row * h_i * d_i;
     const float* wr = w + (size_t)actual_row * h_i;
     const float* k = keys + (size_t)s * d_i;
@@ -2562,7 +2569,7 @@ __global__ void mla_attn_sparse(
     int max_seq
 ) {
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     const float* qh = q + h * qk_head;
     const float* kh = k_cache + (size_t)h * max_seq * qk_head;
     float* sh = scores + (size_t)h * max_seq;
@@ -2574,7 +2581,7 @@ __global__ void mla_attn_sparse(
     for (int d = 0; d < v_head; d++) {
         oh[d] = 0.0f;
     }
-    if (sel_len <= 0) return;
+    if (sel_len <= 0) { return; }
 
     float max_logit = -1e30f;
     int valid = 0;
@@ -2593,10 +2600,10 @@ __global__ void mla_attn_sparse(
         }
         dot *= softmax_scale;
         sh[i] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
         valid++;
     }
-    if (valid == 0) return;
+    if (valid == 0) { return; }
 
     float denom = 0.0f;
     for (int i = 0; i < sel_len; i++) {
@@ -2609,7 +2616,7 @@ __global__ void mla_attn_sparse(
     const float* vh = v_cache + (size_t)h * max_seq * v_head;
     for (int i = 0; i < sel_len; i++) {
         int p = sel[i];
-        if (p < 0 || p >= max_seq) continue;
+        if (p < 0 || p >= max_seq) { continue; }
         float wgt = sh[i] * inv;
         const float* vt = vh + (size_t)p * v_head;
         for (int d = 0; d < v_head; d++) {
@@ -2651,9 +2658,9 @@ __global__ void mla_attn_sparse(
 __global__ void add_f32_rows(const float* a, const float* b, float* out,
                               int n, int row_offset, int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     int base = (row_offset + row) * n;
     out[base + idx] = a[base + idx] + b[base + idx];
 }
@@ -2668,9 +2675,9 @@ __global__ void add_bias_rows(const float* out_in, const float* bias,
                                float* out, int n, int in_row_offset,
                                int out_row_offset, int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     out[(out_row_offset + row) * n + idx] =
         out_in[(in_row_offset + row) * n + idx] + bias[idx];
 }
@@ -2678,9 +2685,9 @@ __global__ void add_bias_rows(const float* out_in, const float* bias,
 __global__ void mul_f32_rows(const float* a, const float* b, float* out,
                               int n, int row_offset, int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     int base = (row_offset + row) * n;
     out[base + idx] = a[base + idx] * b[base + idx];
 }
@@ -2694,9 +2701,9 @@ __global__ void silu_f32_rows(const float* x, float* out, int n,
                                int x_row_offset, int out_row_offset,
                                int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     float val = x[(x_row_offset + row) * n + idx];
     out[(out_row_offset + row) * n + idx] = val / (1.0f + expf(-val));
 }
@@ -2706,7 +2713,7 @@ __global__ void rms_norm_fused_rows(const float* x, const float* weight,
                                      int x_row_offset, int out_row_offset,
                                      int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     const float* xr = x + (x_row_offset + row) * n;
     float* outr = out + (out_row_offset + row) * n;
 
@@ -2723,7 +2730,7 @@ __global__ void rms_norm_fused_rows(const float* x, const float* weight,
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
 
@@ -2745,7 +2752,7 @@ __global__ void layer_norm_fused_rows(const float* x, const float* weight,
                                        int x_row_offset, int out_row_offset,
                                        int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     const float* xr = x + (x_row_offset + row) * n;
     float* outr = out + (out_row_offset + row) * n;
 
@@ -2761,7 +2768,7 @@ __global__ void layer_norm_fused_rows(const float* x, const float* weight,
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
     float mean = sdata[0] / (float)n;
@@ -2776,7 +2783,7 @@ __global__ void layer_norm_fused_rows(const float* x, const float* weight,
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
 
@@ -2796,9 +2803,9 @@ __global__ void vec_mat_f32_rows(const float* vec, const float* mat, float* out,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     float sum = 0.0f;
@@ -2813,9 +2820,9 @@ __global__ void vec_mat_q4k_rows(const unsigned char* weight, const float* vec,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 256;
@@ -2877,9 +2884,9 @@ __global__ void vec_mat_q8_0_rows(const unsigned char* weight, const float* vec,
                                    int x_row_offset, int out_row_offset,
                                    int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 32;
@@ -2908,9 +2915,9 @@ __global__ void vec_mat_q4_0_rows(const unsigned char* weight, const float* vec,
                                    int x_row_offset, int out_row_offset,
                                    int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 32;
@@ -2943,9 +2950,9 @@ __global__ void vec_mat_q6k_rows(const unsigned char* weight, const float* vec,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 256;
@@ -2994,9 +3001,9 @@ __global__ void vec_mat_q5k_rows(const unsigned char* weight, const float* vec,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 256;
@@ -3104,9 +3111,9 @@ __global__ void mla_rope_write_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int actual_row = row_offset + row;
     int qk_head = qk_nope + qk_rope;
     int half = qk_rope / 2;
@@ -3169,9 +3176,9 @@ __global__ void mla_attn_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int actual_row = row_offset + row;
     int position = positions[actual_row];
     int kv_len = position + 1;
@@ -3188,7 +3195,7 @@ __global__ void mla_attn_rows(
         }
         dot *= softmax_scale;
         sh[t] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
     }
     float denom = 0.0f;
     for (int t = 0; t < kv_len; t++) {
@@ -3234,9 +3241,9 @@ __global__ void mla_attn_sparse_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int actual_row = row_offset + row;
     int sel_len = sel_lens[actual_row];
     const int* sel_r = sel + (size_t)actual_row * max_seq;
@@ -3250,7 +3257,7 @@ __global__ void mla_attn_sparse_rows(
     for (int d = 0; d < v_head; d++) {
         oh[d] = 0.0f;
     }
-    if (sel_len <= 0) return;
+    if (sel_len <= 0) { return; }
 
     float max_logit = -1e30f;
     int valid = 0;
@@ -3267,10 +3274,10 @@ __global__ void mla_attn_sparse_rows(
         }
         dot *= softmax_scale;
         sh[i] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
         valid++;
     }
-    if (valid == 0) return;
+    if (valid == 0) { return; }
 
     float denom = 0.0f;
     for (int i = 0; i < sel_len; i++) {
@@ -3282,7 +3289,7 @@ __global__ void mla_attn_sparse_rows(
     const float* vh = v_cache + (size_t)h * max_seq * v_head;
     for (int i = 0; i < sel_len; i++) {
         int p = sel_r[i];
-        if (p < 0 || p >= max_seq) continue;
+        if (p < 0 || p >= max_seq) { continue; }
         float wgt = sh[i] * inv;
         const float* vt = vh + (size_t)p * v_head;
         for (int d = 0; d < v_head; d++) {
@@ -3328,7 +3335,7 @@ __global__ void hc_mix_norm(const float* res, const float* gamma, float* xn,
     sdata[tid] = local_sum;
     __syncthreads();
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
     if (tid == 0) {
@@ -3392,7 +3399,7 @@ __global__ void hc_combine(const float* res, const float* block_out,
                            int n_embd, int hc, int T) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = n_embd * hc * T;
-    if (idx >= total) return;
+    if (idx >= total) { return; }
     int token = idx % T;
     int rest = idx / T;
     int c = rest % hc;
