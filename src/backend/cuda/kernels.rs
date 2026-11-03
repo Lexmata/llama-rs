@@ -3277,8 +3277,136 @@ __global__ void hc_combine(const float* res, const float* block_out,
     out[idx] = res[idx] + block_out[e * T + token] * w;
 }
 
+// bf16-resident weight matvec (Jev / Qwen3.5 bf16 checkpoints).
+//
+// `w` is the HF `[out, inp]` row-major bf16 matrix, so output row `o` is the
+// `inp` contiguous bf16 values at `w + o * inp`. One warp owns one output row:
+// it streams that row from global memory exactly once, widens bf16 -> f32 in
+// registers (bf16 is the top half of an f32) and dots it against `t` (<= 16)
+// activation rows at once, so a prefill chunk of `t` tokens pays one weight
+// read instead of `t`. Activation row `r` is `x[(x_row_offset + r) * inp ..]`,
+// its result lands at `y[(y_row_offset + r) * out + o]`.
+//
+// When `inp % 8 == 0` each lane loads 8 bf16 (16 bytes) per step and the
+// matching activations as two float4; otherwise a scalar loop handles any
+// `inp`. Accumulation is f32 per lane followed by a warp shuffle reduction.
+#define MATVEC_BF16_MAX_T 16
+
+__device__ __forceinline__ float bf16_lo_f32(unsigned int u) {
+    return __uint_as_float(u << 16);
+}
+
+__device__ __forceinline__ float bf16_hi_f32(unsigned int u) {
+    return __uint_as_float(u & 0xffff0000u);
+}
+
+__global__ void matvec_bf16_rows(const unsigned short* __restrict__ w,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ y,
+                                 int out, int inp,
+                                 int x_row_offset, int y_row_offset,
+                                 int t) {
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= out) {
+        return;
+    }
+    const unsigned short* wr = w + (size_t)row * (size_t)inp;
+    const float* xb = x + (size_t)x_row_offset * (size_t)inp;
+
+    float acc[MATVEC_BF16_MAX_T];
+    #pragma unroll
+    for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+        acc[j] = 0.0f;
+    }
+
+    if ((inp & 7) == 0) {
+        const uint4* wv = (const uint4*)wr;
+        int nvec = inp >> 3;
+        for (int v = lane; v < nvec; v += 32) {
+            uint4 p = wv[v];
+            float w0 = bf16_lo_f32(p.x);
+            float w1 = bf16_hi_f32(p.x);
+            float w2 = bf16_lo_f32(p.y);
+            float w3 = bf16_hi_f32(p.y);
+            float w4 = bf16_lo_f32(p.z);
+            float w5 = bf16_hi_f32(p.z);
+            float w6 = bf16_lo_f32(p.w);
+            float w7 = bf16_hi_f32(p.w);
+            size_t base = (size_t)v << 3;
+            #pragma unroll
+            for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+                if (j < t) {
+                    const float4* xv = (const float4*)(xb + (size_t)j * (size_t)inp + base);
+                    float4 a = xv[0];
+                    float4 b = xv[1];
+                    acc[j] += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w
+                            + w4 * b.x + w5 * b.y + w6 * b.z + w7 * b.w;
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < inp; i += 32) {
+            float wf = __uint_as_float(((unsigned int)wr[i]) << 16);
+            #pragma unroll
+            for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+                if (j < t) {
+                    acc[j] += wf * xb[(size_t)j * (size_t)inp + i];
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+        if (j < t) {
+            float v = acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, off);
+            }
+            if (lane == 0) {
+                y[(size_t)(y_row_offset + j) * (size_t)out + row] = v;
+            }
+        }
+    }
+}
+
 } // extern "C"
 "#;
+
+/// The include directory NVRTC needs for `cuda_fp16.h`: `$CUDA_HOME/include`,
+/// then `$CUDA_PATH/include`, then a fixed list of common toolkit locations.
+/// The first one that actually contains `cuda_fp16.h` wins; the result is
+/// empty when none does. `env` looks up an environment variable (injected so
+/// the ordering is testable without touching the process environment).
+pub(crate) fn nvrtc_include_dirs(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let from_env = ["CUDA_HOME", "CUDA_PATH"].into_iter().filter_map(|k| {
+        env(k).filter(|v| !v.is_empty()).map(|v| {
+            std::path::Path::new(&v)
+                .join("include")
+                .to_string_lossy()
+                .into_owned()
+        })
+    });
+    let fixed = [
+        "/usr/local/cuda/include",
+        "/opt/cuda/targets/x86_64-linux/include",
+        "/opt/cuda/include",
+        "/usr/include",
+    ]
+    .into_iter()
+    .map(str::to_string);
+    from_env
+        .chain(fixed)
+        .find(|dir| std::path::Path::new(dir).join("cuda_fp16.h").exists())
+        .into_iter()
+        .collect()
+}
+
+/// Most activation rows one `matvec_bf16_rows` launch dots against each
+/// weight row (must equal `MATVEC_BF16_MAX_T` in [`KERNEL_SOURCE`]).
+pub const MATVEC_BF16_MAX_T: usize = 16;
 
 /// Compiled CUDA kernels
 #[allow(dead_code)]
@@ -3401,6 +3529,10 @@ pub struct CudaKernels {
     pub vec_mat_q6k_rows: CudaFunction,
     pub vec_mat_q5k_rows: CudaFunction,
 
+    // bf16-resident weight matvec (single and batched, up to
+    // `MATVEC_BF16_MAX_T` activation rows per weight read).
+    pub matvec_bf16_rows: CudaFunction,
+
     // Qwen3.8-Flash-Next hyper-connection blocks.
     pub hc_mix_norm: CudaFunction,
     pub hc_mix_gate: CudaFunction,
@@ -3411,18 +3543,7 @@ pub struct CudaKernels {
 impl CudaKernels {
     /// Compile and load all CUDA kernels
     pub fn new(ctx: Arc<CudaContext>) -> BackendResult<Self> {
-        let mut include_paths = Vec::new();
-        for candidate in &[
-            "/usr/local/cuda/include",
-            "/opt/cuda/targets/x86_64-linux/include",
-            "/opt/cuda/include",
-            "/usr/include",
-        ] {
-            if std::path::Path::new(candidate).join("cuda_fp16.h").exists() {
-                include_paths.push(candidate.to_string());
-                break;
-            }
-        }
+        let include_paths = nvrtc_include_dirs(|k| std::env::var(k).ok());
 
         let opts = cudarc::nvrtc::CompileOptions {
             include_paths,
@@ -3518,6 +3639,7 @@ impl CudaKernels {
             rms_norm_fused_rows: load("rms_norm_fused_rows")?,
             layer_norm_fused_rows: load("layer_norm_fused_rows")?,
             vec_mat_f32_rows: load("vec_mat_f32_rows")?,
+            matvec_bf16_rows: load("matvec_bf16_rows")?,
             vec_mat_q4k_rows: load("vec_mat_q4k_rows")?,
             vec_mat_q8_0_rows: load("vec_mat_q8_0_rows")?,
             vec_mat_q4_0_rows: load("vec_mat_q4_0_rows")?,
@@ -4241,6 +4363,109 @@ impl CudaKernels {
             &(kv_ratio as i32)
         )
         .map_err(|e| BackendError::OperationFailed(format!("deltanet_ba_pack: {e}")))?;
+        Ok(())
+    }
+
+    /// `y[o] = sum_i W[o, i] * x[i]` for a bf16-resident weight.
+    ///
+    /// `w` holds the HF `[out, inp]` row-major bf16 bits (the bytes an
+    /// internal `[inp, out]` linear weight tensor carries); `x` is `[inp]`
+    /// f32 and `y` receives `[out]` f32.
+    pub fn matvec_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: usize,
+        inp: usize,
+    ) -> BackendResult<()> {
+        self.matvec_bf16_rows(stream, w, x, y, out, inp, 0, 0, 1)
+    }
+
+    /// Batched [`Self::matvec_bf16`]: `x` is `[t, inp]`, `y` is `[t, out]`,
+    /// and each weight row is read from memory once for all `t` rows
+    /// (`1 <= t <=` [`MATVEC_BF16_MAX_T`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_bf16_batched(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: usize,
+        inp: usize,
+        t: usize,
+    ) -> BackendResult<()> {
+        self.matvec_bf16_rows(stream, w, x, y, out, inp, 0, 0, t)
+    }
+
+    /// Row-offset form of [`Self::matvec_bf16_batched`]: reads activation
+    /// rows `x_row_offset..x_row_offset + t` of a `[_, inp]` buffer and
+    /// writes rows `y_row_offset..y_row_offset + t` of a `[_, out]` buffer,
+    /// matching the `vec_mat_*_rows` contract `linear_gpu_rows` dispatches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_bf16_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: usize,
+        inp: usize,
+        x_row_offset: usize,
+        y_row_offset: usize,
+        t: usize,
+    ) -> BackendResult<()> {
+        if t == 0 || t > MATVEC_BF16_MAX_T {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: t must be in 1..={MATVEC_BF16_MAX_T}, got {t}"
+            )));
+        }
+        if out == 0 || inp == 0 {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: out and inp must be nonzero (out={out}, inp={inp})"
+            )));
+        }
+        let overflow =
+            || BackendError::OperationFailed("matvec_bf16: geometry overflows usize".into());
+        let w_need = out.checked_mul(inp).ok_or_else(overflow)?;
+        let x_need = (x_row_offset + t).checked_mul(inp).ok_or_else(overflow)?;
+        let y_need = (y_row_offset + t).checked_mul(out).ok_or_else(overflow)?;
+        if w.len() < w_need || x.len() < x_need || y.len() < y_need {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: short buffer (w {}, x {}, y {}; need {w_need} / {x_need} / {y_need})",
+                w.len(),
+                x.len(),
+                y.len()
+            )));
+        }
+        let fits = |v: usize| i32::try_from(v).is_ok();
+        if !(fits(out) && fits(inp) && fits(x_row_offset) && fits(y_row_offset)) {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: dimension exceeds i32 (out={out}, inp={inp})"
+            )));
+        }
+        // Eight warps (eight output rows) per 256-thread block.
+        const ROWS_PER_BLOCK: usize = 8;
+        crate::launch_kernel!(
+            stream,
+            self.matvec_bf16_rows,
+            LaunchConfig {
+                grid_dim: (out.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1),
+                block_dim: ((ROWS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            w,
+            x,
+            y,
+            &(out as i32),
+            &(inp as i32),
+            &(x_row_offset as i32),
+            &(y_row_offset as i32),
+            &(t as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("matvec_bf16: {e}")))?;
         Ok(())
     }
 }
@@ -5361,5 +5586,224 @@ mod tests {
         let dk = max_diff(&got_k, &expect_k);
         assert!(dq < 1e-5, "grid-stride Q must match host, max diff {dq}");
         assert!(dk < 1e-5, "grid-stride K must match host, max diff {dk}");
+    }
+
+    /// Round an f32 to the nearest bf16 (ties to even), returning the bits.
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits + 0x7fff + lsb) >> 16) as u16
+    }
+
+    fn bf16_bits_to_f32(b: u16) -> f32 {
+        f32::from_bits(u32::from(b) << 16)
+    }
+
+    /// Deterministic bf16 weight matrix in HF `[out, in]` row-major order.
+    fn rnd_bf16(n: usize, seed: u64) -> Vec<u16> {
+        rnd(n, seed).into_iter().map(f32_to_bf16_bits).collect()
+    }
+
+    /// Host `y[o] = sum_i W[o, i] * x[i]` on the same bf16 values, accumulated
+    /// in f64 so the reference carries no summation-order error of its own.
+    fn host_matvec_bf16(w: &[u16], x: &[f32], out: usize, inp: usize) -> Vec<f32> {
+        (0..out)
+            .map(|o| {
+                let row = &w[o * inp..(o + 1) * inp];
+                row.iter()
+                    .zip(x)
+                    .map(|(&b, &xv)| f64::from(bf16_bits_to_f32(b)) * f64::from(xv))
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    }
+
+    /// Max absolute difference relative to the reference's largest magnitude.
+    fn rel_err(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len(), "length mismatch");
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
+        max_diff(got, want) / scale
+    }
+
+    /// `CUDA_HOME` wins over `CUDA_PATH`, which wins over the hardcoded
+    /// candidates; an env dir without `cuda_fp16.h` is skipped, and the
+    /// result holds only the first usable directory.
+    #[test]
+    fn nvrtc_include_dirs_prefers_cuda_home_then_cuda_path() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let path = tempfile::tempdir().expect("tempdir");
+        let bare = tempfile::tempdir().expect("tempdir");
+        for d in [&home, &path] {
+            std::fs::create_dir_all(d.path().join("include")).expect("mkdir");
+            std::fs::write(d.path().join("include/cuda_fp16.h"), "").expect("header");
+        }
+        std::fs::create_dir_all(bare.path().join("include")).expect("mkdir");
+        let inc = |d: &tempfile::TempDir| d.path().join("include").to_string_lossy().into_owned();
+        let s = |d: &tempfile::TempDir| d.path().to_string_lossy().into_owned();
+
+        let both = nvrtc_include_dirs(|k| match k {
+            "CUDA_HOME" => Some(s(&home)),
+            "CUDA_PATH" => Some(s(&path)),
+            _ => None,
+        });
+        assert_eq!(both, vec![inc(&home)], "CUDA_HOME must win");
+
+        let only_path = nvrtc_include_dirs(|k| match k {
+            "CUDA_HOME" => Some(s(&bare)),
+            "CUDA_PATH" => Some(s(&path)),
+            _ => None,
+        });
+        assert_eq!(
+            only_path,
+            vec![inc(&path)],
+            "a CUDA_HOME without cuda_fp16.h must fall through to CUDA_PATH"
+        );
+
+        // With neither env dir usable, the result is the hardcoded fallback,
+        // which is at most one directory and never the env ones.
+        let fallback = nvrtc_include_dirs(|k| match k {
+            "CUDA_HOME" => Some(s(&bare)),
+            _ => None,
+        });
+        assert!(fallback.len() <= 1);
+        assert!(!fallback.contains(&inc(&bare)));
+    }
+
+    /// Shapes the bf16 matvec tests cover: an odd, non-multiple-of-8 `in`
+    /// (scalar tail path, row count not a multiple of the block's rows) and
+    /// the real Qwen3.5-9B MLP geometry (vectorised path).
+    const BF16_SHAPES: [(usize, usize); 2] = [(37, 300), (8192, 4096)];
+
+    #[test]
+    fn device_matvec_bf16_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16 parity") else {
+            return;
+        };
+        for (si, &(out, inp)) in BF16_SHAPES.iter().enumerate() {
+            let w = rnd_bf16(out * inp, 100 + si as u64);
+            let x = rnd(inp, 200 + si as u64);
+            let want = host_matvec_bf16(&w, &x, out, inp);
+
+            let d_w = stream.clone_htod(&w).expect("w htod");
+            let d_x = htod(&stream, &x);
+            let mut d_y = alloc(&stream, out);
+            kernels
+                .matvec_bf16(&stream, &d_w, &d_x, &mut d_y, out, inp)
+                .expect("matvec_bf16 launch");
+            let got = dtoh(&stream, &d_y.slice(..));
+
+            let err = rel_err(&got, &want);
+            assert!(
+                err <= 1e-5,
+                "matvec_bf16 out={out} in={inp}: rel err {err} > 1e-5"
+            );
+        }
+    }
+
+    #[test]
+    fn device_matvec_bf16_batched_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16_batched parity") else {
+            return;
+        };
+        for (si, &(out, inp)) in BF16_SHAPES.iter().enumerate() {
+            let w = rnd_bf16(out * inp, 300 + si as u64);
+            let d_w = stream.clone_htod(&w).expect("w htod");
+            for &t in &[1usize, 5, 16] {
+                let x = rnd(t * inp, 400 + (si * 31 + t) as u64);
+                let mut want = Vec::with_capacity(t * out);
+                for r in 0..t {
+                    want.extend(host_matvec_bf16(&w, &x[r * inp..(r + 1) * inp], out, inp));
+                }
+
+                let d_x = htod(&stream, &x);
+                let mut d_y = alloc(&stream, t * out);
+                kernels
+                    .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, t)
+                    .expect("matvec_bf16_batched launch");
+                let got = dtoh(&stream, &d_y.slice(..));
+
+                let err = rel_err(&got, &want);
+                assert!(
+                    err <= 1e-5,
+                    "matvec_bf16_batched out={out} in={inp} t={t}: rel err {err} > 1e-5"
+                );
+                // Each row must also be its own matvec, not a smeared batch.
+                for r in 0..t {
+                    let row_err =
+                        rel_err(&got[r * out..(r + 1) * out], &want[r * out..(r + 1) * out]);
+                    assert!(
+                        row_err <= 1e-5,
+                        "matvec_bf16_batched t={t} row {r}: rel err {row_err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matvec_bf16_batched_rejects_bad_geometry() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16 geometry") else {
+            return;
+        };
+        let (out, inp) = (4usize, 8usize);
+        let d_w = stream.clone_htod(&vec![0u16; out * inp]).expect("w htod");
+        let d_x = alloc(&stream, 17 * inp);
+        let mut d_y = alloc(&stream, 17 * out);
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, 17)
+                .is_err(),
+            "t > 16 must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, 0)
+                .is_err(),
+            "t == 0 must be rejected"
+        );
+        let short_w = stream
+            .clone_htod(&vec![0u16; out * inp - 1])
+            .expect("w htod");
+        assert!(
+            kernels
+                .matvec_bf16(&stream, &short_w, &d_x, &mut d_y, out, inp)
+                .is_err(),
+            "a weight shorter than out*in must be rejected"
+        );
+    }
+
+    /// Timing probe for the decode-shaped bf16 matvec (out=8192, in=4096).
+    /// Ignored by default; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe, not a correctness test"]
+    fn bench_matvec_bf16_8192x4096() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16 timing") else {
+            return;
+        };
+        let (out, inp) = (8192usize, 4096usize);
+        let d_w = stream.clone_htod(&rnd_bf16(out * inp, 7)).expect("w htod");
+        let d_x = htod(&stream, &rnd(16 * inp, 8));
+        let mut d_y = alloc(&stream, 16 * out);
+        let iters = 200;
+        for &t in &[1usize, 16] {
+            for _ in 0..10 {
+                kernels
+                    .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, t)
+                    .expect("warmup");
+            }
+            stream.synchronize().expect("sync");
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                kernels
+                    .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, t)
+                    .expect("launch");
+            }
+            stream.synchronize().expect("sync");
+            let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+            let gbs = (out * inp * 2) as f64 / (us * 1e-6) / 1e9;
+            eprintln!(
+                "matvec_bf16 out={out} in={inp} t={t}: {us:.1} us/call ({gbs:.0} GB/s weight read)"
+            );
+        }
     }
 }

@@ -7,6 +7,11 @@
 //!
 //! The quantized path uses ~5-8× less VRAM than f32, enabling larger models
 //! on memory-constrained GPUs.
+//!
+//! An opt-in third mode, **bf16-resident** ([`GpuWeightStore::set_keep_bf16`]),
+//! keeps 2-D BF16 matmul weights as raw bf16 on the device (half the f32
+//! footprint) for the `matvec_bf16` kernels. It is off by default, so every
+//! existing model keeps its f32/quantized layout.
 
 use cudarc::driver::{CudaSlice, CudaStream};
 use std::collections::HashMap;
@@ -22,8 +27,25 @@ pub struct GpuWeightStore {
     weights: HashMap<String, GpuWeight>,
     /// Quantized weights stored by GGUF tensor name (large weight matrices)
     quantized_weights: HashMap<String, QuantizedGpuWeight>,
+    /// bf16-resident weights (large 2-D BF16 matrices, only with `keep_bf16`)
+    bf16_weights: HashMap<String, Bf16GpuWeight>,
+    /// Route 2-D BF16 matmul weights to [`Self::upload_bf16`] instead of
+    /// widening them to f32. Off by default.
+    keep_bf16: bool,
     /// Total bytes allocated on GPU
     total_bytes: usize,
+}
+
+/// A bf16 weight matrix kept in bf16 on the GPU.
+pub struct Bf16GpuWeight {
+    /// Raw bf16 bits in the tensor's own byte order: for an internal `[in,
+    /// out]` linear weight these are the HF `[out, in]` row-major values, so
+    /// output row `o` is the `in` contiguous values at `o * in`.
+    pub data: CudaSlice<u16>,
+    /// Internal tensor shape (`[in, out]` for a linear weight)
+    pub shape: Vec<usize>,
+    /// Number of elements
+    pub numel: usize,
 }
 
 /// A single f32 weight stored on GPU
@@ -56,8 +78,74 @@ impl GpuWeightStore {
             stream,
             weights: HashMap::new(),
             quantized_weights: HashMap::new(),
+            bf16_weights: HashMap::new(),
+            keep_bf16: false,
             total_bytes: 0,
         }
+    }
+
+    /// Keep 2-D BF16 matmul weights bf16-resident (via [`Self::upload_bf16`])
+    /// instead of widening them to f32. Norms, biases and other tensors
+    /// uploaded with [`Self::upload`] stay f32 either way. Affects only
+    /// uploads made after the call.
+    pub fn set_keep_bf16(&mut self, on: bool) {
+        self.keep_bf16 = on;
+    }
+
+    /// Whether 2-D BF16 matmul weights are kept bf16-resident.
+    pub fn keep_bf16(&self) -> bool {
+        self.keep_bf16
+    }
+
+    /// Upload a 2-D BF16 tensor to the GPU as raw bf16 bits, without
+    /// widening. The bytes go up in the tensor's own order (see
+    /// [`Bf16GpuWeight::data`]).
+    pub fn upload_bf16(&mut self, name: &str, tensor: &Tensor) -> BackendResult<()> {
+        if tensor.dtype() != DType::BF16 || tensor.shape().len() != 2 {
+            return Err(BackendError::OperationFailed(format!(
+                "upload_bf16 needs a 2-D BF16 tensor, {} is {:?} {:?}",
+                name,
+                tensor.dtype(),
+                tensor.shape()
+            )));
+        }
+        let numel = tensor.numel();
+        let bytes = tensor.data();
+        if bytes.len() < numel * 2 {
+            return Err(BackendError::OperationFailed(format!(
+                "upload_bf16: {} has {} bytes, expected {}",
+                name,
+                bytes.len(),
+                numel * 2
+            )));
+        }
+        let bits: Vec<u16> = bytes[..numel * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect();
+        let data = self
+            .stream
+            .clone_htod(&bits)
+            .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
+
+        self.remove(name);
+        self.total_bytes += numel * 2;
+        self.bf16_weights.insert(
+            name.to_string(),
+            Bf16GpuWeight {
+                data,
+                shape: tensor.shape().to_vec(),
+                numel,
+            },
+        );
+        Ok(())
+    }
+
+    /// Get a bf16-resident weight by name
+    pub fn get_bf16(&self, name: &str) -> Option<&Bf16GpuWeight> {
+        self.bf16_weights.get(name)
     }
 
     /// Upload a tensor to GPU as f32 (dequantizing if needed).
@@ -147,9 +235,11 @@ impl GpuWeightStore {
         self.quantized_weights.get(name)
     }
 
-    /// Check if a weight exists (either f32 or quantized)
+    /// Check if a weight exists (f32, quantized or bf16)
     pub fn contains(&self, name: &str) -> bool {
-        self.weights.contains_key(name) || self.quantized_weights.contains_key(name)
+        self.weights.contains_key(name)
+            || self.quantized_weights.contains_key(name)
+            || self.bf16_weights.contains_key(name)
     }
 
     /// The dtype the store actually holds `name` at, or `None` if the name is
@@ -167,6 +257,9 @@ impl GpuWeightStore {
         if self.weights.contains_key(name) {
             return Some(DType::F32);
         }
+        if self.bf16_weights.contains_key(name) {
+            return Some(DType::BF16);
+        }
         self.quantized_weights.get(name).map(|w| w.dtype)
     }
 
@@ -179,6 +272,8 @@ impl GpuWeightStore {
             self.total_bytes = self.total_bytes.saturating_sub(w.numel * 4);
         } else if let Some(w) = self.quantized_weights.remove(name) {
             self.total_bytes = self.total_bytes.saturating_sub(w.data.len());
+        } else if let Some(w) = self.bf16_weights.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(w.numel * 2);
         }
     }
 
@@ -192,14 +287,14 @@ impl GpuWeightStore {
         &self.stream
     }
 
-    /// Get number of weights stored (both f32 and quantized)
+    /// Get number of weights stored (f32, quantized and bf16)
     pub fn len(&self) -> usize {
-        self.weights.len() + self.quantized_weights.len()
+        self.weights.len() + self.quantized_weights.len() + self.bf16_weights.len()
     }
 
     /// Check if empty
     pub fn is_empty(&self) -> bool {
-        self.weights.is_empty() && self.quantized_weights.is_empty()
+        self.weights.is_empty() && self.quantized_weights.is_empty() && self.bf16_weights.is_empty()
     }
 }
 
@@ -328,13 +423,16 @@ pub fn upload_expert_weight_via_ring(
     Ok(())
 }
 
-/// Upload a weight tensor to GPU, choosing quantized or f32 path automatically.
+/// Upload a weight tensor to GPU, choosing quantized, bf16 or f32 path automatically.
 ///
 /// Large 2D weight matrices with supported quantization are kept compressed;
-/// everything else (norms, biases, unsupported quant types) is dequantized to f32.
+/// 2-D BF16 matrices stay bf16 when the store has `keep_bf16` on; everything
+/// else (norms, biases, unsupported quant types) is dequantized to f32.
 fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> BackendResult<()> {
     if is_quantized_kernel_eligible(tensor) {
         store.upload_quantized(name, tensor)
+    } else if store.keep_bf16 && tensor.dtype() == DType::BF16 && tensor.shape().len() == 2 {
+        store.upload_bf16(name, tensor)
     } else {
         store.upload(name, tensor)
     }
@@ -1236,5 +1334,194 @@ mod tests {
             store.get("blk.0.test.weight").is_some(),
             "the weight must land under the name the forward dispatches on"
         );
+    }
+
+    fn cuda_stream_or_skip(
+        what: &str,
+    ) -> Option<(Arc<cudarc::driver::CudaContext>, Arc<CudaStream>)> {
+        match cudarc::driver::CudaContext::new(0) {
+            Ok(ctx) => {
+                let stream = ctx.default_stream();
+                Some((ctx, stream))
+            }
+            Err(e) => {
+                assert!(
+                    std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() != Some("1"),
+                    "LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}: {e}"
+                );
+                eprintln!("Skipping {what}: no CUDA device available ({e})");
+                None
+            }
+        }
+    }
+
+    /// A named BF16 tensor with internal shape `shape` whose bytes are
+    /// `values` rounded to bf16 in order (the HF `[out, in]` row-major bytes
+    /// for a 2-D `[in, out]` linear weight).
+    fn bf16_tensor(name: &str, values: &[f32], shape: Vec<usize>) -> Tensor {
+        let mut bytes = Vec::with_capacity(values.len() * 2);
+        for v in values {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            let b = ((bits + 0x7fff + lsb) >> 16) as u16;
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        Tensor::new(bytes, shape, DType::BF16)
+            .expect("bf16 tensor")
+            .with_name(name)
+    }
+
+    fn ramp(n: usize, seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let h = (i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed);
+                ((h >> 8) % 2001) as f32 / 1000.0 - 1.0
+            })
+            .collect()
+    }
+
+    /// The default store must keep today's behaviour: a 2-D BF16 matmul
+    /// weight is widened to f32 on the device, so every existing model's
+    /// VRAM layout and kernels are unchanged until a caller opts in.
+    #[test]
+    fn keep_bf16_off_by_default_preserves_f32_upload() {
+        let Some((_ctx, stream)) = cuda_stream_or_skip("keep_bf16 default") else {
+            return;
+        };
+        let mut store = GpuWeightStore::new(stream);
+        assert!(!store.keep_bf16(), "keep_bf16 must default to off");
+
+        let (inp, out) = (16usize, 8usize);
+        let w = bf16_tensor("blk.0.ffn_up.weight", &ramp(inp * out, 1), vec![inp, out]);
+        upload_weight(&mut store, "blk.0.ffn_up.weight", &w).expect("upload");
+
+        assert_eq!(store.weight_dtype("blk.0.ffn_up.weight"), Some(DType::F32));
+        assert!(store.get("blk.0.ffn_up.weight").is_some());
+        assert!(store.get_bf16("blk.0.ffn_up.weight").is_none());
+        assert_eq!(store.vram_usage(), inp * out * 4);
+    }
+
+    /// With `keep_bf16` on, 2-D BF16 matmul weights stay bf16 on the device
+    /// (half the bytes); 1-D BF16 tensors and non-BF16 weights still take the
+    /// f32 path, and `remove` returns the bf16 bytes to the accounting.
+    #[test]
+    fn keep_bf16_on_routes_only_2d_bf16_matmul_weights() {
+        let Some((_ctx, stream)) = cuda_stream_or_skip("keep_bf16 routing") else {
+            return;
+        };
+        let mut store = GpuWeightStore::new(stream);
+        store.set_keep_bf16(true);
+        assert!(store.keep_bf16());
+
+        let (inp, out) = (16usize, 8usize);
+        let w = bf16_tensor("blk.0.ffn_up.weight", &ramp(inp * out, 2), vec![inp, out]);
+        upload_weight(&mut store, "blk.0.ffn_up.weight", &w).expect("bf16 upload");
+        assert_eq!(store.weight_dtype("blk.0.ffn_up.weight"), Some(DType::BF16));
+        assert!(store.contains("blk.0.ffn_up.weight"));
+        assert!(store.get("blk.0.ffn_up.weight").is_none());
+        let bw = store.get_bf16("blk.0.ffn_up.weight").expect("bf16 entry");
+        assert_eq!(bw.shape, vec![inp, out]);
+        assert_eq!(bw.data.len(), inp * out);
+        assert_eq!(store.vram_usage(), inp * out * 2);
+
+        let norm = bf16_tensor("blk.0.attn_norm.weight", &ramp(inp, 3), vec![inp]);
+        upload_weight(&mut store, "blk.0.attn_norm.weight", &norm).expect("1-D upload");
+        assert_eq!(
+            store.weight_dtype("blk.0.attn_norm.weight"),
+            Some(DType::F32)
+        );
+
+        let f = Tensor::from_f32(&ramp(inp * out, 4), vec![inp, out])
+            .expect("f32 tensor")
+            .with_name("blk.0.ffn_gate.weight");
+        upload_weight(&mut store, "blk.0.ffn_gate.weight", &f).expect("f32 upload");
+        assert_eq!(
+            store.weight_dtype("blk.0.ffn_gate.weight"),
+            Some(DType::F32)
+        );
+        assert_eq!(store.len(), 3);
+
+        let before = store.vram_usage();
+        store.remove("blk.0.ffn_up.weight");
+        assert_eq!(store.vram_usage(), before - inp * out * 2);
+        assert!(!store.contains("blk.0.ffn_up.weight"));
+
+        let bad = Tensor::from_f32(&ramp(4, 5), vec![4]).expect("f32");
+        assert!(
+            store.upload_bf16("x", &bad).is_err(),
+            "upload_bf16 must reject a non-BF16 tensor"
+        );
+    }
+
+    /// `linear_gpu_rows` must give the same answer whether a BF16 weight is
+    /// resident as f32 (default) or bf16 (`keep_bf16`), including the bias,
+    /// row offsets and a row count above the batched kernel's 16-row chunk.
+    #[test]
+    fn linear_gpu_rows_bf16_matches_f32_store() {
+        let Some((ctx, stream)) = cuda_stream_or_skip("bf16 linear dispatch") else {
+            return;
+        };
+        let kernels = super::super::kernels::CudaKernels::new(Arc::clone(&ctx)).expect("kernels");
+        let (inp, out) = (96usize, 40usize);
+        let w = bf16_tensor("blk.0.attn_q.weight", &ramp(inp * out, 6), vec![inp, out]);
+        let bias = Tensor::from_f32(&ramp(out, 7), vec![out]).expect("bias");
+
+        let mut f32_store = GpuWeightStore::new(Arc::clone(&stream));
+        upload_weight(&mut f32_store, "blk.0.attn_q.weight", &w).expect("f32 upload");
+        f32_store.upload("blk.0.attn_q.bias", &bias).expect("bias");
+        let mut bf16_store = GpuWeightStore::new(Arc::clone(&stream));
+        bf16_store.set_keep_bf16(true);
+        upload_weight(&mut bf16_store, "blk.0.attn_q.weight", &w).expect("bf16 upload");
+        bf16_store.upload("blk.0.attn_q.bias", &bias).expect("bias");
+        assert_eq!(
+            bf16_store.weight_dtype("blk.0.attn_q.weight"),
+            Some(DType::BF16)
+        );
+
+        let total_rows = 24usize;
+        let x = ramp(total_rows * inp, 8);
+        let d_x = stream.clone_htod(&x).expect("x");
+        // (x_row_offset, out_row_offset, n_rows): full batch over the 16-row
+        // chunk boundary, and a single offset row into a one-row scratch.
+        for &(xo, oo, n_rows, out_rows) in &[
+            (0usize, 0usize, 21usize, 24usize),
+            (5, 0, 1, 1),
+            (2, 3, 4, 8),
+        ] {
+            let run = |store: &GpuWeightStore| -> Vec<f32> {
+                let mut d_out = stream.alloc_zeros::<f32>(out_rows * out).expect("out");
+                super::super::gpu_only::linear_gpu_rows(
+                    &kernels,
+                    store,
+                    &stream,
+                    "blk.0.attn_q.weight",
+                    Some("blk.0.attn_q.bias"),
+                    xo,
+                    oo,
+                    n_rows,
+                    &d_x,
+                    &mut d_out,
+                )
+                .expect("linear");
+                stream.clone_dtoh(&d_out).expect("dtoh")
+            };
+            let want = run(&f32_store);
+            let got = run(&bf16_store);
+            let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
+            let err = got
+                .iter()
+                .zip(&want)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+                / scale;
+            assert!(
+                err <= 1e-5,
+                "bf16 vs f32 linear (xo={xo}, oo={oo}, n_rows={n_rows}): rel err {err}"
+            );
+            // Rows outside the written window must stay zero.
+            for r in (0..out_rows).filter(|r| *r < oo || *r >= oo + n_rows) {
+                assert!(got[r * out..(r + 1) * out].iter().all(|v| *v == 0.0));
+            }
+        }
     }
 }

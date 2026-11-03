@@ -293,6 +293,51 @@ pub(crate) fn norm_gpu(
     )
 }
 
+/// Add `bias_name` (when resident) to rows `out_row_offset..+n_rows` of the
+/// `[_, n]` buffer `out`. Shared tail of every [`linear_gpu_rows`] weight path.
+#[allow(clippy::too_many_arguments)]
+fn add_bias_rows_gpu(
+    kernels: &CudaKernels,
+    weights: &GpuWeightStore,
+    stream: &Arc<CudaStream>,
+    bias_name: Option<&str>,
+    n: usize,
+    out_row_offset: usize,
+    n_rows: usize,
+    out: &mut CudaSlice<f32>,
+) -> BackendResult<()> {
+    let Some(bias) = bias_name.and_then(|b| weights.get(b)) else {
+        return Ok(());
+    };
+    let config = LaunchConfig {
+        grid_dim: (n.div_ceil(256) as u32, n_rows as u32, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut temp = stream
+        .alloc_zeros::<f32>(n * n_rows)
+        .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
+    crate::launch_kernel!(
+        stream,
+        kernels.add_bias_rows,
+        config,
+        &*out as &CudaSlice<f32>,
+        &bias.data,
+        &mut temp,
+        &(n as i32),
+        &(out_row_offset as i32),
+        &0i32,
+        &(n_rows as i32)
+    )
+    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+    let lo = out_row_offset * n;
+    let hi = lo + n * n_rows;
+    stream
+        .memcpy_dtod(&temp, &mut out.slice_mut(lo..hi))
+        .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+    Ok(())
+}
+
 /// Row-batched linear (matmul + optional bias). `x_row_offset`/`out_row_offset`
 /// follow the same contract as [`rms_norm_gpu_rows`]: batch `n_rows` rows of
 /// two T-wide buffers in lockstep, or project exactly one row `r` of a T-wide
@@ -311,6 +356,42 @@ pub(crate) fn linear_gpu_rows(
     x: &CudaSlice<f32>,
     out: &mut CudaSlice<f32>,
 ) -> BackendResult<()> {
+    if let Some(bw) = weights.get_bf16(weight_name) {
+        // Internal linear shape is `[in, out]`; the bf16 bytes are the HF
+        // `[out, in]` rows `matvec_bf16_rows` reads.
+        let k = bw.shape[0];
+        let n = if bw.shape.len() >= 2 { bw.shape[1] } else { 1 };
+        // Chunk the rows so each launch reads every weight row once per
+        // `MATVEC_BF16_MAX_T` activation rows.
+        let mut done = 0usize;
+        while done < n_rows {
+            let t = (n_rows - done).min(super::kernels::MATVEC_BF16_MAX_T);
+            kernels.matvec_bf16_rows(
+                stream,
+                &bw.data,
+                x,
+                out,
+                n,
+                k,
+                x_row_offset + done,
+                out_row_offset + done,
+                t,
+            )?;
+            done += t;
+        }
+        add_bias_rows_gpu(
+            kernels,
+            weights,
+            stream,
+            bias_name,
+            n,
+            out_row_offset,
+            n_rows,
+            out,
+        )?;
+        return Ok(());
+    }
+
     if let Some(qw) = weights.get_quantized(weight_name) {
         let k = qw.shape[0];
         let n = if qw.shape.len() >= 2 { qw.shape[1] } else { 1 };
@@ -396,32 +477,16 @@ pub(crate) fn linear_gpu_rows(
         }
         .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
-        if let Some(bias_name) = bias_name
-            && let Some(bias) = weights.get(bias_name)
-        {
-            let mut temp = stream
-                .alloc_zeros::<f32>(n * n_rows)
-                .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-            crate::launch_kernel!(
-                stream,
-                kernels.add_bias_rows,
-                config,
-                &*out as &CudaSlice<f32>,
-                &bias.data,
-                &mut temp,
-                &(n as i32),
-                &(out_row_offset as i32),
-                &0i32,
-                &(n_rows as i32)
-            )
-            .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            let lo = out_row_offset * n;
-            let hi = lo + n * n_rows;
-            stream
-                .memcpy_dtod(&temp, &mut out.slice_mut(lo..hi))
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-        }
-
+        add_bias_rows_gpu(
+            kernels,
+            weights,
+            stream,
+            bias_name,
+            n,
+            out_row_offset,
+            n_rows,
+            out,
+        )?;
         return Ok(());
     }
 
@@ -453,31 +518,16 @@ pub(crate) fn linear_gpu_rows(
     )
     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
-    if let Some(bias_name) = bias_name
-        && let Some(bias) = weights.get(bias_name)
-    {
-        let mut temp = stream
-            .alloc_zeros::<f32>(n * n_rows)
-            .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))?;
-        crate::launch_kernel!(
-            stream,
-            kernels.add_bias_rows,
-            config,
-            &*out as &CudaSlice<f32>,
-            &bias.data,
-            &mut temp,
-            &(n as i32),
-            &(out_row_offset as i32),
-            &0i32,
-            &(n_rows as i32)
-        )
-        .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-        let lo = out_row_offset * n;
-        let hi = lo + n * n_rows;
-        stream
-            .memcpy_dtod(&temp, &mut out.slice_mut(lo..hi))
-            .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-    }
+    add_bias_rows_gpu(
+        kernels,
+        weights,
+        stream,
+        bias_name,
+        n,
+        out_row_offset,
+        n_rows,
+        out,
+    )?;
 
     Ok(())
 }
