@@ -8,7 +8,8 @@ use clap::Parser;
 use llama_rs::cli_args::DistributedArgs;
 use llama_rs::config::{
     Config, discover_config_path, resolve_distributed_cluster, resolve_host,
-    resolve_max_concurrent, resolve_max_queue_depth, resolve_model_path, resolve_port,
+    resolve_jev_queue_depth, resolve_max_concurrent, resolve_max_queue_depth, resolve_model_path,
+    resolve_port,
 };
 
 #[cfg(feature = "cluster")]
@@ -200,6 +201,37 @@ fn main() {
         );
     }
 
+    // Jev mode serves only the SystemOne route from its own runtime. It runs
+    // before RAG config resolution: Jev ignores RAG, so a stale --rag-config
+    // or a broken discovered RagConfig must not stop it from starting.
+    if let Some(source) = cli.jev.clone() {
+        let ignored = jev_ignored;
+        if !ignored.is_empty() {
+            eprintln!(
+                "Warning: {} {} ignored with --jev (Jev mode serves one classifier \
+                 request at a time and only /v1/systemone and /health)",
+                ignored.join(", "),
+                if ignored.len() == 1 { "is" } else { "are" }
+            );
+        }
+        if let Err(e) = run_jev(JevRunOptions {
+            source,
+            host: &host,
+            port,
+            max_context_len: resolve_ctx_len(cli.dist.ctx_len, &cfg),
+            max_waiting: resolve_jev_queue_depth(
+                cli.max_queue_depth,
+                &cfg,
+                llama_rs::server::jev::DEFAULT_JEV_QUEUE_DEPTH,
+            ),
+            use_gpu: resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
+        }) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Determine RAG database URL: flag > --rag-config file > TOML > discovered RagConfig
     #[cfg(feature = "rag")]
     let rag_database_url = {
@@ -256,33 +288,6 @@ fn main() {
             discovered,
         )
     };
-
-    // Jev mode serves only the SystemOne route from its own runtime.
-    if let Some(source) = cli.jev.clone() {
-        let ignored = jev_ignored;
-        if !ignored.is_empty() {
-            eprintln!(
-                "Warning: {} {} ignored with --jev (Jev mode serves one classifier \
-                 request at a time and only /v1/systemone and /health)",
-                ignored.join(", "),
-                if ignored.len() == 1 { "is" } else { "are" }
-            );
-        }
-        if let Err(e) = run_jev(JevRunOptions {
-            source,
-            host: &host,
-            port,
-            max_context_len: resolve_ctx_len(cli.dist.ctx_len, &cfg),
-            max_waiting: cli
-                .max_queue_depth
-                .unwrap_or(llama_rs::server::jev::DEFAULT_JEV_QUEUE_DEPTH),
-            use_gpu: resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
-        }) {
-            eprintln!("Error: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
 
     let cluster = resolve_distributed_cluster(cli.dist.distributed.clone(), &cfg);
     let max_concurrent = resolve_max_concurrent(cli.max_concurrent, &cfg);

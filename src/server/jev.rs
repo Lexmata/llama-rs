@@ -7,12 +7,13 @@
 //! One request runs at a time on the runtime. Up to
 //! [`JevState::max_waiting`] more wait for it; beyond that a request is
 //! refused at once with `503` and an `overloaded_error` envelope. A request
-//! whose client disconnects stops before its next question.
+//! whose client disconnects stops before its next question, or, while still
+//! waiting, leaves the queue and frees its slot.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, TryLockError};
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::Router;
@@ -38,6 +39,10 @@ pub const DEFAULT_JEV_CTX: usize = 2048;
 /// Requests allowed to wait behind the running one when
 /// `--max-queue-depth` is not given.
 pub const DEFAULT_JEV_QUEUE_DEPTH: usize = 8;
+
+/// How often a waiting request re-checks the runtime lock and its own
+/// cancellation flag.
+const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Largest accepted request body. The validated limits are 128 000
 /// characters each for `state` and `questions`; this leaves room for those
@@ -164,14 +169,26 @@ async fn systemone(
         let admission = admission;
         let is_cancelled = || cancelled.load(Ordering::Acquire);
         let state = &admission.0;
-        let (mut runtime, recovered) = match state.runtime.lock() {
-            Ok(guard) => (guard, false),
-            Err(poisoned) => {
-                // A previous request panicked mid-inference. Every request
-                // starts from fresh per-call state (a new CPU context, or a
-                // GPU engine reset), so the runtime itself is still sound.
-                tracing::warn!("Jev runtime lock was poisoned by a panic; recovering");
-                (poisoned.into_inner(), true)
+        // Wait for the runtime without blocking on the lock, so a waiter
+        // whose client has gone gives up its admission slot right away
+        // instead of holding it until the running request finishes.
+        let (mut runtime, recovered) = loop {
+            if is_cancelled() {
+                return Err(JevError::Cancelled);
+            }
+            match state.runtime.try_lock() {
+                Ok(guard) => break (guard, false),
+                Err(TryLockError::Poisoned(poisoned)) => {
+                    // A previous request panicked mid-inference. Every
+                    // request resets its per-call state first (the CPU
+                    // context or the GPU engine), so the runtime itself is
+                    // still sound.
+                    tracing::warn!("Jev runtime lock was poisoned by a panic; recovering");
+                    break (poisoned.into_inner(), true);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    std::thread::sleep(LOCK_POLL_INTERVAL);
+                }
             }
         };
         if is_cancelled() {
@@ -768,6 +785,37 @@ mod tests {
             h.calls.load(Ordering::SeqCst),
             1,
             "kept running after disconnect"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_waiter_frees_its_slot_while_queued() {
+        let (encoder, h) = gate();
+        let state = Arc::new(JevState::new(runtime_with(encoder), 1));
+        let router = build_jev_router(Arc::clone(&state));
+        let running = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(1))).await }
+        });
+        wait_entered(&h).await;
+        let waiter = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(1))).await }
+        });
+        let probe = Arc::clone(&state);
+        wait_until(move || probe.in_flight() == 2).await;
+        // The waiting client goes away while the first request still holds
+        // the runtime: its slot must come back without waiting for the lock.
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        let probe = Arc::clone(&state);
+        wait_until(move || probe.in_flight() == 1).await;
+        h.release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().0, StatusCode::OK);
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            1,
+            "the cancelled waiter ran"
         );
     }
 }

@@ -2020,7 +2020,10 @@ impl GpuOnlyInference {
             .memcpy_htod(&c.embed_host[..t_n * h], &mut c.hidden.slice_mut(..t_n * h))
             .map_err(op_err)?;
         self.stream
-            .memcpy_dtod(&c.hidden, &mut c.residual)
+            .memcpy_dtod(
+                &c.hidden.slice(..t_n * h),
+                &mut c.residual.slice_mut(..t_n * h),
+            )
             .map_err(op_err)?;
 
         for layer_idx in 0..self.config.num_layers {
@@ -2085,7 +2088,10 @@ impl GpuOnlyInference {
             &mut c.hidden,
         )?;
         self.stream
-            .memcpy_dtod(&c.hidden, &mut c.residual)
+            .memcpy_dtod(
+                &c.hidden.slice(..t_n * h),
+                &mut c.residual.slice_mut(..t_n * h),
+            )
             .map_err(op_err)?;
 
         // Same FFN-norm choice as `process_layer` (no Gemma sandwich here).
@@ -2122,7 +2128,10 @@ impl GpuOnlyInference {
             &mut c.hidden,
         )?;
         self.stream
-            .memcpy_dtod(&c.hidden, &mut c.residual)
+            .memcpy_dtod(
+                &c.hidden.slice(..t_n * h),
+                &mut c.residual.slice_mut(..t_n * h),
+            )
             .map_err(op_err)?;
         Ok(())
     }

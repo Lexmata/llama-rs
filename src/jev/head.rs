@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use super::JevError;
 use super::prompt::Kind;
+use crate::safetensors::SafeTensorsDtype;
 use crate::safetensors::reader::SafeTensorsFile;
 
 /// Total number of verbalizer slots.
@@ -68,6 +69,12 @@ fn f32_tensor(file: &SafeTensorsFile, name: &str, shape: &[usize]) -> Result<Vec
         return Err(load_err(format!(
             "head.safetensors: {name} has shape {:?}, expected {shape:?}",
             info.shape
+        )));
+    }
+    if info.dtype != SafeTensorsDtype::F32 {
+        return Err(load_err(format!(
+            "head.safetensors: {name} has dtype {:?}, expected F32",
+            info.dtype
         )));
     }
     let data = file
@@ -362,6 +369,27 @@ mod tests {
             std::fs::write(dir.path().join("calibration.json"), cal.to_string()).unwrap();
         }
         DecisionHead::load(dir.path())
+    }
+
+    #[test]
+    fn non_f32_head_tensor_is_load_error() {
+        // Rewrite one tensor's dtype in the header to I32: same 4-byte width,
+        // so only the dtype check can catch it.
+        let dir = tempfile::tempdir().unwrap();
+        for f in ["calibration.json", "judge_config.json"] {
+            std::fs::copy(fixture().join(f), dir.path().join(f)).unwrap();
+        }
+        let mut bytes = std::fs::read(fixture().join("head.safetensors")).unwrap();
+        let header_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let header = &mut bytes[8..8 + header_len];
+        let at = header
+            .windows(5)
+            .position(|w| w == b"\"F32\"")
+            .expect("fixture head has an F32 tensor");
+        header[at + 1] = b'I';
+        std::fs::write(dir.path().join("head.safetensors"), bytes).unwrap();
+        let err = DecisionHead::load(dir.path()).expect_err("I32 head tensor");
+        assert!(err.to_string().contains("expected F32"), "{err}");
     }
 
     #[test]

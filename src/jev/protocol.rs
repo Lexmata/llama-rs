@@ -15,7 +15,9 @@ pub const MAX_CHOICE_OPTIONS: usize = 16;
 pub const MIN_SCORE_LEVELS: usize = 2;
 /// Maximum number of levels for a score question.
 pub const MAX_SCORE_LEVELS: usize = 10;
-/// Maximum serialized length (chars) of `state` and, separately, of `questions`.
+/// Maximum serialized length (chars) of `state` and, separately, of
+/// `questions`. Both are measured the same way: as compact JSON after
+/// decoding, so whitespace and `\uXXXX` escapes in the body do not count.
 pub const MAX_SERIALIZED_CHARS: usize = 128_000;
 /// Question names that collide with top-level response fields.
 pub const RESERVED_QUESTION_NAMES: [&str; 6] =
@@ -312,7 +314,7 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
     if state_empty {
         return Err(rerr("state must not be empty", "state"));
     }
-    if state.to_string().chars().count() > MAX_SERIALIZED_CHARS {
+    if serialized_chars(&state) > MAX_SERIALIZED_CHARS {
         return Err(rerr(
             format!("state exceeds {MAX_SERIALIZED_CHARS} characters"),
             "state",
@@ -336,11 +338,18 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
             format!("questions.{name}"),
         ));
     }
-    let q_chars: usize = raw_q
-        .0
-        .iter()
-        .map(|(k, v)| k.chars().count() + v.get().chars().count())
-        .sum();
+    // Compact `{"k":v,...}`: braces, commas, and each quoted key, colon and
+    // value, all measured after decoding like `state`.
+    let mut q_chars = 2 + raw_q.0.len().saturating_sub(1);
+    for (name, raw) in &raw_q.0 {
+        let value: Value = serde_json::from_str(raw.get()).map_err(|e| {
+            rerr(
+                format!("invalid question '{name}': {e}"),
+                format!("questions.{name}"),
+            )
+        })?;
+        q_chars += serialized_chars(&Value::String(name.clone())) + 1 + serialized_chars(&value);
+    }
     if q_chars > MAX_SERIALIZED_CHARS {
         return Err(rerr(
             format!("questions exceed {MAX_SERIALIZED_CHARS} characters"),
@@ -372,6 +381,26 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
         questions,
         model,
     })
+}
+
+/// Characters in the compact JSON serialization of `value`, counted while it
+/// is written rather than by building the string.
+fn serialized_chars(value: &Value) -> usize {
+    struct CharCount(usize);
+    impl std::io::Write for CharCount {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            // serde_json writes valid UTF-8; count every non-continuation byte.
+            self.0 += buf.iter().filter(|&&b| (b & 0xC0) != 0x80).count();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = CharCount(0);
+    // Writing a `Value` to an infallible writer cannot fail.
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
 }
 
 /// Refuse a question object with a repeated field, or a `criteria` object
@@ -546,6 +575,35 @@ mod tests {
         let big = "a".repeat(MAX_SERIALIZED_CHARS + 1);
         let e = err(json!({"state": big, "questions": {"a": q("noul")}}));
         assert_eq!(e.param.as_deref(), Some("state"));
+    }
+
+    #[test]
+    fn serialized_chars_matches_compact_string() {
+        let v = json!({"k": ["é", 1, null, {"x": "\u{1F600}"}]});
+        assert_eq!(serialized_chars(&v), v.to_string().chars().count());
+    }
+
+    #[test]
+    fn questions_limit_ignores_escapes_and_whitespace() {
+        // About 100k chars of instructions, written as `\u00e9` escapes
+        // (6 bytes each) with padding: far over the limit as raw text,
+        // well under it once decoded.
+        let n = 100_000;
+        let escaped = "\\u00e9".repeat(n);
+        let body = format!(
+            r#"{{"state": "s", "questions": {{ "a" :  {{ "type": "noul", "instructions": "{escaped}" }} }} }}"#
+        );
+        assert!(body.len() > 6 * n);
+        let r = parse_request(body.as_bytes()).expect("decoded size is under the limit");
+        assert_eq!(r.questions.len(), 1);
+    }
+
+    #[test]
+    fn rejects_oversized_questions() {
+        let big = "a".repeat(MAX_SERIALIZED_CHARS);
+        let e =
+            err(json!({"state": "s", "questions": {"a": {"type": "noul", "instructions": big}}}));
+        assert_eq!(e.param.as_deref(), Some("questions"));
     }
 
     #[test]

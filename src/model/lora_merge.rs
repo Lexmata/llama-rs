@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use half::{bf16, f16};
+use rayon::prelude::*;
 
 use crate::safetensors::reader::{bf16_to_f32, f16_to_f32};
 use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, hf_to_internal};
@@ -67,8 +68,9 @@ fn read_f32(data: &[u8], dtype: SafeTensorsDtype, key: &str) -> ModelResult<Vec<
 impl PeftLora {
     /// Load an adapter directory for a model of the given architecture.
     ///
-    /// Rejects DoRA, rsLoRA, per-module rank/alpha patterns, adapter biases,
-    /// and any adapter key that does not map to an internal tensor.
+    /// Rejects DoRA, rsLoRA, `fan_in_fan_out` (Conv1D-layout) adapters,
+    /// per-module rank/alpha patterns, adapter biases, and any adapter key
+    /// that does not map to an internal tensor.
     pub fn load(adapter_dir: &Path, architecture: Architecture) -> ModelResult<Self> {
         let cfg_path = adapter_dir.join("adapter_config.json");
         let cfg_text = std::fs::read_to_string(&cfg_path)?;
@@ -88,6 +90,16 @@ impl PeftLora {
             .unwrap_or(false)
         {
             return Err(cfg_err("use_rslora is not supported"));
+        }
+        // `fan_in_fan_out` adapters target weights stored `[in, out]`
+        // (GPT-2 Conv1D); merging one into an `[out, in]` Linear would
+        // transpose the delta, silently so for square projections.
+        if cfg
+            .get("fan_in_fan_out")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(cfg_err("fan_in_fan_out is not supported"));
         }
         for field in ["rank_pattern", "alpha_pattern"] {
             let non_empty = match cfg.get(field) {
@@ -268,53 +280,81 @@ fn merge_pair(name: &str, base: Tensor, pair: &LoraPair, scale: f32) -> ModelRes
         out_dim,
     } = pair;
 
-    // delta[o * in + i] = scale * sum_k B[o,k] * A[k,i]
-    let mut delta = vec![0f32; in_dim * out_dim];
-    for o in 0..*out_dim {
-        let row = &mut delta[o * in_dim..(o + 1) * in_dim];
-        for k in 0..*r {
-            let bk = b[o * r + k];
-            let a_row = &a[k * in_dim..(k + 1) * in_dim];
-            for (d, av) in row.iter_mut().zip(a_row) {
-                *d += bk * av;
-            }
-        }
-    }
-
     let data = base.data();
-    let mut out = Vec::with_capacity(data.len());
-    match dtype {
-        DType::BF16 => {
-            for (c, d) in data.as_chunks::<2>().0.iter().zip(&delta) {
-                let w = bf16::from_le_bytes(*c).to_f32();
-                let dl = scale * d;
-                out.extend_from_slice(&bf16::from_f32(w + dl).to_le_bytes());
-            }
-        }
-        DType::F16 => {
-            for (c, d) in data.as_chunks::<2>().0.iter().zip(&delta) {
-                let w = f16::from_le_bytes(*c).to_f32();
-                let dl = scale * d;
-                out.extend_from_slice(&f16::from_f32(w + dl).to_le_bytes());
-            }
-        }
-        DType::F32 => {
-            for (c, d) in data.as_chunks::<4>().0.iter().zip(&delta) {
-                let w = f32::from_le_bytes(*c);
-                out.extend_from_slice(&(w + scale * d).to_le_bytes());
-            }
-        }
+    let elem = match dtype {
+        DType::BF16 | DType::F16 => 2,
+        DType::F32 => 4,
         other => {
             return Err(cfg_err(format!(
                 "{name}: cannot merge into base dtype {other:?}"
             )));
         }
-    }
-    if out.len() != data.len() {
+    };
+    let row_bytes = in_dim * elem;
+    if row_bytes == 0 || data.len() != out_dim * row_bytes {
         return Err(cfg_err(format!(
             "{name}: base tensor byte length is ragged"
         )));
     }
+
+    // Row o of the merged weight: W[o, i] + scale * sum_k B[o,k] * A[k,i],
+    // with the delta kept in f32 and rounded once. Rows are independent, so
+    // they run in parallel, each with its own row-sized f32 scratch.
+    let mut out = vec![0u8; data.len()];
+    out.par_chunks_mut(row_bytes)
+        .zip(data.par_chunks(row_bytes))
+        .enumerate()
+        .for_each_init(
+            || vec![0f32; *in_dim],
+            |delta, (o, (dst, src))| {
+                delta.fill(0.0);
+                for k in 0..*r {
+                    let bk = b[o * r + k];
+                    let a_row = &a[k * in_dim..(k + 1) * in_dim];
+                    for (d, av) in delta.iter_mut().zip(a_row) {
+                        *d += bk * av;
+                    }
+                }
+                match dtype {
+                    DType::BF16 => {
+                        for ((d, s), dl) in dst
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(src.as_chunks::<2>().0)
+                            .zip(delta.iter())
+                        {
+                            let w = bf16::from_le_bytes(*s).to_f32();
+                            *d = bf16::from_f32(w + scale * dl).to_le_bytes();
+                        }
+                    }
+                    DType::F16 => {
+                        for ((d, s), dl) in dst
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(src.as_chunks::<2>().0)
+                            .zip(delta.iter())
+                        {
+                            let w = f16::from_le_bytes(*s).to_f32();
+                            *d = f16::from_f32(w + scale * dl).to_le_bytes();
+                        }
+                    }
+                    _ => {
+                        for ((d, s), dl) in dst
+                            .as_chunks_mut::<4>()
+                            .0
+                            .iter_mut()
+                            .zip(src.as_chunks::<4>().0)
+                            .zip(delta.iter())
+                        {
+                            let w = f32::from_le_bytes(*s);
+                            *d = (w + scale * dl).to_le_bytes();
+                        }
+                    }
+                }
+            },
+        );
     let mut merged = Tensor::new(out, shape, dtype)?;
     merged.set_name(name);
     Ok(merged)
@@ -663,6 +703,7 @@ mod tests {
         for (extra, field) in [
             (r#","use_dora":true"#, "use_dora"),
             (r#","use_rslora":true"#, "use_rslora"),
+            (r#","fan_in_fan_out":true"#, "fan_in_fan_out"),
             (r#","rank_pattern":{"q_proj":2}"#, "rank_pattern"),
             (r#","alpha_pattern":{"q_proj":2}"#, "alpha_pattern"),
         ] {

@@ -15,7 +15,9 @@ use super::protocol::{SystemOneRequest, SystemOneResponse, Usage};
 use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
-use crate::model::{LlamaModel, Model, ModelSource, build_llama_model};
+use crate::model::{
+    InferenceContext, LlamaModel, Model, ModelConfig, ModelSource, build_llama_model,
+};
 use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader};
 use crate::tokenizer::Tokenizer;
 
@@ -65,20 +67,24 @@ impl Default for JevLoadOptions {
     }
 }
 
-/// CPU encoder: the merged backbone with a fresh context per call.
+/// CPU encoder: the merged backbone with one inference context, allocated
+/// at load and reset before every call (the KV cache is pre-allocated, not
+/// rebuilt per question).
 struct CpuEncoder {
     model: LlamaModel,
-    backend: Arc<dyn Backend>,
+    ctx: InferenceContext,
     max_seq_len: usize,
 }
 
 impl LastHidden for CpuEncoder {
     fn last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, JevError> {
         check_prompt(tokens, self.max_seq_len)?;
-        let mut ctx = self.model.create_context(Arc::clone(&self.backend));
+        // Reset first, so a call that failed or panicked part-way never
+        // leaks its KV or recurrent state into the next one.
+        self.ctx.reset();
         let hidden = self
             .model
-            .hidden_states(tokens, &mut ctx)
+            .hidden_states(tokens, &mut self.ctx)
             .map_err(|e| JevError::Inference(format!("forward pass failed: {e}")))?;
         let values = hidden
             .as_f32()
@@ -130,9 +136,11 @@ fn build_encoder(
     }
     let model =
         build_llama_model(merged).map_err(|e| load_err(format!("building merged model: {e}")))?;
+    let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
+    let ctx = model.create_context(backend);
     Ok(Box::new(CpuEncoder {
         model,
-        backend: Arc::new(CpuBackend::new()),
+        ctx,
         max_seq_len,
     }))
 }
@@ -269,16 +277,6 @@ fn check_required_files(dir: &Path) -> Result<(), JevError> {
     Ok(())
 }
 
-/// Number of `lora_A` tensors in the adapter file (one per LoRA pair).
-fn adapter_pair_count(path: &Path) -> Result<usize, JevError> {
-    let file = SafeTensorsFile::open(path)
-        .map_err(|e| load_err(format!("adapter/adapter_model.safetensors: {e}")))?;
-    Ok(file
-        .tensor_names()
-        .filter(|n| n.contains(".lora_A."))
-        .count())
-}
-
 /// The context length the runtime is actually sized for: the smaller of the
 /// requested length and the model's own maximum. Fails when that is below
 /// [`MAX_PROMPT_TOKENS`], since a full-length prompt could not run.
@@ -300,8 +298,37 @@ pub fn effective_max_seq_len(requested: usize, model_max: usize) -> Result<usize
     Ok(effective)
 }
 
-/// Estimated host RAM, in bytes, for the CPU backbone of the checkpoint in
-/// `dir`.
+/// Bytes of the f32 KV cache a CPU [`InferenceContext`] for `config`
+/// allocates up front (K and V for every cache slot at `max_seq_len`).
+pub fn cpu_context_bytes(config: &ModelConfig) -> u64 {
+    let seq = config.max_seq_len as u64;
+    let per_token: u64 = match config.attention_layer_configs {
+        Some(ref layers) => {
+            let owns = |i: usize| {
+                config
+                    .kv_source_layer
+                    .as_ref()
+                    .is_none_or(|m| m.get(i).copied() == Some(i))
+            };
+            layers
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| owns(*i))
+                .map(|(_, l)| 2 * (l.num_kv_heads * l.head_dim) as u64)
+                .sum()
+        }
+        None => {
+            config.num_layers as u64
+                * config.num_kv_heads as u64
+                * (config.key_length + config.value_length) as u64
+        }
+    };
+    per_token * seq * 4
+}
+
+/// Estimated host RAM, in bytes, for the CPU backbone weights of the
+/// checkpoint in `dir`. [`JevRuntime::load_dir`] adds
+/// [`cpu_context_bytes`] for the inference context on top.
 ///
 /// The CPU loader keeps 2-D half-precision weights native (2 bytes per
 /// element) and widens everything else to f32 (4 bytes). On top of the
@@ -500,26 +527,23 @@ impl JevRuntime {
         effective_max_seq_len(opts.max_seq_len, usize::MAX)?;
         let start = Instant::now();
         check_required_files(dir)?;
-        if !opts.use_gpu {
-            check_host_ram(estimate_cpu_footprint(dir)?, available_host_ram())?;
-        }
 
+        // Opening the loader only maps the files and parses config.json, so
+        // the RAM check can use the sized config and still run before any
+        // weight is read.
         let mut loader =
             SafeTensorsLoader::load(dir).map_err(|e| load_err(format!("base model: {e}")))?;
         let max_seq_len = effective_max_seq_len(opts.max_seq_len, loader.config().max_seq_len)?;
         loader.config_mut().max_seq_len = max_seq_len;
+        if !opts.use_gpu {
+            let required = estimate_cpu_footprint(dir)? + cpu_context_bytes(loader.config());
+            check_host_ram(required, available_host_ram())?;
+        }
         let hidden_size = loader.config().hidden_size;
 
         let adapter_dir = dir.join("adapter");
         let lora = PeftLora::load(&adapter_dir, loader.architecture())
             .map_err(|e| load_err(format!("adapter: {e}")))?;
-        let pairs = adapter_pair_count(&adapter_dir.join("adapter_model.safetensors"))?;
-        if lora.len() != pairs {
-            return Err(load_err(format!(
-                "adapter: merged {} targets but adapter_model.safetensors has {pairs} LoRA pairs",
-                lora.len()
-            )));
-        }
         let merged =
             LoraMergedSource::new(&loader, &lora).map_err(|e| load_err(format!("adapter: {e}")))?;
 
@@ -716,6 +740,23 @@ mod tests {
             .to_string();
         assert!(e.contains("20.0 GiB") && e.contains("15.0 GiB"), "{e}");
         assert!(e.contains("--gpu"), "{e}");
+    }
+
+    #[test]
+    fn cpu_context_bytes_matches_the_allocated_kv_cache() {
+        let mut loader = SafeTensorsLoader::load(&fixture()).unwrap();
+        loader.config_mut().max_seq_len = 2048;
+        let model = build_llama_model(&loader).unwrap();
+        let ctx = model.create_context(Arc::new(CpuBackend::new()));
+        let allocated: u64 = ctx
+            .kv_cache
+            .k_cache
+            .iter()
+            .chain(&ctx.kv_cache.v_cache)
+            .map(|t| t.data().len() as u64)
+            .sum();
+        assert!(allocated > 0);
+        assert_eq!(cpu_context_bytes(model.config()), allocated);
     }
 
     #[test]

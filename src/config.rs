@@ -574,6 +574,25 @@ pub fn resolve_max_queue_depth(cli_value: Option<usize>, cfg: &Config) -> usize 
     }
 }
 
+/// Resolve the Jev-mode wait queue depth: `--max-queue-depth` as given,
+/// else `[server].max_queue_depth` when it is set to something other than
+/// `0` or the chat default [`DEFAULT_MAX_QUEUE_DEPTH`] (which the generated
+/// config template writes out, so it cannot mean "chosen for Jev"), else
+/// `jev_default`.
+pub fn resolve_jev_queue_depth(
+    cli_value: Option<usize>,
+    cfg: &Config,
+    jev_default: usize,
+) -> usize {
+    if let Some(n) = cli_value {
+        return n;
+    }
+    match cfg.server.max_queue_depth {
+        0 | DEFAULT_MAX_QUEUE_DEPTH => jev_default,
+        n => n,
+    }
+}
+
 /// Return the first default config file that exists on disk — the file
 /// [`Config::load`] would pick up when no explicit path is given — or
 /// `None` if no default config file is present.
@@ -784,6 +803,20 @@ mod tests {
         cfg.server.max_queue_depth = 0;
         assert_eq!(resolve_max_queue_depth(None, &cfg), 64);
         assert_eq!(resolve_max_queue_depth(Some(0), &cfg), 64);
+    }
+
+    #[test]
+    fn jev_queue_depth_honours_flag_then_a_chosen_config_value() {
+        let mut cfg = Config::default();
+        assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 8);
+        cfg.server.max_queue_depth = 2;
+        assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 2);
+        assert_eq!(resolve_jev_queue_depth(Some(5), &cfg, 8), 5);
+        assert_eq!(resolve_jev_queue_depth(Some(0), &cfg, 8), 0);
+        cfg.server.max_queue_depth = 0;
+        assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 8);
+        cfg.server.max_queue_depth = DEFAULT_MAX_QUEUE_DEPTH;
+        assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 8);
     }
 
     #[test]
