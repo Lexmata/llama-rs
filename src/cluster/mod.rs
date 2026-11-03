@@ -15,6 +15,7 @@ pub const PEER_PROTOCOL_VERSION: u32 = 1;
 ///
 /// `Forward`/`Configure` RPCs reuse the [`crate::distributed`] messages via a
 /// proto import, so there is a single definition of each on the wire.
+#[allow(clippy::double_must_use, reason = "tonic::async_trait marks its boxed futures #[must_use]")]
 pub mod proto {
     tonic::include_proto!("peer");
 }

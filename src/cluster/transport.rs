@@ -57,6 +57,7 @@ impl std::fmt::Debug for TokenStream {
 }
 
 /// A single peer's RPC surface.
+#[allow(clippy::double_must_use, reason = "tonic::async_trait marks its boxed futures #[must_use]")]
 #[tonic::async_trait]
 pub trait PeerTransport: Send + Sync {
     /// Challenge the peer and learn its identity. The nonce is echoed back

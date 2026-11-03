@@ -47,7 +47,7 @@ The optional value is a Hugging Face repo id or a local checkpoint
 directory; the default is \fBautotrust/JEV-9B\fR, downloaded (about 18 GB)
 into the llama-rs cache on first use. \fB--gpu\fR runs the backbone on CUDA
 (streamed bf16 layers, no LM head); \fB--ctx-len\fR sets the inference
-context (at least 1024). Conflicts with \fB--distributed\fR. See
+context (default 2048, at least 1024). Conflicts with \fB--distributed\fR. See
 \fBJEV ENDPOINT\fR below.
 .TP
 .BR \-\-distributed " " \fICLUSTER_TOML\fR

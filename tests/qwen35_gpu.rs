@@ -309,7 +309,10 @@ use serde_json::{Value, json};
 fn real_runtime() -> Option<&'static Mutex<JevRuntime>> {
     static RT: OnceLock<Option<Mutex<JevRuntime>>> = OnceLock::new();
     RT.get_or_init(|| {
-        let dir = std::env::var("JEV_9B_DIR").ok()?;
+        let Ok(dir) = std::env::var("JEV_9B_DIR") else {
+            eprintln!("JEV_9B_DIR unset; skipping real JEV-9B checks");
+            return None;
+        };
         let opts = JevLoadOptions {
             use_gpu: true,
             ..JevLoadOptions::default()
