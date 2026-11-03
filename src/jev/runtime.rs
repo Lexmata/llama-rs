@@ -16,7 +16,7 @@ use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
 use crate::model::{LlamaModel, Model, ModelSource, build_llama_model};
-use crate::safetensors::{SafeTensorsFile, SafeTensorsLoader};
+use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader};
 use crate::tokenizer::Tokenizer;
 
 /// Hugging Face repository used when no source is given.
@@ -47,9 +47,12 @@ pub struct JevLoadOptions {
     /// merged layers are streamed to the device one at a time, bf16-resident,
     /// without the LM head.
     pub use_gpu: bool,
-    /// Maximum sequence length the inference context is sized for (at least
-    /// `MAX_PROMPT_TOKENS`; loading fails below that).
+    /// Maximum sequence length the inference context is sized for. The
+    /// effective length is the smaller of this and the model's own maximum,
+    /// and must be at least `MAX_PROMPT_TOKENS`; loading fails below that.
     pub max_seq_len: usize,
+    /// Show per-file download progress when fetching from Hugging Face.
+    pub show_progress: bool,
 }
 
 impl Default for JevLoadOptions {
@@ -57,6 +60,7 @@ impl Default for JevLoadOptions {
         Self {
             use_gpu: false,
             max_seq_len: 2048,
+            show_progress: false,
         }
     }
 }
@@ -209,15 +213,47 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Fail with a load error naming the first required file missing from `dir`.
-fn check_required_files(dir: &Path) -> Result<(), JevError> {
-    if !dir.join("model.safetensors").is_file()
-        && !dir.join("model.safetensors.index.json").is_file()
-    {
+/// The base model's SafeTensors files in `dir`: `model.safetensors`, or
+/// every shard the sharding index names (sorted, deduplicated).
+fn weight_files(dir: &Path) -> Result<Vec<PathBuf>, JevError> {
+    if dir.join("model.safetensors").is_file() {
+        return Ok(vec![dir.join("model.safetensors")]);
+    }
+    let index = dir.join("model.safetensors.index.json");
+    if !index.is_file() {
         return Err(load_err(format!(
             "{}: missing model.safetensors or model.safetensors.index.json",
             dir.display()
         )));
+    }
+    let raw = std::fs::read(&index)
+        .map_err(|e| load_err(format!("model.safetensors.index.json: {e}")))?;
+    let v: serde_json::Value = serde_json::from_slice(&raw)
+        .map_err(|e| load_err(format!("model.safetensors.index.json: {e}")))?;
+    let map = v
+        .get("weight_map")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| load_err("model.safetensors.index.json: missing weight_map"))?;
+    let mut shards: Vec<&str> = map.values().filter_map(serde_json::Value::as_str).collect();
+    shards.sort_unstable();
+    shards.dedup();
+    if shards.is_empty() {
+        return Err(load_err("model.safetensors.index.json: empty weight_map"));
+    }
+    Ok(shards.into_iter().map(|f| dir.join(f)).collect())
+}
+
+/// Fail with a load error naming the first required file missing from `dir`
+/// (including any shard the sharding index names).
+fn check_required_files(dir: &Path) -> Result<(), JevError> {
+    for shard in weight_files(dir)? {
+        if !shard.is_file() {
+            return Err(load_err(format!(
+                "{}: missing weight shard {}",
+                dir.display(),
+                shard.file_name().unwrap_or_default().to_string_lossy()
+            )));
+        }
     }
     let required = ["config.json", "tokenizer.json"]
         .into_iter()
@@ -243,6 +279,94 @@ fn adapter_pair_count(path: &Path) -> Result<usize, JevError> {
         .count())
 }
 
+/// The context length the runtime is actually sized for: the smaller of the
+/// requested length and the model's own maximum. Fails when that is below
+/// [`MAX_PROMPT_TOKENS`], since a full-length prompt could not run.
+pub fn effective_max_seq_len(requested: usize, model_max: usize) -> Result<usize, JevError> {
+    let effective = requested.min(model_max);
+    if effective < MAX_PROMPT_TOKENS {
+        let why = if requested <= model_max {
+            format!("context length {requested}")
+        } else {
+            format!(
+                "effective context length {effective} (requested {requested}, capped by the \
+                 model's maximum of {model_max})"
+            )
+        };
+        return Err(load_err(format!(
+            "{why} is below the prompt cap of {MAX_PROMPT_TOKENS} tokens"
+        )));
+    }
+    Ok(effective)
+}
+
+/// Estimated host RAM, in bytes, for the CPU backbone of the checkpoint in
+/// `dir`.
+///
+/// The CPU loader keeps 2-D half-precision weights native (2 bytes per
+/// element) and widens everything else to f32 (4 bytes). On top of the
+/// weights the estimate adds 10 % plus 512 MiB for the merge, context,
+/// tokenizer and scratch buffers.
+pub fn estimate_cpu_footprint(dir: &Path) -> Result<u64, JevError> {
+    let mut weights: u64 = 0;
+    for path in weight_files(dir)? {
+        let file = SafeTensorsFile::open(&path).map_err(|e| {
+            load_err(format!(
+                "{}: {e}",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            ))
+        })?;
+        for name in file.tensor_names() {
+            let Some(info) = file.tensor_info(name) else {
+                continue;
+            };
+            let numel: u64 = info.shape.iter().map(|&d| d as u64).product();
+            let half = matches!(info.dtype, SafeTensorsDtype::BF16 | SafeTensorsDtype::F16);
+            let bytes_per = if info.shape.len() == 2 && half { 2 } else { 4 };
+            weights += numel * bytes_per;
+        }
+    }
+    Ok(weights + weights / 10 + 512 * 1024 * 1024)
+}
+
+/// Host RAM available for a new allocation, when the platform reports it.
+///
+/// Linux only (`/proc/meminfo` `MemAvailable`); elsewhere the check is
+/// skipped.
+fn available_host_ram() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::sys_mem::memory_info().map(|(_total, available)| available)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+/// Decide whether a CPU load needing `required` bytes may start, given
+/// `available` bytes of host RAM (`None` = unknown: warn and allow).
+pub fn check_host_ram(required: u64, available: Option<u64>) -> Result<(), JevError> {
+    let Some(available) = available else {
+        tracing::warn!(
+            required_gib = required as f64 / GIB,
+            "cannot determine available host RAM; skipping the JEV CPU memory check"
+        );
+        return Ok(());
+    };
+    if available < required {
+        return Err(load_err(format!(
+            "CPU inference needs about {:.1} GiB of RAM but only {:.1} GiB is available; \
+             run the backbone on the GPU instead (--gpu)",
+            required as f64 / GIB,
+            available as f64 / GIB
+        )));
+    }
+    Ok(())
+}
+
 impl JevRuntime {
     /// Resolve `source` to a local checkpoint directory.
     ///
@@ -250,15 +374,23 @@ impl JevRuntime {
     /// Hugging Face repo id: the SafeTensors bundle and [`JEV_EXTRA_FILES`]
     /// are downloaded into the cache (reusing cached files).
     pub fn resolve_source(source: &str) -> Result<PathBuf, JevError> {
+        Self::resolve_source_with_progress(source, false)
+    }
+
+    /// [`JevRuntime::resolve_source`], optionally showing download progress.
+    pub fn resolve_source_with_progress(
+        source: &str,
+        show_progress: bool,
+    ) -> Result<PathBuf, JevError> {
         let path = Path::new(source);
         if path.is_dir() {
             return Ok(path.to_path_buf());
         }
-        Self::download(source)
+        Self::download(source, show_progress)
     }
 
     #[cfg(feature = "huggingface")]
-    fn download(source: &str) -> Result<PathBuf, JevError> {
+    fn download(source: &str, show_progress: bool) -> Result<PathBuf, JevError> {
         use crate::huggingface::HfClient;
 
         let repo = HfClient::parse_repo_id(source).map_err(|e| {
@@ -266,22 +398,87 @@ impl JevRuntime {
                 "{source} is neither a directory nor a Hugging Face repo id: {e}"
             ))
         })?;
-        let client = HfClient::new();
-        tracing::info!(repo = %repo, "downloading JEV checkpoint");
-        let dir = client
-            .download_safetensors_bundle(&repo, false)
-            .map_err(|e| load_err(format!("downloading {repo}: {e}")))?;
-        for file in JEV_EXTRA_FILES {
-            tracing::info!(repo = %repo, file, "downloading JEV file");
+        Self::download_with(&HfClient::new(), &repo, show_progress)
+    }
+
+    /// Fetch `repo` into `client`'s cache and return the checkpoint directory.
+    ///
+    /// A cache directory that already holds every required file is used as
+    /// is, with no network access, so a cached model starts offline. Files
+    /// are only promoted into the cache after verification, so a complete
+    /// cache is a verified one. Otherwise the repository is listed (top level
+    /// and `adapter/`) and every file — base bundle and each of
+    /// [`JEV_EXTRA_FILES`] — is downloaded and checked against the listing's
+    /// size and LFS sha256.
+    #[cfg(feature = "huggingface")]
+    fn download_with(
+        client: &crate::huggingface::HfClient,
+        repo: &str,
+        show_progress: bool,
+    ) -> Result<PathBuf, JevError> {
+        use crate::huggingface::{FileIntegrity, is_safetensors_bundle_file};
+        use std::collections::HashMap;
+
+        let dir = client.cache_dir().join(repo.replace('/', "--"));
+        let missing = match check_required_files(&dir) {
+            Ok(()) => {
+                tracing::info!(repo, dir = %dir.display(), "using cached JEV checkpoint");
+                return Ok(dir);
+            }
+            Err(e) => e,
+        };
+        let listing_err = |e: &dyn std::fmt::Display| {
+            load_err(format!(
+                "listing {repo} failed ({e}), and the local cache is incomplete ({missing})"
+            ))
+        };
+        let mut files = client.list_files(repo).map_err(|e| listing_err(&e))?;
+        files.extend(
             client
-                .download_file(&repo, file, false)
+                .list_files_at(repo, "adapter")
+                .map_err(|e| listing_err(&e))?,
+        );
+        let listing: HashMap<&str, FileIntegrity> = files
+            .iter()
+            .filter(|f| f.is_file())
+            .map(|f| (f.path.as_str(), f.integrity()))
+            .collect();
+
+        let mut wanted: Vec<(&str, FileIntegrity)> = listing
+            .iter()
+            .filter(|(path, _)| is_safetensors_bundle_file(path))
+            .map(|(path, integrity)| (*path, integrity.clone()))
+            .collect();
+        wanted.sort_by(|a, b| a.0.cmp(b.0));
+        if wanted.is_empty() {
+            return Err(load_err(format!(
+                "{repo}: no SafeTensors files in the repository"
+            )));
+        }
+        for extra in JEV_EXTRA_FILES {
+            let integrity = listing
+                .get(extra)
+                .ok_or_else(|| load_err(format!("{repo}: repository has no {extra}")))?;
+            // `head.safetensors` is root-level, so the bundle already has it.
+            if !wanted.iter().any(|(path, _)| *path == extra) {
+                wanted.push((extra, integrity.clone()));
+            }
+        }
+        tracing::info!(repo, files = wanted.len(), "downloading JEV checkpoint");
+        for (file, integrity) in &wanted {
+            if show_progress {
+                eprintln!("Jev: fetching {repo}/{file}");
+            }
+            client
+                .download_file_verified(repo, file, integrity, show_progress)
                 .map_err(|e| load_err(format!("downloading {repo}/{file}: {e}")))?;
         }
+        check_required_files(&dir)?;
         Ok(dir)
     }
 
     #[cfg(not(feature = "huggingface"))]
-    fn download(source: &str) -> Result<PathBuf, JevError> {
+    fn download(source: &str, _show_progress: bool) -> Result<PathBuf, JevError> {
         Err(load_err(format!(
             "{source} is not a directory, and Hugging Face downloads need the `huggingface` feature"
         )))
@@ -289,26 +486,29 @@ impl JevRuntime {
 
     /// Resolve `source` (directory or HF repo id) and load it.
     pub fn load(source: &str, opts: &JevLoadOptions) -> Result<Self, JevError> {
-        let dir = Self::resolve_source(source)?;
+        let dir = Self::resolve_source_with_progress(source, opts.show_progress)?;
         let mut rt = Self::load_dir(&dir, opts)?;
         rt.model_id = model_id_for(source);
         Ok(rt)
     }
 
     /// Load a checkpoint directory: base weights, `adapter/`, head files and tokenizer.
+    ///
+    /// Without `use_gpu`, the host's available RAM is checked against
+    /// [`estimate_cpu_footprint`] first, so an over-large CPU load fails fast
+    /// with a hint to use the GPU instead of being OOM-killed mid-load.
     pub fn load_dir(dir: &Path, opts: &JevLoadOptions) -> Result<Self, JevError> {
-        if opts.max_seq_len < MAX_PROMPT_TOKENS {
-            return Err(load_err(format!(
-                "max_seq_len {} is below the prompt cap of {MAX_PROMPT_TOKENS} tokens",
-                opts.max_seq_len
-            )));
-        }
+        // Reject an impossible request before touching the files.
+        effective_max_seq_len(opts.max_seq_len, usize::MAX)?;
         let start = Instant::now();
         check_required_files(dir)?;
+        if !opts.use_gpu {
+            check_host_ram(estimate_cpu_footprint(dir)?, available_host_ram())?;
+        }
 
         let mut loader =
             SafeTensorsLoader::load(dir).map_err(|e| load_err(format!("base model: {e}")))?;
-        let max_seq_len = loader.config().max_seq_len.min(opts.max_seq_len);
+        let max_seq_len = effective_max_seq_len(opts.max_seq_len, loader.config().max_seq_len)?;
         loader.config_mut().max_seq_len = max_seq_len;
         let hidden_size = loader.config().hidden_size;
 
@@ -357,6 +557,28 @@ impl JevRuntime {
         })
     }
 
+    /// Assemble a runtime from an already-built encoder, tokenizer and head.
+    ///
+    /// For custom backbones and for tests that exercise the request path
+    /// without loading a checkpoint. Fails if the head was not built for a
+    /// hidden size (`head.hidden_size() == 0`).
+    pub fn from_components(
+        encoder: Box<dyn LastHidden>,
+        tokenizer: Tokenizer,
+        head: DecisionHead,
+        model_id: impl Into<String>,
+    ) -> Result<Self, JevError> {
+        if head.hidden_size() == 0 {
+            return Err(load_err("decision head has hidden_size 0"));
+        }
+        Ok(Self {
+            encoder,
+            tokenizer,
+            head,
+            model_id: model_id.into(),
+        })
+    }
+
     /// Model id reported in responses.
     pub fn model_id(&self) -> &str {
         &self.model_id
@@ -364,11 +586,30 @@ impl JevRuntime {
 
     /// Answer every question in `req`, one forward pass per question.
     pub fn decide(&mut self, req: &SystemOneRequest) -> Result<SystemOneResponse, JevError> {
+        self.decide_with_cancel(req, &|| false)
+    }
+
+    /// [`JevRuntime::decide`], checking `cancelled` before each question's
+    /// forward pass and stopping with [`JevError::Cancelled`] once it is true
+    /// (the server sets it when the client disconnects).
+    pub fn decide_with_cancel(
+        &mut self,
+        req: &SystemOneRequest,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<SystemOneResponse, JevError> {
         let start = Instant::now();
         let state = render_state(req);
         let mut answers = IndexMap::with_capacity(req.questions.len());
         let mut input_tokens = 0u64;
         for (name, question) in &req.questions {
+            if cancelled() {
+                tracing::info!(
+                    answered = answers.len(),
+                    questions = req.questions.len(),
+                    "systemone request cancelled by the client"
+                );
+                return Err(JevError::Cancelled);
+            }
             let rq = render_question(question);
             let tokens = encode_prompt(&self.tokenizer, name, &rq, &state)?;
             input_tokens += tokens.len() as u64;
@@ -403,5 +644,347 @@ impl JevRuntime {
                 output_tokens: 0,
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35/hf_reference")
+    }
+
+    /// Every file of the fixture checkpoint, relative to its root.
+    const FIXTURE_FILES: [&str; 9] = [
+        "model.safetensors",
+        "config.json",
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "head.safetensors",
+        "calibration.json",
+        "judge_config.json",
+        "adapter/adapter_config.json",
+        "adapter/adapter_model.safetensors",
+    ];
+
+    fn copy_fixture_to(dst: &Path) {
+        std::fs::create_dir_all(dst.join("adapter")).unwrap();
+        for f in FIXTURE_FILES {
+            std::fs::copy(fixture().join(f), dst.join(f)).unwrap();
+        }
+    }
+
+    #[test]
+    fn effective_ctx_is_min_of_requested_and_model() {
+        assert_eq!(effective_max_seq_len(2048, 32768).unwrap(), 2048);
+        assert_eq!(effective_max_seq_len(4096, 1024).unwrap(), 1024);
+        let e = effective_max_seq_len(2048, 512).unwrap_err().to_string();
+        assert!(e.contains("512") && e.contains("2048"), "{e}");
+        let e = effective_max_seq_len(512, 32768).unwrap_err().to_string();
+        assert!(e.contains("512"), "{e}");
+    }
+
+    #[test]
+    fn load_rejects_model_max_below_prompt_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        copy_fixture_to(tmp.path());
+        let cfg_path = tmp.path().join("config.json");
+        let mut cfg: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        cfg["max_position_embeddings"] = 512.into();
+        std::fs::write(&cfg_path, cfg.to_string()).unwrap();
+        let err = match JevRuntime::load_dir(tmp.path(), &JevLoadOptions::default()) {
+            Ok(_) => panic!("loaded a model whose context is below the prompt cap"),
+            Err(e) => e.to_string(),
+        };
+        assert!(
+            err.contains("effective context length 512") && err.contains("2048"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn host_ram_check_decision() {
+        assert!(check_host_ram(10, Some(10)).is_ok());
+        assert!(check_host_ram(10, Some(11)).is_ok());
+        assert!(
+            check_host_ram(10, None).is_ok(),
+            "unknown RAM skips the check"
+        );
+        let gib = 1u64 << 30;
+        let e = check_host_ram(20 * gib, Some(15 * gib))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("20.0 GiB") && e.contains("15.0 GiB"), "{e}");
+        assert!(e.contains("--gpu"), "{e}");
+    }
+
+    #[test]
+    fn cpu_footprint_counts_native_half_matrices_and_f32_vectors() {
+        let dir = fixture();
+        let file = SafeTensorsFile::open(dir.join("model.safetensors")).unwrap();
+        let mut want = 0u64;
+        for name in file.tensor_names() {
+            let info = file.tensor_info(name).unwrap();
+            let numel: u64 = info.shape.iter().map(|&d| d as u64).product();
+            let half = matches!(info.dtype, SafeTensorsDtype::BF16 | SafeTensorsDtype::F16);
+            want += numel * if info.shape.len() == 2 && half { 2 } else { 4 };
+        }
+        assert!(want > 0);
+        let got = estimate_cpu_footprint(&dir).unwrap();
+        assert_eq!(got, want + want / 10 + 512 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sharded_index_requires_every_shard() {
+        let tmp = tempfile::tempdir().unwrap();
+        copy_fixture_to(tmp.path());
+        std::fs::rename(
+            tmp.path().join("model.safetensors"),
+            tmp.path().join("model-00001-of-00002.safetensors"),
+        )
+        .unwrap();
+        let index = serde_json::json!({"weight_map": {
+            "a": "model-00001-of-00002.safetensors",
+            "b": "model-00002-of-00002.safetensors"
+        }});
+        std::fs::write(
+            tmp.path().join("model.safetensors.index.json"),
+            index.to_string(),
+        )
+        .unwrap();
+        let e = check_required_files(tmp.path()).unwrap_err().to_string();
+        assert!(e.contains("model-00002-of-00002.safetensors"), "{e}");
+        std::fs::copy(
+            tmp.path().join("model-00001-of-00002.safetensors"),
+            tmp.path().join("model-00002-of-00002.safetensors"),
+        )
+        .unwrap();
+        check_required_files(tmp.path()).unwrap();
+    }
+
+    #[cfg(feature = "huggingface")]
+    mod hub {
+        use super::*;
+        use crate::huggingface::HfClient;
+        use std::collections::HashMap;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const REPO: &str = "org/jev";
+
+        fn sha256(bytes: &[u8]) -> String {
+            use sha2::Digest;
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        /// A file the stub serves, and what its listing entry claims.
+        struct Served {
+            bytes: Vec<u8>,
+            listed_size: u64,
+            listed_sha: Option<String>,
+        }
+
+        /// The fixture as a Hub repo: `.safetensors` files listed as LFS
+        /// objects with their sha256, everything else with its size.
+        fn fixture_repo() -> HashMap<String, Served> {
+            FIXTURE_FILES
+                .iter()
+                .map(|f| {
+                    let bytes = std::fs::read(fixture().join(f)).unwrap();
+                    let listed_sha = f.ends_with(".safetensors").then(|| sha256(&bytes));
+                    let served = Served {
+                        listed_size: bytes.len() as u64,
+                        listed_sha,
+                        bytes,
+                    };
+                    (f.to_string(), served)
+                })
+                .collect()
+        }
+
+        fn listing(repo: &HashMap<String, Served>, dir: &str) -> String {
+            let mut entries: Vec<serde_json::Value> = Vec::new();
+            for (path, f) in repo {
+                let parent = path.rsplit_once('/').map_or("", |(d, _)| d);
+                if parent != dir {
+                    continue;
+                }
+                let mut e =
+                    serde_json::json!({"type": "file", "path": path, "size": f.listed_size});
+                if let Some(sha) = &f.listed_sha {
+                    e["lfs"] = serde_json::json!({"size": f.listed_size, "oid": sha});
+                }
+                entries.push(e);
+            }
+            if dir.is_empty() {
+                entries.push(serde_json::json!({"type": "directory", "path": "adapter"}));
+            }
+            serde_json::Value::Array(entries).to_string()
+        }
+
+        fn respond(mut stream: TcpStream, repo: &HashMap<String, Served>) {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                return;
+            }
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let path = first.split_whitespace().nth(1).unwrap_or("/");
+            let tree = format!("/api/models/{REPO}/tree/main");
+            let resolve = format!("/{REPO}/resolve/main/");
+            let body: Option<Vec<u8>> = if path == tree {
+                Some(listing(repo, "").into_bytes())
+            } else if let Some(sub) = path.strip_prefix(&format!("{tree}/")) {
+                Some(listing(repo, sub).into_bytes())
+            } else if let Some(file) = path.strip_prefix(&resolve) {
+                repo.get(file).map(|f| f.bytes.clone())
+            } else {
+                None
+            };
+            let head = match &body {
+                Some(b) => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    b.len()
+                ),
+                None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+            };
+            let _ = stream.write_all(head.as_bytes());
+            if let Some(b) = body {
+                let _ = stream.write_all(&b);
+            }
+            let _ = stream.flush();
+        }
+
+        /// Serve `repo` on a local port; returns the endpoint and a request counter.
+        fn serve(repo: HashMap<String, Served>) -> (String, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let counter = Arc::clone(&hits);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else {
+                        break;
+                    };
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    respond(stream, &repo);
+                }
+            });
+            (format!("http://{addr}"), hits)
+        }
+
+        /// An endpoint nothing listens on.
+        fn dead_endpoint() -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+            format!("http://{addr}")
+        }
+
+        #[test]
+        fn download_fetches_and_verifies_every_file() {
+            let cache = tempfile::tempdir().unwrap();
+            let (endpoint, _hits) = serve(fixture_repo());
+            let client = HfClient::with_endpoint(&endpoint, cache.path().to_path_buf());
+            let dir = JevRuntime::download_with(&client, REPO, false).expect("download");
+            assert_eq!(dir, cache.path().join("org--jev"));
+            for f in FIXTURE_FILES {
+                assert_eq!(
+                    std::fs::read(dir.join(f)).unwrap(),
+                    std::fs::read(fixture().join(f)).unwrap(),
+                    "{f}"
+                );
+            }
+            JevRuntime::load_dir(&dir, &JevLoadOptions::default()).expect("load downloaded");
+        }
+
+        #[test]
+        fn download_rejects_extra_files_that_fail_verification() {
+            for (bad, expect) in [
+                ("adapter/adapter_model.safetensors", "sha256"),
+                ("calibration.json", "size mismatch"),
+            ] {
+                let cache = tempfile::tempdir().unwrap();
+                let mut repo = fixture_repo();
+                let f = repo.get_mut(bad).unwrap();
+                if f.listed_sha.is_some() {
+                    f.listed_sha = Some("0".repeat(64));
+                } else {
+                    f.listed_size += 7;
+                }
+                let (endpoint, _hits) = serve(repo);
+                let client = HfClient::with_endpoint(&endpoint, cache.path().to_path_buf());
+                let err = JevRuntime::download_with(&client, REPO, false)
+                    .expect_err(bad)
+                    .to_string();
+                assert!(
+                    err.contains(bad) && err.to_lowercase().contains(expect),
+                    "{bad}: {err}"
+                );
+                assert!(
+                    !cache.path().join("org--jev").join(bad).exists(),
+                    "{bad} was promoted into the cache"
+                );
+            }
+        }
+
+        #[test]
+        fn download_requires_every_extra_file_in_listing() {
+            let cache = tempfile::tempdir().unwrap();
+            let mut repo = fixture_repo();
+            repo.remove("judge_config.json");
+            let (endpoint, _hits) = serve(repo);
+            let client = HfClient::with_endpoint(&endpoint, cache.path().to_path_buf());
+            let err = JevRuntime::download_with(&client, REPO, false)
+                .expect_err("missing judge_config.json")
+                .to_string();
+            assert!(err.contains("judge_config.json"), "{err}");
+        }
+
+        #[test]
+        fn cached_checkpoint_starts_without_network() {
+            let cache = tempfile::tempdir().unwrap();
+            copy_fixture_to(&cache.path().join("org--jev"));
+            // A live stub that counts requests: none may arrive.
+            let (endpoint, hits) = serve(fixture_repo());
+            let client = HfClient::with_endpoint(&endpoint, cache.path().to_path_buf());
+            let dir = JevRuntime::download_with(&client, REPO, false).expect("cached");
+            assert_eq!(dir, cache.path().join("org--jev"));
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                0,
+                "cached start touched the network"
+            );
+            // And with no network at all.
+            let client = HfClient::with_endpoint(&dead_endpoint(), cache.path().to_path_buf());
+            JevRuntime::download_with(&client, REPO, false).expect("offline");
+        }
+
+        #[test]
+        fn listing_failure_with_incomplete_cache_explains_both() {
+            let cache = tempfile::tempdir().unwrap();
+            copy_fixture_to(&cache.path().join("org--jev"));
+            std::fs::remove_file(cache.path().join("org--jev/calibration.json")).unwrap();
+            let client = HfClient::with_endpoint(&dead_endpoint(), cache.path().to_path_buf());
+            let err = JevRuntime::download_with(&client, REPO, false)
+                .expect_err("offline with incomplete cache")
+                .to_string();
+            assert!(
+                err.contains("listing") && err.contains("calibration.json"),
+                "{err}"
+            );
+        }
     }
 }

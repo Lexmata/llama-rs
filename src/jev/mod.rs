@@ -20,4 +20,7 @@ pub enum JevError {
     /// Inference failed (HTTP 500).
     #[error("inference error: {0}")]
     Inference(String),
+    /// The caller gave up (the client disconnected) before the request finished.
+    #[error("request cancelled")]
+    Cancelled,
 }

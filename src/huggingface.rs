@@ -336,6 +336,18 @@ impl HfClient {
         }
     }
 
+    /// Create a client for a specific Hub endpoint (a mirror, or a local stub
+    /// in tests) and cache directory, without consulting `HF_ENDPOINT`.
+    pub fn with_endpoint(endpoint: &str, cache_dir: PathBuf) -> Self {
+        let base = endpoint.trim_end_matches('/').to_string();
+        Self {
+            api_base: format!("{base}/api"),
+            download_base: base,
+            cache_dir,
+            ..Self::new()
+        }
+    }
+
     /// Get the default cache directory
     pub fn default_cache_dir() -> PathBuf {
         if let Some(proj_dirs) = directories::ProjectDirs::from("com", "llama-rs", "llama-rs") {
@@ -399,6 +411,26 @@ impl HfClient {
         }
 
         let files: Vec<HfFileInfo> = response.json()?;
+        Ok(files)
+    }
+
+    /// List the files directly under `path` in a repository (the Hub's tree
+    /// listing is not recursive, so nested directories need their own call).
+    /// Each entry's `path` is relative to the repository root.
+    pub fn list_files_at(&self, repo_id: &str, path: &str) -> HfResult<Vec<HfFileInfo>> {
+        let url = format!(
+            "{}/models/{}/tree/main/{}",
+            self.api_base,
+            repo_id,
+            path.trim_matches('/')
+        );
+        let response = self.client.get(&url).send()?;
+
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            return Err(HfError::FileNotFound(format!("{repo_id}/{path}")));
+        }
+
+        let files: Vec<HfFileInfo> = response.error_for_status()?.json()?;
         Ok(files)
     }
 
