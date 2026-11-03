@@ -3,15 +3,23 @@
 //! In Jev mode the server hosts a single [`JevRuntime`] and exposes only the
 //! classification route plus `/health`; none of the chat, completion or
 //! embedding routes are registered.
+//!
+//! One request runs at a time on the runtime. Up to
+//! [`JevState::max_waiting`] more wait for it; beyond that a request is
+//! refused at once with `503` and an `overloaded_error` envelope. A request
+//! whose client disconnects stops before its next question.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
@@ -23,13 +31,82 @@ use crate::jev::runtime::{JevLoadOptions, JevRuntime};
 
 use super::api::ServerConfig;
 
-/// Context length used when `--ctx-len` is not given.
-const DEFAULT_JEV_CTX: usize = 2048;
+/// Context length used when neither `--ctx-len` nor
+/// `[generation].max_context_len` is set.
+pub const DEFAULT_JEV_CTX: usize = 2048;
+
+/// Requests allowed to wait behind the running one when
+/// `--max-queue-depth` is not given.
+pub const DEFAULT_JEV_QUEUE_DEPTH: usize = 8;
+
+/// Largest accepted request body. The validated limits are 128 000
+/// characters each for `state` and `questions`; this leaves room for those
+/// written with `\uXXXX` escapes and whitespace while refusing anything
+/// absurd before it is buffered.
+pub const JEV_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 /// Shared state for the Jev router.
 pub struct JevState {
     /// The loaded runtime. Inference mutates it, so requests serialize on it.
     pub runtime: Mutex<JevRuntime>,
+    /// Model id reported by `/health`, kept outside the mutex so a health
+    /// probe never waits behind (or is blocked by) a running request.
+    pub model_id: String,
+    /// Requests allowed to wait while one runs.
+    pub max_waiting: usize,
+    /// Requests admitted and not yet finished (running plus waiting).
+    in_system: AtomicUsize,
+}
+
+impl JevState {
+    /// Wrap a loaded runtime, allowing `max_waiting` requests to queue
+    /// behind the one in flight.
+    pub fn new(runtime: JevRuntime, max_waiting: usize) -> Self {
+        Self {
+            model_id: runtime.model_id().to_string(),
+            runtime: Mutex::new(runtime),
+            max_waiting,
+            in_system: AtomicUsize::new(0),
+        }
+    }
+
+    /// Requests admitted and not yet finished (running plus waiting).
+    pub fn in_flight(&self) -> usize {
+        self.in_system.load(Ordering::Acquire)
+    }
+
+    /// Admit one request, or `None` when one is running and `max_waiting`
+    /// are already waiting.
+    fn try_admit(self: &Arc<Self>) -> Option<Admission> {
+        let capacity = self.max_waiting.saturating_add(1);
+        self.in_system
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < capacity).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Admission(Arc::clone(self)))
+    }
+}
+
+/// One admitted request; releases its place when dropped. It is moved into
+/// the blocking task, so the place is held until inference really ends, not
+/// merely until the client goes away.
+struct Admission(Arc<JevState>);
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.0.in_system.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Sets its flag when dropped: the handler future is dropped when the client
+/// disconnects, which tells the blocking task to stop.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
 }
 
 fn error_response(
@@ -43,7 +120,22 @@ fn error_response(
 
 /// `POST /v1/systemone`. The body is read as raw bytes so that `Content-Type`
 /// and `Authorization` are never consulted.
-async fn systemone(State(state): State<Arc<JevState>>, body: Bytes) -> Response {
+async fn systemone(
+    State(state): State<Arc<JevState>>,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            let status = rejection.status();
+            let message = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                format!("request body exceeds {JEV_MAX_BODY_BYTES} bytes")
+            } else {
+                rejection.body_text()
+            };
+            return error_response(status, "invalid_request_error", &message, None);
+        }
+    };
     let request = match parse_request(&body) {
         Ok(request) => request,
         Err(e) => {
@@ -55,21 +147,62 @@ async fn systemone(State(state): State<Arc<JevState>>, body: Bytes) -> Response 
             );
         }
     };
+    let Some(admission) = state.try_admit() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded_error",
+            &format!(
+                "server overloaded: one request running and {} waiting; retry later",
+                state.max_waiting
+            ),
+            None,
+        );
+    };
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let joined = tokio::task::spawn_blocking(move || {
-        let mut runtime = state
-            .runtime
-            .lock()
-            .map_err(|_| JevError::Inference("runtime lock poisoned".to_string()))?;
-        runtime.decide(&request)
+        let admission = admission;
+        let is_cancelled = || cancelled.load(Ordering::Acquire);
+        let state = &admission.0;
+        let (mut runtime, recovered) = match state.runtime.lock() {
+            Ok(guard) => (guard, false),
+            Err(poisoned) => {
+                // A previous request panicked mid-inference. Every request
+                // starts from fresh per-call state (a new CPU context, or a
+                // GPU engine reset), so the runtime itself is still sound.
+                tracing::warn!("Jev runtime lock was poisoned by a panic; recovering");
+                (poisoned.into_inner(), true)
+            }
+        };
+        if is_cancelled() {
+            return Err(JevError::Cancelled);
+        }
+        let result = runtime.decide_with_cancel(&request, &is_cancelled);
+        drop(runtime);
+        if recovered && result.is_ok() {
+            state.runtime.clear_poison();
+        }
+        result
     })
     .await;
     match joined {
-        Ok(Ok(response)) => (StatusCode::OK, Json(response.to_json())).into_response(),
+        Ok(Ok(response)) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            response.to_json_bytes(),
+        )
+            .into_response(),
         Ok(Err(JevError::InvalidRequest(e))) => error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             &e.message,
             e.param.as_deref(),
+        ),
+        Ok(Err(JevError::Cancelled)) => error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "request cancelled",
+            None,
         ),
         Ok(Err(e)) => {
             tracing::error!("systemone inference failed: {e}");
@@ -92,46 +225,66 @@ async fn systemone(State(state): State<Arc<JevState>>, body: Bytes) -> Response 
     }
 }
 
-/// `GET /health`.
+/// `GET /health`. Never takes the runtime lock: `200 {"status":"ok"}`
+/// normally, `503 {"status":"error"}` once a panic has poisoned the runtime
+/// and no request has completed since.
 async fn health(State(state): State<Arc<JevState>>) -> Response {
-    let model = state
-        .runtime
-        .lock()
-        .map(|r| r.model_id().to_string())
-        .unwrap_or_default();
-    Json(json!({"status": "ok", "model": model})).into_response()
+    if state.runtime.is_poisoned() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "error",
+                "model": state.model_id,
+                "error": "the runtime panicked during a request; the next successful request clears this"
+            })),
+        )
+            .into_response();
+    }
+    Json(json!({"status": "ok", "model": state.model_id})).into_response()
 }
 
-/// Build the Jev-only router: `POST /v1/systemone` and `GET /health`.
+/// Build the Jev-only router: `POST /v1/systemone` and `GET /health`, with a
+/// [`JEV_MAX_BODY_BYTES`] body limit.
 pub fn build_jev_router(state: Arc<JevState>) -> Router {
     Router::new()
         .route("/v1/systemone", post(systemone))
         .route("/health", get(health))
+        .layer(DefaultBodyLimit::max(JEV_MAX_BODY_BYTES))
         .with_state(state)
 }
 
-/// Load the Jev model and serve it until the process ends.
-///
-/// The model loads inside `spawn_blocking` before the listener binds, so a
-/// bad model fails fast and a client never connects to a half-ready server.
-pub async fn run_jev_server(
-    source: String,
-    config: &ServerConfig,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let opts = JevLoadOptions {
+/// Runtime load options for `config`: `use_gpu`, and `max_context_len`
+/// (0 = [`DEFAULT_JEV_CTX`]).
+pub fn jev_load_options(config: &ServerConfig) -> JevLoadOptions {
+    JevLoadOptions {
         use_gpu: config.use_gpu,
         max_seq_len: if config.max_context_len == 0 {
             DEFAULT_JEV_CTX
         } else {
             config.max_context_len
         },
-    };
-    tracing::info!("Loading Jev model from {source}");
+        show_progress: false,
+    }
+}
+
+/// Load (downloading if needed) the Jev model off the async runtime and wrap
+/// it for serving with `max_waiting` queued requests.
+pub async fn load_jev_state(
+    source: String,
+    opts: JevLoadOptions,
+    max_waiting: usize,
+) -> Result<Arc<JevState>, Box<dyn std::error::Error>> {
     let runtime = tokio::task::spawn_blocking(move || JevRuntime::load(&source, &opts)).await??;
-    tracing::info!("Jev model ready: {}", runtime.model_id());
-    let state = Arc::new(JevState {
-        runtime: Mutex::new(runtime),
-    });
+    Ok(Arc::new(JevState::new(runtime, max_waiting)))
+}
+
+/// Bind `config.host:config.port` and serve `state` until the process ends.
+/// `on_listening` runs once the socket is bound.
+pub async fn serve_jev(
+    state: Arc<JevState>,
+    config: &ServerConfig,
+    on_listening: impl FnOnce(SocketAddr),
+) -> Result<(), Box<dyn std::error::Error>> {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
@@ -139,9 +292,31 @@ pub async fn run_jev_server(
     let app = build_jev_router(state).layer(cors);
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("Jev server listening on http://{addr} (POST /v1/systemone)");
+    let bound = listener.local_addr()?;
+    tracing::info!("Jev server listening on http://{bound} (POST /v1/systemone)");
+    on_listening(bound);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Load the Jev model and serve it until the process ends.
+///
+/// The model loads inside `spawn_blocking` before the listener binds, so a
+/// bad model fails fast and a client never connects to a half-ready server.
+/// `config.max_queue_depth` is the number of requests allowed to wait.
+pub async fn run_jev_server(
+    source: String,
+    config: &ServerConfig,
+) -> Result<(), Box<dyn std::error::Error>> {
+    tracing::info!("Loading Jev model from {source}");
+    let start = Instant::now();
+    let state = load_jev_state(source, jev_load_options(config), config.max_queue_depth).await?;
+    tracing::info!(
+        "Jev model ready: {} ({:.1}s)",
+        state.model_id,
+        start.elapsed().as_secs_f64()
+    );
+    serve_jev(state, config, |_| {}).await
 }
 
 #[cfg(test)]
@@ -160,12 +335,11 @@ mod tests {
             &JevLoadOptions {
                 use_gpu: false,
                 max_seq_len: 2048,
+                show_progress: false,
             },
         )
         .expect("load fixture");
-        build_jev_router(Arc::new(JevState {
-            runtime: Mutex::new(runtime),
-        }))
+        build_jev_router(Arc::new(JevState::new(runtime, DEFAULT_JEV_QUEUE_DEPTH)))
     }
 
     async fn send(
@@ -290,5 +464,307 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    // ---- request-path tests on a synthetic backbone (no checkpoint load) ----
+
+    use crate::jev::head::{DecisionHead, KindTemperatures};
+    use crate::jev::runtime::LastHidden;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const HIDDEN: usize = 4;
+
+    fn runtime_with(encoder: Box<dyn LastHidden>) -> JevRuntime {
+        let tok = crate::tokenizer::Tokenizer::from_hf_json(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/qwen35/hf_reference/tokenizer.json"),
+        )
+        .expect("fixture tokenizer");
+        let t = KindTemperatures {
+            noul: 1.0,
+            choice: 1.0,
+            score: 1.0,
+        };
+        // Distinct per-slot biases so probabilities differ by option.
+        let bias: Vec<f32> = (0..24).map(|i| i as f32 * 0.1).collect();
+        let head = DecisionHead::from_parts(vec![0.0; 24 * HIDDEN], bias, HIDDEN, t).unwrap();
+        JevRuntime::from_components(encoder, tok, head, "synthetic-local").unwrap()
+    }
+
+    struct Fixed;
+    impl LastHidden for Fixed {
+        fn last_hidden(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, JevError> {
+            Ok(vec![0.0; HIDDEN])
+        }
+    }
+
+    struct Failing;
+    impl LastHidden for Failing {
+        fn last_hidden(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, JevError> {
+            Err(JevError::Inference("backbone exploded".into()))
+        }
+    }
+
+    /// Panics on its first call, then behaves.
+    struct PanicOnce(bool);
+    impl LastHidden for PanicOnce {
+        fn last_hidden(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, JevError> {
+            if !self.0 {
+                self.0 = true;
+                panic!("synthetic backbone panic");
+            }
+            Ok(vec![0.0; HIDDEN])
+        }
+    }
+
+    /// Announces each call on `entered`, then blocks until `release` sends.
+    struct Gate {
+        calls: Arc<AtomicUsize>,
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
+    }
+    impl LastHidden for Gate {
+        fn last_hidden(&mut self, _tokens: &[u32]) -> Result<Vec<f32>, JevError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.entered.send(());
+            self.release
+                .recv_timeout(Duration::from_secs(20))
+                .map_err(|_| JevError::Inference("gate never released".into()))?;
+            Ok(vec![0.0; HIDDEN])
+        }
+    }
+
+    struct GateHandles {
+        calls: Arc<AtomicUsize>,
+        entered: mpsc::Receiver<()>,
+        release: mpsc::Sender<()>,
+    }
+
+    fn gate() -> (Box<dyn LastHidden>, GateHandles) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        (
+            Box::new(Gate {
+                calls: Arc::clone(&calls),
+                entered: entered_tx,
+                release: release_rx,
+            }),
+            GateHandles {
+                calls,
+                entered: entered_rx,
+                release: release_tx,
+            },
+        )
+    }
+
+    fn post_req(body: String) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/systemone")
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    fn get_req(path: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(path)
+            .body(Body::empty())
+            .expect("request")
+    }
+
+    async fn call(router: &Router, req: Request<Body>) -> (StatusCode, String) {
+        let resp = router.clone().oneshot(req).await.expect("response");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    fn noul_body(questions: usize) -> String {
+        let qs: Vec<String> = (0..questions)
+            .map(|i| format!(r#""q{i}":{{"type":"noul","instructions":"Q{i}?"}}"#))
+            .collect();
+        format!(r#"{{"state":"s","questions":{{{}}}}}"#, qs.join(","))
+    }
+
+    /// Wait (off the async runtime) for the gate to report a call.
+    async fn wait_entered(h: &GateHandles) {
+        tokio::task::block_in_place(|| {
+            h.entered
+                .recv_timeout(Duration::from_secs(20))
+                .expect("encoder was never entered");
+        });
+    }
+
+    async fn wait_until(mut cond: impl FnMut() -> bool) {
+        for _ in 0..2000 {
+            if cond() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("condition not reached");
+    }
+
+    #[tokio::test]
+    async fn inference_error_is_500_envelope() {
+        let router = build_jev_router(Arc::new(JevState::new(runtime_with(Box::new(Failing)), 8)));
+        let (status, body) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["error"]["type"], "server_error");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("backbone exploded")),
+            "{v}"
+        );
+        assert!(v["error"]["code"].is_null());
+    }
+
+    #[tokio::test]
+    async fn oversized_body_is_413_envelope() {
+        let router = build_jev_router(Arc::new(JevState::new(runtime_with(Box::new(Fixed)), 8)));
+        let (status, body) = call(&router, post_req("x".repeat(JEV_MAX_BODY_BYTES + 1))).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json envelope");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v["error"]["code"].is_null());
+    }
+
+    #[tokio::test]
+    async fn duplicate_question_name_is_400() {
+        let router = build_jev_router(Arc::new(JevState::new(runtime_with(Box::new(Fixed)), 8)));
+        let body = r#"{"state":"s","questions":{"a":{"type":"noul","instructions":"x"},
+            "a":{"type":"noul","instructions":"y"}}}"#;
+        let (status, body) = call(&router, post_req(body.to_string())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["error"]["param"], "questions.a");
+    }
+
+    #[tokio::test]
+    async fn response_body_keeps_caller_order() {
+        let router = build_jev_router(Arc::new(JevState::new(runtime_with(Box::new(Fixed)), 8)));
+        let body = r#"{"state":"s","questions":{
+            "zeta":{"type":"choice","instructions":"Pick","criteria":{"zulu":null,"alpha":null,"mike":null}},
+            "beta":{"type":"noul","instructions":"Yes?"}}}"#;
+        let resp = router
+            .clone()
+            .oneshot(post_req(body.to_string()))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/json",
+            "content type"
+        );
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8(bytes.to_vec()).expect("utf8");
+        let answers = text.find(r#""answers""#).expect("answers");
+        let rel = |needle: &str| answers + text[answers..].find(needle).expect(needle);
+        // Keys (with the colon), so the `"choice":"<name>"` value is not matched.
+        assert!(rel(r#""zeta":"#) < rel(r#""beta":"#), "{text}");
+        assert!(rel(r#""zulu":"#) < rel(r#""alpha":"#), "{text}");
+        assert!(rel(r#""alpha":"#) < rel(r#""mike":"#), "{text}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn health_does_not_wait_for_a_running_request() {
+        let (encoder, h) = gate();
+        let state = Arc::new(JevState::new(runtime_with(encoder), 8));
+        let router = build_jev_router(Arc::clone(&state));
+        let running = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(1))).await }
+        });
+        wait_entered(&h).await;
+        // The runtime mutex is held by the running request right now.
+        let (status, body) =
+            tokio::time::timeout(Duration::from_secs(5), call(&router, get_req("/health")))
+                .await
+                .expect("health blocked behind inference");
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["model"], "synthetic-local");
+        h.release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().0, StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn poisoned_runtime_reports_503_then_recovers() {
+        let state = Arc::new(JevState::new(runtime_with(Box::new(PanicOnce(false))), 8));
+        let router = build_jev_router(Arc::clone(&state));
+        let (status, _) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.runtime.is_poisoned());
+        let (status, body) = call(&router, get_req("/health")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["status"], "error");
+        // The next request recovers the lock and clears the poison.
+        let (status, body) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let (status, _) = call(&router, get_req("/health")).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_queue_is_503_overloaded() {
+        let (encoder, h) = gate();
+        let state = Arc::new(JevState::new(runtime_with(encoder), 1));
+        let router = build_jev_router(Arc::clone(&state));
+        let first = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(1))).await }
+        });
+        wait_entered(&h).await;
+        let second = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(1))).await }
+        });
+        let probe = Arc::clone(&state);
+        wait_until(move || probe.in_flight() == 2).await;
+        let (status, body) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        let v: Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(v["error"]["type"], "overloaded_error");
+        assert!(v["error"]["code"].is_null());
+        h.release.send(()).unwrap();
+        h.release.send(()).unwrap();
+        assert_eq!(first.await.unwrap().0, StatusCode::OK);
+        assert_eq!(second.await.unwrap().0, StatusCode::OK);
+        assert_eq!(state.in_flight(), 0);
+        assert_eq!(h.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn disconnected_client_stops_before_next_question() {
+        let (encoder, h) = gate();
+        let state = Arc::new(JevState::new(runtime_with(encoder), 8));
+        let router = build_jev_router(Arc::clone(&state));
+        let task = tokio::spawn({
+            let router = router.clone();
+            async move { call(&router, post_req(noul_body(3))).await }
+        });
+        wait_entered(&h).await;
+        // The client goes away while question 1 of 3 is running.
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        h.release.send(()).unwrap();
+        let probe = Arc::clone(&state);
+        wait_until(move || probe.in_flight() == 0).await;
+        assert_eq!(
+            h.calls.load(Ordering::SeqCst),
+            1,
+            "kept running after disconnect"
+        );
     }
 }
