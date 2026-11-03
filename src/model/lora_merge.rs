@@ -299,11 +299,15 @@ fn merge_pair(name: &str, base: Tensor, pair: &LoraPair, scale: f32) -> ModelRes
 
     // Row o of the merged weight: W[o, i] + scale * sum_k B[o,k] * A[k,i],
     // with the delta kept in f32 and rounded once. Rows are independent, so
-    // they run in parallel, each with its own row-sized f32 scratch.
+    // they run in parallel. `for_each_init` builds one row-sized f32 scratch
+    // per rayon work split, so splits are kept to at least `MIN_ROWS_PER_JOB`
+    // rows: a handful of scratch buffers per thread, not one per row.
+    const MIN_ROWS_PER_JOB: usize = 64;
     let mut out = vec![0u8; data.len()];
     out.par_chunks_mut(row_bytes)
         .zip(data.par_chunks(row_bytes))
         .enumerate()
+        .with_min_len(MIN_ROWS_PER_JOB)
         .for_each_init(
             || vec![0f32; *in_dim],
             |delta, (o, (dst, src))| {

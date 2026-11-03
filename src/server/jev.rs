@@ -12,8 +12,8 @@
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, TryLockError};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
@@ -36,13 +36,9 @@ use super::api::ServerConfig;
 /// `[generation].max_context_len` is set.
 pub const DEFAULT_JEV_CTX: usize = 2048;
 
-/// Requests allowed to wait behind the running one when
-/// `--max-queue-depth` is not given.
+/// Requests allowed to wait behind the running one when neither
+/// `--max-queue-depth` nor `[server].max_queue_depth` sets it.
 pub const DEFAULT_JEV_QUEUE_DEPTH: usize = 8;
-
-/// How often a waiting request re-checks the runtime lock and its own
-/// cancellation flag.
-const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Largest accepted request body. The validated limits are 128 000
 /// characters each for `state` and `questions`; this leaves room for those
@@ -53,7 +49,13 @@ pub const JEV_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Shared state for the Jev router.
 pub struct JevState {
     /// The loaded runtime. Inference mutates it, so requests serialize on it.
+    /// Requests take [`Self::turn`] first, so this lock is never contended;
+    /// it stays a std mutex for its poison flag, which `/health` reports.
     pub runtime: Mutex<JevRuntime>,
+    /// One permit: the right to run next. Tokio's semaphore hands permits out
+    /// in arrival order, and a waiter whose client disconnects leaves the
+    /// queue as soon as its handler future is dropped.
+    turn: Arc<tokio::sync::Semaphore>,
     /// Model id reported by `/health`, kept outside the mutex so a health
     /// probe never waits behind (or is blocked by) a running request.
     pub model_id: String,
@@ -70,6 +72,7 @@ impl JevState {
         Self {
             model_id: runtime.model_id().to_string(),
             runtime: Mutex::new(runtime),
+            turn: Arc::new(tokio::sync::Semaphore::new(1)),
             max_waiting,
             in_system: AtomicUsize::new(0),
         }
@@ -93,9 +96,10 @@ impl JevState {
     }
 }
 
-/// One admitted request; releases its place when dropped. It is moved into
-/// the blocking task, so the place is held until inference really ends, not
-/// merely until the client goes away.
+/// One admitted request; releases its place when dropped. While the request
+/// waits for its turn the handler owns it, so a disconnect frees the place at
+/// once; once running it moves into the blocking task, so the place is held
+/// until inference really ends, not merely until the client goes away.
 struct Admission(Arc<JevState>);
 
 impl Drop for Admission {
@@ -163,32 +167,32 @@ async fn systemone(
             None,
         );
     };
+    // Wait for our turn in arrival order. If the client disconnects here,
+    // this future is dropped together with `admission`, freeing the slot.
+    let Ok(turn) = Arc::clone(&state.turn).acquire_owned().await else {
+        // The semaphore is never closed.
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "request queue closed",
+            None,
+        );
+    };
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let joined = tokio::task::spawn_blocking(move || {
         let admission = admission;
+        let _turn = turn;
         let is_cancelled = || cancelled.load(Ordering::Acquire);
         let state = &admission.0;
-        // Wait for the runtime without blocking on the lock, so a waiter
-        // whose client has gone gives up its admission slot right away
-        // instead of holding it until the running request finishes.
-        let (mut runtime, recovered) = loop {
-            if is_cancelled() {
-                return Err(JevError::Cancelled);
-            }
-            match state.runtime.try_lock() {
-                Ok(guard) => break (guard, false),
-                Err(TryLockError::Poisoned(poisoned)) => {
-                    // A previous request panicked mid-inference. Every
-                    // request resets its per-call state first (the CPU
-                    // context or the GPU engine), so the runtime itself is
-                    // still sound.
-                    tracing::warn!("Jev runtime lock was poisoned by a panic; recovering");
-                    break (poisoned.into_inner(), true);
-                }
-                Err(TryLockError::WouldBlock) => {
-                    std::thread::sleep(LOCK_POLL_INTERVAL);
-                }
+        let (mut runtime, recovered) = match state.runtime.lock() {
+            Ok(guard) => (guard, false),
+            Err(poisoned) => {
+                // A previous request panicked mid-inference. Every request
+                // resets its per-call state first (the CPU context or the
+                // GPU engine), so the runtime itself is still sound.
+                tracing::warn!("Jev runtime lock was poisoned by a panic; recovering");
+                (poisoned.into_inner(), true)
             }
         };
         if is_cancelled() {
@@ -321,9 +325,10 @@ pub async fn serve_jev(
 /// The model loads inside `spawn_blocking` before the listener binds, so a
 /// bad model fails fast and a client never connects to a half-ready server.
 /// `config.max_queue_depth` is the number of requests allowed to wait, used
-/// as given: the `llama-rs-server` binary sets it to
-/// [`DEFAULT_JEV_QUEUE_DEPTH`] unless `--max-queue-depth` is passed, while a
-/// library caller gets whatever its `ServerConfig` holds (64 by default).
+/// as given: the `llama-rs-server` binary resolves it from
+/// `--max-queue-depth`, then `[server].max_queue_depth`, then
+/// [`DEFAULT_JEV_QUEUE_DEPTH`], while a library caller gets whatever its
+/// `ServerConfig` holds (64 by default).
 pub async fn run_jev_server(
     source: String,
     config: &ServerConfig,
@@ -817,5 +822,42 @@ mod tests {
             1,
             "the cancelled waiter ran"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn waiters_run_in_arrival_order() {
+        let (encoder, h) = gate();
+        let state = Arc::new(JevState::new(runtime_with(encoder), 4));
+        let router = build_jev_router(Arc::clone(&state));
+        let spawn = || {
+            let router = router.clone();
+            tokio::spawn(async move { call(&router, post_req(noul_body(1))).await })
+        };
+        let running = spawn();
+        wait_entered(&h).await;
+        let mut waiters = Vec::new();
+        for n in 2..=4 {
+            waiters.push(spawn());
+            let probe = Arc::clone(&state);
+            wait_until(move || probe.in_flight() == n).await;
+        }
+        h.release.send(()).unwrap();
+        assert_eq!(running.await.unwrap().0, StatusCode::OK);
+        // One release per step: only the request whose turn it is can finish,
+        // and it must be the oldest one still waiting.
+        for k in 0..waiters.len() {
+            wait_entered(&h).await;
+            h.release.send(()).unwrap();
+            let done = &waiters[k];
+            wait_until(|| done.is_finished()).await;
+            assert!(
+                waiters[k + 1..].iter().all(|w| !w.is_finished()),
+                "a later waiter finished before waiter {k}"
+            );
+        }
+        for w in waiters {
+            assert_eq!(w.await.unwrap().0, StatusCode::OK);
+        }
+        assert_eq!(state.in_flight(), 0);
     }
 }

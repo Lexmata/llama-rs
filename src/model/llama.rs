@@ -60,6 +60,68 @@ pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
 /// Rows converted per batch by `LlamaModel::embed_rows` for non-F32 tables.
 const EMBED_BATCH_ROWS: usize = 64;
 
+/// The recurrent-layer configuration a model with `config` uses for its
+/// DeltaNet / Mamba / Mamba2 layers, or `None` when it has no SSM
+/// hyperparameters. Shared by [`LlamaModel::new`] and by memory estimates
+/// that run before any layer is built.
+pub fn recurrent_config_for(
+    config: &ModelConfig,
+    architecture: Architecture,
+) -> Option<RecurrentConfig> {
+    if !config.has_ssm() {
+        return None;
+    }
+    Some(if architecture == Architecture::Mamba2 {
+        let n_heads = config.ssm_dt_rank.max(1);
+        RecurrentConfig::Mamba2(super::mamba2::Mamba2Config {
+            d_inner: config.ssm_d_inner,
+            d_state: config.ssm_d_state,
+            n_heads,
+            head_dim: config.ssm_d_inner / n_heads,
+            n_groups: config.ssm_n_group.max(1),
+            conv_kernel: config.ssm_conv_kernel.max(1),
+        })
+    } else if architecture == Architecture::Mamba {
+        RecurrentConfig::Mamba(super::mamba::MambaConfig {
+            d_inner: config.ssm_d_inner,
+            d_state: config.ssm_d_state,
+            dt_rank: config.ssm_dt_rank,
+            conv_kernel: config.ssm_conv_kernel.max(1),
+        })
+    } else {
+        let d_inner = config.ssm_d_inner;
+        let d_state = config.ssm_d_state;
+        let num_v_heads = config.ssm_dt_rank;
+        let num_k_heads = config.ssm_n_group.max(1);
+        let head_v_dim = d_inner / num_v_heads.max(1);
+        let head_k_dim = d_state;
+        let conv_kernel = config.ssm_conv_kernel;
+        let q_dim = num_k_heads * head_k_dim;
+        let k_dim = num_k_heads * head_k_dim;
+        let qkv_dim = q_dim + k_dim + d_inner;
+        RecurrentConfig::DeltaNet(DeltaNetConfig {
+            d_inner,
+            d_state,
+            num_v_heads,
+            num_k_heads,
+            head_v_dim,
+            head_k_dim,
+            conv_kernel,
+            qkv_dim,
+            gate_activation: if architecture == Architecture::Qwen4Exp {
+                DeltaNetGateActivation::Sigmoid
+            } else {
+                DeltaNetGateActivation::Silu
+            },
+            norm_eps: if architecture == Architecture::Qwen4Exp {
+                config.norm_eps
+            } else {
+                DeltaNetConfig::DEFAULT_NORM_EPS
+            },
+        })
+    })
+}
+
 /// LLaMA model implementation
 pub struct LlamaModel {
     /// Model configuration
@@ -114,56 +176,8 @@ impl LlamaModel {
         let recurrent_mask: Vec<bool> = layers.iter().map(|l| l.is_recurrent()).collect();
         let has_recurrent = recurrent_mask.iter().any(|&r| r);
 
-        let recurrent_config = if has_recurrent && config.has_ssm() {
-            Some(if architecture == Architecture::Mamba2 {
-                let n_heads = config.ssm_dt_rank.max(1);
-                RecurrentConfig::Mamba2(super::mamba2::Mamba2Config {
-                    d_inner: config.ssm_d_inner,
-                    d_state: config.ssm_d_state,
-                    n_heads,
-                    head_dim: config.ssm_d_inner / n_heads,
-                    n_groups: config.ssm_n_group.max(1),
-                    conv_kernel: config.ssm_conv_kernel.max(1),
-                })
-            } else if architecture == Architecture::Mamba {
-                RecurrentConfig::Mamba(super::mamba::MambaConfig {
-                    d_inner: config.ssm_d_inner,
-                    d_state: config.ssm_d_state,
-                    dt_rank: config.ssm_dt_rank,
-                    conv_kernel: config.ssm_conv_kernel.max(1),
-                })
-            } else {
-                let d_inner = config.ssm_d_inner;
-                let d_state = config.ssm_d_state;
-                let num_v_heads = config.ssm_dt_rank;
-                let num_k_heads = config.ssm_n_group.max(1);
-                let head_v_dim = d_inner / num_v_heads.max(1);
-                let head_k_dim = d_state;
-                let conv_kernel = config.ssm_conv_kernel;
-                let q_dim = num_k_heads * head_k_dim;
-                let k_dim = num_k_heads * head_k_dim;
-                let qkv_dim = q_dim + k_dim + d_inner;
-                RecurrentConfig::DeltaNet(DeltaNetConfig {
-                    d_inner,
-                    d_state,
-                    num_v_heads,
-                    num_k_heads,
-                    head_v_dim,
-                    head_k_dim,
-                    conv_kernel,
-                    qkv_dim,
-                    gate_activation: if architecture == Architecture::Qwen4Exp {
-                        DeltaNetGateActivation::Sigmoid
-                    } else {
-                        DeltaNetGateActivation::Silu
-                    },
-                    norm_eps: if architecture == Architecture::Qwen4Exp {
-                        config.norm_eps
-                    } else {
-                        DeltaNetConfig::DEFAULT_NORM_EPS
-                    },
-                })
-            })
+        let recurrent_config = if has_recurrent {
+            recurrent_config_for(&config, architecture)
         } else {
             None
         };

@@ -342,13 +342,13 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
     // value, all measured after decoding like `state`.
     let mut q_chars = 2 + raw_q.0.len().saturating_sub(1);
     for (name, raw) in &raw_q.0 {
-        let value: Value = serde_json::from_str(raw.get()).map_err(|e| {
+        let CompactLen(value_chars) = serde_json::from_str(raw.get()).map_err(|e| {
             rerr(
                 format!("invalid question '{name}': {e}"),
                 format!("questions.{name}"),
             )
         })?;
-        q_chars += serialized_chars(&Value::String(name.clone())) + 1 + serialized_chars(&value);
+        q_chars += json_string_chars(name) + 1 + value_chars;
     }
     if q_chars > MAX_SERIALIZED_CHARS {
         return Err(rerr(
@@ -381,6 +381,77 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
         questions,
         model,
     })
+}
+
+/// Characters `s` takes as a compact JSON string literal, quotes included,
+/// escaped the way `serde_json` writes it.
+fn json_string_chars(s: &str) -> usize {
+    2 + s
+        .chars()
+        .map(|c| match c {
+            '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            _ => 1,
+        })
+        .sum::<usize>()
+}
+
+/// The compact-serialization length (in characters) of any JSON value,
+/// computed in one streaming pass over its text without building a tree.
+/// Equal to `serialized_chars` of the same value parsed as a [`Value`].
+struct CompactLen(usize);
+
+impl<'de> serde::Deserialize<'de> for CompactLen {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(CompactLenVisitor).map(CompactLen)
+    }
+}
+
+struct CompactLenVisitor;
+
+impl<'de> serde::de::Visitor<'de> for CompactLenVisitor {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("any JSON value")
+    }
+    fn visit_bool<E>(self, v: bool) -> Result<usize, E> {
+        Ok(if v { 4 } else { 5 })
+    }
+    fn visit_i64<E>(self, v: i64) -> Result<usize, E> {
+        Ok(serde_json::Number::from(v).to_string().len())
+    }
+    fn visit_u64<E>(self, v: u64) -> Result<usize, E> {
+        Ok(serde_json::Number::from(v).to_string().len())
+    }
+    fn visit_f64<E>(self, v: f64) -> Result<usize, E> {
+        // Non-finite floats cannot come out of the JSON parser.
+        Ok(serde_json::Number::from_f64(v).map_or(4, |n| n.to_string().len()))
+    }
+    fn visit_str<E>(self, v: &str) -> Result<usize, E> {
+        Ok(json_string_chars(v))
+    }
+    fn visit_unit<E>(self) -> Result<usize, E> {
+        Ok(4)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<usize, A::Error> {
+        let mut n = 2;
+        let mut items: usize = 0;
+        while let Some(CompactLen(len)) = seq.next_element()? {
+            n += len;
+            items += 1;
+        }
+        Ok(n + items.saturating_sub(1))
+    }
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<usize, A::Error> {
+        let mut n = 2;
+        let mut entries: usize = 0;
+        while let Some((CompactLen(k), CompactLen(v))) = map.next_entry()? {
+            n += k + 1 + v;
+            entries += 1;
+        }
+        Ok(n + entries.saturating_sub(1))
+    }
 }
 
 /// Characters in the compact JSON serialization of `value`, counted while it
@@ -581,6 +652,23 @@ mod tests {
     fn serialized_chars_matches_compact_string() {
         let v = json!({"k": ["é", 1, null, {"x": "\u{1F600}"}]});
         assert_eq!(serialized_chars(&v), v.to_string().chars().count());
+    }
+
+    #[test]
+    fn compact_len_matches_value_serialization() {
+        for text in [
+            r#"{"a": [1, -2, 3.5, 1e3, 0.1, true, false, null], "b\"q": "tab\there\u0001\u00e9"}"#,
+            r#"[ ]"#,
+            r#"{ }"#,
+            r#""\ud83d\ude00 \\ / \b\f\n\r""#,
+            r#"18446744073709551615"#,
+            r#"{"nested": {"x": [{"y": "z"}, []]}}"#,
+        ] {
+            let CompactLen(n) = serde_json::from_str(text).unwrap();
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(n, value.to_string().chars().count(), "{text}");
+            assert_eq!(n, serialized_chars(&value), "{text}");
+        }
     }
 
     #[test]

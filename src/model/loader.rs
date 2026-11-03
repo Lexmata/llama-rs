@@ -9191,6 +9191,12 @@ mod plan_tests {
 
         struct Flag(Arc<AtomicBool>);
         impl tracing::Subscriber for Flag {
+            fn register_callsite(
+                &self,
+                _: &'static tracing::Metadata<'static>,
+            ) -> tracing::subscriber::Interest {
+                tracing::subscriber::Interest::always()
+            }
             fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
                 true
             }
@@ -9224,6 +9230,10 @@ mod plan_tests {
         let flag = Arc::new(AtomicBool::new(false));
         let (_dir, gguf) = write_tiny_qwen4exp_gguf(4, 4);
         let _ = tracing::subscriber::with_default(Flag(flag.clone()), || {
+            // Another test thread can register the warning's callsite while
+            // no subscriber is interested, caching `Interest::never`; rebuild
+            // the cache with this scoped subscriber installed.
+            tracing::callsite::rebuild_interest_cache();
             ModelLoader::parse_config(&gguf, &Architecture::Qwen4Exp).unwrap()
         });
         assert!(

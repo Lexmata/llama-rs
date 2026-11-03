@@ -84,9 +84,9 @@ pub use hf_config::{HfConfig, RopeScalingConfig};
 pub use kv_quantized::{KVCacheFormat, QuantizedKVCache};
 pub use kv_turboquant::TurboQuantKVCache;
 pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
-pub use llama::LlamaModel;
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
+pub use llama::{LlamaModel, recurrent_config_for};
 pub(crate) use loader::resolve_deepseek4_arch;
 pub use loader::{
     HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
@@ -467,32 +467,112 @@ fn next_sequence_id() -> u64 {
 }
 
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
-    if let Some(ref layer_configs) = config.attention_layer_configs {
-        let kv_mapping = config
-            .kv_source_layer
-            .clone()
-            .unwrap_or_else(|| (0..config.num_layers).collect());
-        KVCache::new_heterogeneous(layer_configs, config.max_seq_len, kv_mapping)
-    } else {
-        KVCache::with_value_dim(
-            config.num_layers,
-            config.num_kv_heads,
-            config.max_seq_len,
-            config.key_length,
-            config.value_length,
-        )
+    build_kv_cache_skipping(config, &[])
+}
+
+/// KV source slot of each layer: `config.kv_source_layer` when the model
+/// shares KV between layers, else the identity.
+fn kv_slot_mapping(config: &ModelConfig) -> Vec<usize> {
+    match (&config.attention_layer_configs, &config.kv_source_layer) {
+        (Some(_), Some(mapping)) => mapping.clone(),
+        _ => (0..config.num_layers).collect(),
     }
 }
 
-/// Build the generic KV cache, or an empty one when `allocate` is false.
+/// `(num_kv_heads, key_dim, value_dim)` of the cache slot layer `i` owns, or
+/// `None` when it allocates nothing: it reads another layer's slot, or
+/// `skip[i]` says it never touches the KV cache (a recurrent layer).
+///
+/// The one place KV geometry is decided, shared by
+/// [`build_kv_cache_skipping`] and [`kv_cache_bytes`] so an allocation and
+/// its estimate cannot drift apart.
+fn kv_slot_dims(
+    config: &ModelConfig,
+    mapping: &[usize],
+    skip: &[bool],
+    i: usize,
+) -> Option<(usize, usize, usize)> {
+    if skip.get(i).copied().unwrap_or(false) || mapping.get(i).copied() != Some(i) {
+        return None;
+    }
+    match config.attention_layer_configs {
+        // Heterogeneous layers size V with the layer's head_dim.
+        Some(ref layers) => layers
+            .get(i)
+            .map(|l| (l.num_kv_heads, l.head_dim, l.head_dim)),
+        None => Some((config.num_kv_heads, config.key_length, config.value_length)),
+    }
+}
+
+/// Bytes of the f32 KV cache [`build_kv_cache_skipping`] allocates for
+/// `config` with the same `skip` mask.
+pub fn kv_cache_bytes(config: &ModelConfig, skip: &[bool]) -> u64 {
+    let mapping = kv_slot_mapping(config);
+    let layers = config
+        .attention_layer_configs
+        .as_ref()
+        .map_or(config.num_layers, Vec::len);
+    (0..layers)
+        .filter_map(|i| kv_slot_dims(config, &mapping, skip, i))
+        .map(|(heads, k, v)| (heads * (k + v)) as u64 * config.max_seq_len as u64 * 4)
+        .sum()
+}
+
+/// Build the generic KV cache, giving layers marked in `skip` (and layers
+/// that share another layer's slot) a zero-length placeholder instead of a
+/// `[num_kv_heads, max_seq_len, dim]` buffer.
+fn build_kv_cache_skipping(config: &ModelConfig, skip: &[bool]) -> KVCache {
+    use crate::tensor::DType;
+
+    let mapping = kv_slot_mapping(config);
+    let layers = config
+        .attention_layer_configs
+        .as_ref()
+        .map_or(config.num_layers, Vec::len);
+    let seq = config.max_seq_len;
+    let (k_cache, v_cache): (Vec<Tensor>, Vec<Tensor>) = (0..layers)
+        .map(|i| match kv_slot_dims(config, &mapping, skip, i) {
+            Some((heads, k, v)) => (
+                Tensor::zeros(vec![heads, seq, k], DType::F32),
+                Tensor::zeros(vec![heads, seq, v], DType::F32),
+            ),
+            None => (
+                Tensor::zeros(vec![0], DType::F32),
+                Tensor::zeros(vec![0], DType::F32),
+            ),
+        })
+        .unzip();
+    let (num_kv_heads, head_dim) = match config.attention_layer_configs {
+        Some(ref l) if !l.is_empty() => (l[0].num_kv_heads, l[0].head_dim),
+        _ => (config.num_kv_heads, config.key_length),
+    };
+    KVCache {
+        k_cache,
+        v_cache,
+        seq_len: 0,
+        max_seq_len: seq,
+        num_kv_heads,
+        head_dim,
+        num_layers: layers,
+        kv_source_layer: mapping,
+    }
+}
+
+/// Build the generic KV cache for a model with recurrent layers, or an
+/// empty one when `allocate` is false.
 ///
 /// `allocate == false` is the Qwen4Exp case: the model owns its attention
 /// state (`qwen4exp_state`) and never reads `ctx.kv_cache`, so nothing is
 /// allocated (the real geometry would otherwise reserve ~100 GB). When true,
-/// the cache is sized from `config` exactly as [`build_kv_cache`] does.
-fn build_kv_cache_with_layers(config: &ModelConfig, allocate: bool) -> KVCache {
+/// recurrent layers (`is_recurrent[i]`) get a placeholder: they keep their
+/// state in `recurrent_state` and never read their KV slot.
+fn build_kv_cache_with_layers(
+    config: &ModelConfig,
+    is_recurrent: &[bool],
+    allocate: bool,
+) -> KVCache {
     if allocate {
-        build_kv_cache(config)
+        build_kv_cache_skipping(config, is_recurrent)
     } else {
         KVCache::new(0, config.num_kv_heads, 0, config.key_length)
     }
@@ -570,7 +650,7 @@ impl InferenceContext {
     /// [`new_with_recurrent_no_kv`](Self::new_with_recurrent_no_kv) instead.
     pub fn new_no_kv(config: &ModelConfig, backend: Arc<dyn Backend>) -> Self {
         Self {
-            kv_cache: build_kv_cache_with_layers(config, false),
+            kv_cache: build_kv_cache_with_layers(config, &[], false),
             backend,
             position: 0,
             recurrent_state: None,
@@ -617,7 +697,7 @@ impl InferenceContext {
         allocate_kv: bool,
     ) -> Self {
         Self {
-            kv_cache: build_kv_cache_with_layers(config, allocate_kv),
+            kv_cache: build_kv_cache_with_layers(config, is_recurrent, allocate_kv),
             backend,
             position: 0,
             recurrent_state: Some(RecurrentState::new(config.num_layers, is_recurrent, rc)),
@@ -854,6 +934,66 @@ mod tests {
         assert_eq!(ctx.kv_cache.num_layers, 3);
         assert_eq!(ctx.kv_cache.k_cache.len(), 3);
         assert!(ctx.recurrent_state.is_some());
+        // Only the attention layer owns a buffer; recurrent layers get a
+        // placeholder, since they never read their KV slot.
+        let numel = |t: &Tensor| t.shape().iter().product::<usize>();
+        assert_eq!(numel(&ctx.kv_cache.k_cache[0]), 0);
+        assert_eq!(numel(&ctx.kv_cache.k_cache[1]), 2 * 8 * 4);
+        assert_eq!(numel(&ctx.kv_cache.v_cache[2]), 0);
+        let allocated: u64 = ctx
+            .kv_cache
+            .k_cache
+            .iter()
+            .chain(&ctx.kv_cache.v_cache)
+            .map(|t| t.data().len() as u64)
+            .sum();
+        assert_eq!(kv_cache_bytes(&config, &[true, false, true]), allocated);
+    }
+
+    #[test]
+    fn kv_cache_bytes_matches_allocation_for_every_layout() {
+        let sum = |c: &KVCache| -> u64 {
+            c.k_cache
+                .iter()
+                .chain(&c.v_cache)
+                .map(|t| t.data().len() as u64)
+                .sum()
+        };
+        // Homogeneous with distinct K/V widths.
+        let config = ModelConfig {
+            num_layers: 4,
+            num_kv_heads: 2,
+            max_seq_len: 16,
+            key_length: 8,
+            value_length: 6,
+            ..Default::default()
+        };
+        for skip in [&[][..], &[false, true, false, true][..]] {
+            assert_eq!(
+                kv_cache_bytes(&config, skip),
+                sum(&build_kv_cache_skipping(&config, skip))
+            );
+        }
+        assert_eq!(kv_cache_bytes(&config, &[]), 4 * 2 * (8 + 6) * 16 * 4);
+        // Heterogeneous with a shared slot.
+        let layer = |heads, dim| AttentionLayerConfig {
+            layer_type: AttentionLayerType::Global,
+            head_dim: dim,
+            num_kv_heads: heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: dim,
+            sliding_window: 0,
+        };
+        let config = ModelConfig {
+            num_layers: 3,
+            max_seq_len: 16,
+            attention_layer_configs: Some(vec![layer(2, 8), layer(1, 4), layer(2, 8)]),
+            kv_source_layer: Some(vec![0, 1, 0]),
+            ..Default::default()
+        };
+        let built = build_kv_cache_skipping(&config, &[]);
+        assert_eq!(kv_cache_bytes(&config, &[]), sum(&built));
+        assert_eq!(kv_cache_bytes(&config, &[]), (2 * 16 + 4 * 2) * 16 * 4);
     }
 
     /// Qwen4Exp owns its attention state (`qwen4exp_state`); the generic KV

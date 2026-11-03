@@ -16,7 +16,8 @@ use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
 use crate::model::{
-    InferenceContext, LlamaModel, Model, ModelConfig, ModelSource, build_llama_model,
+    InferenceContext, LlamaModel, Model, ModelSource, build_llama_model, kv_cache_bytes,
+    recurrent_config_for,
 };
 use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader};
 use crate::tokenizer::Tokenizer;
@@ -298,32 +299,38 @@ pub fn effective_max_seq_len(requested: usize, model_max: usize) -> Result<usize
     Ok(effective)
 }
 
-/// Bytes of the f32 KV cache a CPU [`InferenceContext`] for `config`
-/// allocates up front (K and V for every cache slot at `max_seq_len`).
-pub fn cpu_context_bytes(config: &ModelConfig) -> u64 {
-    let seq = config.max_seq_len as u64;
-    let per_token: u64 = match config.attention_layer_configs {
-        Some(ref layers) => {
-            let owns = |i: usize| {
-                config
-                    .kv_source_layer
-                    .as_ref()
-                    .is_none_or(|m| m.get(i).copied() == Some(i))
-            };
-            layers
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| owns(*i))
-                .map(|(_, l)| 2 * (l.num_kv_heads * l.head_dim) as u64)
-                .sum()
+/// Bytes a CPU [`InferenceContext`] for `source` allocates up front: the
+/// f32 KV cache for every attention layer at `max_seq_len`, plus the
+/// conv/SSM state of every recurrent layer.
+///
+/// Layer kinds come from tensor metadata, the same test the layer builder
+/// applies (`attn_q`, or `attn_qkv` without SSM hyperparameters, means
+/// attention), so nothing is loaded; the sizes come from the helpers the
+/// context itself is allocated with.
+pub fn cpu_context_bytes(source: &dyn ModelSource) -> Result<u64, JevError> {
+    let config = source.config();
+    let has = |name: String| {
+        source
+            .has_tensor(&name)
+            .map_err(|e| load_err(format!("base model: {e}")))
+    };
+    let mut recurrent = Vec::with_capacity(config.num_layers);
+    for i in 0..config.num_layers {
+        let attention = has(format!("blk.{i}.attn_q.weight"))?
+            || (!config.has_ssm() && has(format!("blk.{i}.attn_qkv.weight"))?);
+        recurrent.push(!attention);
+    }
+    let state = match recurrent_config_for(config, source.architecture()) {
+        Some(rc) if recurrent.iter().any(|&r| r) => {
+            recurrent.iter().filter(|&&r| r).count() as u64 * rc.layer_state_bytes()
         }
-        None => {
-            config.num_layers as u64
-                * config.num_kv_heads as u64
-                * (config.key_length + config.value_length) as u64
+        _ => {
+            // No recurrent state is built, so every layer keeps its KV slot.
+            recurrent.fill(false);
+            0
         }
     };
-    per_token * seq * 4
+    Ok(kv_cache_bytes(config, &recurrent) + state)
 }
 
 /// Estimated host RAM, in bytes, for the CPU backbone weights of the
@@ -536,7 +543,7 @@ impl JevRuntime {
         let max_seq_len = effective_max_seq_len(opts.max_seq_len, loader.config().max_seq_len)?;
         loader.config_mut().max_seq_len = max_seq_len;
         if !opts.use_gpu {
-            let required = estimate_cpu_footprint(dir)? + cpu_context_bytes(loader.config());
+            let required = estimate_cpu_footprint(dir)? + cpu_context_bytes(&loader)?;
             check_host_ram(required, available_host_ram())?;
         }
         let hidden_size = loader.config().hidden_size;
@@ -743,20 +750,35 @@ mod tests {
     }
 
     #[test]
-    fn cpu_context_bytes_matches_the_allocated_kv_cache() {
+    fn cpu_context_bytes_matches_the_allocated_context() {
         let mut loader = SafeTensorsLoader::load(&fixture()).unwrap();
         loader.config_mut().max_seq_len = 2048;
+        let estimate = cpu_context_bytes(&loader).unwrap();
         let model = build_llama_model(&loader).unwrap();
         let ctx = model.create_context(Arc::new(CpuBackend::new()));
-        let allocated: u64 = ctx
+        let kv: u64 = ctx
             .kv_cache
             .k_cache
             .iter()
             .chain(&ctx.kv_cache.v_cache)
             .map(|t| t.data().len() as u64)
             .sum();
-        assert!(allocated > 0);
-        assert_eq!(cpu_context_bytes(model.config()), allocated);
+        let state: u64 = ctx
+            .recurrent_state
+            .as_ref()
+            .expect("Qwen3.5 fixture has DeltaNet layers")
+            .states
+            .iter()
+            .flatten()
+            .map(|s| match s {
+                crate::model::RecurrentLayerState::DeltaNet(d) => {
+                    (d.conv_state.len() + d.ssm_state.len()) as u64 * 4
+                }
+                other => panic!("unexpected recurrent state {other:?}"),
+            })
+            .sum();
+        assert!(kv > 0 && state > 0);
+        assert_eq!(estimate, kv + state);
     }
 
     #[test]

@@ -230,7 +230,10 @@ pub struct ServerSection {
     pub max_concurrent: usize,
 
     /// Requests allowed to wait for a slot before the server answers 429.
-    pub max_queue_depth: usize,
+    /// `None` (key absent) means the mode's own default: [`DEFAULT_MAX_QUEUE_DEPTH`]
+    /// for the chat server, 8 in Jev mode. `0` means the same as absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_queue_depth: Option<usize>,
 }
 
 impl Default for ServerSection {
@@ -242,7 +245,7 @@ impl Default for ServerSection {
             rag_config: None,
             distributed: None,
             max_concurrent: DEFAULT_MAX_CONCURRENT,
-            max_queue_depth: DEFAULT_MAX_QUEUE_DEPTH,
+            max_queue_depth: None,
         }
     }
 }
@@ -340,9 +343,9 @@ pub const DEFAULT_CONFIG_PATHS: &[&str] =
 /// and three literals drift.
 pub const DEFAULT_MAX_CONCURRENT: usize = 1;
 
-/// Requests allowed to wait for a slot before the server answers 429 when
-/// nothing says otherwise. Shared by [`ServerSection::default`], the embedded
-/// TOML template and [`resolve_max_queue_depth`].
+/// Requests allowed to wait for a slot before the chat server answers 429
+/// when nothing says otherwise. Stated in the embedded TOML template and
+/// applied by [`resolve_max_queue_depth`].
 pub const DEFAULT_MAX_QUEUE_DEPTH: usize = 64;
 
 impl Config {
@@ -568,29 +571,27 @@ pub fn resolve_max_concurrent(cli_value: Option<usize>, cfg: &Config) -> usize {
 /// cannot start immediately. Like [`resolve_max_concurrent`], the only owner
 /// of that fallback.
 pub fn resolve_max_queue_depth(cli_value: Option<usize>, cfg: &Config) -> usize {
-    match cli_value.unwrap_or(cfg.server.max_queue_depth) {
-        0 => DEFAULT_MAX_QUEUE_DEPTH,
-        n => n,
+    queue_depth_or(cli_value, cfg, DEFAULT_MAX_QUEUE_DEPTH)
+}
+
+/// `--max-queue-depth`, else `[server].max_queue_depth`, else `default`;
+/// `0` from either source also means `default`.
+fn queue_depth_or(cli_value: Option<usize>, cfg: &Config, default: usize) -> usize {
+    match cli_value.or(cfg.server.max_queue_depth) {
+        None | Some(0) => default,
+        Some(n) => n,
     }
 }
 
-/// Resolve the Jev-mode wait queue depth: `--max-queue-depth` as given,
-/// else `[server].max_queue_depth` when it is set to something other than
-/// `0` or the chat default [`DEFAULT_MAX_QUEUE_DEPTH`] (which the generated
-/// config template writes out, so it cannot mean "chosen for Jev"), else
-/// `jev_default`.
+/// Resolve the Jev-mode wait queue depth with the same precedence and
+/// zero-means-default rule as [`resolve_max_queue_depth`], but with Jev's
+/// own default (`jev_default`) when neither the flag nor the config sets it.
 pub fn resolve_jev_queue_depth(
     cli_value: Option<usize>,
     cfg: &Config,
     jev_default: usize,
 ) -> usize {
-    if let Some(n) = cli_value {
-        return n;
-    }
-    match cfg.server.max_queue_depth {
-        0 | DEFAULT_MAX_QUEUE_DEPTH => jev_default,
-        n => n,
-    }
+    queue_depth_or(cli_value, cfg, jev_default)
 }
 
 /// Return the first default config file that exists on disk — the file
@@ -699,7 +700,8 @@ port = 8080
 max_concurrent = 1
 
 # Requests allowed to wait for a slot before the server answers 429.
-max_queue_depth = 64
+# Unset, the chat server uses 64 and `llama-rs-server --jev` uses 8.
+# max_queue_depth = 64
 
 # PostgreSQL/pgvector URL for RAG (requires `rag` feature)
 # Also: RAG_DATABASE_URL
@@ -796,11 +798,11 @@ mod tests {
     fn max_queue_depth_layers_flag_over_config_and_treats_zero_as_the_default() {
         let mut cfg = Config::default();
         assert_eq!(resolve_max_queue_depth(None, &cfg), 64);
-        cfg.server.max_queue_depth = 8;
+        cfg.server.max_queue_depth = Some(8);
         assert_eq!(resolve_max_queue_depth(None, &cfg), 8);
         assert_eq!(resolve_max_queue_depth(Some(16), &cfg), 16);
         // Zero would 429 every request that cannot start immediately.
-        cfg.server.max_queue_depth = 0;
+        cfg.server.max_queue_depth = Some(0);
         assert_eq!(resolve_max_queue_depth(None, &cfg), 64);
         assert_eq!(resolve_max_queue_depth(Some(0), &cfg), 64);
     }
@@ -809,14 +811,27 @@ mod tests {
     fn jev_queue_depth_honours_flag_then_a_chosen_config_value() {
         let mut cfg = Config::default();
         assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 8);
-        cfg.server.max_queue_depth = 2;
+        cfg.server.max_queue_depth = Some(2);
         assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 2);
         assert_eq!(resolve_jev_queue_depth(Some(5), &cfg, 8), 5);
-        assert_eq!(resolve_jev_queue_depth(Some(0), &cfg, 8), 0);
-        cfg.server.max_queue_depth = 0;
+        // Zero means "the default" from either source, as in chat mode.
+        assert_eq!(resolve_jev_queue_depth(Some(0), &cfg, 8), 8);
+        cfg.server.max_queue_depth = Some(0);
         assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 8);
-        cfg.server.max_queue_depth = DEFAULT_MAX_QUEUE_DEPTH;
-        assert_eq!(resolve_jev_queue_depth(None, &cfg, 8), 8);
+        // A config value equal to the chat default is still a choice.
+        cfg.server.max_queue_depth = Some(DEFAULT_MAX_QUEUE_DEPTH);
+        assert_eq!(
+            resolve_jev_queue_depth(None, &cfg, 8),
+            DEFAULT_MAX_QUEUE_DEPTH
+        );
+        // The shipped template leaves the key unset.
+        let parsed: Config = toml::from_str(example_config()).unwrap();
+        assert_eq!(parsed.server.max_queue_depth, None);
+        assert_eq!(resolve_jev_queue_depth(None, &parsed, 8), 8);
+        assert_eq!(
+            resolve_max_queue_depth(None, &parsed),
+            DEFAULT_MAX_QUEUE_DEPTH
+        );
     }
 
     #[test]
@@ -824,7 +839,7 @@ mod tests {
         let cfg = Config::default();
         assert_eq!(cfg.server.distributed, None);
         assert_eq!(cfg.server.max_concurrent, DEFAULT_MAX_CONCURRENT);
-        assert_eq!(cfg.server.max_queue_depth, DEFAULT_MAX_QUEUE_DEPTH);
+        assert_eq!(resolve_max_queue_depth(None, &cfg), DEFAULT_MAX_QUEUE_DEPTH);
 
         // Omitted keys deserialize to the same values, so an existing config
         // file cannot start serving a cluster (or a different concurrency)
@@ -837,7 +852,11 @@ port = 9001
         .unwrap();
         assert!(parsed.server.distributed.is_none());
         assert_eq!(parsed.server.max_concurrent, DEFAULT_MAX_CONCURRENT);
-        assert_eq!(parsed.server.max_queue_depth, DEFAULT_MAX_QUEUE_DEPTH);
+        assert_eq!(parsed.server.max_queue_depth, None);
+        assert_eq!(
+            resolve_max_queue_depth(None, &parsed),
+            DEFAULT_MAX_QUEUE_DEPTH
+        );
     }
 
     #[test]
@@ -1081,6 +1100,6 @@ max_queue_depth = 128
             Some("/etc/llama-rs/cluster.toml")
         );
         assert_eq!(parsed.server.max_concurrent, 3);
-        assert_eq!(parsed.server.max_queue_depth, 128);
+        assert_eq!(parsed.server.max_queue_depth, Some(128));
     }
 }
