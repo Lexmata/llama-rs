@@ -49,13 +49,15 @@ impl RoleArg {
 #[command(version)]
 struct Cli {
     /// Path to the GGUF model file (not used with `--jev`)
-    #[arg(required_unless_present = "jev")]
+    #[arg(required_unless_present = "jev", conflicts_with = "jev")]
     model: Option<String>,
 
     /// Serve the Jev-compatible `POST /v1/systemone` classification endpoint
     /// instead of the chat API. Optional value: a Hugging Face repo id or a
-    /// local model directory [default: autotrust/JEV-9B]. `--gpu` and
-    /// `--ctx-len` apply; only `/v1/systemone` and `/health` are served.
+    /// local model directory [default: autotrust/JEV-9B]. `--gpu`,
+    /// `--ctx-len` and `--max-queue-depth` (requests waiting behind the one
+    /// running, default 8) apply; only `/v1/systemone` and `/health` are
+    /// served. Cannot be combined with a positional MODEL.
     #[arg(
         long,
         value_name = "REPO_OR_DIR",
@@ -137,6 +139,8 @@ struct Cli {
 fn main() {
     llama_rs::logging::install_tracing();
     let cli = Cli::parse();
+    // Taken before any field is moved out of `cli` below.
+    let jev_ignored = jev_ignored_flags(&cli);
 
     // Config layering: an explicit --config/LLAMA_CONFIG that fails to load is
     // fatal; without an explicit path, fall back to built-in defaults exactly
@@ -255,14 +259,25 @@ fn main() {
 
     // Jev mode serves only the SystemOne route from its own runtime.
     if let Some(source) = cli.jev.clone() {
-        let max_ctx = cli.dist.ctx_len.unwrap_or(0);
-        if let Err(e) = run_jev(
+        let ignored = jev_ignored;
+        if !ignored.is_empty() {
+            eprintln!(
+                "Warning: {} {} ignored with --jev (Jev mode serves one classifier \
+                 request at a time and only /v1/systemone and /health)",
+                ignored.join(", "),
+                if ignored.len() == 1 { "is" } else { "are" }
+            );
+        }
+        if let Err(e) = run_jev(JevRunOptions {
             source,
-            &host,
+            host: &host,
             port,
-            max_ctx,
-            resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
-        ) {
+            max_context_len: resolve_ctx_len(cli.dist.ctx_len, &cfg),
+            max_waiting: cli
+                .max_queue_depth
+                .unwrap_or(llama_rs::server::jev::DEFAULT_JEV_QUEUE_DEPTH),
+            use_gpu: resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
+        }) {
             eprintln!("Error: {e}");
             std::process::exit(1);
         }
@@ -279,7 +294,7 @@ fn main() {
 
     // `--ctx-len` wins over `[generation].max_context_len` on BOTH paths;
     // reading only the config here dropped the flag on a local server.
-    let max_context_len = cli.dist.ctx_len.unwrap_or(cfg.generation.max_context_len);
+    let max_context_len = resolve_ctx_len(cli.dist.ctx_len, &cfg);
 
     // A cluster role replaces the local server entirely: the gateway owns the
     // HTTP surface, the worker owns only the peer gRPC service. `standalone`
@@ -361,26 +376,109 @@ fn main() {
     }
 }
 
-/// Serve the Jev `SystemOne` endpoint. The model loads before the listener
-/// binds; see `llama_rs::server::run_server`.
-#[allow(clippy::field_reassign_with_default)]
-fn run_jev(
+/// `--ctx-len` if given, else `[generation].max_context_len` (0 = the
+/// mode's default). Shared by the chat and Jev paths so both honour the
+/// config file the same way.
+fn resolve_ctx_len(flag: Option<usize>, cfg: &Config) -> usize {
+    flag.unwrap_or(cfg.generation.max_context_len)
+}
+
+/// Flags the operator typed that Jev mode does not use. Jev runs one
+/// request at a time on its own runtime (so `--max-concurrent` has no
+/// effect), never streams experts or applies DSA, and serves no RAG or
+/// cluster surface.
+fn jev_ignored_flags(cli: &Cli) -> Vec<&'static str> {
+    let mut ignored = Vec::new();
+    if cli.max_concurrent.is_some() {
+        ignored.push("--max-concurrent");
+    }
+    ignored.extend(cli.dist.cluster_only_flags());
+    #[cfg(feature = "rag")]
+    {
+        if cli.rag_database_url.is_some() {
+            ignored.push("--rag-database-url");
+        }
+        if cli.rag_config.is_some() {
+            ignored.push("--rag-config");
+        }
+    }
+    #[cfg(feature = "cluster")]
+    {
+        if cli.role.is_some() {
+            ignored.push("--role");
+        }
+        if cli.cluster_peer_port.is_some() {
+            ignored.push("--cluster-peer-port");
+        }
+        if !cli.cluster_seed.is_empty() {
+            ignored.push("--cluster-seed");
+        }
+        if cli.cluster_secret.is_some() {
+            ignored.push("--cluster-secret");
+        }
+    }
+    ignored
+}
+
+/// Everything `run_jev` needs.
+struct JevRunOptions<'a> {
     source: String,
-    host: &str,
+    host: &'a str,
     port: u16,
     max_context_len: usize,
+    max_waiting: usize,
     use_gpu: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+}
+
+/// Serve the Jev `SystemOne` endpoint. The model loads (downloading on first
+/// use) before the listener binds; each milestone is printed to stderr so a
+/// multi-minute first start is visible at the default log level.
+#[allow(clippy::field_reassign_with_default)]
+fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    use llama_rs::server::jev::{jev_load_options, load_jev_state, serve_jev};
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
     let mut server_config = llama_rs::server::ServerConfig::default();
-    server_config.host = host.to_string();
-    server_config.port = port;
-    server_config.max_context_len = max_context_len;
-    server_config.use_gpu = use_gpu;
-    server_config.jev = Some(source);
-    rt.block_on(async { llama_rs::server::run_server(server_config).await })
+    server_config.host = o.host.to_string();
+    server_config.port = o.port;
+    server_config.max_context_len = o.max_context_len;
+    server_config.max_queue_depth = o.max_waiting;
+    server_config.use_gpu = o.use_gpu;
+    server_config.jev = Some(o.source.clone());
+    let mut opts = jev_load_options(&server_config);
+    opts.show_progress = true;
+
+    let local = std::path::Path::new(&o.source).is_dir();
+    eprintln!(
+        "Jev: loading {}{} on {} (context {})",
+        o.source,
+        if local {
+            ""
+        } else {
+            " (downloading from Hugging Face unless cached)"
+        },
+        if o.use_gpu { "GPU" } else { "CPU" },
+        opts.max_seq_len
+    );
+    let start = std::time::Instant::now();
+    rt.block_on(async {
+        let state = load_jev_state(o.source, opts, o.max_waiting).await?;
+        eprintln!(
+            "Jev: model {} loaded in {:.1}s",
+            state.model_id,
+            start.elapsed().as_secs_f64()
+        );
+        serve_jev(state, &server_config, |addr| {
+            eprintln!(
+                "Jev: listening on http://{addr} (POST /v1/systemone, GET /health; \
+                 up to {} queued requests)",
+                o.max_waiting
+            );
+        })
+        .await
+    })
 }
 
 /// Resolve the RAG database URL by precedence: `--rag-database-url` flag,
@@ -932,5 +1030,50 @@ mod jev_cli_tests {
     fn model_required_without_jev() {
         assert!(Cli::try_parse_from(["llama-rs-server"]).is_err());
         assert!(Cli::try_parse_from(["llama-rs-server", "m.gguf"]).is_ok());
+    }
+
+    #[test]
+    fn jev_conflicts_with_positional_model() {
+        assert!(Cli::try_parse_from(["llama-rs-server", "m.gguf", "--jev"]).is_err());
+        assert!(
+            Cli::try_parse_from(["llama-rs-server", "m.gguf", "--jev", "autotrust/JEV-9B"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn jev_ignored_flags_are_named() {
+        let cli = Cli::try_parse_from(["llama-rs-server", "--jev"]).expect("parse");
+        assert!(super::jev_ignored_flags(&cli).is_empty());
+        let cli = Cli::try_parse_from([
+            "llama-rs-server",
+            "--jev",
+            "--max-concurrent",
+            "4",
+            "--streaming",
+            "--max-queue-depth",
+            "3",
+            "--gpu",
+            "--ctx-len",
+            "4096",
+        ])
+        .expect("parse");
+        let ignored = super::jev_ignored_flags(&cli);
+        assert!(ignored.contains(&"--max-concurrent"), "{ignored:?}");
+        assert!(ignored.contains(&"--streaming"), "{ignored:?}");
+        // Flags Jev does use are never reported.
+        for used in ["--max-queue-depth", "--gpu", "--ctx-len"] {
+            assert!(!ignored.contains(&used), "{used} in {ignored:?}");
+        }
+    }
+
+    #[test]
+    fn ctx_len_flag_wins_then_config() {
+        let mut cfg = llama_rs::config::Config::default();
+        cfg.generation.max_context_len = 4096;
+        assert_eq!(super::resolve_ctx_len(Some(1536), &cfg), 1536);
+        assert_eq!(super::resolve_ctx_len(None, &cfg), 4096);
+        cfg.generation.max_context_len = 0;
+        assert_eq!(super::resolve_ctx_len(None, &cfg), 0);
     }
 }
