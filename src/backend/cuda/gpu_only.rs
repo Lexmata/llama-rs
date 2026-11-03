@@ -3948,251 +3948,31 @@ mod tests {
     use super::*;
     use crate::gguf::{GgmlType, GgufBuilder, MetadataValue, TensorToWrite};
     use crate::model::Model;
-
-    /// Deterministic weights in `[-scale, scale]`.
-    fn seeded(n: usize, seed: u64, scale: f32) -> Vec<u8> {
-        let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
-        let mut out = Vec::with_capacity(n * 4);
-        for _ in 0..n {
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            let u = (s >> 40) as f32 / (1u64 << 24) as f32;
-            out.extend_from_slice(&((u * 2.0 - 1.0) * scale).to_le_bytes());
-        }
-        out
-    }
-
-    /// Tiny F32 LLaMA GGUF with separate per-head key and value lengths:
-    /// Q/K heads are `kl` wide, V heads are `vl` wide.
-    fn write_llama_kv_gguf(path: &std::path::Path, kl: usize, vl: usize) {
-        let hidden = 32usize;
-        let heads = 4usize;
-        let kv_heads = 2usize;
-        let ff = 48usize;
-        let vocab = 64usize;
-        let layers = 2usize;
-        let u = |v: usize| MetadataValue::Uint32(v as u32);
-        let mut b = GgufBuilder::new()
-            .architecture("llama")
-            .metadata("llama.embedding_length", u(hidden))
-            .metadata("llama.context_length", u(64))
-            .metadata("llama.block_count", u(layers))
-            .metadata("llama.feed_forward_length", u(ff))
-            .metadata("llama.attention.head_count", u(heads))
-            .metadata("llama.attention.head_count_kv", u(kv_heads))
-            .metadata("llama.attention.key_length", u(kl))
-            .metadata("llama.attention.value_length", u(vl))
-            .metadata("llama.rope.dimension_count", u(kl))
-            .metadata(
-                "llama.attention.layer_norm_rms_epsilon",
-                MetadataValue::Float32(1e-5),
-            )
-            .metadata("llama.rope.freq_base", MetadataValue::Float32(10000.0));
-        let mut seed = 1u64;
-        let mut add = |b: GgufBuilder, name: String, dims: Vec<u64>, scale: f32| {
-            seed += 1;
-            let n = dims.iter().product::<u64>() as usize;
-            b.tensor(TensorToWrite::new(
-                name,
-                dims,
-                GgmlType::F32,
-                seeded(n, seed, scale),
-            ))
-        };
-        let h = hidden as u64;
-        b = add(b, "token_embd.weight".into(), vec![h, vocab as u64], 1.0);
-        b = add(b, "output_norm.weight".into(), vec![h], 1.0);
-        b = add(b, "output.weight".into(), vec![h, vocab as u64], 0.3);
-        for l in 0..layers {
-            let p = format!("blk.{l}");
-            b = add(b, format!("{p}.attn_norm.weight"), vec![h], 1.0);
-            b = add(
-                b,
-                format!("{p}.attn_q.weight"),
-                vec![h, (heads * kl) as u64],
-                0.4,
-            );
-            b = add(
-                b,
-                format!("{p}.attn_k.weight"),
-                vec![h, (kv_heads * kl) as u64],
-                0.4,
-            );
-            b = add(
-                b,
-                format!("{p}.attn_v.weight"),
-                vec![h, (kv_heads * vl) as u64],
-                0.4,
-            );
-            b = add(
-                b,
-                format!("{p}.attn_output.weight"),
-                vec![(heads * vl) as u64, h],
-                0.3,
-            );
-            b = add(b, format!("{p}.ffn_norm.weight"), vec![h], 1.0);
-            b = add(b, format!("{p}.ffn_gate.weight"), vec![h, ff as u64], 0.3);
-            b = add(b, format!("{p}.ffn_up.weight"), vec![h, ff as u64], 0.3);
-            b = add(b, format!("{p}.ffn_down.weight"), vec![ff as u64, h], 0.3);
-        }
-        b.write_to_file(path).unwrap();
-    }
-
-    /// Raw little-endian F32 payload of `name` in the written GGUF.
-    fn gguf_f32(file: &crate::gguf::GgufFile, name: &str) -> Vec<f32> {
-        file.tensor_data(name)
-            .unwrap_or_else(|| panic!("missing {name}"))
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|b| f32::from_le_bytes(*b))
-            .collect()
-    }
-
-    /// `y[o] = sum_i w[o * inp + i] * x[i]` (GGUF `[inp, out]` weights).
-    fn host_linear(w: &[f32], x: &[f32], out: usize) -> Vec<f32> {
-        let inp = x.len();
-        (0..out)
-            .map(|o| {
-                w[o * inp..(o + 1) * inp]
-                    .iter()
-                    .zip(x)
-                    .map(|(a, b)| a * b)
-                    .sum()
-            })
-            .collect()
-    }
-
-    fn host_rms_norm(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
-        let ms = x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32;
-        let inv = 1.0 / (ms + eps).sqrt();
-        x.iter().zip(w).map(|(v, g)| v * inv * g).collect()
-    }
-
-    /// Independent host forward of the `write_llama_kv_gguf` model, written
-    /// from the LLaMA definition with separate key (`kl`) and value (`vl`)
-    /// head widths: per-token logits for `tokens`. Used as the oracle for
-    /// kl != vl, where the generic CPU model's single-width KV cache cannot
-    /// run; for kl == vl it is itself checked against the CPU model.
-    fn host_llama_kv_logits(path: &std::path::Path, tokens: &[u32]) -> Vec<Vec<f32>> {
-        let file = crate::gguf::GgufFile::open(path).unwrap();
-        let (hidden, heads, kv_heads, ff, vocab, layers) = (32usize, 4, 2, 48, 64, 2);
-        let meta = |k: &str| match file.data.metadata.get(k) {
-            Some(MetadataValue::Uint32(v)) => *v as usize,
-            other => panic!("{k}: {other:?}"),
-        };
-        let (kl, vl) = (
-            meta("llama.attention.key_length"),
-            meta("llama.attention.value_length"),
-        );
-        let eps = 1e-5f32;
-        let scale = 1.0 / (kl as f32).sqrt();
-        let group = heads / kv_heads;
-        let embd = gguf_f32(&file, "token_embd.weight");
-        let w = |n: &str| gguf_f32(&file, n);
-        let mut k_cache: Vec<Vec<Vec<f32>>> = vec![Vec::new(); layers];
-        let mut v_cache: Vec<Vec<Vec<f32>>> = vec![Vec::new(); layers];
-        let mut all = Vec::new();
-        for (pos, &t) in tokens.iter().enumerate() {
-            let t = t as usize;
-            let mut x = embd[t * hidden..(t + 1) * hidden].to_vec();
-            for l in 0..layers {
-                let p = format!("blk.{l}");
-                let xn = host_rms_norm(&x, &w(&format!("{p}.attn_norm.weight")), eps);
-                let mut q = host_linear(&w(&format!("{p}.attn_q.weight")), &xn, heads * kl);
-                let mut k = host_linear(&w(&format!("{p}.attn_k.weight")), &xn, kv_heads * kl);
-                let v = host_linear(&w(&format!("{p}.attn_v.weight")), &xn, kv_heads * vl);
-                // Normal (adjacent-pair) RoPE over the whole key width.
-                for i in 0..kl / 2 {
-                    let theta = pos as f32 / 10000f32.powf((2 * i) as f32 / kl as f32);
-                    let (sin, cos) = theta.sin_cos();
-                    for head in q.chunks_mut(kl).chain(k.chunks_mut(kl)) {
-                        let (a, b) = (head[2 * i], head[2 * i + 1]);
-                        head[2 * i] = a * cos - b * sin;
-                        head[2 * i + 1] = b * cos + a * sin;
-                    }
-                }
-                k_cache[l].push(k);
-                v_cache[l].push(v);
-                let mut attn = vec![0.0f32; heads * vl];
-                for h in 0..heads {
-                    let kvh = h / group;
-                    let qh = &q[h * kl..(h + 1) * kl];
-                    let scores: Vec<f32> = k_cache[l]
-                        .iter()
-                        .map(|kp| {
-                            let kh = &kp[kvh * kl..(kvh + 1) * kl];
-                            qh.iter().zip(kh).map(|(a, b)| a * b).sum::<f32>() * scale
-                        })
-                        .collect();
-                    let mx = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                    let e: Vec<f32> = scores.iter().map(|s| (s - mx).exp()).collect();
-                    let sum: f32 = e.iter().sum();
-                    for (j, vp) in v_cache[l].iter().enumerate() {
-                        let vh = &vp[kvh * vl..(kvh + 1) * vl];
-                        for d in 0..vl {
-                            attn[h * vl + d] += e[j] / sum * vh[d];
-                        }
-                    }
-                }
-                let o = host_linear(&w(&format!("{p}.attn_output.weight")), &attn, hidden);
-                for (xi, oi) in x.iter_mut().zip(&o) {
-                    *xi += oi;
-                }
-                let xn = host_rms_norm(&x, &w(&format!("{p}.ffn_norm.weight")), eps);
-                let g = host_linear(&w(&format!("{p}.ffn_gate.weight")), &xn, ff);
-                let u = host_linear(&w(&format!("{p}.ffn_up.weight")), &xn, ff);
-                let act: Vec<f32> = g
-                    .iter()
-                    .zip(&u)
-                    .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
-                    .collect();
-                let d = host_linear(&w(&format!("{p}.ffn_down.weight")), &act, hidden);
-                for (xi, di) in x.iter_mut().zip(&d) {
-                    *xi += di;
-                }
-            }
-            let xn = host_rms_norm(&x, &w("output_norm.weight"), eps);
-            all.push(host_linear(&w("output.weight"), &xn, vocab));
-        }
-        all
-    }
-
-    fn assert_logits_close(got: &[f32], want: &[f32], what: &str) {
-        assert_eq!(got.len(), want.len(), "{what}: logits length");
-        let max_diff = got
-            .iter()
-            .zip(want)
-            .fold(0f32, |m, (a, b)| m.max((a - b).abs()));
-        let ref_max = want.iter().fold(0f32, |m, v| m.max(v.abs()));
-        assert!(
-            max_diff <= 1e-3 * ref_max.max(1.0),
-            "{what}: max |got - want| = {max_diff:e} (ref max {ref_max})"
-        );
-    }
+    use crate::model::kv_dims_fixture::{
+        assert_logits_close, host_llama_kv_logits, seeded, write_llama_kv_gguf,
+    };
 
     /// Per-token logits from the GPU-only engine (per-token attention path)
-    /// match the host oracle at every position for the given key/value head
-    /// lengths. The oracle is checked against the CPU model when kl == vl.
+    /// and the CPU model match the host oracle at every position for the
+    /// given key/value head lengths.
     fn assert_gpu_logits_match_host(kl: usize, vl: usize) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("kv.gguf");
-        write_llama_kv_gguf(&path, kl, vl);
+        write_llama_kv_gguf(&path, kl, vl, None);
         let tokens: Vec<u32> = (0..12u32).map(|i| (i * 13 + 5) % 64).collect();
         let want = host_llama_kv_logits(&path, &tokens);
 
-        if kl == vl {
-            let cpu_model = crate::model::load_llama_model(&path).unwrap();
-            let mut ctx = cpu_model.create_context(Arc::new(CpuBackend::new()));
-            for (pos, &t) in tokens.iter().enumerate() {
-                let logits = cpu_model.forward(&[t], &mut ctx).unwrap();
-                assert_logits_close(
-                    logits.as_f32().unwrap(),
-                    &want[pos],
-                    &format!("host oracle vs CPU model, pos {pos}"),
-                );
-            }
+        // The CPU model is checked against the same oracle in
+        // `model::kv_dims_fixture`; here it is a second, independent witness.
+        let cpu_model = crate::model::load_llama_model(&path).unwrap();
+        let mut ctx = cpu_model.create_context(Arc::new(CpuBackend::new()));
+        for (pos, &t) in tokens.iter().enumerate() {
+            let logits = cpu_model.forward(&[t], &mut ctx).unwrap();
+            assert_logits_close(
+                logits.as_f32().unwrap(),
+                &want[pos],
+                &format!("kl={kl} vl={vl} host oracle vs CPU model, pos {pos}"),
+            );
         }
 
         let gpu_model = crate::model::load_llama_model(&path).unwrap();

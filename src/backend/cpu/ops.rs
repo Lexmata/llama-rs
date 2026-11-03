@@ -1479,6 +1479,10 @@ pub fn attention_cached(
     let head_dim = q_shape[2];
     let num_kv_heads = k_shape[0];
     let max_seq_len = k_shape[1];
+    // Value heads may be narrower or wider than query/key heads
+    // (`attention.value_length != attention.key_length`); the output has the
+    // value width.
+    let v_dim = v_cache.shape().get(2).copied().unwrap_or(head_dim);
 
     let num_queries_per_kv = num_heads / num_kv_heads;
 
@@ -1486,17 +1490,28 @@ pub fn attention_cached(
     let k_data = k_cache.as_f32()?;
     let v_data = v_cache.as_f32()?;
     let out_data = out.as_f32_mut()?;
+    if out_data.len() < num_heads * v_dim
+        || v_data.len() < num_kv_heads * max_seq_len * v_dim
+        || k_data.len() < num_kv_heads * max_seq_len * head_dim
+    {
+        return Err(BackendError::InvalidArgument(format!(
+            "attention_cached: buffers too small for {num_heads} heads, \
+             {num_kv_heads} kv heads x {max_seq_len} positions, key width {head_dim}, \
+             value width {v_dim}"
+        )));
+    }
 
-    let head_stride = max_seq_len * head_dim;
+    let k_head_stride = max_seq_len * head_dim;
+    let v_head_stride = max_seq_len * v_dim;
 
-    out_data[..num_heads * head_dim]
-        .par_chunks_mut(head_dim)
+    out_data[..num_heads * v_dim]
+        .par_chunks_mut(v_dim)
         .enumerate()
         .for_each(|(head, out_vec)| {
             let kv_head = head / num_queries_per_kv;
             let q_vec = &q_data[head * head_dim..(head + 1) * head_dim];
-            let k_base = kv_head * head_stride;
-            let v_base = kv_head * head_stride;
+            let k_base = kv_head * k_head_stride;
+            let v_base = kv_head * v_head_stride;
 
             let mut scores = vec![0.0f32; kv_len];
 
@@ -1511,8 +1526,7 @@ pub fn attention_cached(
             out_vec.fill(0.0);
             for (kv_pos, &score_val) in scores.iter().enumerate() {
                 if score_val > 1e-8 {
-                    let v_vec =
-                        &v_data[v_base + kv_pos * head_dim..v_base + kv_pos * head_dim + head_dim];
+                    let v_vec = &v_data[v_base + kv_pos * v_dim..v_base + kv_pos * v_dim + v_dim];
                     super::simd::axpy_f32(score_val, v_vec, out_vec);
                 }
             }

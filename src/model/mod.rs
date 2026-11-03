@@ -25,6 +25,8 @@ pub mod engram_consts;
 mod error;
 pub mod glm;
 pub mod hf_config;
+#[cfg(test)]
+pub(crate) mod kv_dims_fixture;
 mod kv_quantized;
 pub mod kv_turboquant;
 pub mod layers;
@@ -141,12 +143,27 @@ pub struct KVCache {
 }
 
 impl KVCache {
-    /// Create a new KV cache
+    /// Create a new KV cache whose key and value heads are both `head_dim`
+    /// wide.
     pub fn new(
         num_layers: usize,
         num_kv_heads: usize,
         max_seq_len: usize,
         head_dim: usize,
+    ) -> Self {
+        Self::with_value_dim(num_layers, num_kv_heads, max_seq_len, head_dim, head_dim)
+    }
+
+    /// Create a KV cache with key heads `head_dim` wide and value heads
+    /// `value_dim` wide (`attention.key_length` / `attention.value_length`).
+    /// Each layer's K cache is `[num_kv_heads, max_seq_len, head_dim]` and its
+    /// V cache `[num_kv_heads, max_seq_len, value_dim]`.
+    pub fn with_value_dim(
+        num_layers: usize,
+        num_kv_heads: usize,
+        max_seq_len: usize,
+        head_dim: usize,
+        value_dim: usize,
     ) -> Self {
         use crate::tensor::DType;
 
@@ -155,7 +172,7 @@ impl KVCache {
             .collect();
 
         let v_cache: Vec<Tensor> = (0..num_layers)
-            .map(|_| Tensor::zeros(vec![num_kv_heads, max_seq_len, head_dim], DType::F32))
+            .map(|_| Tensor::zeros(vec![num_kv_heads, max_seq_len, value_dim], DType::F32))
             .collect();
 
         Self {
@@ -271,29 +288,22 @@ impl KVCache {
                 continue;
             }
 
-            let shape = self.k_cache[layer_idx].shape();
-            if shape.len() < 3 {
-                continue; // placeholder tensor
-            }
-            let num_heads = shape[0];
-            let max_seq = shape[1];
-            let dim = shape[2];
-            let row_stride = max_seq * dim;
-            let copy_elems = new_len * dim;
-
-            if let Ok(k_data) = self.k_cache[layer_idx].as_f32_mut() {
-                for head in 0..num_heads {
-                    let base = head * row_stride;
-                    let src_start = base + amount * dim;
-                    k_data.copy_within(src_start..src_start + copy_elems, base);
+            // K and V may have different head widths, so each cache is
+            // shifted with its own geometry.
+            for cache in [&mut self.k_cache[layer_idx], &mut self.v_cache[layer_idx]] {
+                let shape = cache.shape();
+                if shape.len() < 3 {
+                    continue; // placeholder tensor
                 }
-            }
-
-            if let Ok(v_data) = self.v_cache[layer_idx].as_f32_mut() {
-                for head in 0..num_heads {
-                    let base = head * row_stride;
-                    let src_start = base + amount * dim;
-                    v_data.copy_within(src_start..src_start + copy_elems, base);
+                let (num_heads, max_seq, dim) = (shape[0], shape[1], shape[2]);
+                let row_stride = max_seq * dim;
+                let copy_elems = new_len * dim;
+                if let Ok(data) = cache.as_f32_mut() {
+                    for head in 0..num_heads {
+                        let base = head * row_stride;
+                        let src_start = base + amount * dim;
+                        data.copy_within(src_start..src_start + copy_elems, base);
+                    }
                 }
             }
         }
@@ -464,11 +474,12 @@ fn build_kv_cache(config: &ModelConfig) -> KVCache {
             .unwrap_or_else(|| (0..config.num_layers).collect());
         KVCache::new_heterogeneous(layer_configs, config.max_seq_len, kv_mapping)
     } else {
-        KVCache::new(
+        KVCache::with_value_dim(
             config.num_layers,
             config.num_kv_heads,
             config.max_seq_len,
             config.key_length,
+            config.value_length,
         )
     }
 }
@@ -510,6 +521,21 @@ impl InferenceContext {
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
+        // The TurboQuant cache stores keys and values with one head width; a
+        // model whose value heads differ from its key heads keeps the f32
+        // cache instead.
+        let cache_type = if config.key_length != config.value_length
+            && cache_type.to_tq_config(config.key_length).is_some()
+        {
+            tracing::warn!(
+                key_length = config.key_length,
+                value_length = config.value_length,
+                "TurboQuant KV cache needs key_length == value_length; using the f32 cache"
+            );
+            KVCacheType::F32
+        } else {
+            cache_type
+        };
         let tq_cache = cache_type.to_tq_config(config.key_length).map(|tq_config| {
             TurboQuantKVCache::new(
                 config.num_layers,
