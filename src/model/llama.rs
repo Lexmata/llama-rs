@@ -273,12 +273,14 @@ impl LlamaModel {
             }
         }
 
-        let out_len = tokens.len().checked_mul(hidden_size).ok_or_else(|| {
-            ModelError::InvalidMetadata {
-                key: "embedding".into(),
-                message: "Embedding output size overflows usize".into(),
-            }
-        })?;
+        let out_len =
+            tokens
+                .len()
+                .checked_mul(hidden_size)
+                .ok_or_else(|| ModelError::InvalidMetadata {
+                    key: "embedding".into(),
+                    message: "Embedding output size overflows usize".into(),
+                })?;
         let mut output = Vec::with_capacity(out_len);
 
         let bounds_err = |token: u32, end: usize, len: usize| ModelError::InvalidMetadata {
@@ -853,7 +855,9 @@ mod tests {
         let (model, _) = bf16_table_model();
         let backend = CpuBackend::new();
         let mut full = Tensor::zeros(vec![80], DType::F32);
-        backend.dequantize(&model.token_embedding, &mut full).unwrap();
+        backend
+            .dequantize(&model.token_embedding, &mut full)
+            .unwrap();
         let full = full.as_f32().unwrap().to_vec();
 
         let got = model.embed_rows(&[7, 0, 7], &backend).unwrap();
