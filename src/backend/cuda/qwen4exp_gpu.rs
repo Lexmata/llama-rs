@@ -2143,6 +2143,10 @@ impl GpuInference for Qwen4ExpGpuInference {
         Some(self.model.create_context(backend))
     }
 
+    fn uses_host_kv_cache(&self) -> bool {
+        false
+    }
+
     fn supports_hidden_states(&self) -> bool {
         true
     }

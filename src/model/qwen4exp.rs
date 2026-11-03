@@ -5339,9 +5339,8 @@ pub(crate) mod tests {
         }
     }
 
-    /// The cached indexer key is the raw projection: no norm, no RoPE. The
-    /// norm weight is 10 (not 1) and RoPE is on, so a cache that stored a
-    /// normed or rotated key could not hold the raw `[1, 2, 3, 4]`.
+    /// [`Qwen4ExpCache::bytes_per_position`] is exactly what
+    /// [`Qwen4ExpCache::new`] allocates per cell.
     #[test]
     fn cache_bytes_per_position_matches_the_allocation() {
         let seq = 8;
@@ -5356,6 +5355,9 @@ pub(crate) mod tests {
         );
     }
 
+    /// The cached indexer key is the raw projection: no norm, no RoPE. The
+    /// norm weight is 10 (not 1) and RoPE is on, so a cache that stored a
+    /// normed or rotated key could not hold the raw `[1, 2, 3, 4]`.
     #[test]
     fn qsa_cached_indexer_keys_are_raw() {
         let backend = default_backend();

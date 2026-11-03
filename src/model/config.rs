@@ -859,6 +859,32 @@ impl ModelConfig {
             .collect()
     }
 
+    /// Check `kv_source_layer`: one entry per layer, each pointing at a layer
+    /// that owns its own slot (`mapping[src] == src`). Attention indexes the
+    /// mapping and that slot's tensors for every layer, so a malformed
+    /// mapping must be refused at load rather than surface as a zero-length
+    /// slot mid-inference. `None` (no sharing) is always valid.
+    pub fn validate_kv_source_layer(&self) -> Result<(), String> {
+        let Some(mapping) = self.kv_source_layer.as_ref() else {
+            return Ok(());
+        };
+        if mapping.len() != self.num_layers {
+            return Err(format!(
+                "kv_source_layer has {} entries for {} layers",
+                mapping.len(),
+                self.num_layers
+            ));
+        }
+        for (i, &src) in mapping.iter().enumerate() {
+            if src >= mapping.len() || mapping[src] != src {
+                return Err(format!(
+                    "kv_source_layer[{i}] = {src} does not name a layer that owns its KV slot"
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Build the CLA (cross-layer attention) KV-source mapping: every
     /// `cla_share_factor`-th layer (starting at 0) owns its own KV cache
     /// slot; the layers in between reuse the most recent owning layer's
@@ -1529,6 +1555,31 @@ mod tests {
         assert_eq!(mapping[9], 4); // Global -> last global (4)
         assert_eq!(mapping[10], 3); // SWA -> 3
         assert_eq!(mapping[11], 3); // SWA -> 3
+    }
+
+    #[test]
+    fn kv_source_layer_validation() {
+        let mut cfg = ModelConfig {
+            num_layers: 4,
+            ..Default::default()
+        };
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(4, 2));
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(vec![0, 0, 1, 3]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("kv_source_layer[2]")
+        );
+        cfg.kv_source_layer = Some(vec![0, 0, 9, 3]);
+        assert!(cfg.validate_kv_source_layer().is_err());
+        cfg.kv_source_layer = Some(vec![0, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("2 entries for 4")
+        );
     }
 
     #[test]

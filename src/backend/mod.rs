@@ -415,6 +415,13 @@ pub trait GpuInference: Send {
     ) -> Option<crate::model::InferenceContext> {
         None
     }
+
+    /// Whether the engine reads the host `ctx.kv_cache`. Engines that keep
+    /// their KV in device memory return `false`, so callers never allocate a
+    /// host cache for them. Queried once, when the engine is wrapped.
+    fn uses_host_kv_cache(&self) -> bool {
+        true
+    }
 }
 
 /// Generic wrapper that adapts any [`GpuInference`] engine into a `Model`.
@@ -425,6 +432,9 @@ pub struct GpuModelWrapper<T: GpuInference> {
     gpu: std::sync::Mutex<T>,
     config: crate::model::ModelConfig,
     architecture: crate::model::Architecture,
+    /// [`GpuInference::uses_host_kv_cache`], read once at construction so
+    /// callers can ask without taking the engine lock.
+    uses_host_kv: bool,
 }
 
 impl<T: GpuInference> GpuModelWrapper<T> {
@@ -433,10 +443,12 @@ impl<T: GpuInference> GpuModelWrapper<T> {
         config: crate::model::ModelConfig,
         architecture: crate::model::Architecture,
     ) -> Self {
+        let uses_host_kv = gpu.uses_host_kv_cache();
         Self {
             gpu: std::sync::Mutex::new(gpu),
             config,
             architecture,
+            uses_host_kv,
         }
     }
 }
@@ -606,6 +618,10 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     /// wrapper does not reserve a KV cache no fused engine reads. A lock
     /// failure is not fatal here — the generic context still satisfies the
     /// `position`/`kv_cache.seq_len` the wrapper touches.
+    fn uses_host_kv_cache(&self) -> bool {
+        self.uses_host_kv
+    }
+
     fn create_context(
         &self,
         backend: std::sync::Arc<dyn Backend>,
@@ -706,6 +722,41 @@ mod tests {
         fn position(&self) -> usize {
             7
         }
+    }
+
+    /// An engine that keeps KV on the device.
+    struct DeviceKvEngine;
+    impl GpuInference for DeviceKvEngine {
+        fn forward(&mut self, _token_id: u32) -> BackendResult<Vec<f32>> {
+            Ok(vec![0.0])
+        }
+        fn prefill_token(&mut self, _token_id: u32) -> BackendResult<()> {
+            Ok(())
+        }
+        fn reset(&mut self) {}
+        fn position(&self) -> usize {
+            0
+        }
+        fn uses_host_kv_cache(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn wrapper_reports_whether_its_engine_reads_the_host_kv_cache() {
+        assert!(
+            wrapper().uses_host_kv_cache(),
+            "the default is a host cache"
+        );
+        let device = GpuModelWrapper::new(
+            DeviceKvEngine,
+            crate::model::ModelConfig::default(),
+            crate::model::Architecture::Llama,
+        );
+        // Answered from the value cached at construction, even while the
+        // engine is busy (its lock held).
+        let _busy = device.gpu.lock().unwrap();
+        assert!(!device.uses_host_kv_cache());
     }
 
     fn wrapper() -> GpuModelWrapper<SpyEngine> {

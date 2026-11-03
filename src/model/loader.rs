@@ -2846,6 +2846,10 @@ impl ModelLoader {
             }
         }
 
+        config
+            .validate_kv_source_layer()
+            .map_err(ModelError::ConfigError)?;
+
         // Hunyuan-v1-MoE: softmax-gated MoE with 1 shared + N routed
         // experts, no bias, no expert grouping. Reuses DeepSeekMoeLayer's
         // gating math rather than a third MoE implementation.

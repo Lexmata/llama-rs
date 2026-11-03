@@ -1309,6 +1309,10 @@ impl HfConfig {
             ));
         }
 
+        config
+            .validate_kv_source_layer()
+            .map_err(ModelError::ConfigError)?;
+
         // GLM-5.2 declares experts unconditionally (unlike V2-Lite, which can
         // be dense) — a config claiming this architecture without the two
         // load-bearing MoE keys is malformed, so hard-error instead of

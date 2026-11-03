@@ -3961,6 +3961,9 @@ impl crate::backend::GpuInference for GpuOnlyInference {
     ) -> Option<crate::model::InferenceContext> {
         Some(crate::model::InferenceContext::new_no_kv(config, backend))
     }
+    fn uses_host_kv_cache(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

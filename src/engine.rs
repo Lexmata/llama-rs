@@ -2515,6 +2515,12 @@ impl Engine {
         if matches!(self.model.architecture(), Architecture::Qwen4Exp) {
             return self.model.create_context(self.backend.clone());
         }
+        // A fused GPU engine keeps its KV in VRAM and never reads a host
+        // cache, TurboQuant or not; its own (no-KV) context is the only one
+        // that is not dead weight.
+        if !self.model.uses_host_kv_cache() {
+            return self.model.create_context(self.backend.clone());
+        }
         if self.engine_config.kv_cache_type.is_turboquant() {
             InferenceContext::new_with_cache_type(
                 &self.config,

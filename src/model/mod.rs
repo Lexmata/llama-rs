@@ -878,6 +878,14 @@ pub trait Model: Send + Sync {
         InferenceContext::new(self.config(), backend)
     }
 
+    /// Whether this model's forward reads `ctx.kv_cache`. `false` for
+    /// engines that keep attention state elsewhere (a fused GPU engine's
+    /// VRAM caches); callers must then use [`Self::create_context`] rather
+    /// than build a host cache (generic or TurboQuant) nothing reads.
+    fn uses_host_kv_cache(&self) -> bool {
+        true
+    }
+
     /// Release whatever per-sequence state this model keeps OUTSIDE `ctx` for
     /// `ctx.sequence_id`.
     ///

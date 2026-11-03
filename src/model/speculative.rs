@@ -170,7 +170,10 @@ impl SpeculativeDecoder {
             let mut draft_probs = Vec::with_capacity(self.config.num_speculative);
 
             for _ in 0..self.config.num_speculative {
-                if output_tokens.len() + draft_tokens.len() >= draft_ctx.kv_cache.max_seq_len {
+                // The model's own context bound, not `kv_cache.max_seq_len`:
+                // an engine that keeps KV on the device hands back a no-KV
+                // context whose host cache is zero-length.
+                if output_tokens.len() + draft_tokens.len() >= draft_model.config().max_seq_len {
                     break;
                 }
 
@@ -327,7 +330,7 @@ impl SpeculativeDecoder {
             let saved_seq_len = ctx.kv_cache.seq_len;
 
             for _ in 0..self.config.num_speculative {
-                if output_tokens.len() + draft_tokens.len() >= ctx.kv_cache.max_seq_len {
+                if output_tokens.len() + draft_tokens.len() >= model.config().max_seq_len {
                     break;
                 }
 
