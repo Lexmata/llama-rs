@@ -22,11 +22,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **CUDA partial RoPE now rotates the same side as the CPU path for every model.** The device kernels previously always rotated the trailing dimensions; they now follow the model's `rope_partial_at_end` like the CPU forward does. This changes CUDA output for Phi-2-style and other non-Qwen3Next partial-RoPE models (it now matches CPU).
 - CPU embedding lookup gathers only the requested token rows instead of dequantizing the whole table on each call.
 - NVRTC finds `cuda_fp16.h` under `$CUDA_HOME/include`, then `$CUDA_PATH/include`, before the built-in toolkit locations, so kernels compile against a non-standard CUDA install.
+- **Faster, lighter LoRA load.** Adapter targets are checked against the SafeTensors/GGUF metadata (`ModelSource::has_tensor`) instead of loading every target weight once just to confirm it exists and again to merge it. On JEV-9B this cuts about 18 s and up to about 3.3 GB of peak RSS from startup.
+- **SafeTensors loads release source pages as they go.** Once a tensor's bytes are copied out, the loader drops this process's mapping of them (`madvise(MADV_DONTNEED)`; the file stays mapped and re-reads come back from the page cache), so a streaming load no longer accumulates the checkpoint as file-backed RSS. With the LoRA change above, the peak RSS of `llama-rs-server --jev --gpu` loading JEV-9B went from 6.1 GiB to 3.6 GiB (3.82 GB `/usr/bin/time` max RSS on a 15 GB host; steady state 2.2 GiB, the host bf16 embedding table).
+- Qwen3.5 config: `rope_parameters.partial_rotary_factor` takes precedence over a top-level `partial_rotary_factor`, which is now only a fallback. This also applies to the Gemma 4 nested `full_attention` form.
+- Gated DeltaNet `linear_attn.*` SafeTensors names map only for Qwen3.5 checkpoints.
+- Embedding rows for F16/BF16/quantized tables are converted on the host in batches (with reused scratch), not one token at a time through the active, possibly GPU, backend.
+- CUDA chunked DeltaNet prefill packs a whole chunk's beta/alpha in one `deltanet_ba_pack` launch instead of one launch per token.
+- The streaming CUDA engine (`GpuOnlyInference::from_source`) takes a Mamba2 layer's geometry from the loaded layer rather than re-deriving it from the config, and logs a warning when a hidden-only engine is given a non-bf16 embedding table (it is expanded to f32 on the host).
 
 ### Fixed
 
 - CUDA dense FFN: the `ffn_down` scratch buffer was sized to the hidden size but holds the intermediate-size gate·up product, so any dense FFN with `intermediate_size > hidden_size` wrote past it. It is now sized to the larger of the two.
 - CUDA engine: Mamba2 recurrent state is cleared on `reset`, so a new sequence no longer starts from the previous one's state.
+- **CUDA per-token attention with `key_length != value_length`.** The KV-cache write used the key width for both caches and a second "value" write overwrote the key cache with value data; the attention kernel then read values with the key stride and sized its output by the key width, so any GGUF model whose `attention.value_length` differs from `attention.key_length` produced wrong output on the CUDA engine. `update_kv_cache` and `flash_attention_cached` now take separate key and value widths (also used by the per-op `CudaBackend::attention_cached`).
+- PEFT adapters that target MoE routed-expert tensors are rejected at load with a clear error; before, they were silently not merged on the lazy and streamed expert paths.
+- `matvec_bf16_rows` checks its row offsets with overflow-safe arithmetic.
 
 ## [0.23.1] - 2026-09-21
 
