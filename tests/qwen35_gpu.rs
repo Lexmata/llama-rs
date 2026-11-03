@@ -290,3 +290,143 @@ fn prefill_latency_real_dims() {
         }
     }
 }
+
+// --- Real JEV-9B checks (opt-in) -------------------------------------------
+//
+// These load the real `autotrust/JEV-9B` checkpoint on CUDA, so they run only
+// when `JEV_9B_DIR` points at a downloaded checkpoint directory (for example
+// the cache directory `llama-rs-server --jev` prints at startup). Without it
+// they return immediately. The model is loaded once and shared:
+// `JEV_9B_DIR=<dir> cargo test --release --features cuda --test qwen35_gpu real_model -- --nocapture`.
+
+use std::sync::{Mutex, OnceLock};
+
+use llama_rs::jev::protocol::{SystemOneRequest, parse_request};
+use llama_rs::jev::runtime::{JevLoadOptions, JevRuntime};
+use serde_json::{Value, json};
+
+/// The shared real-model runtime, or `None` when `JEV_9B_DIR` is unset.
+fn real_runtime() -> Option<&'static Mutex<JevRuntime>> {
+    static RT: OnceLock<Option<Mutex<JevRuntime>>> = OnceLock::new();
+    RT.get_or_init(|| {
+        let dir = std::env::var("JEV_9B_DIR").ok()?;
+        let opts = JevLoadOptions {
+            use_gpu: true,
+            ..JevLoadOptions::default()
+        };
+        let t = std::time::Instant::now();
+        let rt = JevRuntime::load_dir(std::path::Path::new(&dir), &opts).expect("load JEV-9B");
+        eprintln!(
+            "JEV-9B loaded on CUDA in {:.1} s",
+            t.elapsed().as_secs_f64()
+        );
+        Some(Mutex::new(rt))
+    })
+    .as_ref()
+}
+
+fn jev_request(body: Value) -> SystemOneRequest {
+    parse_request(body.to_string().as_bytes()).expect("valid request")
+}
+
+/// Run `req`, returning the JSON response and the wall time in ms.
+fn timed_decide(rt: &Mutex<JevRuntime>, req: &SystemOneRequest) -> (Value, f64) {
+    let mut rt = rt.lock().unwrap_or_else(|e| e.into_inner());
+    let t = std::time::Instant::now();
+    let resp = rt.decide(req).expect("decide");
+    (resp.to_json(), t.elapsed().as_secs_f64() * 1e3)
+}
+
+#[test]
+fn real_model_golden_noul_cuda() {
+    let Some(rt) = real_runtime() else {
+        return;
+    };
+    // Card example: {'false': 0.009, 'true': 0.991}.
+    let req = jev_request(json!({
+        "state": "Customer says the parcel arrived damaged and wants their money back.",
+        "questions": {"refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}}
+    }));
+    let (resp, ms) = timed_decide(rt, &req);
+    let noul = resp["answers"]["refund"]["noul"].as_f64().unwrap();
+    eprintln!(
+        "golden noul = {noul:.4} ({} tokens, {ms:.0} ms)",
+        resp["usage"]["input_tokens"]
+    );
+    assert!((noul - 0.991).abs() <= 0.02, "noul {noul}");
+}
+
+#[test]
+fn real_model_choice_card_example() {
+    let Some(rt) = real_runtime() else {
+        return;
+    };
+    let options = ["issue_warning", "renegotiate", "dual_source", "maintain"];
+    // A raw body, not `json!`: option order is the caller's key order (it
+    // sets the A-D letters in the prompt), and a `serde_json::Map` sorts keys.
+    let body = r#"{"state": "SKU AX-330 stock at 8% of safety level; supplier late twice this quarter.",
+        "questions": {"supplier": {"type": "choice",
+            "instructions": "Supplier response for this scenario.",
+            "criteria": {"issue_warning": null, "renegotiate": null, "dual_source": null, "maintain": null}}}}"#;
+    let req = parse_request(body.as_bytes()).expect("valid request");
+    let (resp, ms) = timed_decide(rt, &req);
+    let answer = &resp["answers"]["supplier"];
+    let probs = answer["probabilities"].as_object().unwrap();
+    eprintln!(
+        "choice distribution ({ms:.0} ms): {probs:?}, choice {}",
+        answer["choice"]
+    );
+    assert_eq!(probs.len(), options.len());
+    let sum: f64 = probs.values().map(|v| v.as_f64().unwrap()).sum();
+    assert!((sum - 1.0).abs() < 1e-4, "probabilities sum to {sum}");
+    let argmax = probs
+        .iter()
+        .max_by(|a, b| a.1.as_f64().unwrap().total_cmp(&b.1.as_f64().unwrap()))
+        .map(|(k, _)| k.clone())
+        .unwrap();
+    assert!(options.contains(&argmax.as_str()), "argmax {argmax}");
+    assert_eq!(answer["choice"].as_str(), Some(argmax.as_str()));
+}
+
+/// A noul request over `words` words of filler state.
+fn long_noul_request(words: usize) -> SystemOneRequest {
+    let filler = [
+        "The", "customer", "wrote", "again", "about", "the", "late", "parcel,", "the", "damaged",
+        "box", "and", "the", "missing", "invoice.",
+    ];
+    let state: Vec<&str> = (0..words).map(|i| filler[i % filler.len()]).collect();
+    jev_request(json!({
+        "state": state.join(" "),
+        "questions": {"refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}}
+    }))
+}
+
+#[test]
+fn real_model_1024_token_latency() {
+    let Some(rt) = real_runtime() else {
+        return;
+    };
+    // ~250-token request (warm-up, then timed).
+    let short = long_noul_request(200);
+    timed_decide(rt, &short);
+    let (resp, short_ms) = timed_decide(rt, &short);
+    eprintln!(
+        "latency: {} tokens -> {short_ms:.0} ms",
+        resp["usage"]["input_tokens"]
+    );
+
+    // Over the cap: the state is truncated so the prompt is 1,024 tokens.
+    let long = long_noul_request(3000);
+    timed_decide(rt, &long);
+    let (resp, long_ms) = timed_decide(rt, &long);
+    let tokens = resp["usage"]["input_tokens"].as_u64().unwrap();
+    eprintln!("latency: {tokens} tokens -> {long_ms:.0} ms");
+    assert_eq!(
+        tokens, 1024,
+        "prompt should be truncated to the 1,024-token cap"
+    );
+    assert!(
+        long_ms < 15_000.0,
+        "1,024-token request took {long_ms:.0} ms"
+    );
+}
