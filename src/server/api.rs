@@ -44,6 +44,10 @@ pub struct ServerConfig {
     /// and final norm, the shards deciding for themselves via the cluster
     /// TOML's `use_gpu`.
     pub use_gpu: bool,
+    /// Serve the Jev `POST /v1/systemone` route instead of the chat API. The
+    /// value is a Hugging Face repo id or a local directory; `model_path` is
+    /// ignored. `max_context_len` and `use_gpu` feed the Jev runtime.
+    pub jev: Option<String>,
     #[cfg(feature = "rag")]
     pub rag_database_url: Option<String>,
 }
@@ -63,6 +67,7 @@ impl Default for ServerConfig {
             max_context_len: 0,
             distributed: None,
             use_gpu: false,
+            jev: None,
             #[cfg(feature = "rag")]
             rag_database_url: None,
         }
@@ -391,6 +396,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 /// Run the HTTP server
 pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(source) = config.jev.clone() {
+        return super::jev::run_jev_server(source, &config).await;
+    }
     let app_state = build_app_state(&config)?;
     let max_concurrent = app_state.request_queue.max_concurrent;
     let max_queue_depth = app_state.request_queue.max_queue_depth;

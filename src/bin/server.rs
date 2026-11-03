@@ -48,8 +48,22 @@ impl RoleArg {
 #[command(about = "HTTP server with OpenAI-compatible API", long_about = None)]
 #[command(version)]
 struct Cli {
-    /// Path to the GGUF model file
-    model: String,
+    /// Path to the GGUF model file (not used with `--jev`)
+    #[arg(required_unless_present = "jev")]
+    model: Option<String>,
+
+    /// Serve the Jev-compatible `POST /v1/systemone` classification endpoint
+    /// instead of the chat API. Optional value: a Hugging Face repo id or a
+    /// local model directory [default: autotrust/JEV-9B]. `--gpu` and
+    /// `--ctx-len` apply; only `/v1/systemone` and `/health` are served.
+    #[arg(
+        long,
+        value_name = "REPO_OR_DIR",
+        num_args = 0..=1,
+        default_missing_value = "autotrust/JEV-9B",
+        conflicts_with_all = ["distributed"]
+    )]
+    jev: Option<String>,
 
     /// Path to TOML configuration file.
     /// Searches llama-rs.toml, config/llama-rs.toml, .llama-rs.toml by default.
@@ -138,7 +152,7 @@ fn main() {
         }
     };
 
-    let model_path = resolve_model_path(&cli.model, &cfg);
+    let model_path = resolve_model_path(cli.model.as_deref().unwrap_or(""), &cfg);
     let cli_host_given = cli.host.is_some();
     let host = resolve_host(cli.host, &cfg);
     let port = resolve_port(cli.port, &cfg);
@@ -239,6 +253,22 @@ fn main() {
         )
     };
 
+    // Jev mode serves only the SystemOne route from its own runtime.
+    if let Some(source) = cli.jev.clone() {
+        let max_ctx = cli.dist.ctx_len.unwrap_or(0);
+        if let Err(e) = run_jev(
+            source,
+            &host,
+            port,
+            max_ctx,
+            resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
+        ) {
+            eprintln!("Error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let cluster = resolve_distributed_cluster(cli.dist.distributed.clone(), &cfg);
     let max_concurrent = resolve_max_concurrent(cli.max_concurrent, &cfg);
     let max_queue_depth = resolve_max_queue_depth(cli.max_queue_depth, &cfg);
@@ -329,6 +359,28 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// Serve the Jev `SystemOne` endpoint. The model loads before the listener
+/// binds; see `llama_rs::server::run_server`.
+#[allow(clippy::field_reassign_with_default)]
+fn run_jev(
+    source: String,
+    host: &str,
+    port: u16,
+    max_context_len: usize,
+    use_gpu: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut server_config = llama_rs::server::ServerConfig::default();
+    server_config.host = host.to_string();
+    server_config.port = port;
+    server_config.max_context_len = max_context_len;
+    server_config.use_gpu = use_gpu;
+    server_config.jev = Some(source);
+    rt.block_on(async { llama_rs::server::run_server(server_config).await })
 }
 
 /// Resolve the RAG database URL by precedence: `--rag-database-url` flag,
@@ -852,5 +904,33 @@ mod tests {
             "[model] gpu = true alone must not be discarded"
         );
         assert!(resolve_use_gpu(true, true), "both");
+    }
+}
+
+#[cfg(test)]
+mod jev_cli_tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn jev_flag_without_model_parses() {
+        let cli = Cli::try_parse_from(["llama-rs-server", "--jev"]).expect("parse");
+        assert_eq!(cli.jev.as_deref(), Some("autotrust/JEV-9B"));
+        assert_eq!(cli.model, None);
+        let cli = Cli::try_parse_from(["llama-rs-server", "--jev", "/x/dir"]).expect("parse");
+        assert_eq!(cli.jev.as_deref(), Some("/x/dir"));
+    }
+
+    #[test]
+    fn jev_conflicts_with_distributed() {
+        assert!(
+            Cli::try_parse_from(["llama-rs-server", "--jev", "--distributed", "c.toml"]).is_err()
+        );
+    }
+
+    #[test]
+    fn model_required_without_jev() {
+        assert!(Cli::try_parse_from(["llama-rs-server"]).is_err());
+        assert!(Cli::try_parse_from(["llama-rs-server", "m.gguf"]).is_ok());
     }
 }

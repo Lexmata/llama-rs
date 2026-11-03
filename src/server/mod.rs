@@ -31,6 +31,7 @@ pub mod batch;
 #[cfg(feature = "council")]
 pub mod council_handlers;
 mod handlers;
+pub mod jev;
 mod types;
 
 pub use api::{DistributedServing, ServerConfig, build_app_state, build_router, run_server};
@@ -39,6 +40,7 @@ pub use batch::{
     SharedBatchScheduler, new_batch_scheduler,
 };
 pub use handlers::{AppState, QueueFull, RequestQueue};
+pub use jev::{JevState, build_jev_router};
 pub use types::*;
 
 // Shared with `crate::cluster`'s gateway: the gateway calls the real OpenAI
