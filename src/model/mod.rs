@@ -88,7 +88,7 @@ pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
 pub(crate) use loader::resolve_deepseek4_arch;
 pub use loader::{
     HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
-    load_head_and_tail, load_layers_in, load_llama_model,
+    deltanet_config_from_source, load_head_and_tail, load_layers_in, load_llama_model,
 };
 #[cfg(feature = "distributed")]
 pub(crate) use loader::{

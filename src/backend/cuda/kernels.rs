@@ -1638,28 +1638,31 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     }
 }
 
-// Partial RoPE: apply RoPE only to the last rope_dims dimensions of each head
+// Partial RoPE: apply RoPE only to `rope_dims` dimensions of each head.
+// rotate_at_end != 0: rotate the LAST rope_dims ([nope | rope], Qwen3Next,
+// Qwen3.5-MoE); rotate_at_end == 0: rotate the FIRST rope_dims ([rope | nope],
+// Qwen3.5 dense, Phi-2, ...). Mirrors the CPU `rope_partial_at_end` flag.
 // q: [num_q_heads * kl], k: [num_kv_heads * kl], both in-place
 // Dispatch: (num_q_heads + num_kv_heads) blocks
 __global__ void partial_rope(float* q, float* k,
                               int num_q_heads, int num_kv_heads,
                               int kl, int rope_dims,
                               int pos, float freq_base, float freq_scale,
-                              int use_neox) {
+                              int use_neox, int rotate_at_end) {
     int block = blockIdx.x;
     int tid = threadIdx.x;
     int half_dim = rope_dims / 2;
     if (tid >= half_dim) return;
 
     float* head_ptr;
-    int nope_dims = kl - rope_dims;
+    int rope_offset = rotate_at_end ? (kl - rope_dims) : 0;
 
     if (block < num_q_heads) {
-        head_ptr = q + block * kl + nope_dims;
+        head_ptr = q + block * kl + rope_offset;
     } else {
         int kv_head = block - num_q_heads;
         if (kv_head >= num_kv_heads) return;
-        head_ptr = k + kv_head * kl + nope_dims;
+        head_ptr = k + kv_head * kl + rope_offset;
     }
 
     float freq = 1.0f / powf(freq_base, (float)(2 * tid) / (float)rope_dims);

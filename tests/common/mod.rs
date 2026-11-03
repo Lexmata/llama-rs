@@ -2975,3 +2975,272 @@ pub fn write_tiny_qwen4exp_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
     b.write_to_file(&path).expect("write tiny qwen4exp gguf");
     (dir, path)
 }
+
+/// Dimensions of a synthetic Qwen3.5 text model written by
+/// [`write_qwen35_safetensors_dir`]. Layers are `layers_linear_then_full.0`
+/// linear-attention (Gated DeltaNet) blocks followed by
+/// `layers_linear_then_full.1` full-attention blocks.
+#[derive(Clone, Debug)]
+pub struct Qwen35Dims {
+    pub hidden: usize,
+    pub layers_linear_then_full: (usize, usize),
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub lin_k_heads: usize,
+    pub lin_v_heads: usize,
+    pub lin_head_dim: usize,
+    pub intermediate: usize,
+    pub vocab: usize,
+}
+
+/// SplitMix64 step: a tiny deterministic generator for fixture weights.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+/// How a Qwen3.5 fixture tensor's values are drawn.
+#[derive(Clone, Copy)]
+enum Qwen35Init {
+    /// Uniform with mean `mean` and standard deviation `std`.
+    Uniform { mean: f32, std: f32 },
+    /// `log(u)` with `u` uniform in `[0.5, 4.0)` (`A_log`).
+    LogUniform,
+}
+
+/// Write a random Qwen3.5 text checkpoint (`config.json` + bf16
+/// `model.safetensors`, HF tensor names, zero-centred decoder norms) into
+/// `dir`. `linear_attn.A_log` and `linear_attn.norm.weight` are F32 as in the
+/// real checkpoint. The safetensors file is streamed tensor by tensor, so the
+/// real-size layers never sit in memory twice.
+pub fn write_qwen35_safetensors_dir(dir: &std::path::Path, dims: &Qwen35Dims, seed: u64) {
+    use std::io::Write;
+
+    let (n_lin, n_full) = dims.layers_linear_then_full;
+    let n_layers = n_lin + n_full;
+    let h = dims.hidden;
+    let lin_k = dims.lin_k_heads * dims.lin_head_dim;
+    let lin_v = dims.lin_v_heads * dims.lin_head_dim;
+    let conv_dim = 2 * lin_k + lin_v;
+    let layer_types: Vec<&str> = (0..n_layers)
+        .map(|i| {
+            if i < n_lin {
+                "linear_attention"
+            } else {
+                "full_attention"
+            }
+        })
+        .collect();
+
+    let config = serde_json::json!({
+        "architectures": ["Qwen3_5ForCausalLM"],
+        "model_type": "qwen3_5_text",
+        "dtype": "bfloat16",
+        "vocab_size": dims.vocab,
+        "hidden_size": h,
+        "intermediate_size": dims.intermediate,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": dims.heads,
+        "num_key_value_heads": dims.kv_heads,
+        "hidden_act": "silu",
+        "max_position_embeddings": 32768,
+        "rms_norm_eps": 1e-6,
+        "tie_word_embeddings": false,
+        "rope_parameters": {
+            "rope_type": "default",
+            "rope_theta": 10000000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_interleaved": true,
+            "mrope_section": [11, 11, 10]
+        },
+        "attention_bias": false,
+        "head_dim": dims.head_dim,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": dims.lin_head_dim,
+        "linear_value_head_dim": dims.lin_head_dim,
+        "linear_num_key_heads": dims.lin_k_heads,
+        "linear_num_value_heads": dims.lin_v_heads,
+        "layer_types": layer_types,
+        "attn_output_gate": true
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_string_pretty(&config).unwrap(),
+    )
+    .unwrap();
+
+    let w = Qwen35Init::Uniform {
+        mean: 0.0,
+        std: 0.02,
+    };
+    let zc_norm = Qwen35Init::Uniform {
+        mean: 0.0,
+        std: 0.05,
+    };
+    let mut specs: Vec<(String, Vec<usize>, &'static str, Qwen35Init)> = vec![
+        (
+            "model.embed_tokens.weight".into(),
+            vec![dims.vocab, h],
+            "BF16",
+            w,
+        ),
+        ("lm_head.weight".into(), vec![dims.vocab, h], "BF16", w),
+        ("model.norm.weight".into(), vec![h], "BF16", zc_norm),
+    ];
+    for i in 0..n_layers {
+        let p = format!("model.layers.{i}");
+        specs.push((
+            format!("{p}.input_layernorm.weight"),
+            vec![h],
+            "BF16",
+            zc_norm,
+        ));
+        specs.push((
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![h],
+            "BF16",
+            zc_norm,
+        ));
+        specs.push((
+            format!("{p}.mlp.gate_proj.weight"),
+            vec![dims.intermediate, h],
+            "BF16",
+            w,
+        ));
+        specs.push((
+            format!("{p}.mlp.up_proj.weight"),
+            vec![dims.intermediate, h],
+            "BF16",
+            w,
+        ));
+        specs.push((
+            format!("{p}.mlp.down_proj.weight"),
+            vec![h, dims.intermediate],
+            "BF16",
+            w,
+        ));
+        if i < n_lin {
+            let a = format!("{p}.linear_attn");
+            specs.push((
+                format!("{a}.A_log"),
+                vec![dims.lin_v_heads],
+                "F32",
+                Qwen35Init::LogUniform,
+            ));
+            specs.push((
+                format!("{a}.conv1d.weight"),
+                vec![conv_dim, 1, 4],
+                "BF16",
+                Qwen35Init::Uniform {
+                    mean: 0.0,
+                    std: 0.3,
+                },
+            ));
+            specs.push((
+                format!("{a}.dt_bias"),
+                vec![dims.lin_v_heads],
+                "BF16",
+                Qwen35Init::Uniform {
+                    mean: 0.0,
+                    std: 0.2,
+                },
+            ));
+            specs.push((
+                format!("{a}.in_proj_a.weight"),
+                vec![dims.lin_v_heads, h],
+                "BF16",
+                w,
+            ));
+            specs.push((
+                format!("{a}.in_proj_b.weight"),
+                vec![dims.lin_v_heads, h],
+                "BF16",
+                w,
+            ));
+            specs.push((
+                format!("{a}.in_proj_qkv.weight"),
+                vec![conv_dim, h],
+                "BF16",
+                w,
+            ));
+            specs.push((format!("{a}.in_proj_z.weight"), vec![lin_v, h], "BF16", w));
+            specs.push((
+                format!("{a}.norm.weight"),
+                vec![dims.lin_head_dim],
+                "F32",
+                Qwen35Init::Uniform {
+                    mean: 0.9,
+                    std: 0.05,
+                },
+            ));
+            specs.push((format!("{a}.out_proj.weight"), vec![h, lin_v], "BF16", w));
+        } else {
+            let a = format!("{p}.self_attn");
+            let q_out = dims.heads * dims.head_dim;
+            let kv_out = dims.kv_heads * dims.head_dim;
+            specs.push((format!("{a}.q_proj.weight"), vec![2 * q_out, h], "BF16", w));
+            specs.push((format!("{a}.k_proj.weight"), vec![kv_out, h], "BF16", w));
+            specs.push((format!("{a}.v_proj.weight"), vec![kv_out, h], "BF16", w));
+            specs.push((format!("{a}.o_proj.weight"), vec![h, q_out], "BF16", w));
+            specs.push((
+                format!("{a}.q_norm.weight"),
+                vec![dims.head_dim],
+                "BF16",
+                zc_norm,
+            ));
+            specs.push((
+                format!("{a}.k_norm.weight"),
+                vec![dims.head_dim],
+                "BF16",
+                zc_norm,
+            ));
+        }
+    }
+
+    // Header first (offsets are known from the shapes), then each tensor's
+    // bytes generated and written in turn.
+    let mut header = serde_json::Map::new();
+    let mut offset = 0usize;
+    for (name, shape, dtype, _) in &specs {
+        let elem = if *dtype == "F32" { 4 } else { 2 };
+        let len = shape.iter().product::<usize>() * elem;
+        header.insert(
+            name.clone(),
+            serde_json::json!({"dtype": dtype, "shape": shape, "data_offsets": [offset, offset + len]}),
+        );
+        offset += len;
+    }
+    let header_str = serde_json::to_string(&serde_json::Value::Object(header)).unwrap();
+    let file = std::fs::File::create(dir.join("model.safetensors")).unwrap();
+    let mut out = std::io::BufWriter::with_capacity(1 << 22, file);
+    out.write_all(&(header_str.len() as u64).to_le_bytes())
+        .unwrap();
+    out.write_all(header_str.as_bytes()).unwrap();
+
+    let mut state = seed;
+    let mut buf: Vec<u8> = Vec::new();
+    for (_, shape, dtype, init) in &specs {
+        let n: usize = shape.iter().product();
+        buf.clear();
+        for _ in 0..n {
+            let u = (splitmix64(&mut state) >> 40) as f32 / (1u64 << 24) as f32; // [0, 1)
+            let v = match *init {
+                Qwen35Init::Uniform { mean, std } => mean + std * 3f32.sqrt() * (2.0 * u - 1.0),
+                Qwen35Init::LogUniform => (0.5 + 3.5 * u).ln(),
+            };
+            if *dtype == "F32" {
+                // Round through bf16 like the real checkpoint's F32 tensors.
+                let v = half::bf16::from_f32(v).to_f32();
+                buf.extend_from_slice(&v.to_le_bytes());
+            } else {
+                buf.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+            }
+        }
+        out.write_all(&buf).unwrap();
+    }
+    out.flush().unwrap();
+}

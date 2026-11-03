@@ -280,13 +280,50 @@ fn max_seq_len_below_prompt_cap_is_load_error() {
     );
 }
 
+#[cfg(not(feature = "cuda"))]
 #[test]
-fn use_gpu_is_rejected_until_supported() {
+fn use_gpu_without_cuda_feature_is_load_error() {
     let o = JevLoadOptions {
         use_gpu: true,
         ..JevLoadOptions::default()
     };
-    assert!(JevRuntime::load_dir(&fixture(), &o).is_err());
+    let err = load_err_with(&fixture(), &o);
+    assert!(err.contains("cuda"), "{err}");
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn use_gpu_decides_like_cpu() {
+    let req = request(json!({
+        "state": "Customer says the parcel arrived damaged and wants their money back.",
+        "questions": {
+            "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+            "severity": {"type": "score", "instructions": "How severe is it?",
+                         "criteria": ["low", "medium", "high"]}
+        }
+    }));
+    let gpu_opts = JevLoadOptions {
+        use_gpu: true,
+        ..JevLoadOptions::default()
+    };
+    let mut gpu = JevRuntime::load_dir(&fixture(), &gpu_opts).expect("load fixture on GPU");
+    let mut cpu = JevRuntime::load_dir(&fixture(), &opts()).expect("load fixture on CPU");
+    let g = gpu.decide(&req).expect("GPU decide").to_json();
+    let c = cpu.decide(&req).expect("CPU decide").to_json();
+    let gn = g["answers"]["refund"]["noul"].as_f64().unwrap();
+    let cn = c["answers"]["refund"]["noul"].as_f64().unwrap();
+    assert!((gn - cn).abs() < 1e-4, "GPU noul {gn} vs CPU {cn}");
+    let gs = g["answers"]["severity"]["probabilities"]
+        .as_object()
+        .unwrap();
+    let cs = c["answers"]["severity"]["probabilities"]
+        .as_object()
+        .unwrap();
+    assert_eq!(gs.len(), cs.len());
+    for (k, v) in gs {
+        let (a, b) = (v.as_f64().unwrap(), cs[k].as_f64().unwrap());
+        assert!((a - b).abs() < 1e-4, "severity {k}: GPU {a} vs CPU {b}");
+    }
 }
 
 #[test]

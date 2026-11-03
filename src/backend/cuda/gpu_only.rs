@@ -13,8 +13,8 @@ use std::sync::Arc;
 use crate::backend::cpu::CpuBackend;
 use crate::backend::cpu::simd;
 use crate::backend::{BackendError, BackendResult};
-use crate::model::LlamaModel;
 use crate::model::layers::{AttentionLayer, FfnLayer, TransformerLayer};
+use crate::model::{LlamaModel, ModelConfig, ModelSource};
 use crate::tensor::{DType, Tensor};
 
 use super::dequant_weights::GpuWeightStore;
@@ -36,10 +36,19 @@ pub struct GpuOnlyInference {
     ffn_up: CudaSlice<f32>,
     ffn_down: CudaSlice<f32>,
     logits: CudaSlice<f32>,
-    // CPU copy of dequantized embeddings
-    cpu_embeddings: Vec<f32>,
-    // Owned model layers (for accessing MoE expert weights and CPU attention at inference time)
+    // Host token embedding table (rows copied to the device per token)
+    embeddings: HostEmbedding,
+    // Host scratch row for `embed_token`
+    embed_row: Vec<f32>,
+    // Owned model layers (for MoE expert weights and the Mamba CPU path).
+    // Empty for an engine built by `from_source`, which keeps only `layer_meta`.
     layers: Vec<TransformerLayer>,
+    // Per-layer shape/flags the forward pass needs (no host weights)
+    layer_meta: Vec<LayerMeta>,
+    // Built without the LM head (`GpuOnlyOptions::hidden_only`)
+    hidden_only: bool,
+    // KV cache capacity in positions
+    max_seq_len: usize,
     // CPU backend for running attention forward passes
     cpu_backend: CpuBackend,
     // CPU KV caches (kept as fallback for unsupported attention configs)
@@ -114,6 +123,146 @@ struct InferenceConfig {
     freq_base: f32,
     freq_scale: f32,
     expert_intermediate: usize,
+}
+
+/// Options for [`GpuOnlyInference::from_source`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GpuOnlyOptions {
+    /// Keep 2-D BF16 matmul weights bf16 on the device (bf16 matvec
+    /// kernels) instead of widening them to f32.
+    pub keep_bf16: bool,
+    /// Hidden states only: `output.weight` is never loaded, and a BF16 token
+    /// embedding stays on the host, one row converted per token.
+    /// [`GpuOnlyInference::forward`] is unavailable; use
+    /// [`GpuOnlyInference::last_hidden`].
+    pub hidden_only: bool,
+}
+
+/// Host-side token embedding table.
+enum HostEmbedding {
+    /// f32 rows, any input scale already applied.
+    F32(Vec<f32>),
+    /// Raw BF16 table (`[vocab, hidden]` row-major), converted one row at a
+    /// time, then multiplied by `scale` when set.
+    Bf16 { table: Tensor, scale: Option<f32> },
+}
+
+impl HostEmbedding {
+    /// Write the `hidden_size` values of row `token_id` into `out`.
+    fn row_into(&self, token_id: u32, hidden_size: usize, out: &mut [f32]) -> BackendResult<()> {
+        let start = token_id as usize * hidden_size;
+        let oob = |len: usize| {
+            BackendError::InvalidArgument(format!(
+                "token id {} is outside the embedding table ({} rows)",
+                token_id,
+                len / hidden_size.max(1)
+            ))
+        };
+        match self {
+            Self::F32(table) => {
+                let row = table
+                    .get(start..start + hidden_size)
+                    .ok_or_else(|| oob(table.len()))?;
+                out.copy_from_slice(row);
+            }
+            Self::Bf16 { table, scale } => {
+                let bytes = table.data();
+                let numel = bytes.len() / 2;
+                let row = bytes
+                    .get(start * 2..(start + hidden_size) * 2)
+                    .ok_or_else(|| oob(numel))?;
+                let s = scale.unwrap_or(1.0);
+                for (o, c) in out.iter_mut().zip(row.as_chunks::<2>().0) {
+                    *o = half::bf16::from_le_bytes(*c).to_f32() * s;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The FFN variant of a layer, without its weights.
+#[derive(Clone, Copy, Debug)]
+enum FfnKind {
+    Dense { use_gelu: bool },
+    NoGate { use_gelu: bool },
+    Moe,
+    DeepSeekMoe,
+    Identity,
+}
+
+/// Full-attention geometry and flags, without weights.
+#[derive(Clone, Debug)]
+struct AttnMeta {
+    num_heads: usize,
+    num_kv_heads: usize,
+    key_length: usize,
+    value_length: usize,
+    q_out: usize,
+    rope_dims: usize,
+    rope_at_end: bool,
+    scale: f32,
+    use_neox: bool,
+    has_gate: bool,
+    has_q_norm: bool,
+    has_k_norm: bool,
+    normalize_v: bool,
+}
+
+/// What the forward pass needs to know about a layer, without its weights.
+#[derive(Clone, Debug)]
+struct LayerMeta {
+    attn: Option<AttnMeta>,
+    is_deltanet: bool,
+    is_mamba: bool,
+    is_mamba2: bool,
+    ffn: FfnKind,
+    use_parallel_residual: bool,
+    has_post_attn_norm: bool,
+    has_post_ffn_norm: bool,
+    layer_output_scale: Option<f32>,
+}
+
+impl LayerMeta {
+    fn of(layer: &TransformerLayer) -> Self {
+        let attn = layer.attention().map(|a| AttnMeta {
+            num_heads: a.num_heads,
+            num_kv_heads: a.num_kv_heads,
+            key_length: a.key_length,
+            value_length: a.value_length,
+            q_out: a.wq.out_features,
+            rope_dims: a.rope_dims,
+            rope_at_end: a.rope_partial_at_end,
+            scale: a.scale,
+            use_neox: a.use_neox_rope,
+            has_gate: a.has_attention_gate,
+            has_q_norm: a.q_norm.is_some(),
+            has_k_norm: a.k_norm.is_some(),
+            normalize_v: a.normalize_v,
+        });
+        let ffn = match &layer.ffn_layer {
+            FfnLayer::Dense(f) => FfnKind::Dense {
+                use_gelu: f.use_gelu,
+            },
+            FfnLayer::NoGate(f) => FfnKind::NoGate {
+                use_gelu: f.use_gelu,
+            },
+            FfnLayer::Moe(_) => FfnKind::Moe,
+            FfnLayer::DeepSeekMoe(_) => FfnKind::DeepSeekMoe,
+            FfnLayer::Identity => FfnKind::Identity,
+        };
+        Self {
+            attn,
+            is_deltanet: matches!(&layer.attn_layer, AttentionLayer::DeltaNet(_)),
+            is_mamba: matches!(&layer.attn_layer, AttentionLayer::Mamba(_)),
+            is_mamba2: matches!(&layer.attn_layer, AttentionLayer::Mamba2(_)),
+            ffn,
+            use_parallel_residual: layer.use_parallel_residual,
+            has_post_attn_norm: layer.post_attn_norm.is_some(),
+            has_post_ffn_norm: layer.post_ffn_norm.is_some(),
+            layer_output_scale: layer.layer_output_scale,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -925,66 +1074,8 @@ impl GpuOnlyInference {
             &output,
             &norm,
         )?;
-
-        let has_gpu_attention: Vec<bool> = layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| {
-                layer.attention().is_some() && weights.contains(&format!("blk.{}.attn_q.weight", i))
-            })
-            .collect();
-
-        let is_deltanet: Vec<bool> = layers
-            .iter()
-            .map(|l| matches!(&l.attn_layer, AttentionLayer::DeltaNet(_)))
-            .collect();
-
-        let is_mamba: Vec<bool> = layers
-            .iter()
-            .map(|l| matches!(&l.attn_layer, AttentionLayer::Mamba(_)))
-            .collect();
-
-        let is_mamba2: Vec<bool> = layers
-            .iter()
-            .map(|l| matches!(&l.attn_layer, AttentionLayer::Mamba2(_)))
-            .collect();
-
-        // Initialize Mamba recurrent states for CPU-side SSM computation
-        let mamba_states: Vec<Option<crate::model::deltanet::RecurrentLayerState>> = layers
-            .iter()
-            .map(|l| {
-                if let AttentionLayer::Mamba(mb) = &l.attn_layer {
-                    Some(crate::model::deltanet::RecurrentLayerState::Mamba(
-                        crate::model::mamba::MambaState::new(&mb.config),
-                    ))
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        // Determine expert intermediate size from first MoE layer
-        let expert_intermediate = layers
-            .iter()
-            .find_map(|l| l.moe())
-            .map(|m| {
-                m.experts
-                    .as_resident()
-                    .and_then(|v| v.first())
-                    .map(|e| e.gate_proj.shape()[1])
-                    .unwrap_or(512)
-            })
-            .unwrap_or(model_config.intermediate_size);
-
-        let config = InferenceConfig {
-            hidden_size: model_config.hidden_size,
-            intermediate_size: model_config.intermediate_size,
-            num_layers: model_config.num_layers,
-            norm_eps: model_config.norm_eps,
-            freq_base: model_config.rope_config.freq_base,
-            freq_scale: model_config.rope_config.freq_scale,
-            expert_intermediate,
-        };
+        drop(output);
+        drop(norm);
 
         // CPU embeddings table for token lookup
         let cpu_embeddings = if token_embedding.dtype() == DType::F32 {
@@ -1017,6 +1108,241 @@ impl GpuOnlyInference {
             cpu_embeddings
         };
 
+        let layer_meta: Vec<LayerMeta> = layers.iter().map(LayerMeta::of).collect();
+        Self::assemble(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            &model_config,
+            layers,
+            layer_meta,
+            deltanet_config,
+            HostEmbedding::F32(cpu_embeddings),
+            max_seq_len,
+            false,
+        )
+    }
+
+    /// Build an engine from any [`ModelSource`], streaming the layers: each
+    /// one is loaded, uploaded and dropped before the next, so host memory
+    /// never holds more than one layer's weights. Supports full-attention,
+    /// Gated DeltaNet and Mamba2 mixers with dense or no-gate FFNs; MoE and
+    /// Mamba (v1) layers need their host weights at run time and are refused.
+    ///
+    /// `config` must describe the same model as `source.config()`.
+    pub fn from_source(
+        source: &dyn ModelSource,
+        config: &ModelConfig,
+        max_seq_len: usize,
+        opts: GpuOnlyOptions,
+    ) -> BackendResult<Self> {
+        let src_cfg = source.config();
+        if src_cfg.num_layers != config.num_layers || src_cfg.hidden_size != config.hidden_size {
+            return Err(BackendError::InvalidArgument(format!(
+                "config ({} layers, hidden {}) does not match the source ({} layers, hidden {})",
+                config.num_layers, config.hidden_size, src_cfg.num_layers, src_cfg.hidden_size
+            )));
+        }
+        let model_err = |what: &str, e: crate::model::ModelError| {
+            BackendError::OperationFailed(format!("loading {what}: {e}"))
+        };
+
+        let ctx = CudaContext::new(0)
+            .map_err(|e| BackendError::InitializationFailed(format!("{}", e)))?;
+        let stream = ctx.default_stream();
+        let kernels = CudaKernels::new(Arc::clone(&ctx))?;
+        let mut weights = GpuWeightStore::new(Arc::clone(&stream));
+        weights.set_keep_bf16(opts.keep_bf16);
+
+        tracing::info!(
+            layers = config.num_layers,
+            keep_bf16 = opts.keep_bf16,
+            hidden_only = opts.hidden_only,
+            "initializing streaming GPU inference"
+        );
+
+        let mut layer_meta = Vec::with_capacity(config.num_layers);
+        for i in 0..config.num_layers {
+            let layer = crate::model::load_layers_in(source, i..i + 1)
+                .map_err(|e| model_err(&format!("layer {i}"), e))?
+                .pop()
+                .ok_or_else(|| BackendError::OperationFailed(format!("layer {i} not loaded")))?;
+            let meta = LayerMeta::of(&layer);
+            if meta.is_mamba || matches!(meta.ffn, FfnKind::Moe | FfnKind::DeepSeekMoe) {
+                return Err(BackendError::InvalidArgument(format!(
+                    "layer {i}: streaming GPU load does not support MoE or Mamba layers; use from_model"
+                )));
+            }
+            super::dequant_weights::upload_layer_weights(&mut weights, i, &layer)?;
+            layer_meta.push(meta);
+            // `layer` (all of its host weights) is dropped here.
+        }
+
+        let norm_w = source
+            .load_tensor("output_norm.weight")
+            .map_err(|e| model_err("output_norm.weight", e))?;
+        weights.upload("output_norm.weight", &norm_w)?;
+        drop(norm_w);
+        if let Some(bias) = source
+            .try_load_tensor("output_norm.bias")
+            .map_err(|e| model_err("output_norm.bias", e))?
+        {
+            weights.upload("output_norm.bias", &bias)?;
+        }
+
+        let token_embedding = source
+            .load_tensor("token_embd.weight")
+            .map_err(|e| model_err("token_embd.weight", e))?;
+
+        if !opts.hidden_only {
+            let output = if config.tie_word_embeddings {
+                None
+            } else {
+                source
+                    .try_load_tensor("output.weight")
+                    .map_err(|e| model_err("output.weight", e))?
+            };
+            let output = output.as_ref().unwrap_or(&token_embedding);
+            super::dequant_weights::upload_weight(&mut weights, "output.weight", output)?;
+            if let Some(bias) = source
+                .try_load_tensor("output.bias")
+                .map_err(|e| model_err("output.bias", e))?
+            {
+                weights.upload("output.bias", &bias)?;
+            }
+        }
+
+        let scale = source
+            .architecture()
+            .is_gemma()
+            .then(|| (config.hidden_size as f32).sqrt());
+        let embeddings = if opts.hidden_only && token_embedding.dtype() == DType::BF16 {
+            HostEmbedding::Bf16 {
+                table: token_embedding,
+                scale,
+            }
+        } else {
+            let numel = token_embedding.numel();
+            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
+            crate::backend::cpu::ops::dequantize(&token_embedding, &mut dequant)?;
+            let mut table = dequant
+                .as_f32()
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?
+                .to_vec();
+            if let Some(s) = scale {
+                for v in &mut table {
+                    *v *= s;
+                }
+            }
+            HostEmbedding::F32(table)
+        };
+
+        let deltanet_config = if layer_meta.iter().any(|m| m.is_deltanet) {
+            crate::model::deltanet_config_from_source(source)
+                .map(crate::model::deltanet::RecurrentConfig::DeltaNet)
+        } else if layer_meta.iter().any(|m| m.is_mamba2) {
+            let n_heads = config.ssm_dt_rank.max(1);
+            Some(crate::model::deltanet::RecurrentConfig::Mamba2(
+                crate::model::mamba2::Mamba2Config {
+                    d_inner: config.ssm_d_inner,
+                    d_state: config.ssm_d_state,
+                    n_heads,
+                    head_dim: config.ssm_d_inner / n_heads,
+                    n_groups: config.ssm_n_group.max(1),
+                    conv_kernel: config.ssm_conv_kernel.max(1),
+                },
+            ))
+        } else {
+            None
+        };
+
+        Self::assemble(
+            ctx,
+            stream,
+            kernels,
+            weights,
+            config,
+            Vec::new(),
+            layer_meta,
+            deltanet_config,
+            embeddings,
+            max_seq_len,
+            opts.hidden_only,
+        )
+    }
+
+    /// Allocate the scratch buffers, caches and recurrent state around an
+    /// uploaded weight store. `layers` may be empty (streaming load); every
+    /// per-layer decision is read from `layer_meta`.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        ctx: Arc<CudaContext>,
+        stream: Arc<CudaStream>,
+        kernels: CudaKernels,
+        weights: GpuWeightStore,
+        model_config: &ModelConfig,
+        layers: Vec<TransformerLayer>,
+        layer_meta: Vec<LayerMeta>,
+        deltanet_config: Option<crate::model::deltanet::RecurrentConfig>,
+        embeddings: HostEmbedding,
+        max_seq_len: usize,
+        hidden_only: bool,
+    ) -> BackendResult<Self> {
+        if layer_meta.len() != model_config.num_layers {
+            return Err(BackendError::InvalidArgument(format!(
+                "{} layer descriptions for {} layers",
+                layer_meta.len(),
+                model_config.num_layers
+            )));
+        }
+        let has_gpu_attention: Vec<bool> = layer_meta
+            .iter()
+            .enumerate()
+            .map(|(i, m)| m.attn.is_some() && weights.contains(&format!("blk.{}.attn_q.weight", i)))
+            .collect();
+
+        let is_deltanet: Vec<bool> = layer_meta.iter().map(|m| m.is_deltanet).collect();
+        let is_mamba: Vec<bool> = layer_meta.iter().map(|m| m.is_mamba).collect();
+        let is_mamba2: Vec<bool> = layer_meta.iter().map(|m| m.is_mamba2).collect();
+
+        // Initialize Mamba recurrent states for CPU-side SSM computation
+        let mamba_states: Vec<Option<crate::model::deltanet::RecurrentLayerState>> = (0
+            ..model_config.num_layers)
+            .map(|i| {
+                if let Some(AttentionLayer::Mamba(mb)) = layers.get(i).map(|l| &l.attn_layer) {
+                    Some(crate::model::deltanet::RecurrentLayerState::Mamba(
+                        crate::model::mamba::MambaState::new(&mb.config),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Determine expert intermediate size from first MoE layer
+        let expert_intermediate = layers
+            .iter()
+            .find_map(|l| l.moe())
+            .map(|m| {
+                m.experts
+                    .as_resident()
+                    .and_then(|v| v.first())
+                    .map(|e| e.gate_proj.shape()[1])
+                    .unwrap_or(512)
+            })
+            .unwrap_or(model_config.intermediate_size);
+
+        let config = InferenceConfig {
+            hidden_size: model_config.hidden_size,
+            intermediate_size: model_config.intermediate_size,
+            num_layers: model_config.num_layers,
+            norm_eps: model_config.norm_eps,
+            freq_base: model_config.rope_config.freq_base,
+            freq_scale: model_config.rope_config.freq_scale,
+            expert_intermediate,
+        };
+
         // Allocate GPU scratch buffers
         let alloc = |size: usize| -> BackendResult<CudaSlice<f32>> {
             stream
@@ -1029,8 +1355,16 @@ impl GpuOnlyInference {
         let residual = alloc(model_config.hidden_size)?;
         let ffn_gate = alloc(model_config.intermediate_size)?;
         let ffn_up = alloc(model_config.intermediate_size)?;
-        let ffn_down = alloc(model_config.hidden_size)?;
-        let logits = alloc(model_config.vocab_size)?;
+        // `ffn_down` holds the `intermediate_size` gate*up product fed to the
+        // down projection (and hidden-size scratch elsewhere), so it needs the
+        // larger of the two.
+        let ffn_down = alloc(model_config.hidden_size.max(model_config.intermediate_size))?;
+        // A hidden-only engine never runs the LM head.
+        let logits = alloc(if hidden_only {
+            1
+        } else {
+            model_config.vocab_size
+        })?;
 
         // MoE scratch buffers
         let moe_hidden = alloc(model_config.hidden_size)?;
@@ -1054,7 +1388,7 @@ impl GpuOnlyInference {
 
         for i in 0..model_config.num_layers {
             if has_gpu_attention[i] {
-                if let Some(attn) = layers[i].attention() {
+                if let Some(attn) = layer_meta[i].attn.as_ref() {
                     let kl = attn.key_length;
                     let vl = attn.value_length;
                     // Per-layer KV head count (Gemma 4: 8 for sliding layers, 1 for
@@ -1069,7 +1403,7 @@ impl GpuOnlyInference {
                     gpu_k_caches.push(Some(alloc(kv_size)?));
                     gpu_v_caches.push(Some(alloc(kv_v_size)?));
 
-                    max_q_out = max_q_out.max(attn.wq.out_features);
+                    max_q_out = max_q_out.max(attn.q_out);
                     max_kv_flat = max_kv_flat.max(nkv * kl);
                     max_kv_flat = max_kv_flat.max(nkv * vl);
                     max_attn_flat = max_attn_flat.max(model_config.num_heads * vl.max(kl));
@@ -1141,7 +1475,10 @@ impl GpuOnlyInference {
             let ba_size = dn_cfg.num_k_heads * 2 * (dn_cfg.num_v_heads / dn_cfg.num_k_heads.max(1));
             dn_ba_buf = Some(alloc(ba_size)?);
 
-            dn_ba_separate = weights.contains("blk.0.ssm_beta.weight");
+            dn_ba_separate = is_deltanet
+                .iter()
+                .position(|&d| d)
+                .is_some_and(|i| weights.contains(&format!("blk.{}.ssm_beta.weight", i)));
             if dn_ba_separate {
                 dn_beta_tmp_buf = Some(alloc(dn_cfg.num_v_heads)?);
                 dn_alpha_tmp_buf = Some(alloc(dn_cfg.num_v_heads)?);
@@ -1232,7 +1569,10 @@ impl GpuOnlyInference {
         let dn_count = is_deltanet.iter().filter(|&&x| x).count();
         let mamba_count = is_mamba.iter().filter(|&&x| x).count();
         let mamba2_count = is_mamba2.iter().filter(|&&x| x).count();
-        let moe_count = layers.iter().filter(|l| l.moe().is_some()).count();
+        let moe_count = layer_meta
+            .iter()
+            .filter(|m| matches!(m.ffn, FfnKind::Moe))
+            .count();
         let vram_mb = weights.vram_usage() as f64 / (1024.0 * 1024.0);
         tracing::info!(
             "full GPU inference ready: {:.1} MB VRAM, {} attn + {} DeltaNet + {} Mamba + {} Mamba2 + {} MoE layers",
@@ -1258,8 +1598,12 @@ impl GpuOnlyInference {
             ffn_up,
             ffn_down,
             logits,
-            cpu_embeddings,
+            embeddings,
+            embed_row: vec![0.0f32; model_config.hidden_size],
             layers,
+            layer_meta,
+            hidden_only,
+            max_seq_len,
             cpu_backend,
             cpu_k_caches,
             cpu_v_caches,
@@ -1307,6 +1651,12 @@ impl GpuOnlyInference {
     }
 
     pub fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
+        if self.hidden_only {
+            return Err(BackendError::InvalidArgument(
+                "engine was built hidden_only (no LM head); use last_hidden".into(),
+            ));
+        }
+        self.check_capacity(1)?;
         self.embed_token(token_id)?;
 
         self.stream
@@ -1371,6 +1721,7 @@ impl GpuOnlyInference {
     }
 
     pub fn prefill_token(&mut self, token_id: u32) -> BackendResult<()> {
+        self.check_capacity(1)?;
         self.embed_token(token_id)?;
 
         self.stream
@@ -1386,8 +1737,67 @@ impl GpuOnlyInference {
         Ok(())
     }
 
+    /// Post-final-norm hidden state of the last of `tokens`, run from a
+    /// fresh state: [`Self::reset`], prefill every token, final norm.
+    pub fn last_hidden(&mut self, tokens: &[u32]) -> BackendResult<Vec<f32>> {
+        if tokens.is_empty() {
+            return Err(BackendError::InvalidArgument("empty token sequence".into()));
+        }
+        if tokens.len() > self.max_seq_len {
+            return Err(BackendError::InvalidArgument(format!(
+                "{} tokens exceed max_seq_len {}",
+                tokens.len(),
+                self.max_seq_len
+            )));
+        }
+        self.reset();
+        for &tid in tokens {
+            self.prefill_token(tid)?;
+        }
+        norm_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            self.config.hidden_size,
+            self.config.norm_eps,
+            "output_norm.weight",
+            "output_norm.bias",
+            &self.hidden,
+            &mut self.hidden_norm,
+        )?;
+        self.stream
+            .clone_dtoh(&self.hidden_norm)
+            .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+    }
+
+    /// Bytes of model weights resident on the device.
+    pub fn vram_usage(&self) -> usize {
+        self.weights.vram_usage()
+    }
+
+    /// Fail when `n` more positions would overrun the KV cache.
+    fn check_capacity(&self, n: usize) -> BackendResult<()> {
+        if self.pos + n > self.max_seq_len {
+            return Err(BackendError::InvalidArgument(format!(
+                "position {} exceeds max_seq_len {}",
+                self.pos + n,
+                self.max_seq_len
+            )));
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self) {
         self.pos = 0;
+        // Zero Mamba2 states
+        for cs in self.m2_conv_states.iter_mut().flatten() {
+            let len = cs.len();
+            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], cs);
+        }
+        for ss in self.m2_ssm_states.iter_mut().flatten() {
+            let len = ss.len();
+            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], ss);
+        }
         // Zero DeltaNet states
         for cs in self.dn_conv_states.iter_mut().flatten() {
             let len = cs.len();
@@ -1429,12 +1839,10 @@ impl GpuOnlyInference {
 
     fn embed_token(&mut self, token_id: u32) -> BackendResult<()> {
         let hidden_size = self.config.hidden_size;
-        let offset = token_id as usize * hidden_size;
+        self.embeddings
+            .row_into(token_id, hidden_size, &mut self.embed_row)?;
         self.stream
-            .memcpy_htod(
-                &self.cpu_embeddings[offset..offset + hidden_size],
-                &mut self.hidden,
-            )
+            .memcpy_htod(&self.embed_row, &mut self.hidden)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
     }
 
@@ -1472,7 +1880,7 @@ impl GpuOnlyInference {
         }
 
         // For Mamba (FfnLayer::Identity): output = x + ssm(norm(x)), no FFN
-        if matches!(self.layers[layer_idx].ffn_layer, FfnLayer::Identity) {
+        if matches!(self.layer_meta[layer_idx].ffn, FfnKind::Identity) {
             add_gpu(
                 &self.kernels,
                 &self.stream,
@@ -1488,7 +1896,7 @@ impl GpuOnlyInference {
         }
 
         // ---- Parallel residual (Phi-2, GPT-NeoX, GPT-J, StableLM) ----
-        if self.layers[layer_idx].use_parallel_residual {
+        if self.layer_meta[layer_idx].use_parallel_residual {
             // Both branches use the same norm_out; FFN uses hidden_norm (= norm(x))
             // attn output is already in hidden_norm
             // Save attn_output in residual temporarily
@@ -1511,20 +1919,7 @@ impl GpuOnlyInference {
             )?;
 
             // FFN on normalized input
-            match &self.layers[layer_idx].ffn_layer {
-                FfnLayer::Dense(ffn) => {
-                    let g = ffn.use_gelu;
-                    self.dense_ffn_gpu_forward(&prefix, g)?
-                }
-                FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
-                FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
-                FfnLayer::DeepSeekMoe(_) => {
-                    return Err(BackendError::OperationFailed(
-                        "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
-                    ));
-                }
-                FfnLayer::Identity => unreachable!(),
-            }
+            self.ffn_forward(layer_idx, &prefix)?;
 
             // output = x + attn_out + ffn_out
             // hidden_norm now holds ffn_out, upload attn_output back
@@ -1563,8 +1958,8 @@ impl GpuOnlyInference {
         // the FFN output before its residual, and a per-layer output scale. Other
         // architectures add the raw attention/FFN outputs directly. `ffn_gate` is
         // reused as scratch (it is >= hidden_size and free at these points).
-        let gemma = self.layers[layer_idx].post_ffn_norm.is_some();
-        let lscale = self.layers[layer_idx].layer_output_scale;
+        let gemma = self.layer_meta[layer_idx].has_post_ffn_norm;
+        let lscale = self.layer_meta[layer_idx].layer_output_scale;
 
         // Add attention residual: hidden = residual + post_attn_norm?(attn_output)
         if gemma {
@@ -1605,7 +2000,7 @@ impl GpuOnlyInference {
         // Gemma: real pre-FFN norm (ffn_norm). Qwen3.5/3.6 MoE: post_attention_norm
         // IS the FFN norm. Others: ffn_norm.
         let (ffn_norm_weight, ffn_norm_bias) =
-            if !gemma && self.layers[layer_idx].post_attn_norm.is_some() {
+            if !gemma && self.layer_meta[layer_idx].has_post_attn_norm {
                 (
                     format!("{}.post_attention_norm.weight", prefix),
                     format!("{}.post_attention_norm.bias", prefix),
@@ -1629,20 +2024,7 @@ impl GpuOnlyInference {
         )?;
 
         // ---- FFN (Dense GPU / NoGate GPU / MoE GPU) ----
-        match &self.layers[layer_idx].ffn_layer {
-            FfnLayer::Dense(ffn) => {
-                let g = ffn.use_gelu;
-                self.dense_ffn_gpu_forward(&prefix, g)?
-            }
-            FfnLayer::NoGate(_) => self.nogate_ffn_gpu_forward(&prefix)?,
-            FfnLayer::Moe(_) => self.moe_gpu_forward(layer_idx)?,
-            FfnLayer::DeepSeekMoe(_) => {
-                return Err(BackendError::OperationFailed(
-                    "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
-                ));
-            }
-            FfnLayer::Identity => unreachable!(),
-        }
+        self.ffn_forward(layer_idx, &prefix)?;
 
         // Add FFN residual: hidden = residual + post_ffw_norm?(ffn_output)
         if gemma {
@@ -1706,14 +2088,31 @@ impl GpuOnlyInference {
         Ok(())
     }
 
+    /// Run layer `layer_idx`'s FFN on `hidden_norm` (result in `hidden_norm`).
+    fn ffn_forward(&mut self, layer_idx: usize, prefix: &str) -> BackendResult<()> {
+        match self.layer_meta[layer_idx].ffn {
+            FfnKind::Dense { use_gelu } => self.dense_ffn_gpu_forward(prefix, use_gelu),
+            FfnKind::NoGate { use_gelu } => self.nogate_ffn_gpu_forward(prefix, use_gelu),
+            FfnKind::Moe => self.moe_gpu_forward(layer_idx),
+            FfnKind::DeepSeekMoe => Err(BackendError::OperationFailed(
+                "Hunyuan-MoE (DeepSeekMoe FFN) is not yet supported on the CUDA GPU backend; use the CPU backend for this model".into(),
+            )),
+            FfnKind::Identity => Err(BackendError::OperationFailed(format!(
+                "layer {} has no FFN",
+                layer_idx
+            ))),
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Attention (fully on GPU: QKV projections, QK norm, partial/full RoPE,
     // KV cache update, attention, optional gating, output projection)
     // -----------------------------------------------------------------------
 
     fn attention_gpu_forward(&mut self, layer_idx: usize) -> BackendResult<()> {
-        let attn = self.layers[layer_idx]
-            .attention()
+        let attn = self.layer_meta[layer_idx]
+            .attn
+            .clone()
             .ok_or_else(|| BackendError::OperationFailed("Expected attention layer".into()))?;
 
         let prefix = format!("blk.{}", layer_idx);
@@ -1722,11 +2121,12 @@ impl GpuOnlyInference {
         let kl = attn.key_length;
         let vl = attn.value_length;
         let rope_dims = attn.rope_dims;
+        let rope_at_end = attn.rope_at_end;
         let scale = attn.scale;
-        let use_neox = attn.use_neox_rope;
-        let has_gate = attn.has_attention_gate;
-        let has_q_norm = attn.q_norm.is_some();
-        let has_k_norm = attn.k_norm.is_some();
+        let use_neox = attn.use_neox;
+        let has_gate = attn.has_gate;
+        let has_q_norm = attn.has_q_norm;
+        let has_k_norm = attn.has_k_norm;
         let normalize_v = attn.normalize_v;
         let norm_eps = self.config.norm_eps;
         let freq_base = self.config.freq_base;
@@ -1804,19 +2204,12 @@ impl GpuOnlyInference {
 
         // 3. QK normalization (per-head RMS norm)
         if has_q_norm {
-            let q_norm = self.layers[layer_idx]
-                .attention()
-                .and_then(|a| a.q_norm.as_ref())
-                .ok_or_else(|| BackendError::OperationFailed("Missing q_norm".into()))?;
-            let norm_w = q_norm
-                .weight
-                .as_f32()
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            let norm_dim = norm_w.len();
+            let norm_name = format!("{}.attn_q_norm.weight", prefix);
             let norm_gpu = self
-                .stream
-                .clone_htod(norm_w)
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+                .weights
+                .get(&norm_name)
+                .ok_or_else(|| BackendError::OperationFailed(format!("Missing {}", norm_name)))?;
+            let norm_dim = norm_gpu.numel;
 
             let block_size = 256.min(norm_dim.next_power_of_two());
             let config = LaunchConfig {
@@ -1829,7 +2222,7 @@ impl GpuOnlyInference {
                 self.kernels.qk_norm_per_head,
                 config,
                 &mut self.attn_q_proper,
-                &norm_gpu,
+                &norm_gpu.data,
                 &norm_eps,
                 &(num_heads as i32),
                 &(kl as i32),
@@ -1838,19 +2231,12 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::OperationFailed(format!("qk_norm Q failed: {}", e)))?;
         }
         if has_k_norm {
-            let k_norm = self.layers[layer_idx]
-                .attention()
-                .and_then(|a| a.k_norm.as_ref())
-                .ok_or_else(|| BackendError::OperationFailed("Missing k_norm".into()))?;
-            let norm_w = k_norm
-                .weight
-                .as_f32()
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-            let norm_dim = norm_w.len();
+            let norm_name = format!("{}.attn_k_norm.weight", prefix);
             let norm_gpu = self
-                .stream
-                .clone_htod(norm_w)
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+                .weights
+                .get(&norm_name)
+                .ok_or_else(|| BackendError::OperationFailed(format!("Missing {}", norm_name)))?;
+            let norm_dim = norm_gpu.numel;
 
             let block_size = 256.min(norm_dim.next_power_of_two());
             let config = LaunchConfig {
@@ -1863,7 +2249,7 @@ impl GpuOnlyInference {
                 self.kernels.qk_norm_per_head,
                 config,
                 &mut self.attn_k,
-                &norm_gpu,
+                &norm_gpu.data,
                 &norm_eps,
                 &(num_kv_heads as i32),
                 &(kl as i32),
@@ -1894,7 +2280,8 @@ impl GpuOnlyInference {
                 &(pos as i32),
                 &freq_base,
                 &freq_scale,
-                &(if use_neox { 1i32 } else { 0i32 })
+                &(if use_neox { 1i32 } else { 0i32 }),
+                &(if rope_at_end { 1i32 } else { 0i32 })
             )
             .map_err(|e| BackendError::OperationFailed(format!("partial_rope failed: {}", e)))?;
         } else {
@@ -2529,7 +2916,7 @@ impl GpuOnlyInference {
     // NoGate FFN (Phi-2, GPT-NeoX, etc.): out = down(act(up(x)))
     // -----------------------------------------------------------------------
 
-    fn nogate_ffn_gpu_forward(&mut self, prefix: &str) -> BackendResult<()> {
+    fn nogate_ffn_gpu_forward(&mut self, prefix: &str, use_gelu: bool) -> BackendResult<()> {
         let up_bias = format!("{}.ffn_up.bias", prefix);
         let down_bias = format!("{}.ffn_down.bias", prefix);
 
@@ -2547,12 +2934,7 @@ impl GpuOnlyInference {
             &mut self.ffn_up,
         )?;
 
-        // Determine activation: GELU for Phi-2 etc., SiLU for others
-        let use_gelu = self
-            .layers
-            .iter()
-            .find_map(|l| l.no_gate_ffn())
-            .is_some_and(|f| f.use_gelu);
+        // Activation: GELU for Phi-2 etc., SiLU for others
         if use_gelu {
             let n = self.config.intermediate_size;
             let config = LaunchConfig {
@@ -2618,8 +3000,8 @@ impl GpuOnlyInference {
             _ => return Err(BackendError::OperationFailed("Expected Mamba state".into())),
         };
 
-        let mamba_layer = match &self.layers[layer_idx].attn_layer {
-            AttentionLayer::Mamba(mb) => mb,
+        let mamba_layer = match self.layers.get(layer_idx).map(|l| &l.attn_layer) {
+            Some(AttentionLayer::Mamba(mb)) => mb,
             _ => return Err(BackendError::OperationFailed("Expected Mamba layer".into())),
         };
 
@@ -2648,8 +3030,10 @@ impl GpuOnlyInference {
         let expert_intermediate = self.config.expert_intermediate;
 
         // 1. Router projection on GPU (weights already uploaded)
-        let moe = self.layers[layer_idx]
-            .moe()
+        let moe = self
+            .layers
+            .get(layer_idx)
+            .and_then(|l| l.moe())
             .ok_or_else(|| BackendError::OperationFailed("Expected MoE layer".into()))?;
 
         let num_experts = moe.num_experts();

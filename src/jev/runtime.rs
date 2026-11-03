@@ -43,7 +43,9 @@ pub trait LastHidden: Send {
 /// Options for loading a [`JevRuntime`].
 #[derive(Clone, Debug)]
 pub struct JevLoadOptions {
-    /// Run the backbone on the GPU (not yet supported; loading fails).
+    /// Run the backbone on the GPU (CUDA, needs the `cuda` feature). The
+    /// merged layers are streamed to the device one at a time, bf16-resident,
+    /// without the LM head.
     pub use_gpu: bool,
     /// Maximum sequence length the inference context is sized for (at least
     /// `MAX_PROMPT_TOKENS`; loading fails below that).
@@ -68,16 +70,7 @@ struct CpuEncoder {
 
 impl LastHidden for CpuEncoder {
     fn last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, JevError> {
-        if tokens.is_empty() {
-            return Err(JevError::Inference("empty prompt".into()));
-        }
-        if tokens.len() > self.max_seq_len {
-            return Err(JevError::Inference(format!(
-                "prompt has {} tokens, more than max_seq_len {}",
-                tokens.len(),
-                self.max_seq_len
-            )));
-        }
+        check_prompt(tokens, self.max_seq_len)?;
         let mut ctx = self.model.create_context(Arc::clone(&self.backend));
         let hidden = self
             .model
@@ -88,6 +81,94 @@ impl LastHidden for CpuEncoder {
             .map_err(|e| JevError::Inference(format!("hidden state is not f32: {e}")))?;
         Ok(values.to_vec())
     }
+}
+
+/// Reject an empty prompt or one longer than `max_seq_len`.
+fn check_prompt(tokens: &[u32], max_seq_len: usize) -> Result<(), JevError> {
+    if tokens.is_empty() {
+        return Err(JevError::Inference("empty prompt".into()));
+    }
+    if tokens.len() > max_seq_len {
+        return Err(JevError::Inference(format!(
+            "prompt has {} tokens, more than max_seq_len {}",
+            tokens.len(),
+            max_seq_len
+        )));
+    }
+    Ok(())
+}
+
+/// CUDA encoder: the streaming, hidden-only, bf16-resident GPU engine.
+#[cfg(feature = "cuda")]
+struct CudaEncoder {
+    engine: crate::backend::cuda::gpu_only::GpuOnlyInference,
+    max_seq_len: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl LastHidden for CudaEncoder {
+    fn last_hidden(&mut self, tokens: &[u32]) -> Result<Vec<f32>, JevError> {
+        check_prompt(tokens, self.max_seq_len)?;
+        self.engine
+            .last_hidden(tokens)
+            .map_err(|e| JevError::Inference(format!("GPU forward pass failed: {e}")))
+    }
+}
+
+/// Build the encoder for `merged` on the requested device.
+fn build_encoder(
+    merged: &LoraMergedSource,
+    use_gpu: bool,
+    max_seq_len: usize,
+) -> Result<Box<dyn LastHidden>, JevError> {
+    if use_gpu {
+        return build_gpu_encoder(merged, max_seq_len);
+    }
+    let model =
+        build_llama_model(merged).map_err(|e| load_err(format!("building merged model: {e}")))?;
+    Ok(Box::new(CpuEncoder {
+        model,
+        backend: Arc::new(CpuBackend::new()),
+        max_seq_len,
+    }))
+}
+
+#[cfg(feature = "cuda")]
+fn build_gpu_encoder(
+    merged: &LoraMergedSource,
+    max_seq_len: usize,
+) -> Result<Box<dyn LastHidden>, JevError> {
+    use crate::backend::cuda::gpu_only::{GpuOnlyInference, GpuOnlyOptions};
+
+    let config = merged.config().clone();
+    let engine = GpuOnlyInference::from_source(
+        merged,
+        &config,
+        max_seq_len,
+        GpuOnlyOptions {
+            keep_bf16: true,
+            hidden_only: true,
+        },
+    )
+    .map_err(|e| load_err(format!("GPU engine: {e}")))?;
+    tracing::info!(
+        vram_mb = engine.vram_usage() / (1024 * 1024),
+        "JEV backbone resident on GPU"
+    );
+    Ok(Box::new(CudaEncoder {
+        engine,
+        max_seq_len,
+    }))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn build_gpu_encoder(
+    _merged: &LoraMergedSource,
+    _max_seq_len: usize,
+) -> Result<Box<dyn LastHidden>, JevError> {
+    Err(load_err(
+        "GPU inference for JEV needs the `cuda` feature; rebuild with --features cuda or load without use_gpu",
+    ))
 }
 
 /// A loaded JEV model ready to answer SystemOne requests.
@@ -216,11 +297,6 @@ impl JevRuntime {
 
     /// Load a checkpoint directory: base weights, `adapter/`, head files and tokenizer.
     pub fn load_dir(dir: &Path, opts: &JevLoadOptions) -> Result<Self, JevError> {
-        if opts.use_gpu {
-            return Err(load_err(
-                "GPU inference for JEV is not supported yet; load without use_gpu",
-            ));
-        }
         if opts.max_seq_len < MAX_PROMPT_TOKENS {
             return Err(load_err(format!(
                 "max_seq_len {} is below the prompt cap of {MAX_PROMPT_TOKENS} tokens",
@@ -248,8 +324,6 @@ impl JevRuntime {
         }
         let merged =
             LoraMergedSource::new(&loader, &lora).map_err(|e| load_err(format!("adapter: {e}")))?;
-        let model = build_llama_model(&merged)
-            .map_err(|e| load_err(format!("building merged model: {e}")))?;
 
         let head = DecisionHead::load(dir)?;
         if head.hidden_size() != hidden_size {
@@ -262,20 +336,21 @@ impl JevRuntime {
         let tokenizer = Tokenizer::from_hf_json(dir.join("tokenizer.json"))
             .map_err(|e| load_err(format!("tokenizer.json: {e}")))?;
 
+        let encoder = build_encoder(&merged, opts.use_gpu, max_seq_len)?;
+        drop(merged);
+        drop(loader);
+
         let model_id = model_id_for(&dir.to_string_lossy());
         tracing::info!(
             dir = %dir.display(),
             lora_targets = lora.len(),
             hidden_size,
+            device = if opts.use_gpu { "cuda" } else { "cpu" },
             elapsed_ms = start.elapsed().as_millis() as u64,
-            "loaded JEV model on CPU"
+            "loaded JEV model"
         );
         Ok(Self {
-            encoder: Box::new(CpuEncoder {
-                model,
-                backend: Arc::new(CpuBackend::new()),
-                max_seq_len,
-            }),
+            encoder,
             tokenizer,
             head,
             model_id,

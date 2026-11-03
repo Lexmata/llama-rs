@@ -428,7 +428,11 @@ pub fn upload_expert_weight_via_ring(
 /// Large 2D weight matrices with supported quantization are kept compressed;
 /// 2-D BF16 matrices stay bf16 when the store has `keep_bf16` on; everything
 /// else (norms, biases, unsupported quant types) is dequantized to f32.
-fn upload_weight(store: &mut GpuWeightStore, name: &str, tensor: &Tensor) -> BackendResult<()> {
+pub(crate) fn upload_weight(
+    store: &mut GpuWeightStore,
+    name: &str,
+    tensor: &Tensor,
+) -> BackendResult<()> {
     if is_quantized_kernel_eligible(tensor) {
         store.upload_quantized(name, tensor)
     } else if store.keep_bf16 && tensor.dtype() == DType::BF16 && tensor.shape().len() == 2 {
@@ -992,6 +996,245 @@ pub fn upload_deepseek_weights(
     Ok(store)
 }
 
+/// Upload one transformer block's weights (attention / recurrent mixer,
+/// norms, dense or no-gate FFN, MoE router and shared experts) into `store`
+/// under the `blk.{idx}.*` names [`super::gpu_only::GpuOnlyInference`] reads.
+/// Shared by [`upload_model_weights`] (every block of a loaded model) and the
+/// streaming `GpuOnlyInference::from_source` (one block at a time).
+pub fn upload_layer_weights(
+    store: &mut GpuWeightStore,
+    idx: usize,
+    layer: &crate::model::TransformerLayer,
+) -> BackendResult<()> {
+    use crate::model::layers::AttentionLayer;
+    let i = idx;
+
+    match &layer.attn_layer {
+        AttentionLayer::FullAttention(attn) => {
+            upload_weight(store, &format!("blk.{}.attn_q.weight", i), &attn.wq.weight)?;
+            upload_weight(store, &format!("blk.{}.attn_k.weight", i), &attn.wk.weight)?;
+            upload_weight(store, &format!("blk.{}.attn_v.weight", i), &attn.wv.weight)?;
+            upload_weight(
+                store,
+                &format!("blk.{}.attn_output.weight", i),
+                &attn.wo.weight,
+            )?;
+
+            if let Some(ref bias) = attn.wq.bias {
+                store.upload(&format!("blk.{}.attn_q.bias", i), bias)?;
+            }
+            if let Some(ref bias) = attn.wk.bias {
+                store.upload(&format!("blk.{}.attn_k.bias", i), bias)?;
+            }
+            if let Some(ref bias) = attn.wv.bias {
+                store.upload(&format!("blk.{}.attn_v.bias", i), bias)?;
+            }
+            // Per-head QK norms (Qwen3 family): resident so the forward pass
+            // does not re-upload them every token.
+            if let Some(ref q_norm) = attn.q_norm {
+                store.upload(&format!("blk.{}.attn_q_norm.weight", i), &q_norm.weight)?;
+            }
+            if let Some(ref k_norm) = attn.k_norm {
+                store.upload(&format!("blk.{}.attn_k_norm.weight", i), &k_norm.weight)?;
+            }
+        }
+        AttentionLayer::Mamba(mb) => {
+            upload_weight(
+                store,
+                &format!("blk.{}.ssm_in.weight", i),
+                &mb.ssm_in.weight,
+            )?;
+            if let Some(ref bias) = mb.ssm_in.bias {
+                store.upload(&format!("blk.{}.ssm_in.bias", i), bias)?;
+            }
+            store.upload(
+                &format!("blk.{}.ssm_conv1d.weight", i),
+                &mb.ssm_conv1d_weight,
+            )?;
+            if let Some(ref bias) = mb.ssm_conv1d_bias {
+                store.upload(&format!("blk.{}.ssm_conv1d.bias", i), bias)?;
+            }
+            upload_weight(store, &format!("blk.{}.ssm_x.weight", i), &mb.ssm_x.weight)?;
+            upload_weight(
+                store,
+                &format!("blk.{}.ssm_dt.weight", i),
+                &mb.ssm_dt.weight,
+            )?;
+            store.upload(&format!("blk.{}.ssm_dt.bias", i), &mb.ssm_dt_bias)?;
+            store.upload(&format!("blk.{}.ssm_a", i), &mb.ssm_a)?;
+            if let Some(ref d) = mb.ssm_d {
+                store.upload(&format!("blk.{}.ssm_d", i), d)?;
+            }
+            if let Some(ref norm) = mb.ssm_norm {
+                store.upload(&format!("blk.{}.ssm_norm.weight", i), &norm.weight)?;
+            }
+            upload_weight(
+                store,
+                &format!("blk.{}.ssm_out.weight", i),
+                &mb.ssm_out.weight,
+            )?;
+            if let Some(ref bias) = mb.ssm_out.bias {
+                store.upload(&format!("blk.{}.ssm_out.bias", i), bias)?;
+            }
+        }
+        AttentionLayer::Mamba2(mb) => {
+            upload_weight(
+                store,
+                &format!("blk.{}.ssm_in.weight", i),
+                &mb.ssm_in.weight,
+            )?;
+            store.upload(
+                &format!("blk.{}.ssm_conv1d.weight", i),
+                &mb.ssm_conv1d_weight,
+            )?;
+            if let Some(ref bias) = mb.ssm_conv1d_bias {
+                store.upload(&format!("blk.{}.ssm_conv1d.bias", i), bias)?;
+            }
+            store.upload(&format!("blk.{}.ssm_dt.bias", i), &mb.ssm_dt_bias)?;
+            store.upload(&format!("blk.{}.ssm_a", i), &mb.ssm_a)?;
+            if let Some(ref d) = mb.ssm_d {
+                store.upload(&format!("blk.{}.ssm_d", i), d)?;
+            }
+            store.upload(&format!("blk.{}.ssm_norm.weight", i), &mb.ssm_norm.weight)?;
+            upload_weight(
+                store,
+                &format!("blk.{}.ssm_out.weight", i),
+                &mb.ssm_out.weight,
+            )?;
+        }
+        AttentionLayer::DeltaNet(dn) => {
+            upload_weight(
+                store,
+                &format!("blk.{}.attn_qkv.weight", i),
+                &dn.attn_qkv.weight,
+            )?;
+            upload_weight(
+                store,
+                &format!("blk.{}.attn_gate.weight", i),
+                &dn.attn_gate.weight,
+            )?;
+            match &dn.ssm_ba {
+                crate::model::deltanet::BetaAlphaProjection::Combined(linear) => {
+                    upload_weight(store, &format!("blk.{}.ssm_ba.weight", i), &linear.weight)?;
+                }
+                crate::model::deltanet::BetaAlphaProjection::Separate { beta, alpha } => {
+                    upload_weight(store, &format!("blk.{}.ssm_beta.weight", i), &beta.weight)?;
+                    upload_weight(store, &format!("blk.{}.ssm_alpha.weight", i), &alpha.weight)?;
+                }
+            }
+            upload_weight(
+                store,
+                &format!("blk.{}.ssm_out.weight", i),
+                &dn.ssm_out.weight,
+            )?;
+            store.upload(
+                &format!("blk.{}.ssm_conv1d.weight", i),
+                &dn.ssm_conv1d_weight,
+            )?;
+            store.upload(&format!("blk.{}.ssm_a", i), &dn.ssm_a)?;
+            store.upload(&format!("blk.{}.ssm_dt.bias", i), &dn.ssm_dt_bias)?;
+            store.upload(&format!("blk.{}.ssm_norm.weight", i), &dn.ssm_norm.weight)?;
+        }
+    }
+
+    store.upload(
+        &format!("blk.{}.attn_norm.weight", i),
+        layer.attn_norm.weight(),
+    )?;
+    if let Some(bias) = layer.attn_norm.bias() {
+        store.upload(&format!("blk.{}.attn_norm.bias", i), bias)?;
+    }
+
+    if let Some(ref pan) = layer.post_attn_norm {
+        store.upload(
+            &format!("blk.{}.post_attention_norm.weight", i),
+            pan.weight(),
+        )?;
+        if let Some(bias) = pan.bias() {
+            store.upload(&format!("blk.{}.post_attention_norm.bias", i), bias)?;
+        }
+    }
+
+    // Dense FFN weights
+    if let Some(ffn) = layer.ffn() {
+        upload_weight(
+            store,
+            &format!("blk.{}.ffn_gate.weight", i),
+            &ffn.w_gate.weight,
+        )?;
+        upload_weight(store, &format!("blk.{}.ffn_up.weight", i), &ffn.w_up.weight)?;
+        upload_weight(
+            store,
+            &format!("blk.{}.ffn_down.weight", i),
+            &ffn.w_down.weight,
+        )?;
+    }
+
+    // NoGate FFN weights (ffn_up, ffn_down + biases)
+    if let Some(ffn) = layer.no_gate_ffn() {
+        upload_weight(store, &format!("blk.{}.ffn_up.weight", i), &ffn.w_up.weight)?;
+        if let Some(ref bias) = ffn.w_up.bias {
+            store.upload(&format!("blk.{}.ffn_up.bias", i), bias)?;
+        }
+        upload_weight(
+            store,
+            &format!("blk.{}.ffn_down.weight", i),
+            &ffn.w_down.weight,
+        )?;
+        if let Some(ref bias) = ffn.w_down.bias {
+            store.upload(&format!("blk.{}.ffn_down.bias", i), bias)?;
+        }
+    }
+
+    // MoE router + shared expert weights
+    if let Some(moe) = layer.moe() {
+        store.upload(
+            &format!("blk.{}.ffn_gate_inp.weight", i),
+            &moe.router.weight,
+        )?;
+        for (se_idx, se) in moe.shared_experts.iter().enumerate() {
+            upload_weight(
+                store,
+                &format!("blk.{}.ffn_gate_shexp.{}.weight", i, se_idx),
+                &se.gate_proj,
+            )?;
+            upload_weight(
+                store,
+                &format!("blk.{}.ffn_up_shexp.{}.weight", i, se_idx),
+                &se.up_proj,
+            )?;
+            upload_weight(
+                store,
+                &format!("blk.{}.ffn_down_shexp.{}.weight", i, se_idx),
+                &se.down_proj,
+            )?;
+        }
+        if let Some(ref gate_w) = moe.shared_expert_gate {
+            store.upload(&format!("blk.{}.ffn_gate_shexp_gate", i), gate_w)?;
+        }
+    }
+
+    if !matches!(layer.ffn_layer, crate::model::layers::FfnLayer::Identity) {
+        store.upload(
+            &format!("blk.{}.ffn_norm.weight", i),
+            layer.ffn_norm.weight(),
+        )?;
+        if let Some(bias) = layer.ffn_norm.bias() {
+            store.upload(&format!("blk.{}.ffn_norm.bias", i), bias)?;
+        }
+    }
+
+    // Gemma post-FFN ("post_feedforward") norm.
+    if let Some(ref pfn) = layer.post_ffn_norm {
+        store.upload(&format!("blk.{}.post_ffw_norm.weight", i), pfn.weight())?;
+        if let Some(bias) = pfn.bias() {
+            store.upload(&format!("blk.{}.post_ffw_norm.bias", i), bias)?;
+        }
+    }
+
+    Ok(())
+}
+
 pub fn upload_model_weights(
     stream: Arc<CudaStream>,
     layers: &[crate::model::TransformerLayer],
@@ -999,8 +1242,6 @@ pub fn upload_model_weights(
     output: &crate::model::layers::Linear,
     norm: &crate::model::layers::NormLayer,
 ) -> BackendResult<GpuWeightStore> {
-    use crate::model::layers::AttentionLayer;
-
     let mut store = GpuWeightStore::new(stream);
 
     store.upload("token_embd.weight", embedding)?;
@@ -1009,257 +1250,7 @@ pub fn upload_model_weights(
         if i % 4 == 0 {
             tracing::debug!("layer {}/{}", i + 1, layers.len());
         }
-
-        match &layer.attn_layer {
-            AttentionLayer::FullAttention(attn) => {
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.attn_q.weight", i),
-                    &attn.wq.weight,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.attn_k.weight", i),
-                    &attn.wk.weight,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.attn_v.weight", i),
-                    &attn.wv.weight,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.attn_output.weight", i),
-                    &attn.wo.weight,
-                )?;
-
-                if let Some(ref bias) = attn.wq.bias {
-                    store.upload(&format!("blk.{}.attn_q.bias", i), bias)?;
-                }
-                if let Some(ref bias) = attn.wk.bias {
-                    store.upload(&format!("blk.{}.attn_k.bias", i), bias)?;
-                }
-                if let Some(ref bias) = attn.wv.bias {
-                    store.upload(&format!("blk.{}.attn_v.bias", i), bias)?;
-                }
-            }
-            AttentionLayer::Mamba(mb) => {
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_in.weight", i),
-                    &mb.ssm_in.weight,
-                )?;
-                if let Some(ref bias) = mb.ssm_in.bias {
-                    store.upload(&format!("blk.{}.ssm_in.bias", i), bias)?;
-                }
-                store.upload(
-                    &format!("blk.{}.ssm_conv1d.weight", i),
-                    &mb.ssm_conv1d_weight,
-                )?;
-                if let Some(ref bias) = mb.ssm_conv1d_bias {
-                    store.upload(&format!("blk.{}.ssm_conv1d.bias", i), bias)?;
-                }
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_x.weight", i),
-                    &mb.ssm_x.weight,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_dt.weight", i),
-                    &mb.ssm_dt.weight,
-                )?;
-                store.upload(&format!("blk.{}.ssm_dt.bias", i), &mb.ssm_dt_bias)?;
-                store.upload(&format!("blk.{}.ssm_a", i), &mb.ssm_a)?;
-                if let Some(ref d) = mb.ssm_d {
-                    store.upload(&format!("blk.{}.ssm_d", i), d)?;
-                }
-                if let Some(ref norm) = mb.ssm_norm {
-                    store.upload(&format!("blk.{}.ssm_norm.weight", i), &norm.weight)?;
-                }
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_out.weight", i),
-                    &mb.ssm_out.weight,
-                )?;
-                if let Some(ref bias) = mb.ssm_out.bias {
-                    store.upload(&format!("blk.{}.ssm_out.bias", i), bias)?;
-                }
-            }
-            AttentionLayer::Mamba2(mb) => {
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_in.weight", i),
-                    &mb.ssm_in.weight,
-                )?;
-                store.upload(
-                    &format!("blk.{}.ssm_conv1d.weight", i),
-                    &mb.ssm_conv1d_weight,
-                )?;
-                if let Some(ref bias) = mb.ssm_conv1d_bias {
-                    store.upload(&format!("blk.{}.ssm_conv1d.bias", i), bias)?;
-                }
-                store.upload(&format!("blk.{}.ssm_dt.bias", i), &mb.ssm_dt_bias)?;
-                store.upload(&format!("blk.{}.ssm_a", i), &mb.ssm_a)?;
-                if let Some(ref d) = mb.ssm_d {
-                    store.upload(&format!("blk.{}.ssm_d", i), d)?;
-                }
-                store.upload(&format!("blk.{}.ssm_norm.weight", i), &mb.ssm_norm.weight)?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_out.weight", i),
-                    &mb.ssm_out.weight,
-                )?;
-            }
-            AttentionLayer::DeltaNet(dn) => {
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.attn_qkv.weight", i),
-                    &dn.attn_qkv.weight,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.attn_gate.weight", i),
-                    &dn.attn_gate.weight,
-                )?;
-                match &dn.ssm_ba {
-                    crate::model::deltanet::BetaAlphaProjection::Combined(linear) => {
-                        upload_weight(
-                            &mut store,
-                            &format!("blk.{}.ssm_ba.weight", i),
-                            &linear.weight,
-                        )?;
-                    }
-                    crate::model::deltanet::BetaAlphaProjection::Separate { beta, alpha } => {
-                        upload_weight(
-                            &mut store,
-                            &format!("blk.{}.ssm_beta.weight", i),
-                            &beta.weight,
-                        )?;
-                        upload_weight(
-                            &mut store,
-                            &format!("blk.{}.ssm_alpha.weight", i),
-                            &alpha.weight,
-                        )?;
-                    }
-                }
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ssm_out.weight", i),
-                    &dn.ssm_out.weight,
-                )?;
-                store.upload(
-                    &format!("blk.{}.ssm_conv1d.weight", i),
-                    &dn.ssm_conv1d_weight,
-                )?;
-                store.upload(&format!("blk.{}.ssm_a", i), &dn.ssm_a)?;
-                store.upload(&format!("blk.{}.ssm_dt.bias", i), &dn.ssm_dt_bias)?;
-                store.upload(&format!("blk.{}.ssm_norm.weight", i), &dn.ssm_norm.weight)?;
-            }
-        }
-
-        store.upload(
-            &format!("blk.{}.attn_norm.weight", i),
-            layer.attn_norm.weight(),
-        )?;
-        if let Some(bias) = layer.attn_norm.bias() {
-            store.upload(&format!("blk.{}.attn_norm.bias", i), bias)?;
-        }
-
-        if let Some(ref pan) = layer.post_attn_norm {
-            store.upload(
-                &format!("blk.{}.post_attention_norm.weight", i),
-                pan.weight(),
-            )?;
-            if let Some(bias) = pan.bias() {
-                store.upload(&format!("blk.{}.post_attention_norm.bias", i), bias)?;
-            }
-        }
-
-        // Dense FFN weights
-        if let Some(ffn) = layer.ffn() {
-            upload_weight(
-                &mut store,
-                &format!("blk.{}.ffn_gate.weight", i),
-                &ffn.w_gate.weight,
-            )?;
-            upload_weight(
-                &mut store,
-                &format!("blk.{}.ffn_up.weight", i),
-                &ffn.w_up.weight,
-            )?;
-            upload_weight(
-                &mut store,
-                &format!("blk.{}.ffn_down.weight", i),
-                &ffn.w_down.weight,
-            )?;
-        }
-
-        // NoGate FFN weights (ffn_up, ffn_down + biases)
-        if let Some(ffn) = layer.no_gate_ffn() {
-            upload_weight(
-                &mut store,
-                &format!("blk.{}.ffn_up.weight", i),
-                &ffn.w_up.weight,
-            )?;
-            if let Some(ref bias) = ffn.w_up.bias {
-                store.upload(&format!("blk.{}.ffn_up.bias", i), bias)?;
-            }
-            upload_weight(
-                &mut store,
-                &format!("blk.{}.ffn_down.weight", i),
-                &ffn.w_down.weight,
-            )?;
-            if let Some(ref bias) = ffn.w_down.bias {
-                store.upload(&format!("blk.{}.ffn_down.bias", i), bias)?;
-            }
-        }
-
-        // MoE router + shared expert weights
-        if let Some(moe) = layer.moe() {
-            store.upload(
-                &format!("blk.{}.ffn_gate_inp.weight", i),
-                &moe.router.weight,
-            )?;
-            for (se_idx, se) in moe.shared_experts.iter().enumerate() {
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ffn_gate_shexp.{}.weight", i, se_idx),
-                    &se.gate_proj,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ffn_up_shexp.{}.weight", i, se_idx),
-                    &se.up_proj,
-                )?;
-                upload_weight(
-                    &mut store,
-                    &format!("blk.{}.ffn_down_shexp.{}.weight", i, se_idx),
-                    &se.down_proj,
-                )?;
-            }
-            if let Some(ref gate_w) = moe.shared_expert_gate {
-                store.upload(&format!("blk.{}.ffn_gate_shexp_gate", i), gate_w)?;
-            }
-        }
-
-        if !matches!(layer.ffn_layer, crate::model::layers::FfnLayer::Identity) {
-            store.upload(
-                &format!("blk.{}.ffn_norm.weight", i),
-                layer.ffn_norm.weight(),
-            )?;
-            if let Some(bias) = layer.ffn_norm.bias() {
-                store.upload(&format!("blk.{}.ffn_norm.bias", i), bias)?;
-            }
-        }
-
-        // Gemma post-FFN ("post_feedforward") norm.
-        if let Some(ref pfn) = layer.post_ffn_norm {
-            store.upload(&format!("blk.{}.post_ffw_norm.weight", i), pfn.weight())?;
-            if let Some(bias) = pfn.bias() {
-                store.upload(&format!("blk.{}.post_ffw_norm.bias", i), bias)?;
-            }
-        }
+        upload_layer_weights(&mut store, i, layer)?;
     }
 
     store.upload("output_norm.weight", norm.weight())?;
