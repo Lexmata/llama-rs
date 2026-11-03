@@ -47,13 +47,15 @@ pub struct GpuOnlyInference {
     layer_meta: Vec<LayerMeta>,
     // Built without the LM head (`GpuOnlyOptions::hidden_only`)
     hidden_only: bool,
+    // Built with bf16-resident weights (`GpuOnlyOptions::keep_bf16`): the
+    // prompt is prefilled in chunks of `PREFILL_CHUNK` tokens.
+    keep_bf16: bool,
+    // `PREFILL_CHUNK`-row scratch for chunked prefill, allocated on first use.
+    chunk: Option<ChunkBufs>,
     // KV cache capacity in positions
     max_seq_len: usize,
     // CPU backend for running attention forward passes
     cpu_backend: CpuBackend,
-    // CPU KV caches (kept as fallback for unsupported attention configs)
-    cpu_k_caches: Vec<Option<Tensor>>,
-    cpu_v_caches: Vec<Option<Tensor>>,
     // GPU KV caches [num_kv_heads * max_seq_len * key_length]
     gpu_k_caches: Vec<Option<CudaSlice<f32>>>,
     gpu_v_caches: Vec<Option<CudaSlice<f32>>>,
@@ -263,6 +265,77 @@ impl LayerMeta {
             layer_output_scale: layer.layer_output_scale,
         }
     }
+}
+
+/// Tokens per chunk in chunked prefill: every linear projection reads its
+/// weight once per chunk (one batched matvec launch for all its rows).
+pub const PREFILL_CHUNK: usize = 16;
+
+const _: () = assert!(PREFILL_CHUNK <= super::kernels::MATVEC_BF16_MAX_T);
+
+/// Row-major `[PREFILL_CHUNK, width]` scratch for chunked prefill. Each
+/// buffer is `PREFILL_CHUNK` rows of its single-token twin on
+/// [`GpuOnlyInference`].
+struct ChunkBufs {
+    hidden: CudaSlice<f32>,
+    residual: CudaSlice<f32>,
+    norm: CudaSlice<f32>,
+    ffn_gate: CudaSlice<f32>,
+    ffn_up: CudaSlice<f32>,
+    ffn_act: CudaSlice<f32>,
+    attn_q: CudaSlice<f32>,
+    attn_k: CudaSlice<f32>,
+    attn_v: CudaSlice<f32>,
+    attn_qp: CudaSlice<f32>,
+    attn_gate: CudaSlice<f32>,
+    attn_out: CudaSlice<f32>,
+    dn_qkv: CudaSlice<f32>,
+    dn_conv_out: CudaSlice<f32>,
+    dn_gate_z: CudaSlice<f32>,
+    dn_beta: CudaSlice<f32>,
+    dn_alpha: CudaSlice<f32>,
+    dn_ba: CudaSlice<f32>,
+    dn_out: CudaSlice<f32>,
+    /// Host staging for the chunk's embedding rows.
+    embed_host: Vec<f32>,
+}
+
+/// `(in, out)` of a linear weight, whichever form the store holds it in.
+fn linear_dims(weights: &GpuWeightStore, name: &str) -> BackendResult<(usize, usize)> {
+    let shape = if let Some(w) = weights.get_bf16(name) {
+        &w.shape
+    } else if let Some(w) = weights.get_quantized(name) {
+        &w.shape
+    } else if let Some(w) = weights.get(name) {
+        &w.shape
+    } else {
+        return Err(BackendError::OperationFailed(format!("Missing {}", name)));
+    };
+    let k = shape.first().copied().unwrap_or(0);
+    let n = shape.get(1).copied().unwrap_or(1);
+    Ok((k, n))
+}
+
+/// Fail unless linear weight `name` maps `want_in` inputs to `want_out`
+/// outputs (the chunk buffers use these as row strides).
+fn expect_linear_dims(
+    weights: &GpuWeightStore,
+    name: &str,
+    want_in: usize,
+    want_out: usize,
+) -> BackendResult<()> {
+    let (k, n) = linear_dims(weights, name)?;
+    if k != want_in || n != want_out {
+        return Err(BackendError::OperationFailed(format!(
+            "{}: shape [{}, {}], expected [{}, {}]",
+            name, k, n, want_in, want_out
+        )));
+    }
+    Ok(())
+}
+
+fn op_err(e: impl std::fmt::Display) -> BackendError {
+    BackendError::OperationFailed(format!("{}", e))
 }
 
 // ---------------------------------------------------------------------------
@@ -1257,7 +1330,7 @@ impl GpuOnlyInference {
             None
         };
 
-        Self::assemble(
+        let mut engine = Self::assemble(
             ctx,
             stream,
             kernels,
@@ -1269,7 +1342,9 @@ impl GpuOnlyInference {
             embeddings,
             max_seq_len,
             opts.hidden_only,
-        )
+        )?;
+        engine.keep_bf16 = opts.keep_bf16;
+        Ok(engine)
     }
 
     /// Allocate the scratch buffers, caches and recurrent state around an
@@ -1373,10 +1448,8 @@ impl GpuOnlyInference {
         let moe_expert_up = alloc(expert_intermediate)?;
         let moe_expert_down = alloc(model_config.hidden_size)?;
 
-        // KV caches — GPU primary, CPU fallback
+        // KV caches (device only: every attention layer runs on the GPU)
         let cpu_backend = CpuBackend::new();
-        let mut cpu_k_caches: Vec<Option<Tensor>> = Vec::with_capacity(model_config.num_layers);
-        let mut cpu_v_caches: Vec<Option<Tensor>> = Vec::with_capacity(model_config.num_layers);
         let mut gpu_k_caches: Vec<Option<CudaSlice<f32>>> =
             Vec::with_capacity(model_config.num_layers);
         let mut gpu_v_caches: Vec<Option<CudaSlice<f32>>> =
@@ -1398,8 +1471,6 @@ impl GpuOnlyInference {
                     let kv_size = nkv * max_seq_len * kl;
                     let kv_v_size = nkv * max_seq_len * vl;
 
-                    cpu_k_caches.push(Some(Tensor::zeros(vec![nkv, max_seq_len, kl], DType::F32)));
-                    cpu_v_caches.push(Some(Tensor::zeros(vec![nkv, max_seq_len, vl], DType::F32)));
                     gpu_k_caches.push(Some(alloc(kv_size)?));
                     gpu_v_caches.push(Some(alloc(kv_v_size)?));
 
@@ -1408,14 +1479,10 @@ impl GpuOnlyInference {
                     max_kv_flat = max_kv_flat.max(nkv * vl);
                     max_attn_flat = max_attn_flat.max(model_config.num_heads * vl.max(kl));
                 } else {
-                    cpu_k_caches.push(None);
-                    cpu_v_caches.push(None);
                     gpu_k_caches.push(None);
                     gpu_v_caches.push(None);
                 }
             } else {
-                cpu_k_caches.push(None);
-                cpu_v_caches.push(None);
                 gpu_k_caches.push(None);
                 gpu_v_caches.push(None);
             }
@@ -1603,10 +1670,10 @@ impl GpuOnlyInference {
             layers,
             layer_meta,
             hidden_only,
+            keep_bf16: false,
+            chunk: None,
             max_seq_len,
             cpu_backend,
-            cpu_k_caches,
-            cpu_v_caches,
             gpu_k_caches,
             gpu_v_caches,
             attn_q_raw,
@@ -1738,8 +1805,38 @@ impl GpuOnlyInference {
     }
 
     /// Post-final-norm hidden state of the last of `tokens`, run from a
-    /// fresh state: [`Self::reset`], prefill every token, final norm.
+    /// fresh state (recurrent state cleared, position 0).
+    ///
+    /// An engine built with `keep_bf16` prefills in chunks of
+    /// [`PREFILL_CHUNK`] tokens, so each weight is read once per chunk;
+    /// otherwise (or for a layer mix the chunked path does not cover) every
+    /// token runs on its own, as [`Self::last_hidden_per_token`].
     pub fn last_hidden(&mut self, tokens: &[u32]) -> BackendResult<Vec<f32>> {
+        self.begin_request(tokens)?;
+        if !(self.keep_bf16 && self.chunk_supported()) {
+            for &tid in tokens {
+                self.prefill_token(tid)?;
+            }
+            return self.final_hidden();
+        }
+        for chunk in tokens.chunks(PREFILL_CHUNK) {
+            self.prefill_chunk(chunk)?;
+        }
+        self.final_hidden()
+    }
+
+    /// [`Self::last_hidden`] with one token per step and no chunking: the
+    /// reference the chunked path is checked and timed against.
+    pub fn last_hidden_per_token(&mut self, tokens: &[u32]) -> BackendResult<Vec<f32>> {
+        self.begin_request(tokens)?;
+        for &tid in tokens {
+            self.prefill_token(tid)?;
+        }
+        self.final_hidden()
+    }
+
+    /// Validate a request's tokens and clear the state it may observe.
+    fn begin_request(&mut self, tokens: &[u32]) -> BackendResult<()> {
         if tokens.is_empty() {
             return Err(BackendError::InvalidArgument("empty token sequence".into()));
         }
@@ -1750,10 +1847,11 @@ impl GpuOnlyInference {
                 self.max_seq_len
             )));
         }
-        self.reset();
-        for &tid in tokens {
-            self.prefill_token(tid)?;
-        }
+        self.reset_state()
+    }
+
+    /// Final norm of `hidden` (the last prefilled token), downloaded.
+    fn final_hidden(&mut self) -> BackendResult<Vec<f32>> {
         norm_gpu(
             &self.kernels,
             &self.weights,
@@ -1765,9 +1863,7 @@ impl GpuOnlyInference {
             &self.hidden,
             &mut self.hidden_norm,
         )?;
-        self.stream
-            .clone_dtoh(&self.hidden_norm)
-            .map_err(|e| BackendError::OperationFailed(format!("{}", e)))
+        self.stream.clone_dtoh(&self.hidden_norm).map_err(op_err)
     }
 
     /// Bytes of model weights resident on the device.
@@ -1787,50 +1883,590 @@ impl GpuOnlyInference {
         Ok(())
     }
 
+    /// Start a new sequence. Errors are logged; [`Self::last_hidden`] uses
+    /// the fallible reset internally.
     pub fn reset(&mut self) {
+        if let Err(e) = self.reset_state() {
+            tracing::error!(error = %e, "GPU engine reset failed");
+        }
+    }
+
+    /// Start a new sequence: position 0 and zeroed recurrent state.
+    ///
+    /// The KV caches are left as they are: position `p` is written before
+    /// any attention launch reads it, and attention at position `p` reads
+    /// only positions `0..=p`, so stale entries from an earlier sequence are
+    /// never observed.
+    fn reset_state(&mut self) -> BackendResult<()> {
         self.pos = 0;
-        // Zero Mamba2 states
-        for cs in self.m2_conv_states.iter_mut().flatten() {
-            let len = cs.len();
-            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], cs);
+        for state in self
+            .m2_conv_states
+            .iter_mut()
+            .chain(self.m2_ssm_states.iter_mut())
+            .chain(self.dn_conv_states.iter_mut())
+            .chain(self.dn_ssm_states.iter_mut())
+            .flatten()
+        {
+            self.stream.memset_zeros(state).map_err(op_err)?;
         }
-        for ss in self.m2_ssm_states.iter_mut().flatten() {
-            let len = ss.len();
-            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], ss);
-        }
-        // Zero DeltaNet states
-        for cs in self.dn_conv_states.iter_mut().flatten() {
-            let len = cs.len();
-            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], cs);
-        }
-        for ss in self.dn_ssm_states.iter_mut().flatten() {
-            let len = ss.len();
-            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], ss);
-        }
-        // Zero CPU KV caches
-        for kc in self.cpu_k_caches.iter_mut().flatten() {
-            if let Ok(data) = kc.as_f32_mut() {
-                data.fill(0.0);
-            }
-        }
-        for vc in self.cpu_v_caches.iter_mut().flatten() {
-            if let Ok(data) = vc.as_f32_mut() {
-                data.fill(0.0);
-            }
-        }
-        // Zero GPU KV caches
-        for kc in self.gpu_k_caches.iter_mut().flatten() {
-            let len = kc.len();
-            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], kc);
-        }
-        for vc in self.gpu_v_caches.iter_mut().flatten() {
-            let len = vc.len();
-            let _ = self.stream.memcpy_htod(&vec![0.0f32; len], vc);
-        }
-        // Reset Mamba states
         for ms in self.mamba_states.iter_mut().flatten() {
             ms.reset();
         }
+        Ok(())
+    }
+
+    /// Whether every layer is one the chunked prefill handles: GPU
+    /// attention (equal key/value head size, at most
+    /// `FLASH_ROWS_MAX_HEAD_DIM`) or Gated DeltaNet, followed by
+    /// a serial-residual SiLU dense FFN with no Gemma sandwich norms or
+    /// output scale.
+    fn chunk_supported(&self) -> bool {
+        let dn_ok = matches!(
+            self.deltanet_config,
+            Some(crate::model::deltanet::RecurrentConfig::DeltaNet(_))
+        );
+        self.layer_meta.iter().enumerate().all(|(i, m)| {
+            let mixer_ok = if self.has_gpu_attention[i] {
+                m.attn.as_ref().is_some_and(|a| {
+                    a.key_length == a.value_length
+                        && a.key_length <= super::kernels::FLASH_ROWS_MAX_HEAD_DIM
+                })
+            } else {
+                self.is_deltanet[i] && dn_ok
+            };
+            mixer_ok
+                && matches!(m.ffn, FfnKind::Dense { use_gelu: false })
+                && !m.use_parallel_residual
+                && !m.has_post_ffn_norm
+                && m.layer_output_scale.is_none()
+        })
+    }
+
+    /// Allocate the chunk scratch on first use.
+    fn ensure_chunk_bufs(&mut self) -> BackendResult<()> {
+        if self.chunk.is_some() {
+            return Ok(());
+        }
+        let t = PREFILL_CHUNK;
+        let stream = &self.stream;
+        let rows_of = |single: usize| -> BackendResult<CudaSlice<f32>> {
+            stream
+                .alloc_zeros(t * single.max(1))
+                .map_err(|e| BackendError::AllocationFailed(format!("{}", e)))
+        };
+        let len_of = |b: &Option<CudaSlice<f32>>| b.as_ref().map_or(1, |b| b.len());
+        let h = self.config.hidden_size;
+        let inter = self.config.intermediate_size;
+        self.chunk = Some(ChunkBufs {
+            hidden: rows_of(h)?,
+            residual: rows_of(h)?,
+            norm: rows_of(h)?,
+            ffn_gate: rows_of(inter)?,
+            ffn_up: rows_of(inter)?,
+            ffn_act: rows_of(inter)?,
+            attn_q: rows_of(self.attn_q_raw.len())?,
+            attn_k: rows_of(self.attn_k.len())?,
+            attn_v: rows_of(self.attn_v.len())?,
+            attn_qp: rows_of(self.attn_q_proper.len())?,
+            attn_gate: rows_of(self.attn_gate.len())?,
+            attn_out: rows_of(self.attn_out.len())?,
+            dn_qkv: rows_of(len_of(&self.dn_qkv))?,
+            dn_conv_out: rows_of(len_of(&self.dn_conv_out))?,
+            dn_gate_z: rows_of(len_of(&self.dn_gate_z))?,
+            dn_beta: rows_of(len_of(&self.dn_beta_tmp))?,
+            dn_alpha: rows_of(len_of(&self.dn_alpha_tmp))?,
+            dn_ba: rows_of(len_of(&self.dn_ba))?,
+            dn_out: rows_of(len_of(&self.dn_recurrent_out))?,
+            embed_host: vec![0.0; t * h],
+        });
+        Ok(())
+    }
+
+    /// Prefill up to [`PREFILL_CHUNK`] tokens at positions `pos..pos+len`.
+    /// Every linear projection runs once for all the chunk's rows (one
+    /// weight read); norms, RoPE, the KV cache write, attention, the conv
+    /// and the DeltaNet recurrence run per token, in order. Leaves the last
+    /// token's hidden state in `hidden`.
+    fn prefill_chunk(&mut self, tokens: &[u32]) -> BackendResult<()> {
+        let t_n = tokens.len();
+        if t_n == 0 || t_n > PREFILL_CHUNK {
+            return Err(BackendError::InvalidArgument(format!(
+                "prefill_chunk: {} tokens (1..={} allowed)",
+                t_n, PREFILL_CHUNK
+            )));
+        }
+        self.check_capacity(t_n)?;
+        self.ensure_chunk_bufs()?;
+        let mut c = self
+            .chunk
+            .take()
+            .ok_or_else(|| BackendError::OperationFailed("chunk buffers missing".into()))?;
+        let result = self.prefill_chunk_with(&mut c, tokens);
+        self.chunk = Some(c);
+        result
+    }
+
+    fn prefill_chunk_with(&mut self, c: &mut ChunkBufs, tokens: &[u32]) -> BackendResult<()> {
+        let t_n = tokens.len();
+        let h = self.config.hidden_size;
+        for (t, &tid) in tokens.iter().enumerate() {
+            self.embeddings
+                .row_into(tid, h, &mut c.embed_host[t * h..(t + 1) * h])?;
+        }
+        self.stream
+            .memcpy_htod(&c.embed_host[..t_n * h], &mut c.hidden.slice_mut(..t_n * h))
+            .map_err(op_err)?;
+        self.stream
+            .memcpy_dtod(&c.hidden, &mut c.residual)
+            .map_err(op_err)?;
+
+        for layer_idx in 0..self.config.num_layers {
+            self.process_layer_chunk(c, layer_idx, t_n)?;
+        }
+
+        let last = c.hidden.slice((t_n - 1) * h..t_n * h);
+        self.stream
+            .memcpy_dtod(&last, &mut self.hidden)
+            .map_err(op_err)?;
+        self.pos += t_n;
+        Ok(())
+    }
+
+    /// One layer over the chunk's `t_n` rows (`c.hidden` == `c.residual`
+    /// on entry and exit). Mirrors the serial-residual path of
+    /// [`Self::process_layer`].
+    fn process_layer_chunk(
+        &mut self,
+        c: &mut ChunkBufs,
+        layer_idx: usize,
+        t_n: usize,
+    ) -> BackendResult<()> {
+        let prefix = format!("blk.{}", layer_idx);
+        let h = self.config.hidden_size;
+        let eps = self.config.norm_eps;
+
+        norm_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            h,
+            eps,
+            &format!("{}.attn_norm.weight", prefix),
+            &format!("{}.attn_norm.bias", prefix),
+            0,
+            0,
+            t_n,
+            &c.hidden,
+            &mut c.norm,
+        )?;
+
+        if self.has_gpu_attention[layer_idx] {
+            self.attention_chunk(c, layer_idx, &prefix, t_n)?;
+        } else if self.is_deltanet[layer_idx] {
+            self.deltanet_chunk(c, layer_idx, &prefix, t_n)?;
+        } else {
+            return Err(BackendError::OperationFailed(format!(
+                "layer {} is not supported by chunked prefill",
+                layer_idx
+            )));
+        }
+
+        add_gpu_rows(
+            &self.kernels,
+            &self.stream,
+            h,
+            0,
+            t_n,
+            &c.residual,
+            &c.norm,
+            &mut c.hidden,
+        )?;
+        self.stream
+            .memcpy_dtod(&c.hidden, &mut c.residual)
+            .map_err(op_err)?;
+
+        // Same FFN-norm choice as `process_layer` (no Gemma sandwich here).
+        let ffn_norm = if self.layer_meta[layer_idx].has_post_attn_norm {
+            "post_attention_norm"
+        } else {
+            "ffn_norm"
+        };
+        norm_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            h,
+            eps,
+            &format!("{}.{}.weight", prefix, ffn_norm),
+            &format!("{}.{}.bias", prefix, ffn_norm),
+            0,
+            0,
+            t_n,
+            &c.hidden,
+            &mut c.norm,
+        )?;
+
+        self.dense_ffn_chunk(c, &prefix, t_n)?;
+
+        add_gpu_rows(
+            &self.kernels,
+            &self.stream,
+            h,
+            0,
+            t_n,
+            &c.residual,
+            &c.norm,
+            &mut c.hidden,
+        )?;
+        self.stream
+            .memcpy_dtod(&c.hidden, &mut c.residual)
+            .map_err(op_err)?;
+        Ok(())
+    }
+
+    /// SiLU-gated dense FFN over `c.norm` rows, result in `c.norm`.
+    fn dense_ffn_chunk(
+        &mut self,
+        c: &mut ChunkBufs,
+        prefix: &str,
+        t_n: usize,
+    ) -> BackendResult<()> {
+        let inter = self.config.intermediate_size;
+        let h = self.config.hidden_size;
+        let gate = format!("{}.ffn_gate.weight", prefix);
+        let up = format!("{}.ffn_up.weight", prefix);
+        let down = format!("{}.ffn_down.weight", prefix);
+        expect_linear_dims(&self.weights, &gate, h, inter)?;
+        expect_linear_dims(&self.weights, &up, h, inter)?;
+        expect_linear_dims(&self.weights, &down, inter, h)?;
+        let (k, s, w) = (&self.kernels, &self.stream, &self.weights);
+        linear_gpu_rows(k, w, s, &gate, None, 0, 0, t_n, &c.norm, &mut c.ffn_gate)?;
+        linear_gpu_rows(k, w, s, &up, None, 0, 0, t_n, &c.norm, &mut c.ffn_up)?;
+        let cfg = LaunchConfig {
+            grid_dim: (inter.div_ceil(256) as u32, t_n as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            s,
+            k.silu_f32_rows,
+            cfg,
+            &c.ffn_gate,
+            &mut c.ffn_act,
+            &(inter as i32),
+            &0i32,
+            &0i32,
+            &(t_n as i32)
+        )
+        .map_err(op_err)?;
+        mul_gpu_rows(k, s, inter, 0, t_n, &c.ffn_act, &c.ffn_up, &mut c.ffn_gate)?;
+        linear_gpu_rows(k, w, s, &down, None, 0, 0, t_n, &c.ffn_gate, &mut c.norm)
+    }
+
+    /// Full attention over the chunk: batched Q/K/V and output projections
+    /// around the per-token [`Self::attention_core`]. Result in `c.norm`.
+    fn attention_chunk(
+        &mut self,
+        c: &mut ChunkBufs,
+        layer_idx: usize,
+        prefix: &str,
+        t_n: usize,
+    ) -> BackendResult<()> {
+        let h = self.config.hidden_size;
+        let q_name = format!("{}.attn_q.weight", prefix);
+        let k_name = format!("{}.attn_k.weight", prefix);
+        let v_name = format!("{}.attn_v.weight", prefix);
+        let o_name = format!("{}.attn_output.weight", prefix);
+        let (_, q_n) = linear_dims(&self.weights, &q_name)?;
+        let (_, k_n) = linear_dims(&self.weights, &k_name)?;
+        let (_, v_n) = linear_dims(&self.weights, &v_name)?;
+        let (o_k, _) = linear_dims(&self.weights, &o_name)?;
+        expect_linear_dims(&self.weights, &q_name, h, q_n)?;
+        expect_linear_dims(&self.weights, &o_name, o_k, h)?;
+        if q_n > self.attn_q_raw.len()
+            || k_n > self.attn_k.len()
+            || v_n > self.attn_v.len()
+            || o_k > self.attn_out.len()
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "layer {}: attention widths exceed the scratch buffers",
+                layer_idx
+            )));
+        }
+
+        for (name, out) in [
+            (&q_name, &mut c.attn_q),
+            (&k_name, &mut c.attn_k),
+            (&v_name, &mut c.attn_v),
+        ] {
+            let bias = name.replace(".weight", ".bias");
+            let bias = self.weights.contains(&bias).then_some(bias);
+            linear_gpu_rows(
+                &self.kernels,
+                &self.weights,
+                &self.stream,
+                name,
+                bias.as_deref(),
+                0,
+                0,
+                t_n,
+                &c.norm,
+                out,
+            )?;
+        }
+
+        let attn = self.layer_meta[layer_idx]
+            .attn
+            .clone()
+            .ok_or_else(|| BackendError::OperationFailed("Expected attention layer".into()))?;
+        let qp_w = attn.num_heads * attn.key_length;
+        let out_w = attn.num_heads * attn.value_length;
+        if o_k != out_w || out_w > q_n || qp_w > self.attn_q_proper.len() {
+            return Err(BackendError::OperationFailed(format!(
+                "layer {}: attention widths (q {}, out-proj in {}) do not match {} heads x {}",
+                layer_idx, q_n, o_k, attn.num_heads, attn.value_length
+            )));
+        }
+
+        // Per token, in order: norms, RoPE, KV cache write.
+        for t in 0..t_n {
+            self.stream
+                .memcpy_dtod(
+                    &c.attn_q.slice(t * q_n..(t + 1) * q_n),
+                    &mut self.attn_q_raw.slice_mut(..q_n),
+                )
+                .map_err(op_err)?;
+            self.stream
+                .memcpy_dtod(
+                    &c.attn_k.slice(t * k_n..(t + 1) * k_n),
+                    &mut self.attn_k.slice_mut(..k_n),
+                )
+                .map_err(op_err)?;
+            self.stream
+                .memcpy_dtod(
+                    &c.attn_v.slice(t * v_n..(t + 1) * v_n),
+                    &mut self.attn_v.slice_mut(..v_n),
+                )
+                .map_err(op_err)?;
+            self.attention_prep(layer_idx, self.pos + t)?;
+            self.stream
+                .memcpy_dtod(
+                    &self.attn_q_proper.slice(..qp_w),
+                    &mut c.attn_qp.slice_mut(t * qp_w..(t + 1) * qp_w),
+                )
+                .map_err(op_err)?;
+            if attn.has_gate {
+                self.stream
+                    .memcpy_dtod(
+                        &self.attn_gate.slice(..out_w),
+                        &mut c.attn_gate.slice_mut(t * out_w..(t + 1) * out_w),
+                    )
+                    .map_err(op_err)?;
+            }
+        }
+
+        // All the chunk's queries at once, each causal at its own position.
+        let k_cache = self.gpu_k_caches[layer_idx]
+            .as_ref()
+            .ok_or_else(|| BackendError::OperationFailed("Missing GPU K cache".into()))?;
+        let v_cache = self.gpu_v_caches[layer_idx]
+            .as_ref()
+            .ok_or_else(|| BackendError::OperationFailed("Missing GPU V cache".into()))?;
+        let max_seq_len = k_cache.len() / (attn.num_kv_heads * attn.key_length).max(1);
+        self.kernels.flash_attention_rows(
+            &self.stream,
+            &c.attn_qp.slice(..),
+            &k_cache.slice(..),
+            &v_cache.slice(..),
+            &mut c.attn_out.slice_mut(..),
+            attn.num_heads,
+            attn.num_kv_heads,
+            attn.key_length,
+            max_seq_len,
+            self.pos + 1,
+            t_n,
+            attn.scale,
+        )?;
+
+        // Output gate (elementwise over all rows) into `c.attn_q`.
+        let proj_in = if attn.has_gate {
+            let total = t_n * out_w;
+            let cfg = LaunchConfig {
+                grid_dim: (total.div_ceil(256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.attention_gate_sigmoid,
+                cfg,
+                &c.attn_gate,
+                &c.attn_out,
+                &mut c.attn_q,
+                &(total as i32)
+            )
+            .map_err(op_err)?;
+            &c.attn_q
+        } else {
+            &c.attn_out
+        };
+
+        linear_gpu_rows(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &o_name,
+            None,
+            0,
+            0,
+            t_n,
+            proj_in,
+            &mut c.norm,
+        )
+    }
+
+    /// Gated DeltaNet over the chunk: batched projections, then the conv and
+    /// recurrence per token in order, then the batched output projection.
+    /// Result in `c.norm`.
+    fn deltanet_chunk(
+        &mut self,
+        c: &mut ChunkBufs,
+        layer_idx: usize,
+        prefix: &str,
+        t_n: usize,
+    ) -> BackendResult<()> {
+        let dn_cfg = match self.deltanet_config.as_ref() {
+            Some(crate::model::deltanet::RecurrentConfig::DeltaNet(c)) => c.clone(),
+            _ => return Err(BackendError::OperationFailed("No DeltaNet config".into())),
+        };
+        let h = self.config.hidden_size;
+        let qkv_dim = dn_cfg.qkv_dim;
+        let d_inner = dn_cfg.d_inner;
+        let nv = dn_cfg.num_v_heads;
+        let nk = dn_cfg.num_k_heads;
+        let kv_ratio = nv / nk.max(1);
+        let ba_len = nk * 2 * kv_ratio;
+
+        let qkv_name = format!("{}.attn_qkv.weight", prefix);
+        let gate_name = format!("{}.attn_gate.weight", prefix);
+        let out_name = format!("{}.ssm_out.weight", prefix);
+        expect_linear_dims(&self.weights, &qkv_name, h, qkv_dim)?;
+        expect_linear_dims(&self.weights, &gate_name, h, d_inner)?;
+        expect_linear_dims(&self.weights, &out_name, d_inner, h)?;
+
+        let (k, s, w) = (&self.kernels, &self.stream, &self.weights);
+        linear_gpu_rows(k, w, s, &qkv_name, None, 0, 0, t_n, &c.norm, &mut c.dn_qkv)?;
+        linear_gpu_rows(
+            k,
+            w,
+            s,
+            &gate_name,
+            None,
+            0,
+            0,
+            t_n,
+            &c.norm,
+            &mut c.dn_gate_z,
+        )?;
+        if self.dn_ba_separate {
+            let beta_name = format!("{}.ssm_beta.weight", prefix);
+            let alpha_name = format!("{}.ssm_alpha.weight", prefix);
+            expect_linear_dims(w, &beta_name, h, nv)?;
+            expect_linear_dims(w, &alpha_name, h, nv)?;
+            linear_gpu_rows(
+                k,
+                w,
+                s,
+                &beta_name,
+                None,
+                0,
+                0,
+                t_n,
+                &c.norm,
+                &mut c.dn_beta,
+            )?;
+            linear_gpu_rows(
+                k,
+                w,
+                s,
+                &alpha_name,
+                None,
+                0,
+                0,
+                t_n,
+                &c.norm,
+                &mut c.dn_alpha,
+            )?;
+            for t in 0..t_n {
+                k.deltanet_ba_pack(
+                    s,
+                    &c.dn_beta.slice(t * nv..(t + 1) * nv),
+                    &c.dn_alpha.slice(t * nv..(t + 1) * nv),
+                    &mut c.dn_ba.slice_mut(t * ba_len..(t + 1) * ba_len),
+                    nk,
+                    nv,
+                    kv_ratio,
+                )?;
+            }
+        } else {
+            let ba_name = format!("{}.ssm_ba.weight", prefix);
+            expect_linear_dims(w, &ba_name, h, ba_len)?;
+            linear_gpu_rows(k, w, s, &ba_name, None, 0, 0, t_n, &c.norm, &mut c.dn_ba)?;
+        }
+
+        let missing = |what: &str| BackendError::OperationFailed(format!("Missing {}", what));
+        let conv_state = self.dn_conv_states[layer_idx]
+            .as_mut()
+            .ok_or_else(|| missing("DeltaNet conv state"))?;
+        let ssm_state = self.dn_ssm_states[layer_idx]
+            .as_mut()
+            .ok_or_else(|| missing("DeltaNet ssm state"))?;
+        let conv_w = w
+            .get(&format!("{}.ssm_conv1d.weight", prefix))
+            .ok_or_else(|| missing("ssm_conv1d.weight"))?;
+        let ssm_a = w
+            .get(&format!("{}.ssm_a", prefix))
+            .ok_or_else(|| missing("ssm_a"))?;
+        let dt_bias = w
+            .get(&format!("{}.ssm_dt.bias", prefix))
+            .ok_or_else(|| missing("ssm_dt.bias"))?;
+        let norm_w = w
+            .get(&format!("{}.ssm_norm.weight", prefix))
+            .ok_or_else(|| missing("ssm_norm.weight"))?;
+        let dn_config_gpu = self
+            .dn_config_gpu
+            .as_ref()
+            .ok_or_else(|| missing("DeltaNet config buffer"))?;
+
+        for t in 0..t_n {
+            k.deltanet_conv1d_silu(
+                s,
+                &mut conv_state.slice_mut(..),
+                &c.dn_qkv.slice(t * qkv_dim..(t + 1) * qkv_dim),
+                &conv_w.data.slice(..),
+                &mut c.dn_conv_out.slice_mut(t * qkv_dim..(t + 1) * qkv_dim),
+                qkv_dim,
+                dn_cfg.conv_kernel,
+            )?;
+            k.deltanet_recurrent(
+                s,
+                &mut ssm_state.slice_mut(..),
+                &c.dn_conv_out.slice(t * qkv_dim..(t + 1) * qkv_dim),
+                &c.dn_gate_z.slice(t * d_inner..(t + 1) * d_inner),
+                &c.dn_ba.slice(t * ba_len..(t + 1) * ba_len),
+                &ssm_a.data.slice(..),
+                &dt_bias.data.slice(..),
+                &norm_w.data.slice(..),
+                &mut c.dn_out.slice_mut(t * d_inner..(t + 1) * d_inner),
+                &dn_config_gpu.slice(..),
+                nv,
+                self.config.norm_eps,
+                dn_cfg.norm_eps,
+                dn_cfg.gate_activation,
+            )?;
+        }
+
+        linear_gpu_rows(k, w, s, &out_name, None, 0, 0, t_n, &c.dn_out, &mut c.norm)
     }
 
     pub fn position(&self) -> usize {
@@ -2110,27 +2746,7 @@ impl GpuOnlyInference {
     // -----------------------------------------------------------------------
 
     fn attention_gpu_forward(&mut self, layer_idx: usize) -> BackendResult<()> {
-        let attn = self.layer_meta[layer_idx]
-            .attn
-            .clone()
-            .ok_or_else(|| BackendError::OperationFailed("Expected attention layer".into()))?;
-
         let prefix = format!("blk.{}", layer_idx);
-        let num_heads = attn.num_heads;
-        let num_kv_heads = attn.num_kv_heads;
-        let kl = attn.key_length;
-        let vl = attn.value_length;
-        let rope_dims = attn.rope_dims;
-        let rope_at_end = attn.rope_at_end;
-        let scale = attn.scale;
-        let use_neox = attn.use_neox;
-        let has_gate = attn.has_gate;
-        let has_q_norm = attn.has_q_norm;
-        let has_k_norm = attn.has_k_norm;
-        let normalize_v = attn.normalize_v;
-        let norm_eps = self.config.norm_eps;
-        let freq_base = self.config.freq_base;
-        let freq_scale = self.config.freq_scale;
         let pos = self.pos;
 
         // 1. Q/K/V projections on GPU (with optional biases for Phi-2, etc.)
@@ -2176,6 +2792,55 @@ impl GpuOnlyInference {
             &self.hidden_norm,
             &mut self.attn_v,
         )?;
+
+        self.attention_core(layer_idx, pos)?;
+
+        // 8. Output projection: hidden_norm = wo @ attn_out
+        linear_gpu(
+            &self.kernels,
+            &self.weights,
+            &self.stream,
+            &format!("{}.attn_output.weight", prefix),
+            None,
+            &self.attn_out,
+            &mut self.hidden_norm,
+        )?;
+
+        Ok(())
+    }
+
+    /// Attention steps after the Q/K/V projections for one token at `pos`:
+    /// [`Self::attention_prep`], then attention and the output gate. Reads
+    /// `attn_q_raw`/`attn_k`/`attn_v`, writes `attn_out`.
+    fn attention_core(&mut self, layer_idx: usize, pos: usize) -> BackendResult<()> {
+        self.attention_prep(layer_idx, pos)?;
+        self.attention_finish(layer_idx, pos)
+    }
+
+    /// Gate split, QK norm, RoPE and V norm for one token at `pos`, and its
+    /// K/V cache write. Reads `attn_q_raw`/`attn_k`/`attn_v`; leaves the
+    /// query in `attn_q_proper` and the gate in `attn_gate`.
+    fn attention_prep(&mut self, layer_idx: usize, pos: usize) -> BackendResult<()> {
+        let attn = self.layer_meta[layer_idx]
+            .attn
+            .clone()
+            .ok_or_else(|| BackendError::OperationFailed("Expected attention layer".into()))?;
+
+        let prefix = format!("blk.{}", layer_idx);
+        let num_heads = attn.num_heads;
+        let num_kv_heads = attn.num_kv_heads;
+        let kl = attn.key_length;
+        let vl = attn.value_length;
+        let rope_dims = attn.rope_dims;
+        let rope_at_end = attn.rope_at_end;
+        let use_neox = attn.use_neox;
+        let has_gate = attn.has_gate;
+        let has_q_norm = attn.has_q_norm;
+        let has_k_norm = attn.has_k_norm;
+        let normalize_v = attn.normalize_v;
+        let norm_eps = self.config.norm_eps;
+        let freq_base = self.config.freq_base;
+        let freq_scale = self.config.freq_scale;
 
         // 2. Split Q into q_proper and gate if needed
         if has_gate {
@@ -2382,8 +3047,12 @@ impl GpuOnlyInference {
                 .as_ref()
                 .map(|vc| vc.len() / (num_kv_heads * vl))
                 .unwrap_or(0);
-            let gpu_k_ref = self.gpu_k_caches[layer_idx].as_mut().unwrap();
-            let gpu_v_ref = self.gpu_v_caches[layer_idx].as_mut().unwrap();
+            let gpu_k_ref = self.gpu_k_caches[layer_idx]
+                .as_mut()
+                .ok_or_else(|| BackendError::OperationFailed("Missing GPU K cache".into()))?;
+            let gpu_v_ref = self.gpu_v_caches[layer_idx]
+                .as_mut()
+                .ok_or_else(|| BackendError::OperationFailed("Missing GPU V cache".into()))?;
             crate::launch_kernel!(
                 self.stream,
                 self.kernels.update_kv_cache,
@@ -2402,6 +3071,26 @@ impl GpuOnlyInference {
             })?;
         }
 
+        Ok(())
+    }
+
+    /// Attention of the query at `pos` over cache positions `0..=pos`, then
+    /// the output gate. Reads `attn_q_proper`/`attn_gate`, writes `attn_out`.
+    fn attention_finish(&mut self, layer_idx: usize, pos: usize) -> BackendResult<()> {
+        let attn = self.layer_meta[layer_idx]
+            .attn
+            .clone()
+            .ok_or_else(|| BackendError::OperationFailed("Expected attention layer".into()))?;
+        let num_heads = attn.num_heads;
+        let num_kv_heads = attn.num_kv_heads;
+        let kl = attn.key_length;
+        let vl = attn.value_length;
+        let scale = attn.scale;
+        let has_gate = attn.has_gate;
+        let max_seq_len = self.gpu_k_caches[layer_idx]
+            .as_ref()
+            .map_or(0, |c| c.len() / (num_kv_heads * kl).max(1));
+
         // 6. Flash Attention — O(head_dim) shared memory, supports any kv_len
         let kv_len = pos + 1;
         let block_attn = 256u32;
@@ -2411,13 +3100,19 @@ impl GpuOnlyInference {
             block_dim: (block_attn, 1, 1),
             shared_mem_bytes: shared_bytes as u32,
         };
+        let k_cache = self.gpu_k_caches[layer_idx]
+            .as_ref()
+            .ok_or_else(|| BackendError::OperationFailed("Missing GPU K cache".into()))?;
+        let v_cache = self.gpu_v_caches[layer_idx]
+            .as_ref()
+            .ok_or_else(|| BackendError::OperationFailed("Missing GPU V cache".into()))?;
         crate::launch_kernel!(
             self.stream,
             self.kernels.flash_attention_cached,
             config_attn,
             &self.attn_q_proper,
-            self.gpu_k_caches[layer_idx].as_ref().unwrap(),
-            self.gpu_v_caches[layer_idx].as_ref().unwrap(),
+            k_cache,
+            v_cache,
             &mut self.attn_out,
             &(num_heads as i32),
             &(num_kv_heads as i32),
@@ -2461,17 +3156,6 @@ impl GpuOnlyInference {
                 .memcpy_dtod(&src, &mut dst)
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
-
-        // 8. Output projection: hidden_norm = wo @ attn_out
-        linear_gpu(
-            &self.kernels,
-            &self.weights,
-            &self.stream,
-            &format!("{}.attn_output.weight", prefix),
-            None,
-            &self.attn_out,
-            &mut self.hidden_norm,
-        )?;
 
         Ok(())
     }
@@ -2550,29 +3234,17 @@ impl GpuOnlyInference {
                 dn_alpha,
             )?;
 
-            let beta_cpu = self
-                .stream
-                .clone_dtoh(dn_beta)
-                .map_err(|e| BackendError::OperationFailed(format!("beta download: {}", e)))?;
-            let alpha_cpu = self
-                .stream
-                .clone_dtoh(dn_alpha)
-                .map_err(|e| BackendError::OperationFailed(format!("alpha download: {}", e)))?;
-
+            // Pack on the device: no host round trip (and no sync) per token.
             let kv_ratio = dn_cfg.num_v_heads / dn_cfg.num_k_heads.max(1);
-            let mut ba_combined = vec![0.0f32; dn_cfg.num_k_heads * 2 * kv_ratio];
-            for kh in 0..dn_cfg.num_k_heads {
-                for r in 0..kv_ratio {
-                    let vh = kh * kv_ratio + r;
-                    let group_offset = kh * 2 * kv_ratio;
-                    ba_combined[group_offset + r] = beta_cpu[vh];
-                    ba_combined[group_offset + kv_ratio + r] = alpha_cpu[vh];
-                }
-            }
-
-            self.stream
-                .memcpy_htod(&ba_combined, dn_ba)
-                .map_err(|e| BackendError::OperationFailed(format!("ba upload: {}", e)))?;
+            self.kernels.deltanet_ba_pack(
+                &self.stream,
+                &dn_beta.slice(..),
+                &dn_alpha.slice(..),
+                &mut dn_ba.slice_mut(..),
+                dn_cfg.num_k_heads,
+                dn_cfg.num_v_heads,
+                kv_ratio,
+            )?;
         } else {
             linear_gpu(
                 &self.kernels,

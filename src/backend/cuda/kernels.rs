@@ -1137,8 +1137,12 @@ __global__ void deltanet_conv1d_silu(
 // DeltaNet: Full recurrent state update + gated RMS norm output
 // ============================================================================
 //
-// One block per value head. Single thread per block handles all per-head math
-// (head dimensions are small ~64-128, so GPU parallelism is across heads).
+// One block per value head; the block's threads split the head's value rows
+// (state rows). Every per-row operation (decay, S k, delta update, S q) only
+// touches its own row of S, so rows are independent; each element sees the
+// same operations in the same order as a single-thread sweep, and the scalar
+// per-head terms (beta, gate, Q/K norms, the output RMS) are computed by every
+// thread with the same sequential sums.
 //
 // conv_out: [qkv_dim] - output of conv1d+silu
 // gate_z: [d_inner] - output of gate projection
@@ -1178,7 +1182,6 @@ __global__ void deltanet_recurrent(
 
     int vh = blockIdx.x;
     if (vh >= num_v_heads) return;
-    if (threadIdx.x != 0) return;
 
     // Beta/alpha uses interleaved group layout for the packed ba_raw buffer
     int ba_kh = vh / kv_ratio;
@@ -1230,44 +1233,38 @@ __global__ void deltanet_recurrent(
     int s_offset = vh * head_v_dim * head_k_dim;
     float* s = ssm_state + s_offset;
 
-    // Decay state: s *= exp(gate)
     float decay = expf(gate);
     if (decay > 1e10f) decay = 1e10f;
-    for (int i = 0; i < head_v_dim * head_k_dim; i++) {
-        s[i] *= decay;
-    }
 
-    // sk = S^T @ k_normalized → [head_v_dim]
-    // S is [head_v_dim, head_k_dim], k is [head_k_dim]
-    // sk[vi] = sum_ki(S[vi, ki] * k[ki])
-    for (int vi = 0; vi < head_v_dim; vi++) {
+    int o_offset = vh * head_v_dim;
+    for (int vi = threadIdx.x; vi < head_v_dim; vi += blockDim.x) {
+        float* row = s + vi * head_k_dim;
+
+        // Decay the row (s *= exp(gate)) and form sk = S[vi, :] . k_normalized
         float dot = 0.0f;
         for (int ki = 0; ki < head_k_dim; ki++) {
+            float sv = row[ki] * decay;
+            row[ki] = sv;
             float k_val = conv_out[k_offset + ki] * k_inv_norm;
-            dot += s[vi * head_k_dim + ki] * k_val;
+            dot += sv * k_val;
         }
 
         // delta = (v - sk) * beta
         float v_val = conv_out[v_offset + vi];
         float delta = (v_val - dot) * beta;
 
-        // State update: s[vi, :] += delta * k^T
+        // State update s[vi, :] += delta * k^T, then o[vi] = S[vi, :] . q_normalized
+        float odot = 0.0f;
         for (int ki = 0; ki < head_k_dim; ki++) {
             float k_val = conv_out[k_offset + ki] * k_inv_norm;
-            s[vi * head_k_dim + ki] += delta * k_val;
-        }
-    }
-
-    // Output: o = S @ q_normalized → [head_v_dim]
-    int o_offset = vh * head_v_dim;
-    for (int vi = 0; vi < head_v_dim; vi++) {
-        float dot = 0.0f;
-        for (int ki = 0; ki < head_k_dim; ki++) {
+            float sv = row[ki] + delta * k_val;
+            row[ki] = sv;
             float q_val = conv_out[q_offset + ki] * q_inv_norm * q_scale;
-            dot += s[vi * head_k_dim + ki] * q_val;
+            odot += sv * q_val;
         }
-        output[o_offset + vi] = dot;
+        output[o_offset + vi] = odot;
     }
+    __syncthreads();
 
     // Gated RMS norm: output = rms_norm(output) * silu(gate_z)
     float ss = 0.0f;
@@ -1277,9 +1274,11 @@ __global__ void deltanet_recurrent(
     }
     float rms = sqrtf(ss / (float)head_v_dim + norm_eps);
     float rms_inv = 1.0f / rms;
+    // Every thread has read all of `output` before any overwrites it.
+    __syncthreads();
 
     int norm_w_len = head_v_dim;
-    for (int d = 0; d < head_v_dim; d++) {
+    for (int d = threadIdx.x; d < head_v_dim; d += blockDim.x) {
         float normed = output[o_offset + d] * rms_inv * norm_w[d % norm_w_len];
         float z = gate_z[o_offset + d];
         // 0 = silu (default, Qwen3Next/Qwen3.5), 1 = sigmoid (Qwen4Exp).
@@ -1991,6 +1990,103 @@ __global__ void flash_attention_cached(
     int out_base = head * head_dim;
     for (int d = tid; d < head_dim; d += nt)
         out[out_base + d] = accum[d] * inv;
+}
+
+// Causal attention for a run of query rows at consecutive positions.
+// Row r's query sits at position first_kv_len - 1 + r and attends cache
+// positions 0..first_kv_len + r (its own K/V must already be in the cache).
+// Dispatch: grid(num_heads, n_rows), block(32 * n_warps), dynamic shared
+// memory n_warps * (head_dim + 2) floats. Each warp takes every n_warps-th
+// position with a lane-split dot product and its own online softmax; the
+// warps' partial results are merged at the end. head_dim <= 32 * FA_ROWS_MAX_PER_LANE.
+// q: [n_rows, num_heads * head_dim], out: [n_rows, num_heads * head_dim],
+// k_cache, v_cache: [num_kv_heads, max_seq_len, head_dim].
+#define FA_ROWS_MAX_PER_LANE 16
+__global__ void flash_attention_rows(
+    const float* q, const float* k_cache, const float* v_cache, float* out,
+    int num_heads, int num_kv_heads, int head_dim, int max_seq_len,
+    int first_kv_len, float scale
+) {
+    extern __shared__ float smem[];
+    int n_warps = blockDim.x / 32;
+    float* w_acc = smem;                        // [n_warps * head_dim]
+    float* w_max = smem + n_warps * head_dim;   // [n_warps]
+    float* w_sum = w_max + n_warps;             // [n_warps]
+
+    int head = blockIdx.x;
+    int row = blockIdx.y;
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int kv_len = first_kv_len + row;
+    int kv_head = head / (num_heads / num_kv_heads);
+    int per_lane = (head_dim + 31) / 32;
+
+    const float* qh = q + ((size_t)row * num_heads + head) * head_dim;
+    const float* kb = k_cache + (size_t)kv_head * max_seq_len * head_dim;
+    const float* vb = v_cache + (size_t)kv_head * max_seq_len * head_dim;
+
+    float qr[FA_ROWS_MAX_PER_LANE];
+    float acc[FA_ROWS_MAX_PER_LANE];
+    #pragma unroll
+    for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+        int d = lane + 32 * j;
+        qr[j] = (j < per_lane && d < head_dim) ? qh[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float m = -CUDART_INF_F;
+    float l = 0.0f;
+    for (int pos = warp; pos < kv_len; pos += n_warps) {
+        const float* kr = kb + (size_t)pos * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+            int d = lane + 32 * j;
+            if (j < per_lane && d < head_dim) dot += qr[j] * kr[d];
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, off);
+        }
+        float score = dot * scale;
+        float m_new = fmaxf(m, score);
+        float corr = expf(m - m_new);
+        float p = expf(score - m_new);
+        l = l * corr + p;
+        const float* vr = vb + (size_t)pos * head_dim;
+        #pragma unroll
+        for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+            int d = lane + 32 * j;
+            if (j < per_lane && d < head_dim) acc[j] = acc[j] * corr + p * vr[d];
+        }
+        m = m_new;
+    }
+
+    #pragma unroll
+    for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+        int d = lane + 32 * j;
+        if (j < per_lane && d < head_dim) w_acc[warp * head_dim + d] = acc[j];
+    }
+    if (lane == 0) {
+        w_max[warp] = m;
+        w_sum[warp] = l;
+    }
+    __syncthreads();
+
+    float gmax = -CUDART_INF_F;
+    for (int w = 0; w < n_warps; w++) gmax = fmaxf(gmax, w_max[w]);
+    float* o = out + ((size_t)row * num_heads + head) * head_dim;
+    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+        float total = 0.0f;
+        float val = 0.0f;
+        for (int w = 0; w < n_warps; w++) {
+            if (w_sum[w] > 0.0f) {
+                float c = expf(w_max[w] - gmax);
+                total += w_sum[w] * c;
+                val += w_acc[w * head_dim + d] * c;
+            }
+        }
+        o[d] = (total > 0.0f) ? val / total : 0.0f;
+    }
 }
 
 // Batched RoPE: apply RoPE to [num_heads, seq_len, head_dim] tensors
@@ -3411,6 +3507,16 @@ pub(crate) fn nvrtc_include_dirs(env: impl Fn(&str) -> Option<String>) -> Vec<St
 /// weight row (must equal `MATVEC_BF16_MAX_T` in [`KERNEL_SOURCE`]).
 pub const MATVEC_BF16_MAX_T: usize = 16;
 
+/// Threads per block of `deltanet_recurrent` (they split a head's state rows).
+const DELTANET_RECURRENT_THREADS: u32 = 128;
+
+/// Warps per block of `flash_attention_rows`.
+const FLASH_ROWS_WARPS: usize = 8;
+
+/// Largest head size `flash_attention_rows` takes (32 lanes times
+/// `FA_ROWS_MAX_PER_LANE` in [`KERNEL_SOURCE`]).
+pub const FLASH_ROWS_MAX_HEAD_DIM: usize = 512;
+
 /// Compiled CUDA kernels
 #[allow(dead_code)]
 pub struct CudaKernels {
@@ -3483,6 +3589,7 @@ pub struct CudaKernels {
 
     // Flash Attention
     pub flash_attention_cached: CudaFunction,
+    pub flash_attention_rows: CudaFunction,
 
     // TurboQuant
     pub turboquant_attention_2bit: CudaFunction,
@@ -3611,6 +3718,7 @@ impl CudaKernels {
             mul_f16: load("mul_f16")?,
             rms_norm_f16: load("rms_norm_f16")?,
             flash_attention_cached: load("flash_attention_cached")?,
+            flash_attention_rows: load("flash_attention_rows")?,
             turboquant_attention_2bit: load("turboquant_attention_2bit")?,
             rope_batch: load("rope_batch")?,
             update_kv_cache_batch: load("update_kv_cache_batch")?,
@@ -4249,7 +4357,8 @@ impl CudaKernels {
     /// kernel expects (`[kh][beta_r..][alpha_r..]`), as `gpu_only.rs` builds.
     /// `config` is `[num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio,
     /// d_inner, qkv_dim]` on the device; `num_v_heads` is passed separately
-    /// only to size the launch grid (one thread per value head).
+    /// only to size the launch grid (one block per value head, its threads
+    /// splitting the head's state rows).
     #[allow(clippy::too_many_arguments)]
     pub fn deltanet_recurrent(
         &self,
@@ -4293,7 +4402,7 @@ impl CudaKernels {
             self.deltanet_recurrent,
             LaunchConfig {
                 grid_dim: (num_v_heads as u32, 1, 1),
-                block_dim: (1, 1, 1),
+                block_dim: (DELTANET_RECURRENT_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             },
             ssm_state,
@@ -4366,6 +4475,84 @@ impl CudaKernels {
             &(kv_ratio as i32)
         )
         .map_err(|e| BackendError::OperationFailed(format!("deltanet_ba_pack: {e}")))?;
+        Ok(())
+    }
+
+    /// Causal attention for `n_rows` query rows at consecutive positions:
+    /// row `r` attends cache positions `0..first_kv_len + r` (its own K/V
+    /// already written). `q` and `out` are `[n_rows, num_heads * head_dim]`;
+    /// the caches are `[num_kv_heads, max_seq_len, head_dim]`. One block per
+    /// (head, row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &CudaView<'_, f32>,
+        k_cache: &CudaView<'_, f32>,
+        v_cache: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        first_kv_len: usize,
+        n_rows: usize,
+        scale: f32,
+    ) -> BackendResult<()> {
+        if head_dim == 0
+            || head_dim > FLASH_ROWS_MAX_HEAD_DIM
+            || num_kv_heads == 0
+            || !num_heads.is_multiple_of(num_kv_heads)
+            || first_kv_len == 0
+            || n_rows == 0
+            || first_kv_len + n_rows - 1 > max_seq_len
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "flash_attention_rows: bad geometry (heads {num_heads}, kv heads {num_kv_heads}, \
+                 head_dim {head_dim} (max {FLASH_ROWS_MAX_HEAD_DIM}), first kv_len {first_kv_len}, \
+                 rows {n_rows}, max_seq_len {max_seq_len})"
+            )));
+        }
+        let q_len = n_rows * num_heads * head_dim;
+        let cache_len = num_kv_heads * max_seq_len * head_dim;
+        if q.len() < q_len
+            || out.len() < q_len
+            || k_cache.len() < cache_len
+            || v_cache.len() < cache_len
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "flash_attention_rows: short buffer (q {}, out {}, k {}, v {}; need {} / {} / {} / {})",
+                q.len(),
+                out.len(),
+                k_cache.len(),
+                v_cache.len(),
+                q_len,
+                q_len,
+                cache_len,
+                cache_len
+            )));
+        }
+        let shared = FLASH_ROWS_WARPS * (head_dim + 2) * std::mem::size_of::<f32>();
+        crate::launch_kernel!(
+            stream,
+            self.flash_attention_rows,
+            LaunchConfig {
+                grid_dim: (num_heads as u32, n_rows as u32, 1),
+                block_dim: ((32 * FLASH_ROWS_WARPS) as u32, 1, 1),
+                shared_mem_bytes: shared as u32,
+            },
+            q,
+            k_cache,
+            v_cache,
+            out,
+            &(num_heads as i32),
+            &(num_kv_heads as i32),
+            &(head_dim as i32),
+            &(max_seq_len as i32),
+            &(first_kv_len as i32),
+            &scale
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("flash_attention_rows: {e}")))?;
         Ok(())
     }
 
@@ -4777,6 +4964,211 @@ mod tests {
             max_diff(&by("silu/1e-6"), &by("silu/1e-4")) > 1e-4,
             "l2_eps has no effect: 1e-6 and 1e-4 agree"
         );
+    }
+
+    /// The block-parallel recurrence (threads over value rows) against the
+    /// host reference with a value head wider than one block, so the row
+    /// stride loop runs more than once.
+    #[test]
+    fn device_deltanet_recurrent_wide_head_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_recurrent wide head") else {
+            return;
+        };
+        use crate::model::deltanet::DeltaNetGateActivation;
+
+        let (num_v_heads, num_k_heads) = (4usize, 2usize);
+        let (head_v_dim, head_k_dim) = (300usize, 16usize);
+        let kv_ratio = num_v_heads / num_k_heads;
+        let qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+        let d_inner = num_v_heads * head_v_dim;
+        let ba_len = num_k_heads * 2 * kv_ratio;
+        let state_len = num_v_heads * head_v_dim * head_k_dim;
+        let conv_out = rnd(qkv_dim, 31);
+        let gate_z = rnd(d_inner, 32);
+        let ba_raw = rnd(ba_len, 33);
+        let ssm_a: Vec<f32> = rnd(num_v_heads, 34)
+            .iter()
+            .map(|x| -0.5 - x.abs())
+            .collect();
+        let dt_bias = rnd(num_v_heads, 35);
+        let norm_w = rnd(head_v_dim, 36);
+        let ssm0 = rnd(state_len, 37);
+        let config = vec![
+            num_v_heads as i32,
+            num_k_heads as i32,
+            head_v_dim as i32,
+            head_k_dim as i32,
+            kv_ratio as i32,
+            d_inner as i32,
+            qkv_dim as i32,
+        ];
+        let mut host_state = ssm0.clone();
+        let expected = host_deltanet_recurrent(
+            &mut host_state,
+            &conv_out,
+            &gate_z,
+            &ba_raw,
+            &ssm_a,
+            &dt_bias,
+            &norm_w,
+            num_v_heads,
+            num_k_heads,
+            head_v_dim,
+            head_k_dim,
+            kv_ratio,
+            1e-6,
+            1e-6,
+            false,
+        );
+        let d_config = stream.clone_htod(&config).expect("config htod");
+        let mut d_state = htod(&stream, &ssm0);
+        let mut d_out = alloc(&stream, d_inner);
+        kernels
+            .deltanet_recurrent(
+                &stream,
+                &mut d_state.slice_mut(..),
+                &htod(&stream, &conv_out).slice(..),
+                &htod(&stream, &gate_z).slice(..),
+                &htod(&stream, &ba_raw).slice(..),
+                &htod(&stream, &ssm_a).slice(..),
+                &htod(&stream, &dt_bias).slice(..),
+                &htod(&stream, &norm_w).slice(..),
+                &mut d_out.slice_mut(..),
+                &d_config.slice(..),
+                num_v_heads,
+                1e-6,
+                1e-6,
+                DeltaNetGateActivation::Silu,
+            )
+            .expect("device deltanet_recurrent");
+        let got_out = dtoh(&stream, &d_out.slice(..));
+        let got_state = dtoh(&stream, &d_state.slice(..));
+        assert!(max_diff(&got_out, &expected) < 1e-5, "output mismatch");
+        assert!(max_diff(&got_state, &host_state) < 1e-5, "state mismatch");
+    }
+
+    /// Host causal attention for `flash_attention_rows`: row `r` attends
+    /// positions `0..first_kv_len + r`.
+    #[allow(clippy::too_many_arguments)]
+    fn host_attention_rows(
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        max_seq_len: usize,
+        first_kv_len: usize,
+        n_rows: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let group = num_heads / num_kv_heads;
+        let mut out = vec![0.0f32; n_rows * num_heads * head_dim];
+        for r in 0..n_rows {
+            let kv_len = first_kv_len + r;
+            for h in 0..num_heads {
+                let kvh = h / group;
+                let qh = &q[(r * num_heads + h) * head_dim..][..head_dim];
+                let scores: Vec<f32> = (0..kv_len)
+                    .map(|p| {
+                        let kr = &k_cache[(kvh * max_seq_len + p) * head_dim..][..head_dim];
+                        qh.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale
+                    })
+                    .collect();
+                let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                let l: f32 = w.iter().sum();
+                let o = &mut out[(r * num_heads + h) * head_dim..][..head_dim];
+                for (p, wp) in w.iter().enumerate() {
+                    let vr = &v_cache[(kvh * max_seq_len + p) * head_dim..][..head_dim];
+                    for (od, vd) in o.iter_mut().zip(vr) {
+                        *od += wp / l * vd;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `flash_attention_rows` (one block per head and query row) against
+    /// the host reference, at a head size that is not a multiple of 32 and
+    /// at the Qwen3.5 head size; plus its geometry guards.
+    #[test]
+    fn device_flash_attention_rows_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("flash_attention_rows parity") else {
+            return;
+        };
+        for &(num_heads, num_kv_heads, head_dim, first_kv_len, n_rows) in &[
+            (4usize, 2usize, 72usize, 20usize, 5usize),
+            (16, 4, 256, 1, 16),
+        ] {
+            let max_seq_len = 48usize;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let q = rnd(n_rows * num_heads * head_dim, 41);
+            let k_cache = rnd(num_kv_heads * max_seq_len * head_dim, 42);
+            let v_cache = rnd(num_kv_heads * max_seq_len * head_dim, 43);
+            let want = host_attention_rows(
+                &q,
+                &k_cache,
+                &v_cache,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                max_seq_len,
+                first_kv_len,
+                n_rows,
+                scale,
+            );
+            let d_q = htod(&stream, &q);
+            let d_k = htod(&stream, &k_cache);
+            let d_v = htod(&stream, &v_cache);
+            let mut d_out = alloc(&stream, want.len());
+            kernels
+                .flash_attention_rows(
+                    &stream,
+                    &d_q.slice(..),
+                    &d_k.slice(..),
+                    &d_v.slice(..),
+                    &mut d_out.slice_mut(..),
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    max_seq_len,
+                    first_kv_len,
+                    n_rows,
+                    scale,
+                )
+                .expect("flash_attention_rows");
+            let got = dtoh(&stream, &d_out.slice(..));
+            let d = max_diff(&got, &want);
+            assert!(d < 1e-5, "head_dim {head_dim}: max diff {d}");
+        }
+
+        let d_q = alloc(&stream, 4 * 600);
+        let d_kv = alloc(&stream, 4 * 600);
+        let mut d_out = alloc(&stream, 4 * 600);
+        let mut bad = |hd: usize, nh: usize, nkv: usize, first: usize, rows: usize| {
+            kernels
+                .flash_attention_rows(
+                    &stream,
+                    &d_q.slice(..),
+                    &d_kv.slice(..),
+                    &d_kv.slice(..),
+                    &mut d_out.slice_mut(..),
+                    nh,
+                    nkv,
+                    hd,
+                    1,
+                    first,
+                    rows,
+                    1.0,
+                )
+                .is_err()
+        };
+        assert!(bad(513, 1, 1, 1, 1), "head_dim above the per-lane limit");
+        assert!(bad(8, 3, 2, 1, 1), "heads not a multiple of kv heads");
+        assert!(bad(8, 1, 1, 0, 1), "zero first kv_len");
+        assert!(bad(8, 1, 1, 1, 2), "rows past max_seq_len");
     }
 
     /// Device `deltanet_ba_pack` against a host permute at the real

@@ -133,3 +133,160 @@ fn real_dims_two_layer_cpu_cuda_parity() {
     let got = engine.last_hidden(&tokens).unwrap();
     assert_close(&got, &want, 1e-3, "real-dims last hidden");
 }
+
+fn real_dims(layers_linear_then_full: (usize, usize)) -> Qwen35Dims {
+    Qwen35Dims {
+        hidden: 4096,
+        layers_linear_then_full,
+        heads: 16,
+        kv_heads: 4,
+        head_dim: 256,
+        lin_k_heads: 16,
+        lin_v_heads: 32,
+        lin_head_dim: 128,
+        intermediate: 12288,
+        vocab: 512,
+    }
+}
+
+#[test]
+fn prefill_chunk_is_sixteen_tokens() {
+    assert_eq!(llama_rs::backend::cuda::gpu_only::PREFILL_CHUNK, 16);
+}
+
+#[test]
+fn chunked_matches_per_token_tiny() {
+    let loader = SafeTensorsLoader::load(&fixture()).unwrap();
+    let config = loader.config().clone();
+    let mut engine = GpuOnlyInference::from_source(&loader, &config, 64, opts()).unwrap();
+    let base = token_ids();
+    for len in [1usize, 15, 16, 17, 40] {
+        let tokens: Vec<u32> = (0..len)
+            .map(|i| (base[i % base.len()] + i as u32 * 7) % 256)
+            .collect();
+        let want = engine.last_hidden_per_token(&tokens).unwrap();
+        let got = engine.last_hidden(&tokens).unwrap();
+        assert_close(
+            &got,
+            &want,
+            1e-5,
+            &format!("tiny chunked vs per-token, {len} tokens"),
+        );
+    }
+}
+
+#[test]
+fn chunked_matches_per_token_real_dims() {
+    let dir = tempfile::tempdir().unwrap();
+    write_qwen35_safetensors_dir(dir.path(), &real_dims((1, 1)), 0x5eed);
+    let tokens: Vec<u32> = (0..40u32).map(|i| (i * 37 + 11) % 512).collect();
+    let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+    let config = loader.config().clone();
+    let mut engine = GpuOnlyInference::from_source(&loader, &config, 64, opts()).unwrap();
+    let want = engine.last_hidden_per_token(&tokens).unwrap();
+    let got = engine.last_hidden(&tokens).unwrap();
+    assert_close(
+        &got,
+        &want,
+        1e-5,
+        "real-dims chunked vs per-token, 40 tokens",
+    );
+}
+
+/// Requests of different lengths back to back on one engine give the same
+/// hidden state as a fresh engine (the per-request reset clears all state a
+/// later request can observe).
+#[test]
+fn back_to_back_requests_match_fresh_engine() {
+    let loader = SafeTensorsLoader::load(&fixture()).unwrap();
+    let config = loader.config().clone();
+    let long: Vec<u32> = (0..40u32).map(|i| (i * 11 + 3) % 256).collect();
+    let short: Vec<u32> = (0..7u32).map(|i| (i * 29 + 5) % 256).collect();
+    let fresh = |tokens: &[u32]| {
+        let mut e = GpuOnlyInference::from_source(&loader, &config, 64, opts()).unwrap();
+        e.last_hidden(tokens).unwrap()
+    };
+    let want_long = fresh(&long);
+    let want_short = fresh(&short);
+
+    let mut engine = GpuOnlyInference::from_source(&loader, &config, 64, opts()).unwrap();
+    assert_eq!(engine.last_hidden(&long).unwrap(), want_long, "first long");
+    assert_eq!(
+        engine.last_hidden(&short).unwrap(),
+        want_short,
+        "short after long"
+    );
+    assert_eq!(
+        engine.last_hidden(&long).unwrap(),
+        want_long,
+        "long after short"
+    );
+    assert_eq!(
+        engine.last_hidden_per_token(&short).unwrap(),
+        engine.last_hidden_per_token(&short).unwrap(),
+        "per-token path repeatable"
+    );
+}
+
+/// Wall time of `f` in milliseconds (best of `reps`, after one warm-up).
+fn best_ms(reps: usize, mut f: impl FnMut()) -> f64 {
+    f();
+    (0..reps)
+        .map(|_| {
+            let t = std::time::Instant::now();
+            f();
+            t.elapsed().as_secs_f64() * 1e3
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Prefill latency on real-dims fixtures, chunked vs per-token, with a
+/// 32-layer (24 DeltaNet + 8 full-attention) extrapolation. Opt-in:
+/// `cargo test --release --features cuda --test qwen35_gpu -- --ignored --nocapture`.
+#[test]
+#[ignore = "latency measurement; run explicitly"]
+fn prefill_latency_real_dims() {
+    let lens = [250usize, 1024];
+    // (linear, full) layouts: the differences isolate one layer of each kind.
+    let layouts = [(1usize, 1usize), (2, 1), (1, 2)];
+    // times[layout][len] = (chunked_ms, per_token_ms)
+    let mut times = Vec::new();
+    for &layout in &layouts {
+        let dir = tempfile::tempdir().unwrap();
+        write_qwen35_safetensors_dir(dir.path(), &real_dims(layout), 0x5eed);
+        let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+        let config = loader.config().clone();
+        let mut engine = GpuOnlyInference::from_source(&loader, &config, 1024, opts()).unwrap();
+        let mut row = Vec::new();
+        for &len in &lens {
+            let tokens: Vec<u32> = (0..len as u32).map(|i| (i * 37 + 11) % 512).collect();
+            let chunked = best_ms(2, || {
+                engine.last_hidden(&tokens).unwrap();
+            });
+            let per_token = best_ms(1, || {
+                engine.last_hidden_per_token(&tokens).unwrap();
+            });
+            eprintln!(
+                "layout {layout:?} {len} tokens: chunked {chunked:.1} ms, per-token {per_token:.1} ms"
+            );
+            row.push((chunked, per_token));
+        }
+        times.push(row);
+    }
+    for (li, &len) in lens.iter().enumerate() {
+        for (mode, pick) in [("chunked", 0usize), ("per-token", 1)] {
+            let get = |l: usize| {
+                let (c, p) = times[l][li];
+                if pick == 0 { c } else { p }
+            };
+            let dn = get(1) - get(0);
+            let attn = get(2) - get(0);
+            let fixed = get(0) - dn - attn;
+            let total = fixed + 24.0 * dn + 8.0 * attn;
+            eprintln!(
+                "{len} tokens {mode}: DeltaNet layer {dn:.1} ms, attention layer {attn:.1} ms, \
+                 fixed {fixed:.1} ms => 32 layers ~{total:.0} ms"
+            );
+        }
+    }
+}
