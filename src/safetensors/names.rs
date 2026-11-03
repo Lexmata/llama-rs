@@ -80,7 +80,11 @@ pub fn hf_to_internal(hf_name: &str, architecture: Architecture) -> Option<Strin
     {
         return Some(internal);
     }
-    TensorNameMapper::map_hf_to_internal(hf_name, architecture.is_gemma())
+    TensorNameMapper::map_hf_to_internal(
+        hf_name,
+        architecture.is_gemma(),
+        architecture == Architecture::Qwen35,
+    )
 }
 
 /// Element transform the SafeTensors loader applies to a Qwen3.5 tensor
@@ -293,7 +297,9 @@ impl TensorNameMapper {
         Some(format!("{blk}.{internal_suffix}"))
     }
 
-    fn map_hf_to_internal(hf_name: &str, is_gemma: bool) -> Option<String> {
+    /// `is_qwen35` gates the Gated DeltaNet `linear_attn.*` names, which
+    /// are Qwen3.5's spelling only (and carry Qwen3.5's element transforms).
+    fn map_hf_to_internal(hf_name: &str, is_gemma: bool, is_qwen35: bool) -> Option<String> {
         // Strip common prefixes to normalize across model types.
         // Gemma 4 multimodal uses "model.language_model." prefix;
         // standard models use "model." prefix.
@@ -331,6 +337,14 @@ impl TensorNameMapper {
             let dot_pos = rest.find('.')?;
             let layer_num: usize = rest[..dot_pos].parse().ok()?;
             let suffix = &rest[dot_pos + 1..];
+
+            // `linear_attn.*` is Qwen3.5's Gated DeltaNet spelling. Another
+            // architecture using that prefix (Qwen3-Next's fused
+            // `in_proj_qkvz`, say) must not be read as Qwen3.5 tensors: the
+            // loader applies Qwen3.5's `A_log` / norm transforms only there.
+            if !is_qwen35 && suffix.starts_with("linear_attn.") {
+                return None;
+            }
 
             let internal_suffix = match suffix {
                 // Attention projections
@@ -742,6 +756,34 @@ mod tests {
             "vision tower, DSpark mtp stages, batched experts and engram tables \
              must not enter the main stack namespace; got {} entries",
             m.len()
+        );
+    }
+
+    /// The `linear_attn.*` arm belongs to Qwen3.5 alone.
+    #[test]
+    fn linear_attn_names_are_qwen35_only() {
+        for arch in [
+            Architecture::Llama,
+            Architecture::Qwen2,
+            Architecture::Qwen3Next,
+        ] {
+            for hf in [
+                "model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.layers.0.linear_attn.A_log",
+                "model.layers.0.linear_attn.out_proj.weight",
+            ] {
+                assert_eq!(hf_to_internal(hf, arch), None, "{arch:?} {hf}");
+            }
+            // The ordinary names still map for those architectures.
+            assert_eq!(
+                hf_to_internal("model.layers.0.self_attn.q_proj.weight", arch).as_deref(),
+                Some("blk.0.attn_q.weight"),
+                "{arch:?}"
+            );
+        }
+        assert_eq!(
+            hf_to_internal("model.layers.0.linear_attn.A_log", Architecture::Qwen35).as_deref(),
+            Some("blk.0.ssm_a")
         );
     }
 

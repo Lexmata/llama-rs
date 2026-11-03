@@ -46,6 +46,81 @@ fn qwen35_hf_config_maps_to_qwen35() {
     assert_eq!(cfg.ssm_conv_kernel, 4);
 }
 
+fn fixture_config() -> serde_json::Value {
+    let text = std::fs::read_to_string(fixture().join("config.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn rope_dims(config: &serde_json::Value) -> usize {
+    let hf = HfConfig::from_json(&config.to_string()).unwrap();
+    assert_eq!(hf.architecture(), Architecture::Qwen35);
+    hf.to_model_config().unwrap().rope_config.n_dims
+}
+
+/// Real JEV-9B config.json writes `partial_rotary_factor` both at the top
+/// level and in `rope_parameters`; HF boilerplate may leave the top-level
+/// one null. `rope_parameters` is authoritative either way.
+#[test]
+fn qwen35_partial_rotary_factor_comes_from_rope_parameters() {
+    // head_dim 32 * 0.25 = 8 rotated dims.
+    let mut cfg = fixture_config();
+    cfg["partial_rotary_factor"] = serde_json::Value::Null;
+    assert_eq!(rope_dims(&cfg), 8, "null top-level");
+
+    cfg["partial_rotary_factor"] = serde_json::json!(0.5);
+    assert_eq!(rope_dims(&cfg), 8, "rope_parameters wins over top-level");
+
+    cfg.as_object_mut()
+        .unwrap()
+        .get_mut("rope_parameters")
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("partial_rotary_factor");
+    assert_eq!(rope_dims(&cfg), 16, "top-level is the fallback");
+}
+
+/// The multimodal `qwen3_5` wrapper nests the text model under
+/// `text_config`; it must parse to the same text model as `qwen3_5_text`.
+#[test]
+fn qwen35_multimodal_wrapper_config_parses_like_text_config() {
+    let text = fixture_config();
+    let wrapped = serde_json::json!({
+        "architectures": ["Qwen3_5ForConditionalGeneration"],
+        "model_type": "qwen3_5",
+        "tie_word_embeddings": false,
+        "text_config": text.clone(),
+        "vision_config": {"depth": 2, "hidden_size": 32},
+    });
+    let a = HfConfig::from_json(&text.to_string())
+        .unwrap()
+        .to_model_config()
+        .unwrap();
+    let hf_b = HfConfig::from_json(&wrapped.to_string()).unwrap();
+    assert_eq!(hf_b.architecture(), Architecture::Qwen35);
+    let b = hf_b.to_model_config().unwrap();
+    assert_eq!(b.hidden_size, a.hidden_size);
+    assert_eq!(b.num_layers, a.num_layers);
+    assert_eq!(b.vocab_size, a.vocab_size);
+    assert_eq!(b.head_dim, a.head_dim);
+    assert_eq!(b.rope_config.n_dims, 8);
+    assert_eq!(b.rope_config.rope_type, RopeType::NeoX);
+    assert_eq!(b.ssm_d_inner, a.ssm_d_inner);
+    assert_eq!(b.ssm_d_state, a.ssm_d_state);
+    assert_eq!(b.ssm_n_group, a.ssm_n_group);
+}
+
+/// The fixture's judge_config.json (unlike the published one) has no
+/// `verbalizer_ids`; the head loader must not require it.
+#[test]
+fn jev_head_loads_without_verbalizer_ids() {
+    let text = std::fs::read_to_string(fixture().join("judge_config.json")).unwrap();
+    let cfg: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert!(cfg.pointer("/verbalizer_ids").is_none());
+    assert!(cfg.pointer("/slots/verbalizer_ids").is_none());
+    llama_rs::jev::head::DecisionHead::load(&fixture()).unwrap();
+}
+
 #[test]
 fn qwen35_safetensors_builds_three_deltanet_one_full_attention() {
     let loader = SafeTensorsLoader::load(&fixture()).unwrap();

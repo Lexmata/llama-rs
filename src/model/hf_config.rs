@@ -871,10 +871,10 @@ impl HfConfig {
                     if let Some(theta) = full.get("rope_theta").and_then(|v| v.as_f64()) {
                         config.rope_theta = Some(theta as f32);
                     }
-                    if config.partial_rotary_factor.is_none()
-                        && let Some(prf) =
-                            full.get("partial_rotary_factor").and_then(|v| v.as_f64())
-                    {
+                    // `rope_parameters` is the authoritative home in
+                    // current HF configs; it wins over a legacy top-level
+                    // `partial_rotary_factor`.
+                    if let Some(prf) = full.get("partial_rotary_factor").and_then(|v| v.as_f64()) {
                         config.partial_rotary_factor = Some(prf as f32);
                     }
                 }
@@ -892,16 +892,17 @@ impl HfConfig {
                 config.rope_theta = Some(theta as f32);
             }
 
-            // Qwen4Exp: `rope_parameters` is likewise flat, but carries
-            // `partial_rotary_factor` (the Gemma 4 nested arm above never
-            // sees it, so read it here). `rope.dimension_count` is
-            // `head_dim * partial_rotary_factor`.
-            if config.partial_rotary_factor.is_none()
-                && let Some(prf) = obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.as_object())
-                    .and_then(|rp| rp.get("partial_rotary_factor"))
-                    .and_then(|v| v.as_f64())
+            // Qwen4Exp / Qwen3.5: `rope_parameters` is likewise flat, but
+            // carries `partial_rotary_factor` (the Gemma 4 nested arm above
+            // never sees it, so read it here). `rope.dimension_count` is
+            // `head_dim * partial_rotary_factor`. As above, the
+            // `rope_parameters` value wins over a top-level one (which may
+            // be absent, null, or a stale legacy copy).
+            if let Some(prf) = obj
+                .get("rope_parameters")
+                .and_then(|v| v.as_object())
+                .and_then(|rp| rp.get("partial_rotary_factor"))
+                .and_then(|v| v.as_f64())
             {
                 config.partial_rotary_factor = Some(prf as f32);
             }
