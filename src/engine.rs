@@ -3180,6 +3180,10 @@ impl Engine {
         let mut output = String::new();
         let stop_patterns = self.chat_template.stop_patterns();
         let mut mask_scratch: Vec<bool> = Vec::new();
+        // A token that cannot be decoded ends generation with its error, as
+        // in both streams: its text is lost, so a stop pattern spanning it
+        // could not be detected.
+        let mut decode_error = None;
 
         for _ in 0..max_tokens {
             let step = self.decode_step(
@@ -3191,18 +3195,22 @@ impl Engine {
                 DecodePolicy {
                     stop_token_ids: &[],
                     on_token: &mut |next_token| {
-                        // Decode token
-                        if let Ok(text) = self.tokenizer.decode(&[next_token]) {
-                            // Stop patterns. Earlier text holds no full pattern, so
-                            // only a match involving the new text can appear
-                            // (`earliest_stop` scans just that window).
-                            let prev_len = output.len();
-                            output.push_str(&text);
-                            if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
-                                // Keep only the text before the stop pattern.
-                                output.truncate(idx);
+                        let text = match self.tokenizer.decode(&[next_token]) {
+                            Ok(text) => text,
+                            Err(e) => {
+                                decode_error = Some(e);
                                 return false;
                             }
+                        };
+                        // Stop patterns. Earlier text holds no full pattern, so
+                        // only a match involving the new text can appear
+                        // (`earliest_stop` scans just that window).
+                        let prev_len = output.len();
+                        output.push_str(&text);
+                        if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
+                            // Keep only the text before the stop pattern.
+                            output.truncate(idx);
+                            return false;
                         }
                         true
                     },
@@ -3211,6 +3219,9 @@ impl Engine {
             if step.is_some() {
                 break;
             }
+        }
+        if let Some(e) = decode_error {
+            return Err(e.into());
         }
 
         Ok(output.trim().to_string())
@@ -3313,9 +3324,6 @@ impl Engine {
 // Streaming generation
 // ============================================================================
 
-/// Iterator that yields generated tokens as strings.
-///
-/// Created by [`Engine::generate_streaming`].
 /// Length of the longest stop pattern (`0` when there is none).
 fn max_stop_len(patterns: &[&str]) -> usize {
     patterns.iter().map(|p| p.len()).max().unwrap_or(0)
@@ -3387,6 +3395,10 @@ impl StopFilter {
     /// Append `piece`; returns the text now safe to emit and whether a stop
     /// pattern ended the stream.
     fn push(&mut self, piece: &str, patterns: &[&str]) -> (String, bool) {
+        // After a stop pattern or an error nothing more is released.
+        if self.stopped {
+            return (String::new(), true);
+        }
         let max_len = *self.max_len.get_or_insert_with(|| max_stop_len(patterns));
         let prev = self.text.len();
         self.text.push_str(piece);
@@ -3429,6 +3441,9 @@ impl StopFilter {
     }
 }
 
+/// Iterator that yields generated tokens as strings.
+///
+/// Created by [`Engine::generate_streaming`].
 pub struct GenerationStream<'a> {
     engine: &'a Engine,
     ctx: InferenceContext,
@@ -3487,6 +3502,12 @@ impl GenerationStream<'_> {
     /// filter, and release whatever it held back.
     fn finish(&mut self) -> Option<Result<String, EngineError>> {
         self.done = true;
+        if self.stop.stopped {
+            // Ended by a stop pattern or an error: the partial bytes belong
+            // after it and are dropped with the rest.
+            self.pending_bytes.clear();
+            return None;
+        }
         let mut out = String::new();
         if !self.pending_bytes.is_empty() {
             let tail =
@@ -3713,9 +3734,11 @@ impl ChatEngine {
             }
             self.conversation_tokens.push(next_token);
             let prev_len = response_text.len();
-            if let Ok(text) = self.engine.tokenizer.decode(&[next_token]) {
-                response_text.push_str(&text);
-            }
+            // A token that cannot be decoded ends the turn with its error, as
+            // in `ChatStream` (its text, and any stop pattern spanning it, is
+            // lost). The token stays committed, like in the stream.
+            let text = self.engine.tokenizer.decode(&[next_token])?;
+            response_text.push_str(&text);
             // Only the newly appended text can complete a stop pattern.
             if let Some(idx) = earliest_stop(
                 &response_text,
@@ -3789,8 +3812,10 @@ impl ChatEngine {
     /// never fed forward. Returns the prefill logits, or `None` when there
     /// was nothing to prefill. A failed prefill un-commits the prompt.
     ///
-    /// If making room resets the whole conversation, the turn is
-    /// re-formatted as a first turn, so it gets the system prompt and BOS.
+    /// A turn that opens a fresh context (the first turn, or one after a
+    /// context-full reset) gets the first-turn prompt with the system prompt
+    /// and BOS when that fits with `max_tokens`; otherwise the bare message
+    /// with BOS (logged), and an error when not even that fits.
     fn begin_turn(
         &mut self,
         message: &str,
@@ -3819,14 +3844,12 @@ impl ChatEngine {
             // otherwise the shorter continuation, still with BOS. The check
             // runs on every fresh context, so a retry after a failed prefill
             // cannot bring back a prompt already found too long.
-            let first_turn = if first {
-                new_tokens.clone()
-            } else {
-                encode(self, true, self.engine.add_bos)?
-            };
-            if first_turn.len() + max_tokens <= self.engine.config.max_seq_len {
+            if !first {
+                new_tokens = encode(self, true, self.engine.add_bos)?;
+            }
+            let limit = self.engine.config.max_seq_len;
+            if new_tokens.len() + max_tokens <= limit {
                 self.is_first_turn = true;
-                new_tokens = first_turn;
             } else {
                 tracing::warn!(
                     "the first-turn prompt (with system prompt) does not fit with max_tokens; \
@@ -3834,6 +3857,15 @@ impl ChatEngine {
                 );
                 self.is_first_turn = false;
                 new_tokens = encode(self, false, self.engine.add_bos)?;
+                if new_tokens.len() + max_tokens > limit {
+                    // Not even the bare message fits: refuse before
+                    // committing anything rather than overrun the context.
+                    return Err(EngineError::Other(format!(
+                        "the message ({} tokens) plus max_tokens ({max_tokens}) exceeds the \
+                         context length ({limit})",
+                        new_tokens.len()
+                    )));
+                }
             }
         }
         let (committed_from, position_before, first_before) = (
@@ -4547,12 +4579,6 @@ mod tests {
         (dir, path)
     }
 
-    /// A non-streaming load (the overwhelmingly common case: `--streaming`
-    /// not passed, `EngineConfig::streaming` left at its default `None`)
-    /// must never populate `expert_store()`. `ModelLoader::set_streaming`
-    /// is only called when `config.streaming` carries an enabled
-    /// `StreamingConfig`; this exercises that seam end-to-end through a
-    /// real (tiny) model load rather than asserting on the wiring alone.
     /// A first turn whose system prompt cannot fit with the generation
     /// budget falls back to the continuation form (with BOS) instead of
     /// overrunning the context, on the first try and on every retry.
@@ -4590,6 +4616,15 @@ mod tests {
             chat.ctx.reset();
             chat.is_first_turn = true;
         }
+        // A message that cannot fit even without the system prompt is
+        // refused before anything is committed.
+        let err = chat.chat(&"<tok4>".repeat(40)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the context length"),
+            "{err}"
+        );
+        assert!(chat.conversation_tokens.is_empty());
+        assert_eq!(chat.ctx.position, 0);
     }
 
     /// A stop pattern split across pieces is never leaked: its leading
@@ -4639,11 +4674,12 @@ mod tests {
         let mut f = StopFilter::default();
         assert_eq!(f.push("abc", &with_empty), ("abc".to_string(), false));
 
-        // After an error nothing held back is released.
+        // After an error nothing held back is released, by flush or push.
         let mut f = StopFilter::default();
         let _ = f.push("x <|", &patterns);
         f.abort();
         assert_eq!(f.flush(), None);
+        assert_eq!(f.push("more", &patterns), (String::new(), true));
 
         // Earliest match, not list order.
         let late_first = ["</s>", "<|im_end|>"];
@@ -4725,6 +4761,12 @@ mod tests {
         }
     }
 
+    /// A non-streaming load (the overwhelmingly common case: `--streaming`
+    /// not passed, `EngineConfig::streaming` left at its default `None`)
+    /// must never populate `expert_store()`. `ModelLoader::set_streaming`
+    /// is only called when `config.streaming` carries an enabled
+    /// `StreamingConfig`; this exercises that seam end-to-end through a
+    /// real (tiny) model load rather than asserting on the wiring alone.
     #[test]
     fn non_streaming_load_has_no_expert_store() {
         let (_dir, path) = write_tiny_moe_gguf_for_engine_test();
