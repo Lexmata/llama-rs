@@ -682,9 +682,15 @@ impl InferenceContext {
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
-        Self::new(config, backend)
-            .with_turboquant(config, cache_type)
-            .0
+        let (ctx, skipped) = Self::new(config, backend).with_turboquant(config, cache_type);
+        if let Some(reason) = skipped {
+            tracing::warn!(
+                key_length = config.key_length,
+                value_length = config.value_length,
+                "{reason}"
+            );
+        }
+        ctx
     }
 
     /// Attach a TurboQuant KV cache for `cache_type` (no-op for `F32`).
@@ -697,6 +703,7 @@ impl InferenceContext {
     /// keeps the f32 cache alone. The second value is the reason a requested
     /// TurboQuant cache was not attached, for the caller to log; `None` when
     /// it was attached or none was requested.
+    #[must_use = "the second value says why a requested TurboQuant cache was not attached"]
     pub fn with_turboquant(
         mut self,
         config: &ModelConfig,

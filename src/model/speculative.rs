@@ -216,10 +216,14 @@ impl SpeculativeDecoder {
         self.require_drafts()?;
         require_rollback(draft_model, "draft model")?;
         require_rollback(target_model, "target model")?;
-        if draft_model.vocab_size() != target_model.vocab_size() {
+        // Drafts are draft-vocabulary ids fed to the target, so each must be
+        // a valid target id. Same-tokenizer pairs often pad the embedding
+        // table differently (a smaller draft table is fine); a draft table
+        // larger than the target's could produce ids the target cannot embed.
+        if draft_model.vocab_size() > target_model.vocab_size() {
             return Err(format!(
-                "speculative decoding needs one vocabulary: the draft model has {} tokens, \
-                 the target {}",
+                "speculative decoding needs every draft token id to be a target id: the \
+                 draft model has {} tokens, the target only {}",
                 draft_model.vocab_size(),
                 target_model.vocab_size()
             )
@@ -428,8 +432,11 @@ impl SpeculativeDecoder {
         generated: &mut usize,
         eos_token: u32,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        let budget = max_tokens.saturating_sub(*generated);
+        if draft_tokens.is_empty() || budget == 0 {
+            return Ok(false);
+        }
         self.stats.batches += 1;
-        let budget = max_tokens - *generated;
         // The bonus position (after the last draft) is only worth running
         // when the budget still has room for it and the last draft is not
         // EOS, which would end generation on a match.
@@ -465,6 +472,12 @@ impl SpeculativeDecoder {
             }
             matched && *generated < max_tokens
         })?;
+        // Every verify must commit at least the first position; a model that
+        // returned without handing over logits would otherwise repeat the
+        // same round forever.
+        if step == 0 {
+            return Err("forward_verify returned without producing any logits".into());
+        }
         // The call advanced `ctx` over at least every committed position;
         // keep only the committed tokens before the last.
         ctx.rewind_to(output_tokens.len() - 1);

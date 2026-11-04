@@ -425,9 +425,12 @@ fn forward_verify_matches_per_token_forward() {
     }
     assert_eq!(all.position, one.position);
 
-    // Stopping after the second row computes no more logits.
+    // Stopping after the second row applies the LM head exactly twice: the
+    // remaining positions run through the stack but get no logits.
     let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
     let mut calls = 0;
+    let heads = || super::llama::LM_HEAD_CALLS.with(|c| c.get());
+    let before = heads();
     model
         .forward_verify(&tokens, &mut ctx, &mut |_| {
             calls += 1;
@@ -435,6 +438,12 @@ fn forward_verify_matches_per_token_forward() {
         })
         .unwrap();
     assert_eq!(calls, 2);
+    assert_eq!(
+        heads() - before,
+        2,
+        "LM head ran for positions nobody examined"
+    );
+    assert_eq!(ctx.position, tokens.len());
 }
 
 /// Speculative decoding on a real `LlamaModel` (batched verify with
@@ -511,6 +520,69 @@ fn speculative_decoding_matches_plain_greedy_on_a_real_model() {
         assert_eq!(out, want, "self-speculative, k = {k}");
         assert_eq!(c.position, out.len() - 1);
     }
+
+    // A draft with other weights (same 64-token vocabulary) disagrees with
+    // the target, which drives the reject path and the draft-context rewind;
+    // the output is still exactly the target's greedy decode.
+    let draft_path = dir.path().join("kv16x8.gguf");
+    write_llama_kv_gguf(&draft_path, 16, 8, None);
+    let draft = crate::model::load_llama_model(&draft_path).unwrap();
+    assert_eq!(draft.config().vocab_size, vocab);
+    let draft_positioned = || {
+        let mut ctx = draft.create_context(backend());
+        draft
+            .forward(&prompt[..prompt.len() - 1], &mut ctx)
+            .unwrap();
+        ctx
+    };
+    let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+        num_speculative: 3,
+        ..Default::default()
+    });
+    let (mut d, mut t) = (draft_positioned(), positioned());
+    let mut sampler = Sampler::new(SamplerConfig::greedy(), vocab);
+    let out = dec
+        .generate(
+            &draft,
+            &model,
+            &mut d,
+            &mut t,
+            &mut sampler,
+            &prompt,
+            max_tokens,
+            u32::MAX,
+        )
+        .unwrap();
+    assert_eq!(out, want, "disagreeing draft");
+    assert!(dec.stats().rejected_tokens > 0, "the draft never disagreed");
+    assert_eq!(d.position, out.len() - 1);
+    assert_eq!(t.position, out.len() - 1);
+
+    // EOS = a token the target emits mid-way: generation ends right there,
+    // through the drafted-EOS (no bonus) round.
+    let eos = want[prompt.len() + 2];
+    let stop = want[prompt.len()..].iter().position(|&x| x == eos).unwrap();
+    let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+        num_speculative: 4,
+        ..Default::default()
+    });
+    let (mut d, mut t) = (positioned(), positioned());
+    let mut sampler = Sampler::new(SamplerConfig::greedy(), vocab);
+    let out = dec
+        .generate(
+            &model,
+            &model,
+            &mut d,
+            &mut t,
+            &mut sampler,
+            &prompt,
+            max_tokens,
+            eos,
+        )
+        .unwrap();
+    assert_eq!(out, want[..prompt.len() + stop + 1], "EOS");
+    assert_eq!(d.position, out.len() - 1);
+    assert_eq!(t.position, out.len() - 1);
 
     // A configuration that drafts nothing is refused.
     let mut dec = SpeculativeDecoder::new(SpeculativeConfig {

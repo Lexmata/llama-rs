@@ -122,6 +122,13 @@ pub fn recurrent_config_for(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// LM-head applications on this thread, so a test can tell a lazy
+    /// `forward_verify` from one that computes every position's logits.
+    pub(crate) static LM_HEAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// LLaMA model implementation
 pub struct LlamaModel {
     /// Model configuration
@@ -538,6 +545,8 @@ impl LlamaModel {
 
     /// Compute logits from hidden state
     fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
+        #[cfg(test)]
+        LM_HEAD_CALLS.with(|c| c.set(c.get() + 1));
         // Apply final normalization (shared with hidden-state extraction).
         let normed = self.apply_final_norm(hidden, backend)?;
 

@@ -2521,17 +2521,23 @@ impl Engine {
             .model
             .create_context(self.backend.clone())
             .with_turboquant(&self.config, self.engine_config.kv_cache_type);
-        // A shard cluster builds its TurboQuant caches on the shards, so the
-        // coordinator's own no-KV context is not a reason to warn.
-        if let Some(reason) = skipped
-            && self.cluster_max_sequences.is_none()
-            && self.turboquant_warned.set(()).is_ok()
-        {
-            tracing::warn!(
-                key_length = self.config.key_length,
-                value_length = self.config.value_length,
-                "{reason}"
-            );
+        if skipped.is_some() && self.turboquant_warned.set(()).is_ok() {
+            if self.cluster_max_sequences.is_some() {
+                // The coordinator holds no KV; `kv_cache_type` travels to the
+                // shards, which apply it only on their generic dense-KV layers.
+                tracing::warn!(
+                    "TurboQuant KV cache requested for a shard cluster: the coordinator \
+                     holds no KV, and each shard applies TurboQuant only where its layers \
+                     use the generic dense KV cache (not on Qwen4Exp, MLA or recurrent \
+                     shards)"
+                );
+            } else if let Some(reason) = skipped {
+                tracing::warn!(
+                    key_length = self.config.key_length,
+                    value_length = self.config.value_length,
+                    "{reason}"
+                );
+            }
         }
         ctx
     }
