@@ -1937,7 +1937,9 @@ impl Engine {
         tracing::info!("Chat template: {:?}", chat_template);
 
         // For HF models, default to adding BOS
-        let add_bos = true;
+        // The tokenizer's own policy (stated `add_bos_token`, a BOS-leading
+        // template, the family default), as for GGUF.
+        let add_bos = tokenizer.default_add_bos();
 
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
@@ -2036,7 +2038,9 @@ impl Engine {
         tracing::info!("Chat template: {:?}", chat_template);
 
         // For ONNX models, default to adding BOS
-        let add_bos = true;
+        // The tokenizer's own policy (stated `add_bos_token`, a BOS-leading
+        // template, the family default), as for GGUF.
+        let add_bos = tokenizer.default_add_bos();
 
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
@@ -3020,8 +3024,18 @@ impl Engine {
     fn grammar_vocab(&self) -> Arc<[String]> {
         self.grammar_vocab
             .get_or_init(|| {
+                // The decoded piece, as `decode_step` records it (raw stored
+                // pieces such as `Ġ`/`Ċ`/`<0x0A>` would make the mask and the
+                // validator disagree); an id past the tokenizer gets an empty
+                // piece, which no grammar admits.
                 (0..self.config.vocab_size as u32)
-                    .map(|id| self.tokenizer.get_token(id).unwrap_or("").to_string())
+                    .map(|id| {
+                        if (id as usize) < self.tokenizer.vocab_size {
+                            self.tokenizer.grammar_piece(id)
+                        } else {
+                            String::new()
+                        }
+                    })
                     .collect::<Vec<String>>()
                     .into()
             })
@@ -3071,6 +3085,9 @@ impl Engine {
                 .as_f32_mut()
                 .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
             if !gs.apply_mask_into(data, mask_scratch) {
+                if gs.exhausted_is_complete() {
+                    return Ok(Some(StopReason::GrammarComplete));
+                }
                 return Err(EngineError::Other(
                     "the grammar admits no next token; generation cannot continue".into(),
                 ));

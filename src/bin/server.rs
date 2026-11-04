@@ -139,6 +139,10 @@ struct Cli {
     rag_config: Option<String>,
 }
 
+/// `tracing` target for operator-facing startup milestones; the default
+/// filter of [`llama_rs::logging::install_tracing`] shows it at `info`.
+const STARTUP: &str = llama_rs::logging::STARTUP_TARGET;
+
 fn main() {
     llama_rs::logging::install_tracing();
     let cli = Cli::parse();
@@ -152,7 +156,7 @@ fn main() {
         Ok(cfg) => cfg,
         Err(e) => {
             if cli.config.is_some() {
-                eprintln!("Error loading config: {}", e);
+                tracing::error!("Error loading config: {}", e);
                 std::process::exit(1);
             }
             Config::default()
@@ -173,9 +177,13 @@ fn main() {
         discover_config_path()
     };
     match (&cli.config, &discovered_config) {
-        (Some(path), _) => eprintln!("Using config file: {path}"),
-        (None, Some(path)) => eprintln!("Using discovered config file: {}", path.display()),
-        (None, None) => eprintln!("No config file found; using built-in defaults"),
+        (Some(path), _) => tracing::info!(target: STARTUP, "Using config file: {path}"),
+        (None, Some(path)) => {
+            tracing::info!(target: STARTUP, "Using discovered config file: {}", path.display())
+        }
+        (None, None) => {
+            tracing::info!(target: STARTUP, "No config file found; using built-in defaults")
+        }
     }
     let host_from_discovered_config =
         !cli_host_given && std::env::var_os("LLAMA_HOST").is_none() && discovered_config.is_some();
@@ -190,10 +198,10 @@ fn main() {
     } else {
         "built-in default"
     };
-    eprintln!("Binding {host}:{port} (host from {host_source})");
+    tracing::info!(target: STARTUP, "Binding {host}:{port} (host from {host_source})");
     if host != "127.0.0.1" && host_from_discovered_config {
-        eprintln!(
-            "Warning: bind address {host} comes from a config file discovered in the \
+        tracing::warn!(
+            "bind address {host} comes from a config file discovered in the \
              current directory ({}); the server will accept non-local connections. \
              Pass --host 127.0.0.1 to override.",
             discovered_config
@@ -209,8 +217,8 @@ fn main() {
     if let Some(source) = cli.jev.clone() {
         let ignored = jev_ignored;
         if !ignored.is_empty() {
-            eprintln!(
-                "Warning: {} {} ignored with --jev (Jev mode serves one classifier \
+            tracing::warn!(
+                "{} {} ignored with --jev (Jev mode serves one classifier \
                  request at a time and only /v1/systemone and /health)",
                 ignored.join(", "),
                 if ignored.len() == 1 { "is" } else { "are" }
@@ -224,7 +232,7 @@ fn main() {
             max_waiting: resolve_jev_queue_depth(cli.max_queue_depth, &cfg),
             use_gpu: resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
         }) {
-            eprintln!("Error: {e}");
+            tracing::error!("{e}");
             std::process::exit(1);
         }
         return;
@@ -238,8 +246,8 @@ fn main() {
             // fallback); only warn when it was really passed as an argument.
             let from_env = std::env::var("RAG_DATABASE_URL").ok().as_deref() == Some(url.as_str());
             if !from_env {
-                eprintln!(
-                    "Notice: --rag-database-url was passed on the command line; argv is \
+                tracing::warn!(
+                    "--rag-database-url was passed on the command line; argv is \
                      world-readable on most systems. Prefer the RAG_DATABASE_URL \
                      environment variable or a config file for credentials."
                 );
@@ -252,7 +260,7 @@ fn main() {
             Some(config_path) => match llama_rs::rag::RagConfig::load(Some(config_path)) {
                 Ok(config) => Some(config.connection_string().to_string()),
                 Err(e) => {
-                    eprintln!("Error loading RAG config from {config_path}: {e}");
+                    tracing::error!("Error loading RAG config from {config_path}: {e}");
                     std::process::exit(1);
                 }
             },
@@ -271,7 +279,7 @@ fn main() {
                 }
                 Ok(_) => None,
                 Err(e) => {
-                    eprintln!("Warning: ignoring discovered RAG config: {e}");
+                    tracing::warn!("ignoring discovered RAG config: {e}");
                     None
                 }
             }
@@ -291,8 +299,8 @@ fn main() {
     let max_concurrent = resolve_max_concurrent(cli.max_concurrent, &cfg);
     let max_queue_depth = resolve_max_queue_depth(cli.max_queue_depth, &cfg);
     match &cluster {
-        Some(path) => eprintln!("Serving across the shard cluster in {path}"),
-        None => eprintln!("Serving the checkpoint from this node"),
+        Some(path) => tracing::info!(target: STARTUP, "Serving across the shard cluster in {path}"),
+        None => tracing::info!(target: STARTUP, "Serving the checkpoint from this node"),
     }
 
     // `--ctx-len` wins over `[generation].max_context_len` on BOTH paths;
@@ -315,7 +323,7 @@ fn main() {
         let file_section = match read_cluster_section(cluster_path.as_deref()) {
             Ok(section) => section,
             Err(e) => {
-                eprintln!("Error: {e}");
+                tracing::error!("{e}");
                 std::process::exit(1);
             }
         };
@@ -332,7 +340,7 @@ fn main() {
             ) {
                 Ok(section) => section,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    tracing::error!("{e}");
                     std::process::exit(1);
                 }
             };
@@ -344,10 +352,10 @@ fn main() {
                 max_context_len,
                 resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
             ) {
-                eprintln!("Error: {e}");
+                tracing::error!("{e}");
                 let mut src = e.source();
                 while let Some(s) = src {
-                    eprintln!("  caused by: {s}");
+                    tracing::error!("caused by: {s}");
                     src = s.source();
                 }
                 std::process::exit(1);
@@ -369,10 +377,10 @@ fn main() {
         #[cfg(feature = "rag")]
         rag_database_url,
     }) {
-        eprintln!("Error: {e}");
+        tracing::error!("{e}");
         let mut src = e.source();
         while let Some(s) = src {
-            eprintln!("  caused by: {s}");
+            tracing::error!("caused by: {s}");
             src = s.source();
         }
         std::process::exit(1);
@@ -454,7 +462,7 @@ fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     opts.show_progress = true;
 
     let local = std::path::Path::new(&o.source).is_dir();
-    eprintln!(
+    tracing::info!(target: STARTUP,
         "Jev: loading {}{} on {} (requested context {})",
         o.source,
         if local {
@@ -470,13 +478,13 @@ fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
         // Resolve --host before the (long) load so a typo fails at once.
         let addr = resolve_jev_addr(&server_config).await?;
         let state = load_jev_state(o.source, opts, o.max_waiting).await?;
-        eprintln!(
+        tracing::info!(target: STARTUP,
             "Jev: model {} loaded in {:.1}s",
             state.model_id,
             start.elapsed().as_secs_f64()
         );
         serve_jev_at(state, addr, |addr| {
-            eprintln!(
+            tracing::info!(target: STARTUP,
                 "Jev: listening on http://{addr} (POST /v1/systemone, GET /health; \
                  up to {} queued requests)",
                 o.max_waiting
@@ -735,8 +743,8 @@ fn build_cluster_section(
         None => match file_section.as_ref() {
             Some(section) => section.secret.clone(),
             None => {
-                eprintln!(
-                    "Warning: no --cluster-secret and no [cluster].secret; M1 peers are \
+                tracing::warn!(
+                    "no --cluster-secret and no [cluster].secret; M1 peers are \
                      not authenticated (the challenge-response handshake is M2). Using an \
                      ephemeral per-process placeholder."
                 );

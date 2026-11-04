@@ -1164,6 +1164,10 @@ async fn generate_response(
         let next_token = if let Some(ref gs) = grammar_sampler {
             let mut logit_data = logits.as_f32()?.to_vec();
             if !gs.apply_mask(&mut logit_data) {
+                if gs.exhausted_is_complete() {
+                    finish_reason = "stop";
+                    break;
+                }
                 return Err("the grammar admits no next token; generation cannot continue".into());
             }
             let masked_logits =
@@ -1236,6 +1240,18 @@ enum StreamMsg {
     Delta(String),
     /// Terminal metadata: finish reason, any post-hoc tool calls, and usage.
     Final(StreamFinal),
+    /// Generation failed mid-stream: sent as an OpenAI-style `error` event,
+    /// then the `[DONE]` sentinel.
+    Error(String),
+}
+
+/// The data of a mid-stream error event: the OpenAI error envelope, so a
+/// client can tell a failed generation from a normal `finish_reason`.
+fn stream_error_body(message: &str) -> String {
+    serde_json::json!({
+        "error": {"message": message, "type": "server_error", "code": null}
+    })
+    .to_string()
 }
 
 /// Build one `chat.completion.chunk` SSE event.
@@ -1482,9 +1498,18 @@ async fn stream_chat_completion(
                     Ok(ld) => {
                         let mut logit_data = ld.to_vec();
                         if !gs.apply_mask(&mut logit_data) {
+                            if gs.exhausted_is_complete() {
+                                finish_reason = "stop";
+                                break;
+                            }
+                            // A dead end, not a completion: tell the client
+                            // with an error event instead of a normal stop.
                             tracing::error!("the grammar admits no next token; ending the stream");
-                            finish_reason = "stop";
-                            break;
+                            let _ = tx.blocking_send(StreamMsg::Error(
+                                "the grammar admits no next token; generation cannot continue"
+                                    .to_string(),
+                            ));
+                            return;
                         }
                         match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
                         {
@@ -1677,6 +1702,10 @@ fn build_sse_stream(
                             None,
                         );
                         Some((Ok(ev), st))
+                    }
+                    Some(StreamMsg::Error(message)) => {
+                        st.stage = SseStage::Sentinel;
+                        Some((Ok(Event::default().data(stream_error_body(&message))), st))
                     }
                     Some(StreamMsg::Final(f)) => {
                         let usage = Usage {
@@ -2281,6 +2310,15 @@ pub(in crate::server) mod tests {
             }
         }
         panic!("grammar never reported completion for {text}");
+    }
+
+    #[test]
+    fn stream_error_body_is_an_openai_error_envelope() {
+        let v: serde_json::Value =
+            serde_json::from_str(&stream_error_body("grammar dead end")).unwrap();
+        assert_eq!(v["error"]["message"], "grammar dead end");
+        assert_eq!(v["error"]["type"], "server_error");
+        assert!(v.get("choices").is_none(), "not a completion chunk");
     }
 
     #[test]

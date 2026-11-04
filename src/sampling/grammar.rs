@@ -1479,6 +1479,16 @@ impl GrammarSampler {
                 self.filter_choice_tokens(mask, choices);
             }
         }
+        // An empty piece (a padded id past the tokenizer, or one with no
+        // text) would pass every check without advancing the grammar, so a
+        // constrained run could emit it forever; it is never admissible.
+        if !matches!(self.grammar, Grammar::None) {
+            for (allowed, piece) in mask.iter_mut().zip(self.vocab.iter()) {
+                if piece.is_empty() {
+                    *allowed = false;
+                }
+            }
+        }
     }
 
     /// Get mask of allowed tokens (true = allowed, false = blocked)
@@ -1604,6 +1614,17 @@ impl GrammarSampler {
             Grammar::Gbnf(g) => g.reset(),
             _ => {}
         }
+    }
+
+    /// Whether a state that admits no further token ends the output as
+    /// complete. Regex and GBNF have no separate accept test here
+    /// ([`Self::is_complete`] is always false for them), so once something
+    /// was generated, a grammar that cannot be extended has matched as far
+    /// as it goes: the output is done, not failed. JSON and choice grammars
+    /// report completion through [`Self::is_complete`], and an empty mask
+    /// before any output is never complete.
+    pub fn exhausted_is_complete(&self) -> bool {
+        !self.generated.is_empty() && matches!(self.grammar, Grammar::Regex(_) | Grammar::Gbnf(_))
     }
 
     /// Check if generation is complete according to grammar.
@@ -1874,6 +1895,36 @@ mod tests {
         let mut logits = vec![1.0, 2.0];
         assert!(sampler.apply_mask(&mut logits));
         assert_eq!(logits[1], f32::NEG_INFINITY);
+    }
+
+    /// A regex/GBNF grammar that cannot be extended after some output has
+    /// matched as far as it goes (complete); with no output, or for JSON,
+    /// an empty mask is a dead end.
+    #[test]
+    fn exhausted_grammar_is_complete_only_after_output() {
+        let vocab = vec!["5".to_string(), "a".to_string()];
+        let mut re = GrammarSampler::new(Grammar::Regex(RegexGrammar::new("5")), vocab.clone());
+        assert!(!re.exhausted_is_complete(), "nothing generated yet");
+        re.record_token("5");
+        assert!(re.exhausted_is_complete());
+        let mut json = GrammarSampler::json(vocab);
+        json.record_token("5");
+        assert!(
+            !json.exhausted_is_complete(),
+            "JSON reports completion itself"
+        );
+    }
+
+    /// An empty piece (a padded id) is never admissible under a grammar.
+    #[test]
+    fn empty_pieces_are_masked() {
+        let sampler = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string()]),
+            vec!["y".to_string(), String::new()],
+        );
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]);
+        assert!(!mask[1]);
     }
 
     #[test]

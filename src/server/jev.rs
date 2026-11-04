@@ -315,11 +315,29 @@ pub async fn resolve_jev_addr(
     config: &ServerConfig,
 ) -> Result<SocketAddr, Box<dyn std::error::Error>> {
     let host = config.host.trim_start_matches('[').trim_end_matches(']');
-    tokio::net::lookup_host((host, config.port))
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, config.port))
         .await
         .map_err(|e| format!("cannot resolve --host {}:{}: {e}", config.host, config.port))?
-        .next()
-        .ok_or_else(|| format!("--host {} resolves to no address", config.host).into())
+        .collect();
+    // One socket is bound. A name with both families (`localhost` usually
+    // resolves to `::1` first) binds its IPv4 address, which clients and
+    // health checks probing `127.0.0.1` reach; pass an IPv6 literal to
+    // serve IPv6.
+    let chosen = addrs
+        .iter()
+        .find(|a| a.is_ipv4())
+        .or_else(|| addrs.first())
+        .copied()
+        .ok_or_else(|| format!("--host {} resolves to no address", config.host))?;
+    if addrs.len() > 1 {
+        tracing::info!(
+            target: crate::logging::STARTUP_TARGET,
+            "--host {} resolves to {} addresses; binding {chosen}",
+            config.host,
+            addrs.len()
+        );
+    }
+    Ok(chosen)
 }
 
 /// Bind `config.host:config.port` and serve `state` until the process ends.
@@ -830,13 +848,9 @@ mod tests {
             port: 8080,
             ..ServerConfig::default()
         };
-        assert!(
-            resolve_jev_addr(&cfg("localhost"))
-                .await
-                .unwrap()
-                .ip()
-                .is_loopback()
-        );
+        let local = resolve_jev_addr(&cfg("localhost")).await.unwrap();
+        assert!(local.ip().is_loopback());
+        assert!(local.is_ipv4(), "a dual-family name binds IPv4");
         assert_eq!(
             resolve_jev_addr(&cfg("::1")).await.unwrap(),
             "[::1]:8080".parse::<SocketAddr>().unwrap()

@@ -462,6 +462,10 @@ pub struct Tokenizer {
     /// or a config-named piece the tokenizer never declared special): they
     /// decode as their text, because `encode` can produce them from text.
     plain_special_ids: Vec<u32>,
+    /// The model's own BOS policy when its files state one
+    /// (`tokenizer_config.json` / GGUF `add_bos_token`); see
+    /// [`Tokenizer::default_add_bos`].
+    add_bos_hint: Option<bool>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -491,6 +495,7 @@ impl Tokenizer {
             control_token_strings: Vec::new(),
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
+            add_bos_hint: None,
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -588,7 +593,10 @@ impl Tokenizer {
             (None, None)
         };
 
-        let has_explicit_bos = gguf.data.get_u32("tokenizer.ggml.bos_token_id").is_some();
+        // A BOS the file names, or a legacy LLaMA file's `<s>` marker (the
+        // only fallback the GGUF loader takes), is the model's real BOS.
+        let has_explicit_bos = special_tokens.bos().is_some();
+        let add_bos_hint = gguf.data.get_bool("tokenizer.ggml.add_bos_token");
         let add_space_prefix = gguf
             .data
             .get_bool("tokenizer.ggml.add_space_prefix")
@@ -628,6 +636,7 @@ impl Tokenizer {
             control_token_strings,
             extra_eos_ids: Vec::new(),
             plain_special_ids,
+            add_bos_hint,
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -644,21 +653,39 @@ impl Tokenizer {
         self.gpt2_unicode_to_byte.is_some()
     }
 
-    /// The BOS policy when the GGUF carries no explicit
-    /// `tokenizer.ggml.add_bos_token` key. A post-processor template that
-    /// starts with the BOS (Llama-3's `<|begin_of_text|> $A`) prepends it;
-    /// otherwise a SentencePiece/WordPiece/tiktoken model prepends BOS when
-    /// it defines one and a byte-level BPE model does not. The explicit key
-    /// always wins over this fallback.
+    /// Whether prompts get the BOS prepended — the one policy the GGUF and
+    /// HF engines, the chat/Anthropic path and GGUF export all use. In
+    /// order: no BOS means no; the model's own stated `add_bos_token`
+    /// (`tokenizer_config.json`, or the GGUF key) wins; a post-processor
+    /// template that starts with the BOS (Llama-3's `<|begin_of_text|> $A`)
+    /// means yes; a SentencePiece/WordPiece/tiktoken model prepends a BOS it
+    /// names (a legacy LLaMA GGUF's `<s>` counts); a byte-level BPE model
+    /// prepends only in the Llama-3 pre-tokenizer family (`llama-bpe`),
+    /// whose converted files often omit the key.
     pub fn default_add_bos(&self) -> bool {
-        let template_prepends_bos = match (&self.post_processor, self.special_tokens.bos()) {
-            (Some(PostProcessor::TemplateProcessing { single, .. }), Some(bos)) => matches!(
+        let Some(bos) = self.special_tokens.bos() else {
+            return false;
+        };
+        if let Some(stated) = self.add_bos_hint {
+            return stated;
+        }
+        let template_prepends_bos = match &self.post_processor {
+            Some(PostProcessor::TemplateProcessing { single, .. }) => matches!(
                 single.first(),
                 Some(TemplateElement::SpecialToken { token_id, .. }) if *token_id == bos
             ),
             _ => false,
         };
-        template_prepends_bos || (self.has_explicit_bos && !self.is_byte_level_bpe())
+        if template_prepends_bos {
+            return true;
+        }
+        if !self.is_byte_level_bpe() {
+            return self.has_explicit_bos;
+        }
+        matches!(
+            self.byte_level_pre.as_deref(),
+            Some("llama-bpe" | "llama3" | "llama-v3")
+        )
     }
 
     /// Load tokens from GGUF
@@ -1703,7 +1730,6 @@ impl Tokenizer {
     /// that ends mid-UTF-8 decodes here (lossily) to `U+FFFD`, while the
     /// streaming recorder buffers the bytes. The difference is never a JSON
     /// structural character, so mask and validator cannot disagree on shape.
-    #[cfg(any(feature = "server", test))]
     pub(crate) fn grammar_piece(&self, id: u32) -> String {
         if self.decodes_as_special(id) {
             self.get_token(id).unwrap_or("").to_string()
@@ -1774,6 +1800,9 @@ impl Tokenizer {
                         .map(str::to_string)
                         .or_else(|| v.get("content")?.as_str().map(str::to_string))
                 };
+                if let Some(stated) = config.get("add_bos_token").and_then(|v| v.as_bool()) {
+                    tok.add_bos_hint = Some(stated);
+                }
                 match config.get("bos_token") {
                     // `"bos_token": null`: the model has no BOS.
                     Some(serde_json::Value::Null) => {
@@ -1908,6 +1937,7 @@ impl Tokenizer {
             control_token_strings: Vec::new(),
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
+            add_bos_hint: None,
         })
     }
 
@@ -2315,6 +2345,7 @@ impl Tokenizer {
             control_token_strings,
             extra_eos_ids: Vec::new(),
             plain_special_ids,
+            add_bos_hint: None,
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -2811,6 +2842,7 @@ mod tests {
             control_token_strings: vec![("<tool_call>".to_string(), 5u32)],
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
+            add_bos_hint: None,
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()
@@ -2965,8 +2997,49 @@ mod tests {
         tok.gpt2_unicode_to_byte = Some(HashMap::new());
         assert!(tok.is_byte_level_bpe());
         assert!(!tok.default_add_bos());
-        // No BOS id: never add one.
+        // The Llama-3 byte-level family prepends (its files often omit the
+        // key).
+        tok.byte_level_pre = Some("llama-bpe".to_string());
+        assert!(tok.default_add_bos());
+        tok.byte_level_pre = None;
+        // A stated policy wins either way.
+        tok.add_bos_hint = Some(true);
+        assert!(tok.default_add_bos());
+        tok.gpt2_unicode_to_byte = None;
+        tok.add_bos_hint = Some(false);
+        assert!(
+            !tok.default_add_bos(),
+            "tokenizer_config add_bos_token=false"
+        );
+        tok.add_bos_hint = None;
+        // No BOS at all: never add one, whatever else says so.
+        tok.special_tokens.bos_token_id = NO_TOKEN;
+        tok.add_bos_hint = Some(true);
+        assert!(!tok.default_add_bos());
+        tok.add_bos_hint = None;
         tok.has_explicit_bos = false;
+        assert!(!tok.default_add_bos());
+    }
+
+    /// tokenizer_config.json's `add_bos_token` is the model's stated policy.
+    #[test]
+    fn hf_config_add_bos_token_is_honoured() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{
+                "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1}, "merges": []},
+                "added_tokens": [{"id": 1, "content": "<s>", "special": true}]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"bos_token": "<s>", "add_bos_token": false}"#,
+        )
+        .unwrap();
+        let tok = Tokenizer::from_hf_json(dir.path().join("tokenizer.json")).unwrap();
+        assert_eq!(tok.special_tokens.bos(), Some(1));
         assert!(!tok.default_add_bos());
     }
 

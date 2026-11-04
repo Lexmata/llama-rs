@@ -111,10 +111,14 @@ impl EmbeddingExtractor {
         if !tokenizer.has_post_processor_template() {
             return Ok(self.truncate_to(&body, self.config.max_length));
         }
-        let budget = self
-            .config
-            .max_length
-            .saturating_sub(tokenizer.template_overhead());
+        let overhead = tokenizer.template_overhead();
+        if self.config.max_length <= overhead {
+            return Err(EmbeddingError::MaxLengthTooSmall {
+                max_length: self.config.max_length,
+                overhead,
+            });
+        }
+        let budget = self.config.max_length - overhead;
         Ok(tokenizer.wrap_with_template(&self.truncate_to(&body, budget)))
     }
 
@@ -324,6 +328,12 @@ pub enum EmbeddingError {
 
     #[error("Empty input")]
     EmptyInput,
+
+    #[error(
+        "max_length {max_length} leaves no room for text inside the tokenizer's \
+         {overhead}-token special-token template"
+    )]
+    MaxLengthTooSmall { max_length: usize, overhead: usize },
 }
 
 /// Compute cosine similarity between two embeddings
@@ -421,6 +431,40 @@ mod tests {
             assert_eq!(ids.first(), Some(&0), "[CLS] kept");
             assert_eq!(ids.last(), Some(&1), "[SEP] kept");
         }
+    }
+
+    /// A `max_length` the template alone fills is a configuration error,
+    /// not a silently over-long input.
+    #[test]
+    fn max_length_must_exceed_the_template() {
+        let json = r#"{
+            "model": {"type": "WordLevel", "vocab": {"[CLS]": 0, "[SEP]": 1, "a": 2, "[UNK]": 3}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [
+                {"id": 0, "content": "[CLS]", "special": true},
+                {"id": 1, "content": "[SEP]", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        let config = EmbeddingConfig {
+            max_length: 2,
+            ..Default::default()
+        };
+        let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
+        assert!(matches!(
+            ex.tokenize(&tok, "a a"),
+            Err(EmbeddingError::MaxLengthTooSmall {
+                max_length: 2,
+                overhead: 2
+            })
+        ));
     }
 
     /// Truncation keeps exactly `max_length` tokens for every strategy.
