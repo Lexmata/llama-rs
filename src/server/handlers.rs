@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use crate::engine::ChatTemplate;
 use crate::model::ModelConfig;
 use crate::model::embeddings::{EmbeddingConfig, EmbeddingExtractor};
-use crate::sampling::grammar::{Grammar, GrammarSampler, JsonGrammar};
+use crate::sampling::grammar::GrammarSampler;
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 use crate::{Backend, Model};
@@ -30,14 +30,11 @@ use super::types::*;
 /// JSON grammar over the tokenizer's decoded vocabulary.
 ///
 /// The mask must be built from the same text `GrammarSampler::record_token`
-/// sees, so each piece goes through `Tokenizer::grammar_piece` (decoded for
+/// sees, so the vocabulary comes from `Tokenizer::grammar_vocab` (decoded for
 /// `Normal`/`Byte` tokens).
 #[cfg(test)]
 fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSampler {
-    GrammarSampler::from_vocab(
-        Grammar::Json(JsonGrammar::any()),
-        &tokenizer.grammar_vocab(vocab_size),
-    )
+    GrammarSampler::json(&tokenizer.grammar_vocab(vocab_size))
 }
 
 /// [`json_grammar_sampler`] over the tokenizer's cached grammar vocabulary
@@ -56,10 +53,7 @@ async fn cached_json_grammar_sampler(
             tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
         }
     };
-    Ok(GrammarSampler::from_vocab(
-        Grammar::Json(JsonGrammar::any()),
-        &vocab,
-    ))
+    Ok(GrammarSampler::json(&vocab))
 }
 
 // =============================================================================
@@ -641,7 +635,9 @@ pub async fn chat_completions(
         };
     }
 
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    // The slot travels into the generation, which runs on the blocking pool:
+    // it is released when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(state.clone()).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -667,6 +663,7 @@ pub async fn chat_completions(
 
     match generate_response(
         &state,
+        slot,
         &prompt,
         request.max_tokens,
         sampler_config,
@@ -753,7 +750,9 @@ pub async fn completions(
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
 
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    // The slot travels into the generation, which runs on the blocking pool:
+    // it is released when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(state.clone()).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -770,6 +769,7 @@ pub async fn completions(
 
     match generate_response(
         &state,
+        slot,
         &request.prompt,
         request.max_tokens,
         sampler_config,
@@ -1109,6 +1109,7 @@ fn extract_json_from_text(text: &str) -> Option<String> {
 /// Generate text response using the model
 async fn generate_response(
     state: &AppState,
+    slot: (OwnedSemaphorePermit, OwnedQueueGuard),
     prompt: &str,
     max_tokens: usize,
     sampler_config: SamplerConfig,
@@ -1172,7 +1173,15 @@ async fn generate_response(
     // The prefill and decode loop are CPU/GPU work for the whole reply: they
     // run on the blocking pool, as the streaming path's do, never on an
     // async runtime worker.
+    //
+    // The inference slot moves into the blocking task, so the concurrency
+    // limit holds for as long as the work runs; a client that goes away
+    // (axum drops this future) only sets the cancel flag, which the loop
+    // checks each step.
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     tokio::task::spawn_blocking(move || {
+        let _slot = slot;
         generate_blocking(
             model,
             backend,
@@ -1183,9 +1192,20 @@ async fn generate_response(
             grammar_sampler,
             &stops,
             &eog_ids,
+            &cancelled,
         )
     })
     .await?
+}
+
+/// Sets its flag when dropped: the handler future is gone (a client that
+/// disconnected), so detached work it started should stop.
+struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// The generation loop of [`generate_response`], run on the blocking pool.
@@ -1200,6 +1220,7 @@ fn generate_blocking(
     mut grammar_sampler: Option<GrammarSampler>,
     stops: &[String],
     eog_ids: &[u32],
+    cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
     let prompt_len = prompt_tokens.len();
     let mut ctx = SequenceGuard::new(model.clone(), backend);
@@ -1224,6 +1245,10 @@ fn generate_blocking(
     let mut finish_reason = "length";
 
     for _ in 0..max_tokens {
+        // The client went away: nobody will read the reply.
+        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let last_token = all_tokens
             .last()
             .copied()
@@ -1576,25 +1601,17 @@ async fn stream_chat_completion(
         let mut full_text = String::new();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
-        let mut first_emit = true;
         // Set when generation fails mid-stream: the client gets the text
         // produced so far, then an error event instead of a normal finish.
         let mut failure: Option<(String, bool)> = None;
 
         // Send a content delta, returning false if the client has gone away.
-        // Leading whitespace is trimmed until the first non-whitespace text
-        // goes out (a whitespace-only first chunk must not end the trim), so
-        // the streamed reply equals the non-streaming one, trimmed whole.
+        // Trimmed as the non-streaming reply is (`trim()`): leading
+        // whitespace dropped, trailing whitespace held until more text
+        // follows (and never sent at the end).
+        let mut trim = crate::engine::ReplyTrim::default();
         let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
-            let out = if first_emit {
-                let trimmed = text.trim_start().to_string();
-                if !trimmed.is_empty() {
-                    first_emit = false;
-                }
-                trimmed
-            } else {
-                text
-            };
+            let out = trim.push(&text);
             if out.is_empty() {
                 return true;
             }
@@ -2126,7 +2143,9 @@ pub async fn retrieve_and_generate(
         (0.7, 0.9, 256)
     };
 
-    let (_permit, _guard) = match acquire_inference_slot(&app_state).await {
+    // The slot travels into the generation, which runs on the blocking pool:
+    // it is released when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(app_state.clone()).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -2139,6 +2158,7 @@ pub async fn retrieve_and_generate(
 
     let generated_text = match generate_response(
         &app_state,
+        slot,
         &rag_response.output,
         max_tokens,
         sampler_config,
@@ -2444,7 +2464,7 @@ pub(in crate::server) mod tests {
     /// has. It does not run the model.
     #[test]
     fn a_nested_tool_call_is_not_complete_until_balanced_and_then_parses() {
-        use crate::sampling::grammar::{JsonGrammar, NESTED_TOOL_CALL_TOKENS};
+        use crate::sampling::grammar::{Grammar, JsonGrammar, NESTED_TOOL_CALL_TOKENS};
 
         let mut gs = GrammarSampler::new(Grammar::Json(JsonGrammar::any()), Vec::new());
         let mut text = String::new();

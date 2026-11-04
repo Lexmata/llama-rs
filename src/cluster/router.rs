@@ -340,20 +340,11 @@ impl Router {
             let mut render = crate::engine::ReplyRenderer::default();
             let mut completion_tokens = 0usize;
             let mut finish_reason = "length".to_string();
-            let mut first = true;
+            let mut first = crate::engine::ReplyTrim::default();
             // Send one delta, returning false when the consumer has hung up.
-            // Leading whitespace is trimmed until the first non-whitespace
-            // text goes out, as the direct handler does.
-            let send = |text: String, first: &mut bool| {
-                let text = if *first {
-                    let trimmed = text.trim_start().to_string();
-                    if !trimmed.is_empty() {
-                        *first = false;
-                    }
-                    trimmed
-                } else {
-                    text
-                };
+            // Trimmed as the direct handler trims (`ReplyTrim`).
+            let send = |text: String, trim: &mut crate::engine::ReplyTrim| {
+                let text = trim.push(&text);
                 let tx = tx.clone();
                 async move { text.is_empty() || tx.send(Ok(ChatEvent::Delta(text))).await.is_ok() }
             };

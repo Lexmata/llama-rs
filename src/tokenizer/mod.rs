@@ -1775,38 +1775,8 @@ impl Tokenizer {
         self.id_to_token.get(id as usize).map(|s| s.as_str())
     }
 
-    /// Decoded text for `id`, used to build a grammar token mask.
-    ///
-    /// [`Tokenizer::get_token`] returns the raw stored piece — for byte-level
-    /// tokenizers that is the GPT-2 unicode spelling (`Ġ` for space, `Ċ` for
-    /// newline, `<0x0A>` for a SentencePiece byte fallback), not the characters.
-    /// A mask built from raw pieces disagrees with the grammar validator, which
-    /// is fed decoded text: it admits a literal newline inside a JSON string
-    /// (raw `Ċ`/`<0x0A>` looks like ordinary characters to the mask, is a
-    /// control character to the validator), so the model can emit a token the
-    /// validator then rejects. This mirrors the skip rule used by
-    /// [`Tokenizer::decode`] and [`Tokenizer::decode_token_streaming`]:
-    /// everything except special and control tokens is decoded. Special and
-    /// control tokens yield `""`, exactly what the recorder sees for them;
-    /// the grammar sampler never admits an empty piece (it would not advance
-    /// the grammar), so they are always masked. An absent id also yields
-    /// `""`.
-    ///
-    /// This is a conservative approximation of the streaming validator: a token
-    /// that ends mid-UTF-8 decodes here (lossily) to `U+FFFD`, while the
-    /// streaming recorder buffers the bytes. The difference is never a JSON
-    /// structural character, so mask and validator cannot disagree on shape.
-    pub(crate) fn grammar_piece(&self, id: u32) -> String {
-        if self.decodes_as_special(id) {
-            String::new()
-        } else {
-            self.decode(&[id])
-                .unwrap_or_else(|_| self.get_token(id).unwrap_or("").to_string())
-        }
-    }
-
     /// The decoded grammar vocabulary for a model with `vocab_size` logits:
-    /// [`Self::grammar_piece`] for every tokenizer id, and an empty piece
+    /// the decoded piece of every tokenizer id (special and control ids empty, a partial-UTF-8 piece with its raw bytes), and an empty piece
     /// (never admissible) for a padded id past the tokenizer. The one
     /// builder and cache both `Engine` and the OpenAI server use, so their
     /// grammar masks cannot drift. The first call is CPU work proportional
@@ -1867,30 +1837,67 @@ impl Tokenizer {
         let mut partial = HashMap::new();
         let pieces: Vec<String> = (0..vocab_size as u32)
             .map(|id| {
-                if (id as usize) >= self.vocab_size || self.decodes_as_special(id) {
+                let Some(raw) = self.token_raw_bytes(id) else {
                     return String::new();
+                };
+                match std::str::from_utf8(&raw) {
+                    Ok(text) => text.to_string(),
+                    // Only part of a UTF-8 character (a byte-fallback byte, a
+                    // byte-level fragment, continuation bytes included): the
+                    // grammar masks and records it through these bytes, as
+                    // the character they complete.
+                    Err(_) => {
+                        let piece = String::from_utf8_lossy(&raw).into_owned();
+                        partial.insert(id, raw.into_boxed_slice());
+                        piece
+                    }
                 }
-                // A piece that is only part of a UTF-8 character keeps its
-                // raw bytes, so the grammar can check the whole character
-                // once it completes (`GrammarSampler::record_token_id`).
-                let mut pending = Vec::new();
-                let mut text = String::new();
-                if self
-                    .decode_token_streaming_into(id, &mut pending, &mut text)
-                    .is_ok()
-                    && !pending.is_empty()
-                {
-                    let mut bytes = text.into_bytes();
-                    bytes.extend_from_slice(&pending);
-                    partial.insert(id, bytes.into_boxed_slice());
-                }
-                self.grammar_piece(id)
             })
             .collect();
         std::sync::Arc::new(crate::sampling::grammar::GrammarVocab {
             pieces: pieces.into(),
             partial: std::sync::Arc::new(partial),
         })
+    }
+
+    /// The raw bytes token `id` contributes to the decoded text, exactly
+    /// what the streaming decode appends (before UTF-8 assembly), or `None`
+    /// for an id that contributes no text (special, control, absent, past
+    /// the tokenizer). The one source of a grammar's byte-level view.
+    fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        if (id as usize) >= self.vocab_size || self.decodes_as_special(id) {
+            return None;
+        }
+        if let Some(ref tt) = self.tiktoken {
+            return tt
+                .bytes_of(id)
+                .filter(|_| !tt.id_to_special.contains_key(&id))
+                .map(<[u8]>::to_vec);
+        }
+        let token_str = self.id_to_token.get(id as usize)?;
+        if token_str.starts_with("<0x")
+            && token_str.ends_with('>')
+            && token_str.len() == 6
+            && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
+        {
+            return Some(vec![byte]);
+        }
+        let bytes = if let Some(ref u2b) = self.gpt2_unicode_to_byte {
+            let mut out = Vec::with_capacity(token_str.len());
+            for ch in token_str.chars() {
+                match u2b.get(&ch) {
+                    Some(&b) => out.push(b),
+                    None => {
+                        let mut buf = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                }
+            }
+            out
+        } else {
+            token_str.replace('\u{2581}', " ").into_bytes()
+        };
+        (!bytes.is_empty()).then_some(bytes)
     }
 
     /// Get token ID by string
@@ -3240,6 +3247,33 @@ mod tests {
         );
     }
 
+    /// The real builder keeps every byte-fallback piece's raw byte,
+    /// continuation bytes included, so a grammar can complete a character
+    /// it started: "é" (`<0xC3>` `<0xA9>`) under a choice of "é".
+    #[test]
+    fn grammar_vocab_keeps_raw_bytes_of_byte_pieces() {
+        use crate::sampling::grammar::{Grammar, GrammarSampler};
+        // Ids 0-2 are the fixture's unk/BOS/EOS defaults.
+        let vocab = ["<unk>", "<s>", "</s>", "<0xC3>", "<0xA9>"];
+        let types = vec![
+            TokenType::Control,
+            TokenType::Control,
+            TokenType::Control,
+            TokenType::Byte,
+            TokenType::Byte,
+        ];
+        let tok = Tokenizer::for_test(&vocab, types);
+        let gv = tok.grammar_vocab(5);
+        assert_eq!(gv.partial.get(&3).map(|b| &b[..]), Some(&[0xC3u8][..]));
+        assert_eq!(gv.partial.get(&4).map(|b| &b[..]), Some(&[0xA9u8][..]));
+        let mut gs = GrammarSampler::from_vocab(Grammar::Choice(vec!["é".to_string()]), &gv);
+        assert!(gs.get_token_mask()[3]);
+        gs.record_token_id(3);
+        assert!(gs.get_token_mask()[4], "the continuation byte completes é");
+        gs.record_token_id(4);
+        assert!(gs.is_complete());
+    }
+
     /// `finish_streaming` ends a stream mid-character with U+FFFD, never
     /// dropping the pending bytes.
     #[test]
@@ -3367,18 +3401,21 @@ mod tests {
         };
 
         // Raw `Normal` pieces are decoded to what the validator records.
-        assert_eq!(tok.grammar_piece(3), " ");
-        assert_eq!(tok.grammar_piece(4), "\n");
-        assert_eq!(tok.grammar_piece(5), "a");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[3], " ");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[4], "\n");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[5], "a");
         // Byte fallback `<0x0A>` must decode too, or the mask admits a newline
         // the validator rejects inside a JSON string.
-        assert_eq!(tok.grammar_piece(7), "\n");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[7], "\n");
         // Special (bos/eos/unk) and control pieces are empty, exactly what
         // the recorder sees for them; the sampler never admits an empty piece.
-        assert_eq!(tok.grammar_piece(0), "");
-        assert_eq!(tok.grammar_piece(6), "");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[0], "");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[6], "");
         // Unknown/absent ids contribute nothing rather than panicking.
-        assert_eq!(tok.grammar_piece(vocab.len() as u32), "");
+        assert_eq!(
+            tok.grammar_vocab(tok.vocab_size + 1).pieces[vocab.len()],
+            ""
+        );
     }
 
     /// Batch and streaming decode agree, including byte fallback split by a
@@ -3452,8 +3489,8 @@ mod tests {
         };
 
         assert_eq!(tok.get_token_type(4), TokenType::Byte);
-        assert_eq!(tok.grammar_piece(3), " hello");
-        assert_eq!(tok.grammar_piece(4), "\n");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[3], " hello");
+        assert_eq!(tok.grammar_vocab(tok.vocab_size + 1).pieces[4], "\n");
     }
 
     #[test]

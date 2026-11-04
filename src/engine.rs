@@ -3364,14 +3364,9 @@ impl Engine {
             // The reserved marker selects the same `Grammar::Json` sampler the
             // direct OpenAI handler builds for a tools request, so a routed
             // tools request samples under exactly the direct path's grammar.
-            Some(JSON_GRAMMAR_SENTINEL) => {
-                Some(crate::sampling::grammar::GrammarSampler::from_vocab(
-                    crate::sampling::grammar::Grammar::Json(
-                        crate::sampling::grammar::JsonGrammar::any(),
-                    ),
-                    &self.grammar_vocab(),
-                ))
-            }
+            Some(JSON_GRAMMAR_SENTINEL) => Some(crate::sampling::grammar::GrammarSampler::json(
+                &self.grammar_vocab(),
+            )),
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
                     .map_err(|e| EngineError::Grammar(GrammarError::Invalid(e.to_string())))?;
@@ -3495,6 +3490,38 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
         })
         .unwrap_or(0);
     text.len() - hold
+}
+
+/// Streams a reply as the non-streaming path returns it, `trim()`med:
+/// leading whitespace is dropped until the first non-whitespace text, and
+/// trailing whitespace is held back until more text follows (so the reply's
+/// final whitespace is never sent). Shared by the direct streaming handler
+/// and the cluster gateway.
+#[derive(Default)]
+pub(crate) struct ReplyTrim {
+    started: bool,
+    held: String,
+}
+
+impl ReplyTrim {
+    /// The part of `text` that can go out now (possibly empty).
+    pub(crate) fn push(&mut self, text: &str) -> String {
+        let text = if self.started {
+            text
+        } else {
+            text.trim_start()
+        };
+        if text.is_empty() {
+            return String::new();
+        }
+        self.started = true;
+        let mut combined = std::mem::take(&mut self.held);
+        combined.push_str(text);
+        let keep = combined.trim_end().len();
+        self.held = combined[keep..].to_string();
+        combined.truncate(keep);
+        combined
+    }
 }
 
 /// The one per-token render step, shared by `Engine::generate`,
@@ -6057,6 +6084,17 @@ mod tests {
             .unwrap();
         assert_eq!(got, vec![5, 5, 5]);
         assert_eq!(reason, StopReason::MaxTokens);
+    }
+
+    /// Streamed text is trimmed exactly as the non-streaming reply's
+    /// `trim()`: leading whitespace dropped (a whitespace-only first chunk
+    /// included), trailing whitespace never sent.
+    #[test]
+    fn reply_trim_matches_a_whole_trim() {
+        let chunks = ["\n", " Hello", " ", "world", "\n\n"];
+        let mut trim = ReplyTrim::default();
+        let streamed: String = chunks.iter().map(|c| trim.push(c)).collect();
+        assert_eq!(streamed, chunks.concat().trim());
     }
 
     /// A cancelled run stops before any work: no token, `Callback`.

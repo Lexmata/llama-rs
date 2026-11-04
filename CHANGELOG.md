@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Byte-aware grammars use each token's real raw bytes (`<0xNN>` pieces, GPT-2 byte-level fragments and tiktoken bytes, continuation bytes included), so a character started under a grammar can be completed; a token leaving an incomplete character is admitted only where the grammar can still take a character; the mask reuses one scratch buffer per pass; the vocabulary is built with one decode per id. `GrammarSampler::json` takes a `&GrammarVocab` and is again the one tools-grammar constructor (`GrammarVocab::from_pieces` for whole-text vocabularies).
+- The non-streaming OpenAI paths move their inference slot into the blocking generation (the concurrency limit holds while the work runs) and stop at the next step once the client disconnects.
+- Streaming replies (direct and gateway) are trimmed exactly like the non-streaming reply, trailing whitespace included (`ReplyTrim`).
+
 - Grammars are byte-aware: a token that is only part of a UTF-8 character is masked by the character it completes and recorded once the character is whole (`GrammarVocab`, `GrammarSampler::from_vocab`, `record_token_id`), so a grammar requiring a byte-fallback character is reachable and the mask and the recorder see the same text.
 - The non-streaming OpenAI path runs its generation loop on the blocking pool (no lock guard held across it); the streaming tools path never falls back to unmasked logits when the masked ones cannot be built (it ends with an error event).
 - Streaming (direct and gateway) trims leading whitespace until the first non-whitespace text, matching the non-streaming reply.
