@@ -1452,10 +1452,11 @@ fn generate_blocking(
             }) => {
                 return Err(Box::new(RequestRefused(message)));
             }
+            // Already logged in full by `server_fault`.
             Some(StepEnd::Fail {
                 message,
                 client: false,
-            }) => return Err(message.into()),
+            }) => return Err(Box::new(LoggedFault(message))),
         }
     }
     if let Some(rest) = dec.finish() {
@@ -1524,21 +1525,37 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
         let error = ErrorResponse::new("internal task failed", "server_error");
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
     }
-    // Any other failure is the server's: logged in full, answered with a
-    // fixed message (never device errors, addresses or paths).
-    tracing::error!("generation failed: {e}");
+    // Any other failure is the server's: logged in full (once: a
+    // `LoggedFault` was logged where it happened), answered with a fixed
+    // message (never device errors, addresses or paths).
+    if e.downcast_ref::<LoggedFault>().is_none() {
+        tracing::error!("generation failed: {e}");
+    }
     let error = ErrorResponse::new("generation failed", "server_error");
     (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
 }
 
-/// The refusal for a request that renders to no prompt tokens (the gateway
-/// gives the same answer).
-const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
+/// The refusal for a request that renders to no prompt tokens: the one text
+/// every path (OpenAI, Anthropic, the cluster gateway) answers with.
+pub(crate) const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
+
+/// A server fault whose detail was already logged where it happened; its
+/// message is the fixed client-facing one.
+#[derive(Debug)]
+struct LoggedFault(String);
+
+impl std::fmt::Display for LoggedFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoggedFault {}
 
 /// `Some(message)` when a `prompt_len`-token prompt does not fit a
 /// `max_seq_len` context with room for at least one generated token (the
 /// engine's [`crate::engine::check_prompt_fits`] rule and message).
-fn prompt_overflow(prompt_len: usize, max_seq_len: usize) -> Option<String> {
+pub(crate) fn prompt_overflow(prompt_len: usize, max_seq_len: usize) -> Option<String> {
     crate::engine::check_prompt_fits(prompt_len, max_seq_len)
         .err()
         .map(|e| e.to_string())
@@ -1980,11 +1997,15 @@ fn build_sse_stream(
                         Some((Ok(ev), st))
                     }
                     None => {
-                        // Worker dropped the sender without a Final message
-                        // (e.g. an early return / client disconnect). Emit the
-                        // sentinel and end.
-                        st.stage = SseStage::Ended;
-                        Some((Ok(Event::default().data("[DONE]")), st))
+                        // Worker dropped the sender without a Final message.
+                        // It returns early only for a gone client (nobody is
+                        // reading this), so here it failed (a panic): say so
+                        // rather than make a cut-off reply look complete.
+                        st.stage = SseStage::Sentinel;
+                        tracing::error!("streaming generation worker ended without finishing");
+                        let body =
+                            stream_error_body("generation ended unexpectedly", "server_error");
+                        Some((Ok(Event::default().data(body)), st))
                     }
                 }
             }

@@ -92,7 +92,7 @@ pub(crate) mod client_errors {
         /// The locally defined client-facing message.
         pub fn message(self) -> &'static str {
             match self {
-                Kind::EmptyPrompt => "the request rendered to an empty prompt",
+                Kind::EmptyPrompt => crate::server::EMPTY_PROMPT,
                 Kind::PromptTooLong => {
                     "the prompt does not fit the model's context with room to generate"
                 }

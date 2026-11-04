@@ -406,7 +406,11 @@ fn jev_ignored_flags(cli: &Cli) -> Vec<&'static str> {
     ignored.extend(cli.dist.cluster_only_flags());
     #[cfg(feature = "rag")]
     {
-        if cli.rag_database_url.is_some() {
+        // Only a value the operator typed: one filled from the
+        // RAG_DATABASE_URL environment (clap `env`) is not a flag they passed.
+        if let Some(url) = cli.rag_database_url.as_deref()
+            && std::env::var("RAG_DATABASE_URL").ok().as_deref() != Some(url)
+        {
             ignored.push("--rag-database-url");
         }
         if cli.rag_config.is_some() {

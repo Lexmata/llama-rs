@@ -3549,12 +3549,19 @@ impl ReplyTrim {
             return String::new();
         }
         self.started = true;
-        let mut combined = std::mem::take(&mut self.held);
-        combined.push_str(text);
-        let keep = combined.trim_end().len();
-        self.held = combined[keep..].to_string();
-        combined.truncate(keep);
-        combined
+        // Only `text` is scanned: a whitespace-only chunk extends the held
+        // run in place (linear in a long run, never quadratic); otherwise
+        // the held run plus `text` up to its own trailing whitespace goes
+        // out, and that trailing whitespace becomes the new held run.
+        let keep = text.trim_end().len();
+        if keep == 0 {
+            self.held.push_str(text);
+            return String::new();
+        }
+        let mut out = std::mem::take(&mut self.held);
+        out.push_str(&text[..keep]);
+        self.held.push_str(&text[keep..]);
+        out
     }
 }
 

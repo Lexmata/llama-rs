@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- OpenAI streaming: a worker that ends without finishing (a panic) ends the stream with an `error` event, never a bare `[DONE]` that makes a cut-off reply look complete. A server fault is logged once.
+- `/v1/messages`: `temperature`/`top_p` are validated before admission; a prompt that cannot be tokenized is a `400` and a failed prompt task a fixed `500` (details logged); the empty-prompt and prompt-fit rules and texts are the shared ones (`EMPTY_PROMPT`, `check_prompt_fits`); a stop completed by the end-of-text flush reports its stop reason; tokens decode into one reused buffer.
+- `llama-rs-server --jev` no longer warns that `--rag-database-url` is ignored when the value came from `RAG_DATABASE_URL`.
+- `ReplyTrim` holds a trailing-whitespace run in place (linear in a long run).
+
 - One decode-step core (`engine::constrained_step`: forward, chunked and cancellable on the first step; in-place grammar mask; sample) is shared by `Engine`'s loop, the OpenAI server's `ServerDecoder` and the Anthropic worker, so a sampling or grammar rule cannot reach one path and miss another.
 - `/v1/messages` (Anthropic) reads the same consistent snapshot as the OpenAI paths (no model/tokenizer mix across a hot-swap), its worker holds the inference slot and checks for a gone client every step, its prefill is never clamped (it forwards the whole prompt, which the handler checked fits), an undecodable token is an error, a character the reply ends inside is flushed, an empty prompt is a `400`, and the raw-output dump logs through `tracing`.
 - OpenAI server: a server-side failure (forward, prefill, decode) answers with a fixed `generation failed` (details logged); an empty prompt is a `400` like on the gateway; a tools turn ignores stop sequences on the non-streaming path too (its JSON is parsed whole), matching streaming.

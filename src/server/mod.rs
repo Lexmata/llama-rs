@@ -31,6 +31,8 @@ pub mod batch;
 #[cfg(feature = "council")]
 pub mod council_handlers;
 mod handlers;
+#[allow(unused_imports)]
+pub(crate) use handlers::EMPTY_PROMPT;
 pub mod jev;
 mod types;
 

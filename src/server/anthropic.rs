@@ -484,23 +484,25 @@ async fn prompt_tokens(
         let (prompt, initial_thinking, stops) =
             render_prompt(renderer.as_deref(), &template, prepared, &opts)
                 .map_err(|e| invalid(e.to_string()))?;
+        // A prompt that cannot be tokenized is the client's (a 400, as on
+        // the OpenAI paths); the detail stays in the log.
         let tokens = tokenize_prompt(&tokenizer, &prompt, add_bos).map_err(|e| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                format!("tokenizer error: {e}"),
-            )
+            tracing::debug!("anthropic prompt tokenization failed: {e}");
+            invalid("the prompt could not be tokenized".to_string())
         })?;
         Ok((tokens, initial_thinking, stops))
     })
     .await;
     match joined {
         Ok(r) => r,
-        Err(e) => Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "api_error",
-            format!("prompt task failed: {e}"),
-        )),
+        Err(e) => {
+            tracing::error!("anthropic prompt task failed: {e}");
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "internal task failed",
+            ))
+        }
     }
 }
 
@@ -578,6 +580,27 @@ pub async fn messages(
     };
     let schemas = std::mem::take(&mut prepared.schemas);
 
+    // Anthropic semantics: plain sampling at the requested temperature, no
+    // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
+    // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
+    // repetitive output (indentation, identifiers, JSON tool arguments).
+    // Out-of-range values are rejected rather than clamped: silently sampling
+    // from a mangled distribution looks like a bad model, not a bad request.
+    // Checked before admission: they depend only on the request, so a
+    // request that will be refused never takes a slot or a render pass.
+    let temperature = req.temperature.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&temperature) {
+        return invalid(format!(
+            "temperature: {temperature} is out of range; must be between 0 and 1"
+        ));
+    }
+    let top_p = req.top_p.unwrap_or(1.0);
+    if !(0.0..=1.0).contains(&top_p) {
+        return invalid(format!(
+            "top_p: {top_p} is out of range; must be between 0 and 1"
+        ));
+    }
+
     // Admission first: a request that is going to be turned away with 429
     // must not pay for a render and tokenise pass, and everything below reads
     // model state that a hot-swap could otherwise change under us.
@@ -598,37 +621,18 @@ pub async fn messages(
             Ok(v) => v,
             Err(r) => return r,
         };
+    // The same empty-prompt and prompt-fit rules (and texts) as every
+    // other path.
     if prompt_tokens.is_empty() {
-        return invalid("the request rendered to an empty prompt".to_string());
+        return invalid(super::handlers::EMPTY_PROMPT.to_string());
     }
-    if prompt_tokens.len() + 1 > snap.max_seq_len {
+    if let Some(msg) = super::handlers::prompt_overflow(prompt_tokens.len(), snap.max_seq_len) {
         return invalid(format!(
-            "prompt is {} tokens but the server's context window is {} tokens; \
-             start llama-rs-server with a larger --max-context-len or shorten the conversation",
-            prompt_tokens.len(),
-            snap.max_seq_len
+            "{msg}; start llama-rs-server with a larger --max-context-len or shorten the conversation"
         ));
     }
     let max_tokens = max_tokens.min(snap.max_seq_len - prompt_tokens.len());
 
-    // Anthropic semantics: plain sampling at the requested temperature, no
-    // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
-    // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
-    // repetitive output (indentation, identifiers, JSON tool arguments).
-    // Out-of-range values are rejected rather than clamped: silently sampling
-    // from a mangled distribution looks like a bad model, not a bad request.
-    let temperature = req.temperature.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&temperature) {
-        return invalid(format!(
-            "temperature: {temperature} is out of range; must be between 0 and 1"
-        ));
-    }
-    let top_p = req.top_p.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&top_p) {
-        return invalid(format!(
-            "top_p: {top_p} is out of range; must be between 0 and 1"
-        ));
-    }
     let sampler_config = SamplerConfig {
         temperature,
         top_p,
@@ -777,14 +781,32 @@ fn send_bounded(tx: &mpsc::Sender<WorkerMsg>, msg: WorkerMsg) -> bool {
 /// Decoded text for one token. Control tokens decode to `""`; when one spells
 /// a marker the parser cares about (Kimi/DeepSeek call delimiters, `<think>`)
 /// the marker text is substituted so the state machine still sees it.
-fn decoded_piece(piece: String, token_text: Option<&str>, parser: &ToolCallParser) -> String {
+#[cfg(test)]
+fn decoded_piece(mut piece: String, token_text: Option<&str>, parser: &ToolCallParser) -> String {
+    reinject_marker(&mut piece, token_text, parser);
+    piece
+}
+
+/// In place: a control token that decodes to nothing but is a marker the
+/// parser watches for comes back as its literal text.
+fn reinject_marker(piece: &mut String, token_text: Option<&str>, parser: &ToolCallParser) {
     if piece.is_empty()
         && let Some(s) = token_text
         && parser.is_marker(s)
     {
-        return s.to_string();
+        piece.push_str(s);
     }
-    piece
+}
+
+/// The `(stop_reason, stop_sequence)` a parser `Stop` on `s` means: a
+/// caller-supplied stop sequence, else a template role marker (the model
+/// ended its turn).
+fn stop_reason_for(s: &str, user_stops: &[String]) -> (&'static str, Option<String>) {
+    if user_stops.iter().any(|u| u == s) {
+        ("stop_sequence", Some(s.to_string()))
+    } else {
+        ("end_turn", None)
+    }
 }
 
 struct Worker {
@@ -812,6 +834,7 @@ impl Worker {
         let mut mask = Vec::new();
 
         let mut pending_bytes = Vec::new();
+        let mut piece = String::new();
         let mut output_tokens = 0usize;
         let mut stop_reason = "max_tokens";
         let mut stop_sequence = None;
@@ -854,31 +877,24 @@ impl Worker {
             output_tokens += 1;
 
             // An undecodable token is an error, never silently dropped text.
-            let piece = match self
-                .tokenizer
-                .decode_token_streaming(next, &mut pending_bytes)
+            // Decoded into one reused buffer (no per-token allocation).
+            piece.clear();
+            if let Err(e) =
+                self.tokenizer
+                    .decode_token_streaming_into(next, &mut pending_bytes, &mut piece)
             {
-                Ok(piece) => piece,
-                Err(e) => {
-                    tracing::error!("anthropic decode failed: {e}");
-                    send_bounded(&tx, WorkerMsg::Error("generation failed".to_string()));
-                    return;
-                }
-            };
-            let piece = decoded_piece(piece, self.tokenizer.get_token(next), &self.parser);
+                tracing::error!("anthropic decode failed: {e}");
+                send_bounded(&tx, WorkerMsg::Error("generation failed".to_string()));
+                return;
+            }
+            reinject_marker(&mut piece, self.tokenizer.get_token(next), &self.parser);
             if dump_raw {
                 raw.push_str(&piece);
             }
             for ev in self.parser.push(&piece) {
                 let is_stop = matches!(ev, ParserEvent::Stop(_));
                 if let ParserEvent::Stop(ref s) = ev {
-                    if self.user_stops.contains(s) {
-                        stop_reason = "stop_sequence";
-                        stop_sequence = Some(s.clone());
-                    } else {
-                        // A template role marker: the model ended its turn.
-                        stop_reason = "end_turn";
-                    }
+                    (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
                 }
                 if !is_stop && !send_bounded(&tx, WorkerMsg::Event(ev)) {
                     return; // client went away
@@ -899,7 +915,10 @@ impl Worker {
                     raw.push_str(&tail);
                 }
                 for ev in self.parser.push(&tail) {
-                    if matches!(ev, ParserEvent::Stop(_)) {
+                    // The tail can complete a stop too: report it the same
+                    // way as in the loop.
+                    if let ParserEvent::Stop(ref s) = ev {
+                        (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
                         break;
                     }
                     if !send_bounded(&tx, WorkerMsg::Event(ev)) {
@@ -1991,7 +2010,8 @@ mod handler_tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body: Value = serde_json::from_str(&body_string(resp).await).unwrap();
         let msg = body["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("context window is 4 tokens"), "{msg}");
+        // The shared prompt-fit message, plus this path's guidance.
+        assert!(msg.contains("4-token context"), "{msg}");
         assert!(msg.contains("--max-context-len"), "{msg}");
     }
 
