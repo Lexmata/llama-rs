@@ -597,10 +597,12 @@ impl Tokenizer {
         // only fallback the GGUF loader takes), is the model's real BOS.
         let has_explicit_bos = special_tokens.bos().is_some();
         let add_bos_hint = gguf.data.get_bool("tokenizer.ggml.add_bos_token");
+        // The SentencePiece dummy-space prefix; a WordPiece (BERT) model has
+        // none (a leading space would encode as `[UNK]`).
         let add_space_prefix = gguf
             .data
             .get_bool("tokenizer.ggml.add_space_prefix")
-            .unwrap_or(true);
+            .unwrap_or(tokenizer_type != TokenizerType::WordPiece);
 
         let mut control_token_strings: Vec<(String, u32)> = token_types
             .iter()
@@ -630,7 +632,7 @@ impl Tokenizer {
             gpt2_byte_to_unicode,
             normalizer: None,
             pre_tokenizer: None,
-            post_processor: None,
+            post_processor: Self::gguf_wordpiece_template(gguf, tokenizer_type),
             tiktoken: None,
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
@@ -790,6 +792,40 @@ impl Tokenizer {
         }
 
         merges
+    }
+
+    /// The `[CLS] $A [SEP]` template a WordPiece (BERT) GGUF implies through
+    /// its `tokenizer.ggml.cls_token_id` / `tokenizer.ggml.seperator_token_id`
+    /// keys (the GGUF spec's spelling), so a GGUF embedding model wraps its
+    /// input exactly as its `tokenizer.json` would. Other tokenizers carry
+    /// no template in GGUF.
+    fn gguf_wordpiece_template(
+        gguf: &GgufFile,
+        tokenizer_type: TokenizerType,
+    ) -> Option<PostProcessor> {
+        if tokenizer_type != TokenizerType::WordPiece {
+            return None;
+        }
+        let cls = gguf.data.get_u32("tokenizer.ggml.cls_token_id")?;
+        let sep = gguf.data.get_u32("tokenizer.ggml.seperator_token_id")?;
+        let special = |name: &str, token_id: u32| TemplateElement::SpecialToken {
+            id: name.to_string(),
+            token_id,
+        };
+        Some(PostProcessor::TemplateProcessing {
+            single: vec![
+                special("[CLS]", cls),
+                TemplateElement::Sequence { type_id: 0 },
+                special("[SEP]", sep),
+            ],
+            pair: vec![
+                special("[CLS]", cls),
+                TemplateElement::Sequence { type_id: 0 },
+                special("[SEP]", sep),
+                TemplateElement::Sequence { type_id: 1 },
+                special("[SEP]", sep),
+            ],
+        })
     }
 
     /// Load special tokens from GGUF. A missing id key means the model has
@@ -1600,6 +1636,15 @@ impl Tokenizer {
         let mut out = String::new();
         self.decode_token_streaming_into(token_id, pending, &mut out)?;
         Ok(out)
+    }
+
+    /// End a [`Self::decode_token_streaming`] stream: whatever bytes are
+    /// still pending (an unfinished UTF-8 character when generation stopped
+    /// mid-character) come out lossily as U+FFFD, never dropped.
+    pub fn finish_streaming(&self, pending: &mut Vec<u8>) -> String {
+        let mut out = String::new();
+        drain_utf8_lossy_into(pending, &mut out);
+        out
     }
 
     /// [`Self::decode_token_streaming`] appending to `out` in place.
@@ -2750,6 +2795,25 @@ impl Tokenizer {
             "tokenizer.ggml.add_bos_token".to_string(),
             MetadataValue::Bool(self.default_add_bos()),
         ));
+        // A WordPiece `[CLS] $A [SEP]` template travels as the cls/sep ids,
+        // which `from_gguf` turns back into the same template.
+        if self.tokenizer_type == TokenizerType::WordPiece
+            && let Some(PostProcessor::TemplateProcessing { single, .. }) = &self.post_processor
+            && let [
+                TemplateElement::SpecialToken { token_id: cls, .. },
+                TemplateElement::Sequence { .. },
+                TemplateElement::SpecialToken { token_id: sep, .. },
+            ] = single.as_slice()
+        {
+            kv.push((
+                "tokenizer.ggml.cls_token_id".to_string(),
+                MetadataValue::Uint32(*cls),
+            ));
+            kv.push((
+                "tokenizer.ggml.seperator_token_id".to_string(),
+                MetadataValue::Uint32(*sep),
+            ));
+        }
         // A token the model does not define is omitted, not written as an id.
         if let Some(bos) = self.special_tokens.bos() {
             kv.push((
@@ -3038,6 +3102,17 @@ mod tests {
         tok.add_bos_hint = None;
         tok.has_explicit_bos = false;
         assert!(!tok.default_add_bos());
+    }
+
+    /// `finish_streaming` ends a stream mid-character with U+FFFD, never
+    /// dropping the pending bytes.
+    #[test]
+    fn finish_streaming_flushes_pending_bytes() {
+        let tok = Tokenizer::empty_for_test();
+        let mut pending = vec![0xE4u8, 0xB8];
+        assert_eq!(tok.finish_streaming(&mut pending), "\u{FFFD}");
+        assert!(pending.is_empty());
+        assert_eq!(tok.finish_streaming(&mut pending), "");
     }
 
     /// Llama-3's post-processor is `Sequence[ByteLevel, TemplateProcessing]`;

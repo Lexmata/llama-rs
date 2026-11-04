@@ -696,10 +696,7 @@ pub async fn chat_completions(
             };
             Json(response).into_response()
         }
-        Err(e) => {
-            let error = ErrorResponse::new(e.to_string(), "server_error");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-        }
+        Err(e) => generation_error_response(e.as_ref()),
     }
 }
 
@@ -767,10 +764,7 @@ pub async fn completions(
             };
             Json(response).into_response()
         }
-        Err(e) => {
-            let error = ErrorResponse::new(e.to_string(), "server_error");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-        }
+        Err(e) => generation_error_response(e.as_ref()),
     }
 }
 
@@ -1109,17 +1103,22 @@ async fn generate_response(
     let prompt_tokens = tokenizer.encode(prompt, tokenizer.default_add_bos())?;
     let prompt_len = prompt_tokens.len();
     let mut all_tokens = prompt_tokens.clone();
+    // A prompt the context cannot hold is refused, never prefilled with a
+    // silently skipped middle.
+    if let Some(msg) = prompt_overflow(prompt_len, config.max_seq_len) {
+        return Err(Box::new(RequestRefused(msg)));
+    }
 
     // Prefill: run a single batched forward pass over every prompt token except
     // the last one so the KV cache advances correctly. Errors are propagated
     // (previously each token was forwarded individually with `let _ =`, which
     // swallowed errors and could mis-advance the cache).
     if prompt_tokens.len() > 1 {
-        let prefill_len = (prompt_tokens.len() - 1).min(config.max_seq_len);
-        if prefill_len > 0 {
-            model.forward(&prompt_tokens[..prefill_len], &mut ctx)?;
-        }
+        model.forward(&prompt_tokens[..prompt_tokens.len() - 1], &mut ctx)?;
     }
+    // Byte-level/byte-fallback tokens split characters: decode through the
+    // streaming decoder so a multi-byte character is never U+FFFD.
+    let mut pending_bytes: Vec<u8> = Vec::new();
 
     let stop_patterns = chat_template.stop_patterns();
     let user_stops: &[String] = stop_sequences.unwrap_or(&[]);
@@ -1158,7 +1157,9 @@ async fn generate_response(
                     finish_reason = "stop";
                     break;
                 }
-                return Err("the grammar admits no next token; generation cannot continue".into());
+                return Err(Box::new(RequestRefused(
+                    "the grammar admits no next token; generation cannot continue".to_string(),
+                )));
             }
             let masked_logits =
                 crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
@@ -1176,7 +1177,7 @@ async fn generate_response(
             break;
         }
 
-        if let Ok(text) = tokenizer.decode(&[next_token]) {
+        if let Ok(text) = tokenizer.decode_token_streaming(next_token, &mut pending_bytes) {
             if let Some(ref mut gs) = grammar_sampler {
                 gs.record_token(&text);
             }
@@ -1200,6 +1201,15 @@ async fn generate_response(
             finish_reason = "stop";
             break;
         }
+    }
+    // A character the generation ended inside comes out as U+FFFD.
+    let tail = tokenizer.finish_streaming(&mut pending_bytes);
+    if !tail.is_empty() {
+        let combined = format!("{response_text}{tail}");
+        response_text = match earliest_stop(&combined) {
+            Some(idx) => combined[..idx].to_string(),
+            None => combined,
+        };
     }
 
     Ok((
@@ -1233,6 +1243,42 @@ enum StreamMsg {
     /// Generation failed mid-stream: sent as an OpenAI-style `error` event,
     /// then the `[DONE]` sentinel.
     Error(String),
+}
+
+/// A request the server cannot serve as asked (a prompt over the context,
+/// a grammar with no admissible next token): the client's request, not a
+/// server fault, so it is answered with a 4xx.
+#[derive(Debug)]
+struct RequestRefused(String);
+
+impl std::fmt::Display for RequestRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RequestRefused {}
+
+/// The HTTP response for a failed `generate_response`: a 400
+/// `invalid_request_error` for a [`RequestRefused`], else a 500.
+fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)) -> Response {
+    if let Some(refused) = e.downcast_ref::<RequestRefused>() {
+        let error = ErrorResponse::new(refused.0.clone(), "invalid_request_error");
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    let error = ErrorResponse::new(e.to_string(), "server_error");
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+}
+
+/// `Some(message)` when a `prompt_len`-token prompt does not fit a
+/// `max_seq_len` context with room for at least one generated token.
+fn prompt_overflow(prompt_len: usize, max_seq_len: usize) -> Option<String> {
+    (prompt_len >= max_seq_len).then(|| {
+        format!(
+            "the prompt is {prompt_len} tokens, which does not fit the {max_seq_len}-token \
+             context with room to generate"
+        )
+    })
 }
 
 /// The data of a mid-stream error event: the OpenAI error envelope, so a
@@ -1434,8 +1480,12 @@ async fn stream_chat_completion(
         let mut all_tokens = prompt_tokens.clone();
 
         // Prefill every prompt token except the last so the KV cache advances.
+        if let Some(msg) = prompt_overflow(prompt_len, max_seq_len) {
+            let _ = tx.blocking_send(StreamMsg::Error(msg));
+            return;
+        }
         if prompt_tokens.len() > 1 {
-            let prefill_len = (prompt_tokens.len() - 1).min(max_seq_len);
+            let prefill_len = prompt_tokens.len() - 1;
             if prefill_len > 0
                 && model
                     .forward(&prompt_tokens[..prefill_len], &mut ctx)
@@ -1564,6 +1614,15 @@ async fn stream_chat_completion(
             }
         }
 
+        // A character the generation ended inside comes out as U+FFFD,
+        // never dropped (after a stop sequence the text is already over).
+        if finish_reason != "stop" {
+            let tail = tokenizer.finish_streaming(&mut pending_bytes);
+            if !tail.is_empty() {
+                full_text.push_str(&tail);
+                leftover.push_str(&tail);
+            }
+        }
         // Flush any held-back tail that never became a stop sequence.
         if !has_tools && !leftover.is_empty() && !emit(&tx, leftover.clone()) {
             return;
@@ -2314,6 +2373,17 @@ pub(in crate::server) mod tests {
             }
         }
         panic!("grammar never reported completion for {text}");
+    }
+
+    #[test]
+    fn prompt_overflow_refuses_a_prompt_with_no_room_to_generate() {
+        assert!(prompt_overflow(10, 16).is_none());
+        assert!(
+            prompt_overflow(15, 16).is_none(),
+            "one token of room is enough"
+        );
+        assert!(prompt_overflow(16, 16).is_some());
+        assert!(prompt_overflow(40, 16).unwrap().contains("40 tokens"));
     }
 
     #[test]

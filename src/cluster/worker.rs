@@ -320,6 +320,12 @@ impl Peer for WorkerService {
                         stop_reason: reason.finish_reason().to_string(),
                     }));
                 }
+                // A grammar the request supplied that cannot be served is
+                // the client's problem (a 400 at the gateway), not a peer
+                // outage to retry or eject the peer for.
+                Err(e @ crate::engine::EngineError::Grammar(_)) => {
+                    let _ = tx.blocking_send(Err(Status::invalid_argument(e.to_string())));
+                }
                 Err(e) => {
                     let _ =
                         tx.blocking_send(Err(Status::internal(format!("generation failed: {e}"))));

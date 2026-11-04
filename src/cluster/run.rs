@@ -615,7 +615,11 @@ mod tests {
     }
 
     async fn spawn_in_process_worker(path: &Path) -> String {
-        let svc = WorkerService::load(path, Some(64), "tiny-qwen4exp", false).unwrap();
+        spawn_in_process_worker_ctx(path, 64).await
+    }
+
+    async fn spawn_in_process_worker_ctx(path: &Path, ctx: usize) -> String {
+        let svc = WorkerService::load(path, Some(ctx), "tiny-qwen4exp", false).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -922,33 +926,64 @@ mod tests {
         serde_json::from_slice(&bytes).expect("the direct handler must return JSON")
     }
 
+    /// The tiny checkpoint with JSON pieces in its vocabulary, so a tools
+    /// turn can produce a JSON document.
+    fn tiny_qwen4exp_json_model() -> (tempfile::TempDir, PathBuf) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf_for_json_chat;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_json.gguf");
+        write_qwen4exp_model_gguf_for_json_chat(&path, 8, 1, 2);
+        (dir, path)
+    }
+
+    const TOOLS_BODY: &str = r#"{"model":"tiny","messages":[{"role":"user","content":"What is the weather in Paris?"}],"max_tokens":16,"temperature":0.0,"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
+
     /// The gateway owns the tool half of the OpenAI surface: a `tools` request
-    /// must constrain sampling with the same JSON grammar as the direct
-    /// handler. The fixture's `<tokN>` vocabulary cannot start a JSON
-    /// document, so under that grammar no token is admissible: both paths
-    /// must refuse the request (never emit a token the grammar forbids): the
-    /// gateway with its upstream-failure envelope, the direct handler with
-    /// an error naming the grammar dead end.
+    /// must constrain sampling (same JSON grammar as the direct handler),
+    /// parse the output, and set the message, `finish_reason` and usage
+    /// identically.
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_tools_request_matches_the_direct_server() {
+        let (_dir, path) = tiny_qwen4exp_json_model();
+        let addr = spawn_in_process_worker_ctx(&path, 512).await;
+        let gateway = gateway_for(&path, &addr).await;
+
+        let (status, got) = post_chat(gateway, TOOLS_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
+        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
+
+        let req: crate::server::ChatCompletionRequest = serde_json::from_str(TOOLS_BODY).unwrap();
+        let direct = direct_chat_json(&path, req).await;
+
+        assert_eq!(
+            got["choices"][0]["message"], direct["choices"][0]["message"],
+            "the routed tools message must match the direct handler"
+        );
+        assert_eq!(
+            got["choices"][0]["finish_reason"],
+            direct["choices"][0]["finish_reason"]
+        );
+        assert_eq!(got["usage"], direct["usage"]);
+    }
+
+    /// Over a vocabulary that cannot start a JSON document, the tools
+    /// grammar admits no token: both paths refuse with a client error naming
+    /// the grammar dead end, never emitting a forbidden token, and the
+    /// gateway does not report it as a peer outage.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tools_grammar_dead_end_is_a_client_error_on_both_paths() {
         let (_dir, path) = tiny_qwen4exp_model();
         let addr = spawn_in_process_worker(&path).await;
         let gateway = gateway_for(&path, &addr).await;
 
-        let body = r#"{"model":"tiny","messages":[{"role":"user","content":"What is the weather in Paris?"}],"max_tokens":16,"temperature":0.0,"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
-        let (status, got) = post_chat(gateway, body).await;
-        assert!(status.is_server_error(), "gateway status {status}: {got}");
-        // The gateway reports a peer failure generically (it does not relay
-        // worker internals); the error envelope is what matters.
-        let got: serde_json::Value = serde_json::from_str(&got).unwrap();
-        assert_eq!(got["error"]["code"], "upstream_unavailable", "{got}");
+        let (status, got) = post_chat(gateway, TOOLS_BODY).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{got}");
+        assert!(got.contains("grammar admits no next token"), "{got}");
 
-        let req: crate::server::ChatCompletionRequest = serde_json::from_str(body).unwrap();
+        let req: crate::server::ChatCompletionRequest = serde_json::from_str(TOOLS_BODY).unwrap();
         let direct = direct_chat_json(&path, req).await;
+        assert_eq!(direct["error"]["type"], "invalid_request_error", "{direct}");
         let message = direct["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("grammar admits no next token"),
-            "the direct handler must refuse the same way: {direct}"
-        );
+        assert!(message.contains("grammar admits no next token"), "{direct}");
     }
 }

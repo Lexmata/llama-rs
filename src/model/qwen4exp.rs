@@ -6402,6 +6402,60 @@ pub(crate) mod tests {
         write_qwen4exp_model_gguf_with_scale(path, ple_rows, table_seed, ratio, None);
     }
 
+    /// How a fixture's tokenizer serves the text-chat tests.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ChatFixture {
+        /// The ID-parity fixture as is (`<tokN>` pieces, no BOS).
+        Plain,
+        /// An explicit BOS, so a rendered prompt is non-empty.
+        Bos,
+        /// [`Self::Bos`] plus JSON pieces in the low ids, so a tools turn
+        /// can produce (and finish) a JSON document.
+        BosJson,
+    }
+
+    /// Ids 2.. of the [`ChatFixture::BosJson`] vocabulary (0 and 1 stay
+    /// `<tok0>`/`<tok1>`; 1 is the BOS): enough to spell a tool call.
+    const JSON_PIECES: [&str; 14] = [
+        "<tok0>",
+        "<tok1>",
+        "{",
+        "}",
+        "\"",
+        ":",
+        ",",
+        "[",
+        "]",
+        "a",
+        "name",
+        "tool_calls",
+        " ",
+        "1",
+    ];
+
+    /// As [`write_qwen4exp_model_gguf_for_chat`], with JSON pieces in the
+    /// vocabulary ([`ChatFixture::BosJson`]).
+    #[cfg(feature = "cluster")]
+    pub(crate) fn write_qwen4exp_model_gguf_for_json_chat(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        write_qwen4exp_model_gguf_inner_meta(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            false,
+            QE_HEAD_DIM,
+            1,
+            None,
+            ChatFixture::BosJson,
+        );
+    }
+
     /// As [`write_qwen4exp_model_gguf`], plus an explicit BOS (`<tok1>`,
     /// `add_bos_token = true`) so a chat prompt over the `<tokN>` vocabulary
     /// is non-empty. Only the cluster tests, which drive the text chat path,
@@ -6423,7 +6477,7 @@ pub(crate) mod tests {
             QE_HEAD_DIM,
             1,
             None,
-            true,
+            ChatFixture::Bos,
         );
     }
 
@@ -6451,7 +6505,7 @@ pub(crate) mod tests {
                 "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
                  {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
             ),
-            true,
+            ChatFixture::Bos,
         );
     }
 
@@ -6548,7 +6602,7 @@ pub(crate) mod tests {
             1,
             Some(geometry),
             None,
-            false,
+            ChatFixture::Plain,
         );
     }
 
@@ -6580,7 +6634,7 @@ pub(crate) mod tests {
         rope_dims: usize,
         expert_used: usize,
         chat_template: Option<&str>,
-        chat_bos: bool,
+        chat: ChatFixture,
     ) {
         write_qwen4exp_model_gguf_override(
             path,
@@ -6593,7 +6647,7 @@ pub(crate) mod tests {
             expert_used,
             None,
             chat_template,
-            chat_bos,
+            chat,
         )
     }
 
@@ -6618,7 +6672,7 @@ pub(crate) mod tests {
             rope_dims,
             expert_used,
             None,
-            false,
+            ChatFixture::Plain,
         )
     }
 
@@ -6634,7 +6688,7 @@ pub(crate) mod tests {
         expert_used: usize,
         geometry: Option<GeometryOverride>,
         chat_template: Option<&str>,
-        chat_bos: bool,
+        chat: ChatFixture,
     ) {
         // Only the *metadata* value is perturbed; every tensor keeps its
         // well-formed shape, so the loaded tensors disagree with the declared
@@ -6672,7 +6726,16 @@ pub(crate) mod tests {
                 MetadataValue::Uint32(QE_N_EMBD as u32),
             )
             .metadata("qwen4exp.block_count", MetadataValue::Uint32(4))
-            .metadata("qwen4exp.context_length", MetadataValue::Uint32(64))
+            // A JSON-vocabulary chat fixture encodes real prompt text (a
+            // tools prompt runs past 64 tokens), so it gets a longer context.
+            .metadata(
+                "qwen4exp.context_length",
+                MetadataValue::Uint32(if chat == ChatFixture::BosJson {
+                    512
+                } else {
+                    64
+                }),
+            )
             .metadata(
                 "qwen4exp.attention.head_count",
                 MetadataValue::Uint32(QE_N_HEAD as u32),
@@ -6792,7 +6855,13 @@ pub(crate) mod tests {
                 "tokenizer.ggml.tokens",
                 MetadataValue::Array(MetadataArray {
                     values: (0..QE_VOCAB)
-                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .map(|i| {
+                            let piece = match chat {
+                                ChatFixture::BosJson => JSON_PIECES.get(i).map(|p| p.to_string()),
+                                _ => None,
+                            };
+                            MetadataValue::String(piece.unwrap_or_else(|| format!("<tok{i}>")))
+                        })
                         .collect(),
                 }),
             );
@@ -6810,7 +6879,7 @@ pub(crate) mod tests {
         }
         // The chat fixtures' vocabulary (`<tokN>` pieces) encodes no text,
         // so a rendered prompt is only non-empty through its BOS: name one.
-        if chat_bos {
+        if chat != ChatFixture::Plain {
             b = b
                 .metadata("tokenizer.ggml.bos_token_id", MetadataValue::Uint32(1))
                 .metadata("tokenizer.ggml.add_bos_token", MetadataValue::Bool(true));

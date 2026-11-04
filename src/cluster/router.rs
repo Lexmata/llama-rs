@@ -92,24 +92,42 @@ impl std::fmt::Debug for Router {
 
 /// OpenAI chat over a list of peers.
 ///
-/// The peer list is a `Vec` (with a round-robin cursor) even though M1 seeds a
-/// single peer, so M3's *selection* policy drops in without changing a caller.
-/// Its *concurrency* policy does not: see [`Router::slot`].
+/// The peer list is a `Vec` with a round-robin cursor and one concurrency
+/// slot per peer (see [`Router::slots`]), so several replicas serve requests
+/// in parallel while each replica still runs one sequence at a time.
 pub struct Router {
     tokenizer: Arc<Tokenizer>,
     template: ChatTemplate,
     eog_ids: Vec<u32>,
-    peers: Vec<Arc<dyn PeerTransport>>,
+    peers: Arc<Vec<Arc<dyn PeerTransport>>>,
     rr: AtomicUsize,
-    /// One permit for the whole router: a replica's fused KV is
-    /// single-sequence, so overlapping `Generate`s would corrupt each other.
-    ///
-    /// This is a single global slot, so it serializes across *all* peers, not
-    /// just one. M3's selection policy drops into the `peers` vector without a
-    /// signature change, but its concurrency model does not: an M3 that wants
-    /// per-peer (or per-sequence) parallelism must replace this semaphore,
-    /// not just the round-robin cursor.
-    slot: Arc<Semaphore>,
+    /// One permit per peer (`slots[i]` guards `peers[i]`): a replica's fused
+    /// KV is single-sequence, so overlapping `Generate`s on one peer would
+    /// corrupt each other, while different peers run in parallel.
+    slots: Arc<Vec<Arc<Semaphore>>>,
+}
+
+/// The first peer from `start` (round-robin order) whose slot is free,
+/// with its permit held; when every peer is busy, wait for `start`'s.
+async fn acquire_peer(
+    peers: &[Arc<dyn PeerTransport>],
+    slots: &[Arc<Semaphore>],
+    start: usize,
+) -> (Arc<dyn PeerTransport>, tokio::sync::OwnedSemaphorePermit) {
+    let n = peers.len();
+    for k in 0..n {
+        let i = (start + k) % n;
+        if let Ok(permit) = slots[i].clone().try_acquire_owned() {
+            return (peers[i].clone(), permit);
+        }
+    }
+    let i = start % n;
+    let permit = slots[i]
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("the router's own semaphores are never closed");
+    (peers[i].clone(), permit)
 }
 
 impl Router {
@@ -143,17 +161,21 @@ impl Router {
             .iter()
             .map(|addr| GrpcTransport::connect(addr).map(|t| Arc::new(t) as Arc<dyn PeerTransport>))
             .collect::<Result<_, _>>()?;
+        let slots = peers.iter().map(|_| Arc::new(Semaphore::new(1))).collect();
         Ok(Self {
             tokenizer: Arc::new(tokenizer),
             template,
             eog_ids: chat.eog_ids,
-            peers,
+            peers: Arc::new(peers),
             rr: AtomicUsize::new(0),
-            slot: Arc::new(Semaphore::new(1)),
+            slots: Arc::new(slots),
         })
     }
 
     /// Route one OpenAI chat request and return its token stream.
+    ///
+    /// The request runs on the first idle peer from the round-robin cursor
+    /// (waiting for the cursor's peer when all are busy).
     ///
     /// Errors that can be decided before any peer work (an empty prompt, an
     /// unreachable address) come back here; a failure once the stream has
@@ -203,22 +225,19 @@ impl Router {
             .chain(req.stop.iter().flatten().cloned())
             .collect();
 
-        let peer = &self.peers[self.rr.fetch_add(1, Ordering::Relaxed) % self.peers.len()];
-        let peer = peer.clone();
+        let start = self.rr.fetch_add(1, Ordering::Relaxed);
+        let peers = self.peers.clone();
+        let slots = self.slots.clone();
         let tokenizer = self.tokenizer.clone();
         let eog_ids = self.eog_ids.clone();
-        let slot = self.slot.clone();
         let (tx, rx) = mpsc::channel(CHUNK_BUFFER);
 
         tokio::spawn(async move {
-            // One permit for the router's lifetime: a replica's fused KV holds
-            // one sequence, so a second overlapping `Generate` would corrupt
-            // the first. Waiting here (rather than in `chat`) lets both
-            // callers make progress once the first stream ends.
-            let _permit = slot
-                .acquire_owned()
-                .await
-                .expect("the router's own semaphore is never closed");
+            // Take the first idle peer, starting at the round-robin cursor;
+            // only when every peer is busy wait for the cursor's own. Each
+            // permit guards one replica's single-sequence KV, so a second
+            // overlapping `Generate` on that peer cannot corrupt the first.
+            let (peer, _permit) = acquire_peer(&peers, &slots, start).await;
 
             let mut stream = match peer
                 .generate(proto::GenerateRequest {
@@ -304,6 +323,12 @@ impl Router {
                 leftover = buf[emit_end..].to_string();
             }
 
+            // Bytes of a character the stream ended inside come out as
+            // U+FFFD, as the direct paths do, never dropped (a stop sequence
+            // already ended the text, so nothing is appended after one).
+            if finish_reason != "stop" {
+                leftover.push_str(&tokenizer.finish_streaming(&mut pending));
+            }
             // Flush a held-back tail that never became a stop sequence.
             if !leftover.is_empty() {
                 let text = if first {
@@ -717,6 +742,58 @@ mod tests {
         let (a, b) = tokio::join!(first.collect_text(), second.collect_text());
         assert_eq!(a.unwrap(), direct);
         assert_eq!(b.unwrap(), direct);
+    }
+
+    /// A peer that is never called: `acquire_peer` only picks.
+    struct IdlePeer;
+    #[tonic::async_trait]
+    impl crate::cluster::PeerTransport for IdlePeer {
+        async fn hello(
+            &self,
+            _client_nonce: [u8; 32],
+        ) -> Result<proto::HelloResponse, super::ClusterError> {
+            unreachable!("not called")
+        }
+        async fn generate(
+            &self,
+            _req: proto::GenerateRequest,
+        ) -> Result<crate::cluster::TokenStream, super::ClusterError> {
+            unreachable!("not called")
+        }
+        async fn status(&self) -> Result<proto::StatusResponse, super::ClusterError> {
+            unreachable!("not called")
+        }
+    }
+
+    /// Requests spread over idle peers instead of queueing on one global
+    /// slot; only when every peer is busy does a request wait.
+    #[tokio::test]
+    async fn acquire_peer_takes_an_idle_replica_before_waiting() {
+        use std::sync::Arc;
+        let peers: Vec<Arc<dyn crate::cluster::PeerTransport>> =
+            vec![Arc::new(IdlePeer), Arc::new(IdlePeer), Arc::new(IdlePeer)];
+        let slots: Vec<Arc<tokio::sync::Semaphore>> = (0..3)
+            .map(|_| Arc::new(tokio::sync::Semaphore::new(1)))
+            .collect();
+        let free = |s: &[Arc<tokio::sync::Semaphore>]| -> Vec<usize> {
+            s.iter().map(|x| x.available_permits()).collect()
+        };
+        // Three overlapping requests from cursor 0 land on three peers.
+        let (_p0, a) = super::acquire_peer(&peers, &slots, 0).await;
+        let (_p1, b) = super::acquire_peer(&peers, &slots, 0).await;
+        let (_p2, c) = super::acquire_peer(&peers, &slots, 0).await;
+        assert_eq!(free(&slots), vec![0, 0, 0], "all three replicas busy");
+        // A fourth waits until a slot frees.
+        drop(b);
+        let (_p, d) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::acquire_peer(&peers, &slots, 0),
+        )
+        .await
+        .expect("a freed replica is taken");
+        assert_eq!(free(&slots), vec![0, 0, 0]);
+        drop((a, c, d));
+        assert_eq!(free(&slots), vec![1, 1, 1]);
     }
 
     #[test]

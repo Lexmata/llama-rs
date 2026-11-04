@@ -748,6 +748,34 @@ mod tokenizer_tests {
         ));
     }
 
+    /// A WordPiece embedding tokenizer keeps its `[CLS] $A [SEP]` wrapping
+    /// through GGUF (as the cls/sep ids), so GGUF embeddings match.
+    #[test]
+    fn wordpiece_template_survives_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "WordPiece", "vocab": {"[CLS]": 0, "[SEP]": 1, "a": 2, "[UNK]": 3}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [
+                {"id": 0, "content": "[CLS]", "special": true},
+                {"id": 1, "content": "[SEP]", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        let want = src.encode_with_template("a").unwrap();
+        assert_eq!(want, vec![0, 2, 1]);
+        let (_dir, path) = write_gguf_with(src.to_gguf_metadata());
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert!(restored.has_post_processor_template());
+        assert_eq!(restored.encode_with_template("a").unwrap(), want);
+    }
+
     /// A fallback (ordinary-piece) EOS still decodes as its text after a
     /// GGUF round trip.
     #[test]

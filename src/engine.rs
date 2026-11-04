@@ -51,6 +51,11 @@ pub enum EngineError {
     #[error("Embedding error: {0}")]
     Embedding(#[from] crate::model::EmbeddingError),
 
+    /// The request's grammar cannot be served: it does not parse, or it
+    /// admits no next token. A property of the request, not an engine fault.
+    #[error("Grammar error: {0}")]
+    Grammar(String),
+
     #[error("Engine error: {0}")]
     Other(String),
 }
@@ -3084,7 +3089,7 @@ impl Engine {
                 if gs.exhausted_is_complete() {
                     return Ok(Some(StopReason::GrammarComplete));
                 }
-                return Err(EngineError::Other(
+                return Err(EngineError::Grammar(
                     "the grammar admits no next token; generation cannot continue".into(),
                 ));
             }
@@ -3287,7 +3292,7 @@ impl Engine {
 
         let mut ctx = self.create_inference_context();
         let mut sampler = Sampler::new(sampling.sampler_config(), self.config.vocab_size);
-        let mut grammar = match sampling.grammar.as_deref() {
+        let grammar = match sampling.grammar.as_deref() {
             // The reserved marker selects the same `Grammar::Json` sampler the
             // direct OpenAI handler builds for a tools request, so a routed
             // tools request samples under exactly the direct path's grammar.
@@ -3296,7 +3301,7 @@ impl Engine {
             )),
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
-                    .map_err(|e| EngineError::Other(format!("invalid GBNF grammar: {e}")))?;
+                    .map_err(|e| EngineError::Grammar(format!("invalid GBNF grammar: {e}")))?;
                 Some(crate::sampling::grammar::GrammarSampler::new(
                     crate::sampling::grammar::Grammar::Gbnf(gram),
                     self.grammar_vocab(),
@@ -3304,6 +3309,8 @@ impl Engine {
             }
             None => None,
         };
+        // A complete match may stop on any end-of-generation id.
+        let mut grammar = grammar.map(|g| g.with_end_ids(self.tokenizer.eos_ids()));
 
         let mut all_tokens: Vec<u32> = tokens.to_vec();
 

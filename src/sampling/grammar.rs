@@ -1452,6 +1452,11 @@ pub struct GrammarSampler {
     /// Token vocabulary for filtering, shared so a long-lived caller can build
     /// it once and hand the same allocation to every sampler it creates.
     vocab: Arc<[String]>,
+    /// Ids that end generation (EOS / end-of-turn). They decode to nothing,
+    /// so the empty-piece rule masks them; they are re-admitted exactly
+    /// when the grammar is in an accepting state, so a constrained run can
+    /// stop on a complete match instead of being forced to `max_tokens`.
+    end_ids: Vec<u32>,
     /// Structural-JSON validator state advanced across `record_token`/`reset`.
     json_state: JsonPrefixState,
     /// Set once a recorded character is rejected by the JSON grammar.
@@ -1473,8 +1478,28 @@ impl GrammarSampler {
             grammar,
             generated: String::new(),
             vocab: vocab.into(),
+            end_ids: Vec::new(),
             json_state: JsonPrefixState::new(),
             json_tainted: false,
+        }
+    }
+
+    /// Set the ids that end generation (see the `end_ids` field): they are
+    /// admissible exactly when [`Self::is_accepting`] holds.
+    pub fn with_end_ids(mut self, ids: impl IntoIterator<Item = u32>) -> Self {
+        self.end_ids = ids.into_iter().collect();
+        self
+    }
+
+    /// Whether the output so far is a complete match, so generation may
+    /// stop here: a regex/GBNF accept state, a complete JSON document, an
+    /// exact choice. (Unconstrained output is always acceptable.)
+    pub fn is_accepting(&self) -> bool {
+        match &self.grammar {
+            Grammar::None => true,
+            Grammar::Regex(r) => r.is_accepting(),
+            Grammar::Gbnf(g) => g.is_accepting(),
+            Grammar::Json(_) | Grammar::Choice(_) => self.is_complete(),
         }
     }
 
@@ -1525,6 +1550,14 @@ impl GrammarSampler {
             for (allowed, piece) in mask.iter_mut().zip(self.vocab.iter()) {
                 if piece.is_empty() {
                     *allowed = false;
+                }
+            }
+            // A complete match may end: the end ids are admissible there.
+            if self.is_accepting() {
+                for &id in &self.end_ids {
+                    if let Some(allowed) = mask.get_mut(id as usize) {
+                        *allowed = true;
+                    }
                 }
             }
         }
@@ -1665,11 +1698,7 @@ impl GrammarSampler {
         if self.generated.is_empty() {
             return false;
         }
-        match &self.grammar {
-            Grammar::Regex(r) => r.is_accepting(),
-            Grammar::Gbnf(g) => g.is_accepting(),
-            _ => false,
-        }
+        matches!(self.grammar, Grammar::Regex(_) | Grammar::Gbnf(_)) && self.is_accepting()
     }
 
     /// Check if generation is complete according to grammar.
@@ -1974,6 +2003,21 @@ mod tests {
             !json.exhausted_is_complete(),
             "JSON reports completion itself"
         );
+    }
+
+    /// End ids (which decode to nothing) are admissible exactly in an
+    /// accepting state, so `[0-9]+` can stop after "42" instead of being
+    /// forced to `max_tokens`.
+    #[test]
+    fn end_ids_are_admissible_only_when_accepting() {
+        let vocab = vec!["4".to_string(), "2".to_string(), String::new()];
+        let mut re = GrammarSampler::new(Grammar::Regex(RegexGrammar::new("[0-9]+")), vocab)
+            .with_end_ids([2]);
+        assert!(!re.get_token_mask()[2], "nothing matched yet: no EOS");
+        re.record_token("4");
+        let mask = re.get_token_mask();
+        assert!(mask[2], "a complete match may end");
+        assert!(mask[0] && mask[1], "and may still continue");
     }
 
     /// An empty piece (a padded id) is never admissible under a grammar.
