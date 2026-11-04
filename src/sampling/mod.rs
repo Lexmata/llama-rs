@@ -263,12 +263,10 @@ impl Sampler {
                     .nth(nth)
                     .map_or(first, |(i, _)| i)
             };
-            if let Some(ref mirostat) = self.config.mirostat {
+            if let Some(mirostat) = self.config.mirostat.clone() {
                 // Keep the controller stepping: the pick had probability
                 // 1/inf_count, so its surprise is log2(inf_count).
-                let surprise = (inf_count as f32).log2();
-                self.mirostat_mu -= mirostat.eta * (surprise - mirostat.tau);
-                self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
+                self.step_mirostat(&mirostat, (inf_count as f32).log2());
             }
             self.count_token(token);
             return token as u32;
@@ -571,10 +569,7 @@ impl Sampler {
         // Update mu based on the surprise of the selected token
         let selected_prob = logits[token_id];
         let surprise = -selected_prob.log2();
-        self.mirostat_mu -= config.eta * (surprise - config.tau);
-
-        // Clamp mu to reasonable bounds
-        self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
+        self.step_mirostat(&config, surprise);
 
         self.count_token(token_id);
         token_id as u32
@@ -599,6 +594,14 @@ impl Sampler {
                 }
             }
         }
+    }
+
+    /// One Mirostat controller step: move `mu` toward the target surprise
+    /// `tau` by `eta`, clamped to reasonable bounds. The only place the
+    /// update rule lives.
+    fn step_mirostat(&mut self, config: &MirostatConfig, surprise: f32) {
+        self.mirostat_mu -= config.eta * (surprise - config.tau);
+        self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
     }
 
     /// Undo the frequency/presence count of a sampled token that was not

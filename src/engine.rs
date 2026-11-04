@@ -2463,13 +2463,8 @@ impl Engine {
         // that the plain path would have trimmed, breaking the
         // "token-identical to the plain path by design" property.
         let decoded = self.tokenizer.decode(&generated[..end])?;
-        let mut trimmed = decoded.as_str();
-        for pattern in self.chat_template.stop_patterns() {
-            if let Some(idx) = trimmed.find(pattern) {
-                trimmed = &trimmed[..idx];
-                break;
-            }
-        }
+        let trimmed = &decoded[..earliest_stop(&decoded, 0, self.chat_template.stop_patterns())
+            .unwrap_or(decoded.len())];
         // Match the plain path's trim (engine.rs returns output.trim()).
         Ok(trimmed.trim().to_string())
     }
@@ -2498,13 +2493,8 @@ impl Engine {
             .position(|&t| t == eos)
             .unwrap_or(generated.len());
         let decoded = self.tokenizer.decode(&generated[..end])?;
-        let mut trimmed = decoded.as_str();
-        for pattern in self.chat_template.stop_patterns() {
-            if let Some(idx) = trimmed.find(pattern) {
-                trimmed = &trimmed[..idx];
-                break;
-            }
-        }
+        let trimmed = &decoded[..earliest_stop(&decoded, 0, self.chat_template.stop_patterns())
+            .unwrap_or(decoded.len())];
         Ok(trimmed.trim().to_string())
     }
 
@@ -3189,7 +3179,6 @@ impl Engine {
 
         let mut output = String::new();
         let stop_patterns = self.chat_template.stop_patterns();
-        let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
         let mut mask_scratch: Vec<bool> = Vec::new();
 
         for _ in 0..max_tokens {
@@ -3211,24 +3200,7 @@ impl Engine {
                             // possible match.
                             let prev_len = output.len();
                             output.push_str(&text);
-                            let mut window_start =
-                                prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                            // The byte-offset subtraction may land inside a
-                            // multi-byte UTF-8 char; back up to a char boundary
-                            // before slicing.
-                            while !output.is_char_boundary(window_start) {
-                                window_start -= 1;
-                            }
-                            let window = &output[window_start..];
-                            let mut stop_idx = None;
-                            for pattern in stop_patterns {
-                                if let Some(idx) = window.find(pattern) {
-                                    stop_idx = Some(window_start + idx);
-                                    break;
-                                }
-                            }
-
-                            if let Some(idx) = stop_idx {
+                            if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
                                 // Keep only the text before the stop pattern.
                                 output.truncate(idx);
                                 return false;
@@ -3349,7 +3321,8 @@ impl Engine {
 /// Earliest start of a full stop pattern in `text` that could involve the
 /// text appended after `prev_len` (earlier text was already checked).
 fn earliest_stop(text: &str, prev_len: usize, patterns: &[&str]) -> Option<usize> {
-    let max_len = patterns.iter().map(|p| p.len()).max()?;
+    // An empty pattern would match everywhere; it is not a stop pattern.
+    let max_len = patterns.iter().map(|p| p.len()).filter(|&l| l > 0).max()?;
     let mut start = prev_len.saturating_sub(max_len.saturating_sub(1));
     while !text.is_char_boundary(start) {
         start -= 1;
@@ -3357,7 +3330,8 @@ fn earliest_stop(text: &str, prev_len: usize, patterns: &[&str]) -> Option<usize
     let window = &text[start..];
     patterns
         .iter()
-        .filter_map(|p| window.find(p))
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| window.find(*p))
         .min()
         .map(|i| start + i)
 }
@@ -3386,6 +3360,8 @@ fn stop_safe_end(text: &str, patterns: &[&str]) -> usize {
 /// the pattern list), and flushes what it held back when the stream ends.
 #[derive(Default)]
 struct StopFilter {
+    /// Unemitted text plus a lookback of already-emitted text, enough for a
+    /// pattern to straddle the boundary; older text is dropped.
     text: String,
     emitted: usize,
     stopped: bool,
@@ -3406,7 +3382,28 @@ impl StopFilter {
         let safe = stop_safe_end(&self.text, patterns).max(self.emitted);
         let out = self.text[self.emitted..safe].to_string();
         self.emitted = safe;
+        // Keep only what a future match could still start in: the
+        // unemitted tail plus `max_len - 1` bytes before it.
+        let lookback = patterns
+            .iter()
+            .map(|p| p.len())
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        let mut cut = self.emitted.saturating_sub(lookback);
+        while !self.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            self.text.drain(..cut);
+            self.emitted -= cut;
+        }
         (out, false)
+    }
+
+    /// The stream failed: nothing held back is released after the error.
+    fn abort(&mut self) {
+        self.stopped = true;
     }
 
     /// The held-back tail, once, when the stream ends without a stop pattern.
@@ -3505,6 +3502,7 @@ impl<'a> Iterator for GenerationStream<'a> {
             ) {
                 Ok(l) => l,
                 Err(e) => {
+                    self.stop.abort();
                     self.done = true;
                     return Some(Err(e));
                 }
@@ -3539,7 +3537,7 @@ impl<'a> Iterator for GenerationStream<'a> {
             // Check EOS
             if next_token == self.engine.tokenizer.special_tokens.eos_token_id {
                 self.done = true;
-                return None;
+                return self.stop.flush().map(Ok);
             }
 
             // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
@@ -3651,6 +3649,10 @@ impl ChatEngine {
         let Some(prefill_logits) = self.begin_turn(message, prefix, max_tokens)? else {
             return Ok(self.finish_turn(response_text));
         };
+        // The prompt (with any first-turn header) is committed and in the
+        // context: even if a decode step fails below, the next turn must not
+        // add a second header.
+        self.is_first_turn = false;
         if max_tokens == 0 {
             // The prompt is in the context; there is no budget for a reply
             // (as `chat_streaming` yields nothing).
@@ -3820,7 +3822,9 @@ impl ChatEngine {
                 // header when this was the first turn).
                 self.conversation_tokens.truncate(committed_from);
                 self.ctx.rewind_to(position_before);
-                self.is_first_turn = first_before;
+                // An empty conversation is a fresh context: its next turn
+                // must open with the first-turn header and BOS.
+                self.is_first_turn = first_before || self.conversation_tokens.is_empty();
                 Err(e)
             }
         }
@@ -3904,6 +3908,7 @@ impl<'a> Iterator for ChatStream<'a> {
                 {
                     Ok(l) => l,
                     Err(e) => {
+                        self.stop.abort();
                         self.done = true;
                         return Some(Err(EngineError::Model(e)));
                     }
@@ -4535,6 +4540,30 @@ mod tests {
         let (emit, _) = f.push(" <|", &patterns);
         assert_eq!(emit, " ");
         assert_eq!(f.flush().as_deref(), Some("<|"));
+
+        // Memory stays bounded: only a pattern-length lookback is kept.
+        let mut f = StopFilter::default();
+        for _ in 0..1000 {
+            let (emit, stopped) = f.push("word ", &patterns);
+            assert_eq!((emit.as_str(), stopped), ("word ", false));
+        }
+        assert!(f.text.len() < 32, "kept {} bytes", f.text.len());
+        // A pattern still straddling the kept lookback is caught.
+        let (emit, stopped) = f.push("<|im_e", &patterns);
+        assert_eq!((emit.as_str(), stopped), ("", false));
+        let (emit, stopped) = f.push("nd|>", &patterns);
+        assert_eq!((emit.as_str(), stopped), ("", true));
+
+        // An empty pattern is not a stop pattern.
+        let with_empty = ["", "<|im_end|>"];
+        let mut f = StopFilter::default();
+        assert_eq!(f.push("abc", &with_empty), ("abc".to_string(), false));
+
+        // After an error nothing held back is released.
+        let mut f = StopFilter::default();
+        let _ = f.push("x <|", &patterns);
+        f.abort();
+        assert_eq!(f.flush(), None);
 
         // Earliest match, not list order.
         let late_first = ["</s>", "<|im_end|>"];
