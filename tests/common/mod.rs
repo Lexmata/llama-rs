@@ -1415,12 +1415,7 @@ pub fn greedy_tokens_bytes_from_model<M: llama_rs::model::Model + ?Sized>(
     let mut out = Vec::with_capacity(n);
 
     let argmax = |logits: &llama_rs::tensor::Tensor| -> u32 {
-        let data = logits.as_f32().unwrap();
-        data.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0 as u32
+        llama_rs::sampling::argmax(logits.as_f32().unwrap()).unwrap() as u32
     };
 
     let mut logits = model.forward(prompt, &mut ctx).unwrap();

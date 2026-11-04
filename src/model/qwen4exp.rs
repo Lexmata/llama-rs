@@ -7218,13 +7218,7 @@ pub(crate) mod tests {
             worst
         }
         fn argmax(v: &[f32]) -> usize {
-            let mut best = 0usize;
-            for i in 1..v.len() {
-                if v[i] > v[best] {
-                    best = i;
-                }
-            }
-            best
+            crate::sampling::argmax(v).unwrap_or(0)
         }
 
         // Both sides run in fp32; only accumulation order differs. The tiny

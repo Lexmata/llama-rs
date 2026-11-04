@@ -3571,26 +3571,7 @@ impl ChatEngine {
     pub fn chat(&mut self, message: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
 
-        // Format the message using the chat template
-        let formatted = if self.is_first_turn {
-            self.engine
-                .chat_template
-                .format_first_turn(&self.system_prompt, message)
-        } else {
-            self.engine.chat_template.format_continuation(message)
-        };
-
-        // Encode new tokens
-        let new_tokens = self
-            .engine
-            .tokenizer
-            .encode(&formatted, self.is_first_turn && self.engine.add_bos)?;
-
-        // Check context length and trim if needed
-        self.ensure_context_space(new_tokens.len(), max_tokens);
-
-        // Add new tokens to conversation
-        self.conversation_tokens.extend(&new_tokens);
+        let pending = self.begin_turn(message, "", max_tokens)?;
 
         // Batch-prefill: process ALL prompt tokens in a single forward pass.
         // This is dramatically faster than one-at-a-time, especially on GPU
@@ -3598,14 +3579,14 @@ impl ChatEngine {
         let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
         let mut response_text = String::new();
 
-        if new_tokens.is_empty() {
+        if pending.is_empty() {
             self.is_first_turn = false;
             return Ok(response_text);
         }
 
         let prefill_logits = forward_prefill(
             self.engine.model.as_ref(),
-            &new_tokens,
+            &pending,
             &mut self.ctx,
             PREFILL_CHUNK,
         )?;
@@ -3679,36 +3660,21 @@ impl ChatEngine {
     pub fn chat_with_prefix(&mut self, message: &str, prefix: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
 
-        let formatted = if self.is_first_turn {
-            self.engine
-                .chat_template
-                .format_first_turn(&self.system_prompt, message)
-        } else {
-            self.engine.chat_template.format_continuation(message)
-        };
-
-        // Append prefix to the formatted prompt so it becomes part of the prefill
-        let formatted_with_prefix = format!("{}{}", formatted, prefix);
-
-        let new_tokens = self.engine.tokenizer.encode(
-            &formatted_with_prefix,
-            self.is_first_turn && self.engine.add_bos,
-        )?;
-
-        self.ensure_context_space(new_tokens.len(), max_tokens);
-        self.conversation_tokens.extend(&new_tokens);
+        // The prefix is appended to the formatted prompt so it becomes part
+        // of the prefill.
+        let pending = self.begin_turn(message, prefix, max_tokens)?;
 
         let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
         let mut response_text = prefix.to_string();
 
-        if new_tokens.is_empty() {
+        if pending.is_empty() {
             self.is_first_turn = false;
             return Ok(response_text);
         }
 
         let prefill_logits = forward_prefill(
             self.engine.model.as_ref(),
-            &new_tokens,
+            &pending,
             &mut self.ctx,
             PREFILL_CHUNK,
         )?;
@@ -3776,32 +3742,13 @@ impl ChatEngine {
     pub fn chat_streaming(&mut self, message: &str) -> Result<ChatStream<'_>, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
 
-        // Format the message
-        let formatted = if self.is_first_turn {
-            self.engine
-                .chat_template
-                .format_first_turn(&self.system_prompt, message)
-        } else {
-            self.engine.chat_template.format_continuation(message)
-        };
-
-        // Encode new tokens
-        let new_tokens = self
-            .engine
-            .tokenizer
-            .encode(&formatted, self.is_first_turn && self.engine.add_bos)?;
-
-        // Ensure context space
-        self.ensure_context_space(new_tokens.len(), max_tokens);
-
-        // Add new tokens to conversation
-        self.conversation_tokens.extend(&new_tokens);
+        let pending = self.begin_turn(message, "", max_tokens)?;
 
         // Batch-prefill all prompt tokens in a single forward pass.
-        let prefill_logits = if !new_tokens.is_empty() {
+        let prefill_logits = if !pending.is_empty() {
             Some(forward_prefill(
                 self.engine.model.as_ref(),
-                &new_tokens,
+                &pending,
                 &mut self.ctx,
                 PREFILL_CHUNK,
             )?)
@@ -3814,7 +3761,11 @@ impl ChatEngine {
         Ok(ChatStream {
             chat_engine: self,
             remaining: max_tokens,
-            done: false,
+            // Nothing new to consume means nothing to continue from: the
+            // conversation's last token is already in the context, and
+            // forwarding it again would put the context ahead of it (as
+            // `chat` returns early in the same case).
+            done: prefill_logits.is_none(),
             accumulated: String::new(),
             prefill_logits,
         })
@@ -3828,8 +3779,51 @@ impl ChatEngine {
         self.is_first_turn = true;
     }
 
-    /// Ensure there's enough space in the context for new tokens + generation.
-    fn ensure_context_space(&mut self, new_token_count: usize, max_gen_tokens: usize) {
+    /// Format and encode `message` (plus `prefix`, appended to the formatted
+    /// prompt) for the next turn, make room in the context, append it to the
+    /// conversation, and return the tokens the turn must prefill: every
+    /// committed token the context has not consumed yet. That is the new
+    /// prompt plus, when the previous turn ended on a stop pattern or
+    /// `max_tokens`, its last committed token, which was never fed forward.
+    ///
+    /// If making room resets the whole conversation, the turn is
+    /// re-formatted as a first turn, so it gets the system prompt and BOS.
+    fn begin_turn(
+        &mut self,
+        message: &str,
+        prefix: &str,
+        max_tokens: usize,
+    ) -> Result<Vec<u32>, EngineError> {
+        let encode = |this: &Self| -> Result<Vec<u32>, EngineError> {
+            let formatted = if this.is_first_turn {
+                this.engine
+                    .chat_template
+                    .format_first_turn(&this.system_prompt, message)
+            } else {
+                this.engine.chat_template.format_continuation(message)
+            };
+            Ok(this.engine.tokenizer.encode(
+                &format!("{formatted}{prefix}"),
+                this.is_first_turn && this.engine.add_bos,
+            )?)
+        };
+        let mut new_tokens = encode(self)?;
+        if self.ensure_context_space(new_tokens.len(), max_tokens) && !self.is_first_turn {
+            self.is_first_turn = true;
+            new_tokens = encode(self)?;
+        }
+        self.conversation_tokens.extend(&new_tokens);
+        let consumed = self.ctx.position.min(self.conversation_tokens.len());
+        Ok(self.conversation_tokens[consumed..].to_vec())
+    }
+
+    /// Ensure there's enough space in the context for new tokens +
+    /// generation. Returns `true` when the whole conversation was reset.
+    ///
+    /// Trimming keeps the sampler's penalty counts: they count sampled
+    /// tokens, not conversation positions, so there is no exact per-token
+    /// undo for the dropped prefix. A full reset clears them.
+    fn ensure_context_space(&mut self, new_token_count: usize, max_gen_tokens: usize) -> bool {
         let total_len = self.conversation_tokens.len() + new_token_count + max_gen_tokens;
 
         if total_len > self.engine.config.max_seq_len {
@@ -3841,6 +3835,7 @@ impl ChatEngine {
                 self.ctx.reset();
                 // The penalties described the dropped history.
                 self.sampler.reset();
+                return true;
             } else {
                 tracing::info!("Trimming {} tokens from context", excess);
                 self.conversation_tokens = self.conversation_tokens[excess..].to_vec();
@@ -3848,6 +3843,7 @@ impl ChatEngine {
                 self.ctx.position = self.ctx.position.saturating_sub(excess);
             }
         }
+        false
     }
 }
 
@@ -4524,6 +4520,60 @@ mod tests {
     /// is only called when `config.streaming` carries an enabled
     /// `StreamingConfig`; this exercises that seam end-to-end through a
     /// real (tiny) model load rather than asserting on the wiring alone.
+    /// A chat turn that ends on `max_tokens` leaves its last committed
+    /// token unforwarded; the next turn must prefill it with the new prompt,
+    /// so the context never falls more than that one token behind the
+    /// conversation, whichever chat entry point is used.
+    #[test]
+    fn chat_turns_keep_the_context_in_step_with_the_conversation() {
+        let (_dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            max_tokens: 3,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny MoE fixture must load");
+        let prompt = "<tok3><tok4><tok5>";
+        assert!(
+            !engine.tokenizer().encode(prompt, false).unwrap().is_empty(),
+            "the fixture tokenizer must encode the test prompt"
+        );
+        let mut chat = ChatEngine::new(engine, None);
+        let behind = |chat: &ChatEngine| {
+            chat.conversation_tokens.len() as isize - chat.ctx.position as isize
+        };
+        let mut lens = Vec::new();
+        for turn in 0..4 {
+            match turn % 3 {
+                0 => {
+                    chat.chat(prompt).unwrap();
+                }
+                1 => {
+                    chat.chat_with_prefix(prompt, "<tok6>").unwrap();
+                }
+                _ => {
+                    for piece in chat.chat_streaming(prompt).unwrap() {
+                        piece.unwrap();
+                    }
+                }
+            }
+            let b = behind(&chat);
+            assert!((0..=1).contains(&b), "turn {turn}: context behind by {b}");
+            lens.push(chat.conversation_tokens.len());
+        }
+        assert!(
+            lens.windows(2).all(|w| w[0] < w[1]),
+            "turns must grow the conversation: {lens:?}"
+        );
+        // An empty prompt neither consumes nor re-forwards anything.
+        let before = (chat.conversation_tokens.len(), chat.ctx.position);
+        for piece in chat.chat_streaming("").unwrap() {
+            piece.unwrap();
+        }
+        assert_eq!((chat.conversation_tokens.len(), chat.ctx.position), before);
+    }
+
     #[test]
     fn non_streaming_load_has_no_expert_store() {
         let (_dir, path) = write_tiny_moe_gguf_for_engine_test();

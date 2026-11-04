@@ -5032,6 +5032,12 @@ impl DeepSeekV41Model {
                 // than erroring mid-generation (mirrors `mtp_generate`).
                 break;
             }
+            if generated.len() + 1 >= max_tokens {
+                // Only `next` itself fits the budget: emit it without
+                // drafting, verifying or another forward.
+                generated.push(next);
+                break;
+            }
             if remaining < block + 2 {
                 // No room for a full draft block: verify needs `block + 1`
                 // positions and a fully accepted block commits one more
@@ -5115,15 +5121,13 @@ impl DeepSeekV41Model {
                 }
                 generated.push(block_ids[1 + i]);
             }
-            let mut emitted_bonus = false;
             if generated.len() < max_tokens {
                 generated.push(bonus);
-                emitted_bonus = true;
             }
             if bonus == eos_token {
                 break;
             }
-            if !emitted_bonus || generated.len() >= max_tokens {
+            if generated.len() >= max_tokens {
                 // Max tokens reached: the cache state no longer matters, so
                 // skip the commit forward and the next sample.
                 break;

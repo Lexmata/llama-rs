@@ -153,15 +153,21 @@ pub struct Sampler {
 }
 
 /// Index of the largest value, ignoring NaN (a NaN never wins, so one bad
-/// logit cannot steer the pick). `None` for an empty slice or all-NaN input.
-/// The one argmax shared by greedy sampling and speculative drafts.
+/// logit cannot steer the pick). On a tie the FIRST maximum wins, matching
+/// `torch.argmax` and the HF references parity tests compare against.
+/// `None` for an empty slice or all-NaN input. The one argmax shared by greedy
+/// sampling, speculative and MTP drafts, the bench loop and parity tests.
 pub fn argmax(values: &[f32]) -> Option<usize> {
-    values
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| !v.is_nan())
-        .max_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(i, _)| i)
+    let mut best: Option<usize> = None;
+    for (i, &v) in values.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|b| v > values[b]) {
+            best = Some(i);
+        }
+    }
+    best
 }
 
 impl Sampler {
@@ -221,12 +227,25 @@ impl Sampler {
         // top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         // eprintln!("Top 5 logits: {:?}", &top5[..5.min(top5.len())]);
 
-        // Copy logits to work with. A NaN logit can never be picked (and
-        // cannot poison the softmax of every other one) on any path.
+        // Copy logits to work with, made finite-safe for every path: a NaN
+        // can never be picked, a +inf (fp16 overflow) wins as the largest
+        // finite value instead of turning the softmax into NaN, and a row
+        // with no usable logit at all becomes uniform.
         let mut probs: Vec<f32> = logits_data
             .iter()
-            .map(|&l| if l.is_nan() { f32::NEG_INFINITY } else { l })
+            .map(|&l| {
+                if l.is_nan() {
+                    f32::NEG_INFINITY
+                } else if l == f32::INFINITY {
+                    f32::MAX
+                } else {
+                    l
+                }
+            })
             .collect();
+        if probs.iter().all(|&l| l == f32::NEG_INFINITY) {
+            probs.fill(0.0);
+        }
 
         // Apply repetition penalty
         if self.config.repeat_penalty != 1.0 {
@@ -457,7 +476,7 @@ impl Sampler {
 
         // Sort tokens by probability (descending)
         let mut sorted_indices: Vec<usize> = (0..vocab_size).collect();
-        sorted_indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        sorted_indices.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
 
         let token_id = if config.version == 1 {
             // Mirostat v1 picks `k` from the distribution's own Zipf slope so
@@ -591,12 +610,41 @@ impl Sampler {
 mod tests {
     use super::*;
 
+    /// Non-finite logits never panic or pick garbage on any path: NaN is
+    /// never chosen, +inf wins, and a row with no usable logit is uniform.
+    #[test]
+    fn non_finite_logits_are_safe_on_every_path() {
+        let nan_and_inf = Tensor::from_f32(&[0.5, f32::NAN, f32::INFINITY, 1.0], vec![4]).unwrap();
+        let unusable = Tensor::from_f32(&[f32::NAN, f32::NEG_INFINITY, f32::NAN], vec![3]).unwrap();
+        let configs = [
+            SamplerConfig::greedy(),
+            SamplerConfig::creative(),
+            SamplerConfig {
+                top_k: 0,
+                top_p: 1.0,
+                ..SamplerConfig::creative()
+            },
+            SamplerConfig::mirostat_v2(5.0, 0.1),
+        ];
+        for config in configs {
+            let mut sampler = Sampler::new(config.clone(), 4);
+            for _ in 0..10 {
+                assert_eq!(sampler.sample(&nan_and_inf, &[]), 2, "{config:?}");
+            }
+            let mut sampler = Sampler::new(config.clone(), 3);
+            for _ in 0..10 {
+                assert!(sampler.sample(&unusable, &[]) < 3, "{config:?}");
+            }
+        }
+    }
+
     /// `argmax` ignores NaN; `forget` undoes a count.
     #[test]
     fn argmax_ignores_nan_and_forget_undoes_a_count() {
         assert_eq!(argmax(&[1.0, f32::NAN, 0.5]), Some(0));
         assert_eq!(argmax(&[f32::NAN, 0.5, 2.0]), Some(2));
         assert_eq!(argmax(&[f32::NAN]), None);
+        assert_eq!(argmax(&[3.0, 1.0, 3.0]), Some(0), "first maximum on a tie");
         assert_eq!(argmax(&[]), None);
         let logits = Tensor::from_f32(&[1.0, 0.9], vec![2]).unwrap();
         let mut greedy = Sampler::new(

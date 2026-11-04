@@ -725,6 +725,12 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
             generated.push(next);
             break;
         }
+        if generated.len() + 1 >= max_tokens {
+            // Only `next` itself fits the budget: emit it without drafting,
+            // verifying or another forward.
+            generated.push(next);
+            break;
+        }
         if driver.positions_remaining() == 0 {
             // Context is exhausted: there is no position left for even a
             // single plain step, let alone a two-position verify batch.
