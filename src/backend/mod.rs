@@ -724,7 +724,16 @@ mod tests {
             config,
             crate::model::Architecture::Llama,
         );
-        assert!(!w.supports_speculative_rollback());
+        // Rollback-based speculation must refuse a device engine.
+        let mut ctx = w.create_context(std::sync::Arc::from(crate::backend::default_backend()));
+        let mut ds = crate::sampling::Sampler::new(crate::sampling::SamplerConfig::greedy(), 4);
+        let mut ts = crate::sampling::Sampler::new(crate::sampling::SamplerConfig::greedy(), 4);
+        let mut dec =
+            crate::model::SpeculativeDecoder::new(crate::model::SpeculativeConfig::default());
+        assert!(
+            dec.generate_self_speculative(&w, &mut ctx, &mut ds, &mut ts, &[1], 4, 0, 1)
+                .is_err()
+        );
         let ctx = w.create_context(std::sync::Arc::from(crate::backend::default_backend()));
         assert!(ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty());
     }

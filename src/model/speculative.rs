@@ -106,6 +106,27 @@ impl SpeculativeStats {
     }
 }
 
+/// Refuse an empty prompt or a context not holding `input_tokens` except
+/// its last token, which the first round feeds.
+fn require_positioned(
+    ctx: &InferenceContext,
+    input_tokens: &[u32],
+    role: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(expected) = input_tokens.len().checked_sub(1) else {
+        return Err("speculative decoding needs at least one input token".into());
+    };
+    if ctx.position != expected {
+        return Err(format!(
+            "speculative decoding expects the {role} context to hold the prompt but its \
+             last token (position {expected}), found position {}",
+            ctx.position
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Refuse a model that draft rollback cannot rewind. Rollback here moves
 /// `ctx.position` and `ctx.kv_cache.seq_len` back, which undoes a forward
 /// only when the generic host KV cache is the model's sole per-sequence
@@ -115,9 +136,9 @@ fn require_rollback(model: &dyn Model, role: &str) -> Result<(), Box<dyn std::er
         Ok(())
     } else {
         Err(format!(
-            "speculative decoding cannot use this {role} model ({:?}): its sequence \
-             state (recurrent, MLA/V4, device or sharded KV) is not rewound by \
-             resetting the context position",
+            "speculative decoding cannot use the {role} ({:?}): its sequence state \
+             (recurrent, MLA/V4, device or sharded KV) is not rewound by resetting \
+             the context position",
             model.architecture()
         )
         .into())
@@ -164,6 +185,17 @@ impl SpeculativeDecoder {
     /// * `max_tokens` - Maximum tokens to generate
     /// * `eos_token` - End of sequence token ID
     ///
+    /// Both contexts must hold `input_tokens` except its last token
+    /// (`position == input_tokens.len() - 1`): each round feeds the last
+    /// committed token first. Generation stops after `max_tokens` new
+    /// tokens or at the first committed `eos_token`. On return both contexts
+    /// again hold the output except its last token, so a later call can
+    /// continue from it.
+    ///
+    /// # Errors
+    /// A model that does not [`Model::supports_speculative_rollback`], an
+    /// empty prompt, or contexts not positioned as above.
+    ///
     /// # Returns
     /// Vector of generated token IDs
     #[allow(clippy::too_many_arguments)]
@@ -179,8 +211,10 @@ impl SpeculativeDecoder {
         max_tokens: usize,
         eos_token: u32,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-        require_rollback(draft_model, "draft")?;
-        require_rollback(target_model, "target")?;
+        require_rollback(draft_model, "draft model")?;
+        require_rollback(target_model, "target model")?;
+        require_positioned(draft_ctx, input_tokens, "draft")?;
+        require_positioned(target_ctx, input_tokens, "target")?;
         let context_limit = draft_model
             .config()
             .max_seq_len
@@ -229,6 +263,7 @@ impl SpeculativeDecoder {
             // Note: In a full implementation, we'd process all K+1 positions in parallel
             // For now, we verify sequentially but still get the benefit of batched verification
             let mut accepted = 0;
+            let mut finished = false;
 
             for (i, &draft_token) in draft_tokens.iter().enumerate() {
                 let last_token = if i == 0 {
@@ -256,7 +291,11 @@ impl SpeculativeDecoder {
                     self.stats.accepted_tokens += 1;
                     self.stats.total_tokens += 1;
 
-                    if draft_token == eos_token || generated >= max_tokens {
+                    if draft_token == eos_token {
+                        finished = true;
+                        break;
+                    }
+                    if generated >= max_tokens {
                         break;
                     }
                 } else {
@@ -274,17 +313,14 @@ impl SpeculativeDecoder {
                     self.stats.rejected_tokens += 1;
                     self.stats.total_tokens += 1;
 
-                    if adjusted_token == eos_token || generated >= max_tokens {
-                        break;
-                    }
-
+                    finished = adjusted_token == eos_token;
                     // After rejection, discard remaining speculative tokens
                     break;
                 }
             }
 
             // If all speculative tokens were accepted, sample one more from target
-            if accepted == draft_tokens.len() && generated < max_tokens {
+            if !finished && accepted == draft_tokens.len() && generated < max_tokens {
                 let last_token = *output_tokens.last().unwrap_or(&0);
                 let target_logits = target_model.forward(&[last_token], target_ctx)?;
                 let bonus_token = target_sampler.sample(&target_logits, &output_tokens);
@@ -293,15 +329,13 @@ impl SpeculativeDecoder {
                 self.stats.total_tokens += 1;
                 // This counts as an "accepted" token since we're using target model
                 self.stats.accepted_tokens += 1;
-
-                if bonus_token == eos_token {
-                    break;
-                }
+                finished = bonus_token == eos_token;
             }
 
             self.stats.batches += 1;
 
-            // Restore the invariant for the next round: the draft context
+            // Restore the invariant for the next round (and for a caller
+            // continuing from the returned output): the draft context
             // holds every committed token but the last. It consumed this
             // round's first input and the drafts before the last one, which
             // agree with `output_tokens` up to the first rejection, so rewind
@@ -309,11 +343,13 @@ impl SpeculativeDecoder {
             // not seen (the last accepted draft when all were accepted).
             let keep = output_tokens.len() - 1;
             if draft_ctx.position > keep {
-                draft_ctx.position = keep;
-                draft_ctx.kv_cache.seq_len = keep;
+                draft_ctx.rewind_to(keep);
             } else if draft_ctx.position < keep {
                 let missing = output_tokens[draft_ctx.position..keep].to_vec();
                 draft_model.forward(&missing, draft_ctx)?;
+            }
+            if finished {
+                break;
             }
         }
 
@@ -347,6 +383,7 @@ impl SpeculativeDecoder {
         draft_layers: usize,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         require_rollback(model, "model")?;
+        require_positioned(ctx, input_tokens, "model")?;
         let mut output_tokens = input_tokens.to_vec();
         let mut generated = 0;
 
@@ -365,7 +402,6 @@ impl SpeculativeDecoder {
 
             // Save context state for rollback after draft phase
             let saved_position = ctx.position;
-            let saved_seq_len = ctx.kv_cache.seq_len;
 
             for _ in 0..self.config.num_speculative {
                 if output_tokens.len() + draft_tokens.len() >= model.config().max_seq_len {
@@ -394,10 +430,10 @@ impl SpeculativeDecoder {
             }
 
             // Step 2: Rollback context and verify with full model
-            ctx.position = saved_position;
-            ctx.kv_cache.seq_len = saved_seq_len;
+            ctx.rewind_to(saved_position);
 
             let mut accepted = 0;
+            let mut finished = false;
 
             for (i, &draft_token) in draft_tokens.iter().enumerate() {
                 let last_token = if i == 0 {
@@ -422,7 +458,11 @@ impl SpeculativeDecoder {
                     self.stats.accepted_tokens += 1;
                     self.stats.total_tokens += 1;
 
-                    if draft_token == eos_token || generated >= max_tokens {
+                    if draft_token == eos_token {
+                        finished = true;
+                        break;
+                    }
+                    if generated >= max_tokens {
                         break;
                     }
                 } else {
@@ -438,11 +478,13 @@ impl SpeculativeDecoder {
                     self.stats.rejected_tokens += 1;
                     self.stats.total_tokens += 1;
 
-                    if adjusted_token == eos_token || generated >= max_tokens {
-                        break;
-                    }
+                    finished = adjusted_token == eos_token;
                     break;
                 }
+            }
+
+            if finished {
+                break;
             }
 
             // Bonus token if all accepted
@@ -811,9 +853,6 @@ mod tests {
         fn architecture(&self) -> crate::model::Architecture {
             crate::model::Architecture::Llama
         }
-        fn supports_speculative_rollback(&self) -> bool {
-            false
-        }
     }
 
     /// A rewindable model with fixed logits: `favored` gets `high`, every
@@ -823,9 +862,25 @@ mod tests {
         config: ModelConfig,
         favored: usize,
         high: f32,
+        /// The token sequence this model's context holds, as a rewindable
+        /// cache would: cut back to `ctx.position`, then extended.
+        seen: std::sync::Mutex<Vec<u32>>,
+    }
+    impl FixedLogits {
+        fn new(config: &ModelConfig, favored: usize, high: f32, prompt_prefix: &[u32]) -> Self {
+            Self {
+                config: config.clone(),
+                favored,
+                high,
+                seen: std::sync::Mutex::new(prompt_prefix.to_vec()),
+            }
+        }
     }
     impl Model for FixedLogits {
         fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+            let mut seen = self.seen.lock().unwrap();
+            seen.truncate(ctx.position);
+            seen.extend_from_slice(tokens);
             ctx.position += tokens.len();
             ctx.kv_cache.seq_len = ctx.position;
             let mut logits = vec![0.0f32; self.config.vocab_size];
@@ -852,27 +907,20 @@ mod tests {
             vocab_size: 4,
             ..Default::default()
         };
-        let draft = FixedLogits {
-            config: config.clone(),
-            favored: 1,
-            high: 10.0,
-        };
         let backend: std::sync::Arc<dyn crate::backend::Backend> =
             std::sync::Arc::from(crate::backend::default_backend());
         // Identical target: every draft is accepted. Opposed target (the
         // draft's token nearly impossible): every first draft is rejected.
         for (target_favored, target_high) in [(1, 10.0), (2, 30.0)] {
-            let target = FixedLogits {
-                config: config.clone(),
-                favored: target_favored,
-                high: target_high,
-            };
             let prompt = [3u32, 0, 3];
+            let prefix = &prompt[..prompt.len() - 1];
+            let draft = FixedLogits::new(&config, 1, 10.0, prefix);
+            let target = FixedLogits::new(&config, target_favored, target_high, prefix);
             let mut draft_ctx = InferenceContext::new_no_kv(&config, backend.clone());
             let mut target_ctx = InferenceContext::new_no_kv(&config, backend.clone());
             // Both contexts start holding the prompt but its last token.
-            draft_ctx.position = prompt.len() - 1;
-            target_ctx.position = prompt.len() - 1;
+            draft_ctx.position = prefix.len();
+            target_ctx.position = prefix.len();
             let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
             let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
             let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
@@ -889,13 +937,89 @@ mod tests {
                     u32::MAX,
                 )
                 .unwrap();
-            assert!(out.len() > prompt.len());
-            assert_eq!(
-                draft_ctx.position,
-                out.len() - 1,
-                "target favours {target_favored}: draft context drifted from the output"
-            );
+            assert_eq!(out.len(), prompt.len() + 12);
+            // Both contexts end holding exactly the output but its last
+            // token: a rejected draft left in the draft context, or a draft
+            // it never saw, would break this.
+            for (name, model, ctx) in [
+                ("draft", &draft, &draft_ctx),
+                ("target", &target, &target_ctx),
+            ] {
+                let seen = model.seen.lock().unwrap();
+                let held = &seen[..ctx.position];
+                assert_eq!(
+                    held,
+                    &out[..out.len() - 1],
+                    "target favours {target_favored}: {name} context drifted"
+                );
+            }
         }
+    }
+
+    /// A committed EOS ends generation on both paths: nothing (no bonus
+    /// token, no further round) follows it.
+    #[test]
+    fn eos_stops_both_speculative_paths() {
+        let config = ModelConfig {
+            max_seq_len: 256,
+            vocab_size: 4,
+            ..Default::default()
+        };
+        let model = FixedLogits::new(&config, 1, 10.0, &[]);
+        let backend: std::sync::Arc<dyn crate::backend::Backend> =
+            std::sync::Arc::from(crate::backend::default_backend());
+        let prompt = [3u32, 0];
+        let eos = 1;
+        let fresh = || {
+            let mut ctx = InferenceContext::new_no_kv(&config, backend.clone());
+            ctx.position = prompt.len() - 1;
+            ctx
+        };
+        let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
+        let (mut a, mut b) = (fresh(), fresh());
+        let out = dec
+            .generate(
+                &model, &model, &mut a, &mut b, &mut ds, &mut ts, &prompt, 16, eos,
+            )
+            .unwrap();
+        assert_eq!(out, [3, 0, eos]);
+        let mut c = fresh();
+        let out = dec
+            .generate_self_speculative(&model, &mut c, &mut ds, &mut ts, &prompt, 16, eos, 1)
+            .unwrap();
+        assert_eq!(out, [3, 0, eos]);
+    }
+
+    /// Contexts must hold the prompt but its last token; a fully prefilled
+    /// context (or an empty prompt) is refused rather than misaligned.
+    #[test]
+    fn speculation_checks_the_context_position() {
+        let config = ModelConfig {
+            max_seq_len: 64,
+            vocab_size: 4,
+            ..Default::default()
+        };
+        let model = FixedLogits::new(&config, 1, 10.0, &[]);
+        let backend: std::sync::Arc<dyn crate::backend::Backend> =
+            std::sync::Arc::from(crate::backend::default_backend());
+        let mut ctx = InferenceContext::new_no_kv(&config, backend);
+        ctx.position = 3; // the whole 3-token prompt prefilled
+        let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
+        let err = dec
+            .generate_self_speculative(&model, &mut ctx, &mut ds, &mut ts, &[1, 2, 3], 4, 0, 1)
+            .unwrap_err();
+        assert!(err.to_string().contains("position 2"), "{err}");
+        let err = dec
+            .generate_self_speculative(&model, &mut ctx, &mut ds, &mut ts, &[], 4, 0, 1)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("at least one input token"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -915,7 +1039,7 @@ mod tests {
         let err = dec
             .generate_self_speculative(&model, &mut ctx, &mut s1, &mut s2, &[1], 4, 0, 1)
             .unwrap_err();
-        assert!(err.to_string().contains("this model model"), "{err}");
+        assert!(err.to_string().contains("cannot use the model"), "{err}");
         let err = dec
             .generate(
                 &model,

@@ -704,6 +704,15 @@ impl InferenceContext {
             && self.v41_cache.is_none()
             && self.qwen4exp_state.is_none();
         if !generic_kv {
+            static WARNED: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    "TurboQuant KV cache requested, but this model keeps its attention state \
+                     outside the generic KV cache (recurrent, MLA/V4, device or sharded); \
+                     using its own cache instead"
+                );
+            }
             return self;
         }
         if config.key_length != config.value_length {
@@ -791,6 +800,18 @@ impl InferenceContext {
             v41_cache: None,
             sequence_id: next_sequence_id(),
             qwen4exp_state: None,
+        }
+    }
+
+    /// Rewind the sequence to `position` tokens, dropping the generic KV
+    /// (and any TurboQuant) cells past it. Only meaningful for a context whose
+    /// model reports [`Model::supports_speculative_rollback`]: other state
+    /// (recurrent, MLA, device) is not rewound.
+    pub fn rewind_to(&mut self, position: usize) {
+        self.position = position;
+        self.kv_cache.truncate(position);
+        if let Some(ref mut tq) = self.tq_cache {
+            tq.truncate(position);
         }
     }
 
