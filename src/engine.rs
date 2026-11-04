@@ -3180,10 +3180,11 @@ impl Engine {
         let mut output = String::new();
         let stop_patterns = self.chat_template.stop_patterns();
         let mut mask_scratch: Vec<bool> = Vec::new();
-        // A token that cannot be decoded ends generation with its error, as
-        // in both streams: its text is lost, so a stop pattern spanning it
-        // could not be detected.
+        // A token that cannot be decoded ends generation (its text is lost, so
+        // a stop pattern spanning it could not be detected); the text before
+        // it is returned, as a stream would have yielded it.
         let mut decode_error = None;
+        let mut pending_bytes = Vec::new();
 
         for _ in 0..max_tokens {
             let step = self.decode_step(
@@ -3195,7 +3196,10 @@ impl Engine {
                 DecodePolicy {
                     stop_token_ids: &[],
                     on_token: &mut |next_token| {
-                        let text = match self.tokenizer.decode(&[next_token]) {
+                        let text = match self
+                            .tokenizer
+                            .decode_token_streaming(next_token, &mut pending_bytes)
+                        {
                             Ok(text) => text,
                             Err(e) => {
                                 decode_error = Some(e);
@@ -3221,7 +3225,16 @@ impl Engine {
             }
         }
         if let Some(e) = decode_error {
-            return Err(e.into());
+            // As a stream would have yielded the text before the error, keep
+            // what was generated and say why it stopped.
+            tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
+        } else if !pending_bytes.is_empty() {
+            // Partial UTF-8 at the end, decoded lossily, then stop-checked.
+            let prev_len = output.len();
+            output.push_str(&String::from_utf8_lossy(&pending_bytes));
+            if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
+                output.truncate(idx);
+            }
         }
 
         Ok(output.trim().to_string())
@@ -3454,6 +3467,8 @@ pub struct GenerationStream<'a> {
     stop: StopFilter,
     /// Pending bytes for incomplete UTF-8 sequences across token boundaries
     pending_bytes: Vec<u8>,
+    /// A prompt-encoding failure, yielded as the first item.
+    init_error: Option<EngineError>,
 }
 
 impl<'a> GenerationStream<'a> {
@@ -3466,10 +3481,12 @@ impl<'a> GenerationStream<'a> {
             tracing::debug!("formatted prompt: {:?}", formatted);
             tracing::debug!("add_bos: {}", engine.add_bos);
         }
-        let tokens = engine
-            .tokenizer
-            .encode(&formatted, engine.add_bos)
-            .unwrap_or_default();
+        let (tokens, init_error) = match engine.tokenizer.encode(&formatted, engine.add_bos) {
+            Ok(tokens) => (tokens, None),
+            // Surfaced as the stream's first item, like any other failure,
+            // instead of generating from an empty prompt.
+            Err(e) => (Vec::new(), Some(EngineError::Tokenizer(e))),
+        };
         if std::env::var("LLAMA_DEBUG").is_ok() {
             tracing::debug!(
                 "encoded {} tokens: {:?}",
@@ -3492,6 +3509,7 @@ impl<'a> GenerationStream<'a> {
             done: false,
             stop: StopFilter::default(),
             pending_bytes: Vec::new(),
+            init_error,
         }
     }
 }
@@ -3531,6 +3549,11 @@ impl<'a> Iterator for GenerationStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(e) = self.init_error.take() {
+            self.stop.abort();
+            self.done = true;
+            return Some(Err(e));
+        }
         loop {
             if self.done || self.remaining == 0 {
                 return self.finish();
@@ -3640,6 +3663,10 @@ impl<'a> Iterator for GenerationStream<'a> {
 // ChatEngine
 // ============================================================================
 
+/// Spare positions kept free when the chat history is trimmed or a fresh
+/// context is sized, so the next turn is not immediately over the limit.
+const CONTEXT_SLACK: usize = 100;
+
 /// High-level chat engine that maintains conversation state.
 ///
 /// Wraps an [`Engine`] with conversation history, context management,
@@ -3718,6 +3745,7 @@ impl ChatEngine {
             return Ok(self.finish_turn(response_text));
         }
         let mut logits = prefill_logits;
+        let mut pending_bytes = Vec::new();
         for step in 0..max_tokens {
             if step > 0 {
                 let last_token = *self
@@ -3732,12 +3760,23 @@ impl ChatEngine {
                 self.sampler.forget(next_token);
                 break;
             }
+            let text = match self
+                .engine
+                .tokenizer
+                .decode_token_streaming(next_token, &mut pending_bytes)
+            {
+                Ok(text) => text,
+                Err(e) => {
+                    // Its text (and any stop pattern spanning it) is lost:
+                    // end the turn with the reply so far, without committing
+                    // or counting a token nobody saw.
+                    tracing::warn!("chat turn stopped at a token that cannot be decoded: {e}");
+                    self.sampler.forget(next_token);
+                    break;
+                }
+            };
             self.conversation_tokens.push(next_token);
             let prev_len = response_text.len();
-            // A token that cannot be decoded ends the turn with its error, as
-            // in `ChatStream` (its text, and any stop pattern spanning it, is
-            // lost). The token stays committed, like in the stream.
-            let text = self.engine.tokenizer.decode(&[next_token])?;
             response_text.push_str(&text);
             // Only the newly appended text can complete a stop pattern.
             if let Some(idx) = earliest_stop(
@@ -3748,6 +3787,10 @@ impl ChatEngine {
                 response_text.truncate(idx);
                 break;
             }
+        }
+        if !pending_bytes.is_empty() {
+            // Partial UTF-8 at the end of the turn, decoded lossily.
+            response_text.push_str(&String::from_utf8_lossy(&pending_bytes));
         }
         Ok(self.finish_turn(response_text))
     }
@@ -3780,6 +3823,7 @@ impl ChatEngine {
             // `chat` returns early in the same case).
             done: prefill_logits.is_none(),
             stop: StopFilter::default(),
+            pending_bytes: Vec::new(),
             prefill_logits,
         })
     }
@@ -3822,7 +3866,9 @@ impl ChatEngine {
         prefix: &str,
         max_tokens: usize,
     ) -> Result<Option<crate::tensor::Tensor>, EngineError> {
-        let encode = |this: &Self, first_turn: bool, bos: bool| -> Result<Vec<u32>, EngineError> {
+        let limit = self.engine.config.max_seq_len;
+        let add_bos = self.engine.add_bos;
+        let encode = |this: &Self, first_turn: bool| -> Result<Vec<u32>, EngineError> {
             let formatted = if first_turn {
                 this.engine
                     .chat_template
@@ -3833,46 +3879,75 @@ impl ChatEngine {
             Ok(this
                 .engine
                 .tokenizer
-                .encode(&format!("{formatted}{prefix}"), bos)?)
+                .encode(&format!("{formatted}{prefix}"), first_turn && add_bos)?)
         };
-        let first = self.is_first_turn;
-        let mut new_tokens = encode(self, first, first && self.engine.add_bos)?;
-        let reset = self.ensure_context_space(new_tokens.len(), max_tokens);
-        if first || reset {
-            // This turn opens a fresh context. Use the first-turn prompt
-            // (system prompt, BOS) when it fits with the generation budget;
-            // otherwise the shorter continuation, still with BOS. The check
-            // runs on every fresh context, so a retry after a failed prefill
-            // cannot bring back a prompt already found too long.
-            if !first {
-                new_tokens = encode(self, true, self.engine.add_bos)?;
-            }
-            let limit = self.engine.config.max_seq_len;
-            if new_tokens.len() + max_tokens <= limit {
-                self.is_first_turn = true;
+
+        // Plan first, changing nothing, so a refused turn leaves the
+        // conversation, context, sampler and first-turn flag as they were.
+        // An empty conversation is a fresh context whatever the flag says.
+        let first = self.is_first_turn || self.conversation_tokens.is_empty();
+        let continuation = if first {
+            None
+        } else {
+            Some(encode(self, false)?)
+        };
+        let overflow = continuation
+            .as_ref()
+            .and_then(|c| self.context_overflow(c.len(), max_tokens));
+        let reset = overflow.is_some_and(|excess| excess >= self.conversation_tokens.len());
+        let (new_tokens, as_first_turn) = if first || reset {
+            // A fresh context: the first-turn prompt (system prompt, BOS)
+            // when it fits with the budget and the usual slack; otherwise the
+            // bare message, still with BOS; refused when not even that fits.
+            let first_turn = encode(self, true)?;
+            if first_turn.len() + max_tokens + CONTEXT_SLACK <= limit
+                || first_turn.len() + max_tokens <= limit && self.system_prompt.is_empty()
+            {
+                (first_turn, true)
             } else {
+                let mut bare = match continuation {
+                    Some(c) => c,
+                    None => encode(self, false)?,
+                };
+                if add_bos {
+                    bare.insert(0, self.engine.tokenizer.special_tokens.bos_token_id);
+                }
+                if bare.len() + max_tokens > limit {
+                    return Err(EngineError::Other(format!(
+                        "the message ({} tokens) plus max_tokens ({max_tokens}) exceeds the \
+                         context length ({limit})",
+                        bare.len()
+                    )));
+                }
                 tracing::warn!(
                     "the first-turn prompt (with system prompt) does not fit with max_tokens; \
                      continuing without the system prompt"
                 );
-                self.is_first_turn = false;
-                new_tokens = encode(self, false, self.engine.add_bos)?;
-                if new_tokens.len() + max_tokens > limit {
-                    // Not even the bare message fits: refuse before
-                    // committing anything rather than overrun the context.
-                    return Err(EngineError::Other(format!(
-                        "the message ({} tokens) plus max_tokens ({max_tokens}) exceeds the \
-                         context length ({limit})",
-                        new_tokens.len()
-                    )));
-                }
+                (bare, false)
             }
+        } else {
+            (continuation.unwrap_or_default(), false)
+        };
+
+        // Apply.
+        let first_before = self.is_first_turn;
+        let dropped_history = if reset {
+            tracing::warn!("Context full, resetting conversation");
+            let dropped = std::mem::take(&mut self.conversation_tokens);
+            self.ctx.reset();
+            // The penalties described the dropped history.
+            self.sampler.reset();
+            Some(dropped)
+        } else {
+            if let Some(excess) = overflow {
+                self.trim_history(excess);
+            }
+            None
+        };
+        if first || reset {
+            self.is_first_turn = as_first_turn;
         }
-        let (committed_from, position_before, first_before) = (
-            self.conversation_tokens.len(),
-            self.ctx.position,
-            self.is_first_turn,
-        );
+        let (committed_from, position_before) = (self.conversation_tokens.len(), self.ctx.position);
         self.conversation_tokens.extend(&new_tokens);
         let consumed = self.ctx.position.min(self.conversation_tokens.len());
         let pending = self.conversation_tokens[consumed..].to_vec();
@@ -3890,43 +3965,46 @@ impl ChatEngine {
                 // Do not keep a prompt the model never consumed: the next
                 // turn would prefill it again (with a second first-turn
                 // header when this was the first turn).
-                self.conversation_tokens.truncate(committed_from);
-                self.ctx.rewind_to(position_before);
-                // An empty conversation is a fresh context: its next turn
-                // must open with the first-turn header and BOS.
-                self.is_first_turn = first_before || self.conversation_tokens.is_empty();
+                self.is_first_turn = first_before;
+                match dropped_history {
+                    // The reset already emptied the context; give the
+                    // conversation back so the caller's history survives
+                    // (the next turn re-prefills what still fits).
+                    Some(history) => {
+                        self.conversation_tokens = history;
+                        self.ctx.reset();
+                    }
+                    None => {
+                        self.conversation_tokens.truncate(committed_from);
+                        self.ctx.rewind_to(position_before);
+                    }
+                }
                 Err(e)
             }
         }
     }
 
-    /// Ensure there's enough space in the context for new tokens +
-    /// generation. Returns `true` when the whole conversation was reset.
+    /// How many history tokens must go for `new_token_count` prompt tokens
+    /// plus `max_gen_tokens` to fit, keeping [`CONTEXT_SLACK`] spare; `None`
+    /// when everything fits. An excess of at least the history length means
+    /// a full reset.
+    fn context_overflow(&self, new_token_count: usize, max_gen_tokens: usize) -> Option<usize> {
+        let total_len = self.conversation_tokens.len() + new_token_count + max_gen_tokens;
+        let max = self.engine.config.max_seq_len;
+        (total_len > max).then(|| total_len - max + CONTEXT_SLACK)
+    }
+
+    /// Drop the oldest `excess` history tokens from the conversation and
+    /// the context.
     ///
     /// Trimming keeps the sampler's penalty counts: they count sampled
     /// tokens, not conversation positions, so there is no exact per-token
     /// undo for the dropped prefix. A full reset clears them.
-    fn ensure_context_space(&mut self, new_token_count: usize, max_gen_tokens: usize) -> bool {
-        let total_len = self.conversation_tokens.len() + new_token_count + max_gen_tokens;
-
-        if total_len > self.engine.config.max_seq_len {
-            let excess = total_len - self.engine.config.max_seq_len + 100;
-
-            if excess >= self.conversation_tokens.len() {
-                tracing::warn!("Context full, resetting conversation");
-                self.conversation_tokens.clear();
-                self.ctx.reset();
-                // The penalties described the dropped history.
-                self.sampler.reset();
-                return true;
-            } else {
-                tracing::info!("Trimming {} tokens from context", excess);
-                self.conversation_tokens = self.conversation_tokens[excess..].to_vec();
-                self.ctx.kv_cache.shift_left(excess);
-                self.ctx.position = self.ctx.position.saturating_sub(excess);
-            }
-        }
-        false
+    fn trim_history(&mut self, excess: usize) {
+        tracing::info!("Trimming {} tokens from context", excess);
+        self.conversation_tokens = self.conversation_tokens[excess..].to_vec();
+        self.ctx.kv_cache.shift_left(excess);
+        self.ctx.position = self.ctx.position.saturating_sub(excess);
     }
 }
 
@@ -3942,8 +4020,39 @@ pub struct ChatStream<'a> {
     remaining: usize,
     done: bool,
     stop: StopFilter,
+    /// Pending bytes for incomplete UTF-8 sequences across token boundaries
+    pending_bytes: Vec<u8>,
     /// Logits from the batched prefill pass; consumed on the first `next()` call.
     prefill_logits: Option<crate::tensor::Tensor>,
+}
+
+impl ChatStream<'_> {
+    /// End of stream: decode leftover partial UTF-8 bytes (lossily), run them
+    /// through the stop filter, and release what it held back; nothing after
+    /// a stop pattern or an error.
+    fn finish(&mut self) -> Option<Result<String, EngineError>> {
+        self.done = true;
+        if self.stop.stopped {
+            self.pending_bytes.clear();
+            return None;
+        }
+        let mut out = String::new();
+        if !self.pending_bytes.is_empty() {
+            let tail =
+                String::from_utf8_lossy(&std::mem::take(&mut self.pending_bytes)).into_owned();
+            let (emit, stopped) = self
+                .stop
+                .push(&tail, self.chat_engine.engine.chat_template.stop_patterns());
+            out.push_str(&emit);
+            if stopped {
+                return (!out.is_empty()).then_some(Ok(out));
+            }
+        }
+        if let Some(rest) = self.stop.flush() {
+            out.push_str(&rest);
+        }
+        (!out.is_empty()).then_some(Ok(out))
+    }
 }
 
 impl<'a> Iterator for ChatStream<'a> {
@@ -3952,8 +4061,7 @@ impl<'a> Iterator for ChatStream<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.done || self.remaining == 0 {
-                self.done = true;
-                return self.stop.flush().map(Ok);
+                return self.finish();
             }
 
             // On the first call, use the prefill logits (no extra forward pass).
@@ -4002,11 +4110,15 @@ impl<'a> Iterator for ChatStream<'a> {
                 // The EOS ends the turn without joining the conversation, so it
                 // must not carry a penalty into the next one.
                 self.chat_engine.sampler.forget(next_token);
-                self.done = true;
-                return self.stop.flush().map(Ok);
+                return self.finish();
             }
 
-            return match self.chat_engine.engine.tokenizer.decode(&[next_token]) {
+            return match self
+                .chat_engine
+                .engine
+                .tokenizer
+                .decode_token_streaming(next_token, &mut self.pending_bytes)
+            {
                 Ok(text) => {
                     self.chat_engine.conversation_tokens.push(next_token);
                     let (out, stopped) = self
@@ -4025,8 +4137,9 @@ impl<'a> Iterator for ChatStream<'a> {
                 }
                 Err(e) => {
                     // The token's text is lost, so a stop pattern spanning it
-                    // could never be seen: end the stream here.
-                    self.chat_engine.conversation_tokens.push(next_token);
+                    // could never be seen: end the stream here, without
+                    // committing (or counting) a token nobody saw.
+                    self.chat_engine.sampler.forget(next_token);
                     self.stop.abort();
                     self.done = true;
                     Some(Err(EngineError::Tokenizer(e)))
@@ -4625,6 +4738,32 @@ mod tests {
         );
         assert!(chat.conversation_tokens.is_empty());
         assert_eq!(chat.ctx.position, 0);
+        assert!(
+            chat.is_first_turn,
+            "a refused turn must leave the next one a first turn"
+        );
+
+        // Mid-conversation, a refused oversized message leaves the history,
+        // the context and the first-turn flag untouched.
+        chat.chat("<tok4>").unwrap();
+        let before = (
+            chat.conversation_tokens.clone(),
+            chat.ctx.position,
+            chat.is_first_turn,
+        );
+        let err = chat.chat(&"<tok4>".repeat(40)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the context length"),
+            "{err}"
+        );
+        assert_eq!(
+            (
+                chat.conversation_tokens.clone(),
+                chat.ctx.position,
+                chat.is_first_turn
+            ),
+            before
+        );
     }
 
     /// A stop pattern split across pieces is never leaked: its leading
