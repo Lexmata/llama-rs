@@ -1118,24 +1118,17 @@ async fn generate_response(
     if prompt_tokens.len() > 1 {
         model.forward(&prompt_tokens[..prompt_tokens.len() - 1], &mut ctx)?;
     }
-    // Byte-level/byte-fallback tokens split characters: decode through the
-    // streaming decoder so a multi-byte character is never U+FFFD.
-    let mut pending_bytes: Vec<u8> = Vec::new();
-
-    let stop_patterns = chat_template.stop_patterns();
+    // Chat-template patterns plus the caller's `stop`, rendered through the
+    // shared per-token renderer (byte-safe decode, stop hold-back, end tail).
     let user_stops: &[String] = stop_sequences.unwrap_or(&[]);
-
-    // Earliest index at which any stop sequence (chat-template pattern or
-    // caller-supplied `stop`) occurs in `text`, if any.
-    let earliest_stop = |text: &str| -> Option<usize> {
-        stop_patterns
-            .iter()
-            .map(|p| &**p)
-            .chain(user_stops.iter().map(|s| s.as_str()))
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| text.find(p))
-            .min()
-    };
+    let stop_refs: Vec<&str> = chat_template
+        .stop_patterns()
+        .iter()
+        .map(|p| &**p)
+        .chain(user_stops.iter().map(|s| s.as_str()))
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut render = crate::engine::ReplyRenderer::default();
 
     let mut response_text = String::new();
     let mut completion_tokens = 0;
@@ -1179,39 +1172,38 @@ async fn generate_response(
             break;
         }
 
-        if let Ok(text) = tokenizer.decode_token_streaming(next_token, &mut pending_bytes) {
-            if let Some(ref mut gs) = grammar_sampler {
-                gs.record_token(&text);
-            }
-            let combined = format!("{}{}", response_text, text);
-            if let Some(idx) = earliest_stop(&combined) {
-                response_text = combined[..idx].to_string();
-                return Ok((
-                    response_text.trim().to_string(),
-                    prompt_len,
-                    completion_tokens,
-                    "stop".to_string(),
-                ));
-            }
-            response_text.push_str(&text);
-        }
-
+        // Count every generated token, the one completing a stop sequence
+        // too, as the streaming path and the gateway do.
         all_tokens.push(next_token);
         completion_tokens += 1;
+        // An undecodable token is an error, never silently dropped text.
+        let mut piece = String::new();
+        let stopped = render.push_raw(
+            &tokenizer,
+            next_token,
+            &stop_refs,
+            &mut response_text,
+            Some(&mut piece),
+        )?;
+        if let Some(ref mut gs) = grammar_sampler
+            && !piece.is_empty()
+        {
+            gs.record_token(&piece);
+        }
+        if stopped {
+            finish_reason = "stop";
+            break;
+        }
 
         if grammar_sampler.as_ref().is_some_and(|gs| gs.is_complete()) {
             finish_reason = "stop";
             break;
         }
     }
-    // A character the generation ended inside comes out as U+FFFD.
-    let tail = tokenizer.finish_streaming(&mut pending_bytes);
-    if !tail.is_empty() {
-        let combined = format!("{response_text}{tail}");
-        response_text = match earliest_stop(&combined) {
-            Some(idx) => combined[..idx].to_string(),
-            None => combined,
-        };
+    // Held-back text and a character the generation ended inside (as
+    // U+FFFD); nothing after a stop sequence.
+    if let Some(rest) = render.finish(&stop_refs) {
+        response_text.push_str(&rest);
     }
 
     Ok((
@@ -1326,57 +1318,6 @@ pub(crate) fn chunk_event(
     Event::default().data(data)
 }
 
-/// Decide how much of the not-yet-flushed buffer is safe to emit now given the
-/// active stop sequences.
-///
-/// Returns `(emit_end, full_stop)`:
-/// - if `full_stop` is `Some(idx)`, a stop sequence completed at byte `idx`;
-///   emit `buf[..idx]` and end generation.
-/// - otherwise emit `buf[..emit_end]` and retain `buf[emit_end..]`, which is the
-///   longest suffix that could still become the start of a stop sequence on the
-///   next token. `emit_end` is always a UTF-8 char boundary.
-///
-/// This buffering is what makes streaming stop-sequence handling correct: unlike
-/// the non-stream path (which can retro-actively truncate its accumulated
-/// string), an emitted delta cannot be recalled, so any suffix that might be a
-/// partial stop match must be held back until it is disambiguated.
-pub(crate) fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>) {
-    // Earliest full stop-sequence occurrence, if any.
-    let mut full: Option<usize> = None;
-    for p in stops {
-        if p.is_empty() {
-            continue;
-        }
-        if let Some(i) = buf.find(p) {
-            full = Some(full.map_or(i, |e| e.min(i)));
-        }
-    }
-    if let Some(i) = full {
-        return (i, Some(i));
-    }
-
-    // Longest suffix of `buf` that is a proper prefix of some stop pattern.
-    let mut hold = 0usize;
-    for p in stops {
-        if p.is_empty() {
-            continue;
-        }
-        // A full match was already excluded above, so only prefixes shorter
-        // than the whole pattern matter here.
-        let max_k = (p.len() - 1).min(buf.len());
-        let mut k = max_k;
-        while k > 0 {
-            let split = buf.len() - k;
-            if buf.is_char_boundary(split) && buf.as_bytes()[split..] == p.as_bytes()[..k] {
-                hold = hold.max(k);
-                break;
-            }
-            k -= 1;
-        }
-    }
-    (buf.len() - hold, None)
-}
-
 /// Real per-token streaming chat completion.
 ///
 /// Lifetime/threading: `Engine::generate_streaming` yields `GenerationStream<'_>`
@@ -1454,12 +1395,23 @@ async fn stream_chat_completion(
     // Tokenize and check the prompt before the response is committed, so an
     // invalid prompt is a 400 here exactly as on the non-streaming path,
     // not a 200 followed by an error event.
-    let prompt_tokens = match tokenizer.encode(&prompt, tokenizer.default_add_bos()) {
-        Ok(t) => t,
-        Err(e) => {
+    // The encode is CPU work proportional to the prompt (up to the whole
+    // context), so it runs off the async runtime's worker threads.
+    let encoded = tokio::task::spawn_blocking({
+        let tokenizer = tokenizer.clone();
+        move || tokenizer.encode(&prompt, tokenizer.default_add_bos())
+    })
+    .await;
+    let prompt_tokens = match encoded {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
             let error =
                 ErrorResponse::new(format!("tokenization failed: {e}"), "invalid_request_error");
             return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+        }
+        Err(e) => {
+            let error = ErrorResponse::new(format!("tokenization panicked: {e}"), "server_error");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
         }
     };
     if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
@@ -1507,20 +1459,24 @@ async fn stream_chat_completion(
             }
         }
 
-        let stop_refs: Vec<&str> = stops.iter().map(|s| s.as_str()).collect();
+        // Tool-call turns are not cut by stop sequences: their JSON is parsed
+        // whole after generation.
+        let stop_refs: Vec<&str> = if has_tools {
+            Vec::new()
+        } else {
+            stops.iter().map(|s| s.as_str()).collect()
+        };
         // A real id to seed an empty sequence with (never the "no BOS" mark).
         let bos = tokenizer.special_tokens.seed_token();
 
-        let mut pending_bytes: Vec<u8> = Vec::new();
-        // Text generated but not yet flushed: it may be the start of a stop seq.
-        let mut leftover = String::new();
+        // The shared per-token renderer: byte-safe decode, stop hold-back,
+        // end-of-text tail (nothing after a stop sequence).
+        let mut render = crate::engine::ReplyRenderer::default();
         // Full generated text, used to resolve tool calls post-generation.
         let mut full_text = String::new();
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
         let mut first_emit = true;
-        // A stop sequence (not EOS) ended the text: nothing follows it.
-        let mut stop_sequence_hit = false;
         // Set when generation fails mid-stream: the client gets the text
         // produced so far, then an error event instead of a normal finish.
         let mut failure: Option<String> = None;
@@ -1586,37 +1542,41 @@ async fn stream_chat_completion(
                 break;
             }
 
-            let piece = tokenizer
-                .decode_token_streaming(next_token, &mut pending_bytes)
-                .unwrap_or_default();
-
             all_tokens.push(next_token);
             completion_tokens += 1;
 
-            if !piece.is_empty() {
-                if let Some(ref mut gs) = grammar {
-                    gs.record_token(&piece);
+            let mut out = String::new();
+            let mut piece = String::new();
+            let stopped = match render.push_raw(
+                &tokenizer,
+                next_token,
+                &stop_refs,
+                &mut out,
+                Some(&mut piece),
+            ) {
+                Ok(stopped) => stopped,
+                Err(e) => {
+                    // An undecodable token is an error, never dropped text.
+                    failure = Some(format!("a generated token cannot be decoded: {e}"));
+                    break;
                 }
-                full_text.push_str(&piece);
-
-                // Tool-call turns accumulate silently; the JSON is parsed and
-                // surfaced as `tool_calls` in the final chunk (below) rather
-                // than streamed as content deltas.
-                if !has_tools {
-                    let mut buf = std::mem::take(&mut leftover);
-                    buf.push_str(&piece);
-                    let (emit_end, full_stop) = stop_boundary(&buf, &stop_refs);
-                    if emit_end > 0 && !emit(&tx, buf[..emit_end].to_string()) {
-                        return; // client disconnected
-                    }
-                    if full_stop.is_some() {
-                        finish_reason = "stop";
-                        stop_sequence_hit = true;
-                        leftover.clear();
-                        break;
-                    }
-                    leftover = buf[emit_end..].to_string();
-                }
+            };
+            if let Some(ref mut gs) = grammar
+                && !piece.is_empty()
+            {
+                gs.record_token(&piece);
+            }
+            // Tool-call turns accumulate silently; the JSON is parsed and
+            // surfaced as `tool_calls` in the final chunk (below) rather than
+            // streamed as content deltas.
+            if has_tools {
+                full_text.push_str(&out);
+            } else if !out.is_empty() && !emit(&tx, out) {
+                return; // client disconnected
+            }
+            if stopped {
+                finish_reason = "stop";
+                break;
             }
 
             if grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
@@ -1625,20 +1585,16 @@ async fn stream_chat_completion(
             }
         }
 
-        // A character the generation ended inside comes out as U+FFFD,
-        // never dropped — whether it ended at max_tokens, EOS/end-of-turn
-        // or grammar completion. Only a stop sequence already ended the
-        // text, so nothing is appended after one.
-        if !stop_sequence_hit {
-            let tail = tokenizer.finish_streaming(&mut pending_bytes);
-            if !tail.is_empty() {
-                full_text.push_str(&tail);
-                leftover.push_str(&tail);
+        // Held-back text and a character the generation ended inside (as
+        // U+FFFD) — at max_tokens, an end id, grammar completion or before an
+        // error event alike (it is real output); nothing after a stop
+        // sequence or an undecodable token (the renderer was aborted).
+        if let Some(rest) = render.finish(&stop_refs) {
+            if has_tools {
+                full_text.push_str(&rest);
+            } else if !emit(&tx, rest) {
+                return;
             }
-        }
-        // Flush any held-back tail that never became a stop sequence.
-        if !has_tools && !leftover.is_empty() && !emit(&tx, leftover.clone()) {
-            return;
         }
         if let Some(message) = failure {
             // The text produced so far is real output; a tool-call body is
@@ -2753,44 +2709,6 @@ pub(in crate::server) mod tests {
             }
         }
         out
-    }
-
-    /// `stop_boundary` must report the earliest byte at which a full stop
-    /// sequence completes so the caller emits only the text before it.
-    #[test]
-    fn stop_boundary_reports_earliest_full_match() {
-        let (emit_end, full_stop) = stop_boundary("hello<end>world", &["<end>"]);
-        assert_eq!(full_stop, Some(5));
-        assert_eq!(emit_end, 5);
-        // With two candidates, the earliest wins.
-        let (emit_end, full_stop) = stop_boundary("aXbYc", &["Y", "X"]);
-        assert_eq!(full_stop, Some(1)); // "X" at index 1 is earlier than "Y" at 3
-        assert_eq!(emit_end, 1);
-    }
-
-    /// A trailing partial prefix of a stop sequence must be held back (not
-    /// emitted yet) because the next token could complete the stop sequence.
-    #[test]
-    fn stop_boundary_holds_back_partial_suffix() {
-        // "<e" is a proper prefix of "<end>" — hold those 2 bytes.
-        let (emit_end, full_stop) = stop_boundary("hello<e", &["<end>"]);
-        assert_eq!(full_stop, None);
-        assert_eq!(emit_end, "hello".len()); // 5 -> holds "<e"
-        // The held-back tail is exactly the partial-match suffix.
-        assert_eq!(&"hello<e"[emit_end..], "<e");
-    }
-
-    /// No stop sequence and no partial suffix means the whole buffer is safe to
-    /// emit immediately.
-    #[test]
-    fn stop_boundary_emits_all_when_no_match() {
-        let (emit_end, full_stop) = stop_boundary("just some text", &["<end>"]);
-        assert_eq!(full_stop, None);
-        assert_eq!(emit_end, "just some text".len());
-        // Empty stop patterns never truncate.
-        let (emit_end, full_stop) = stop_boundary("abc", &[""]);
-        assert_eq!(full_stop, None);
-        assert_eq!(emit_end, 3);
     }
 
     // -------------------------------------------------------------------------

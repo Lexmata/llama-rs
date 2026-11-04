@@ -293,9 +293,7 @@ impl Peer for WorkerService {
         // A prompt the KV cannot hold with room to generate is the client's
         // error (a 400 at the gateway), refused before any work.
         if req.token_ids.len() >= self.context_window as usize {
-            return Err(Status::invalid_argument(
-                crate::cluster::client_errors::PROMPT_TOO_LONG,
-            ));
+            return Err(crate::cluster::client_errors::Kind::PromptTooLong.status());
         }
         // The previous generation may still be winding down (a client that
         // hung up is noticed at its next token, after the gateway already
@@ -351,14 +349,13 @@ impl Peer for WorkerService {
                 // A grammar the request supplied that cannot be served is
                 // the client's problem (a 400 at the gateway), not a peer
                 // outage to retry or eject the peer for.
-                Err(crate::engine::EngineError::Grammar(msg)) => {
-                    use crate::cluster::client_errors::{GRAMMAR_DEAD_END, GRAMMAR_INVALID};
-                    let fixed = if msg.contains("admits no next token") {
-                        GRAMMAR_DEAD_END
-                    } else {
-                        GRAMMAR_INVALID
+                Err(crate::engine::EngineError::Grammar(kind)) => {
+                    use crate::cluster::client_errors::Kind;
+                    let kind = match kind {
+                        crate::engine::GrammarError::DeadEnd => Kind::GrammarDeadEnd,
+                        crate::engine::GrammarError::Invalid(_) => Kind::GrammarInvalid,
                     };
-                    let _ = tx.blocking_send(Err(Status::invalid_argument(fixed)));
+                    let _ = tx.blocking_send(Err(kind.status()));
                 }
                 Err(e) => {
                     let _ =
@@ -748,8 +745,8 @@ mod tests {
             Err(status) => {
                 assert_eq!(status.code(), tonic::Code::InvalidArgument);
                 assert_eq!(
-                    status.message(),
-                    crate::cluster::client_errors::PROMPT_TOO_LONG
+                    crate::cluster::client_errors::Kind::of(&status),
+                    Some(crate::cluster::client_errors::Kind::PromptTooLong)
                 );
             }
             Ok(_) => panic!("a prompt over the context must be refused"),

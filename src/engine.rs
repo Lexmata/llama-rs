@@ -51,13 +51,24 @@ pub enum EngineError {
     #[error("Embedding error: {0}")]
     Embedding(#[from] crate::model::EmbeddingError),
 
-    /// The request's grammar cannot be served: it does not parse, or it
-    /// admits no next token. A property of the request, not an engine fault.
+    /// The request's grammar cannot be served. A property of the request,
+    /// not an engine fault.
     #[error("Grammar error: {0}")]
-    Grammar(String),
+    Grammar(GrammarError),
 
     #[error("Engine error: {0}")]
     Other(String),
+}
+
+/// Why a request's grammar cannot be served (see [`EngineError::Grammar`]).
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum GrammarError {
+    /// The grammar source does not parse.
+    #[error("invalid GBNF grammar: {0}")]
+    Invalid(String),
+    /// The grammar admits no next token.
+    #[error("the grammar admits no next token; generation cannot continue")]
+    DeadEnd,
 }
 
 /// Longest token span a single prefill forward processes. The fused CUDA
@@ -808,6 +819,10 @@ impl StopReason {
 struct DecodePolicy<'a> {
     stop_token_ids: &'a [u32],
     on_token: &'a mut dyn FnMut(u32) -> bool,
+    /// Partial UTF-8 bytes carried between tokens for the grammar's
+    /// recorder, so it sees the same byte-safe text the server paths do
+    /// (never a lossy one-token decode).
+    grammar_bytes: &'a mut Vec<u8>,
 }
 
 // ============================================================================
@@ -3089,9 +3104,7 @@ impl Engine {
                 if gs.exhausted_is_complete() {
                     return Ok(Some(StopReason::GrammarComplete));
                 }
-                return Err(EngineError::Grammar(
-                    "the grammar admits no next token; generation cannot continue".into(),
-                ));
+                return Err(EngineError::Grammar(GrammarError::DeadEnd));
             }
         }
         let next_token = sampler.sample(&logits, tokens);
@@ -3103,7 +3116,10 @@ impl Engine {
             return Ok(Some(StopReason::StopToken(next_token)));
         }
         if let Some(gs) = grammar.as_mut()
-            && let Ok(text) = self.tokenizer.decode(&[next_token])
+            && let Ok(text) = self
+                .tokenizer
+                .decode_token_streaming(next_token, policy.grammar_bytes)
+            && !text.is_empty()
         {
             gs.record_token(&text);
         }
@@ -3223,7 +3239,10 @@ impl Engine {
         let mut decode_error = None;
         // The streams' renderer: same stop, hold-back and end-of-text rules.
         let mut render = ReplyRenderer::default();
+        let mut grammar_bytes = Vec::new();
 
+        // Never decode past the context: the reply ends at its limit.
+        let max_tokens = max_tokens.min(self.config.max_seq_len.saturating_sub(tokens.len()));
         for _ in 0..max_tokens {
             let step = self.decode_step(
                 &mut ctx,
@@ -3233,6 +3252,7 @@ impl Engine {
                 &mut mask_scratch,
                 DecodePolicy {
                     stop_token_ids: &[],
+                    grammar_bytes: &mut grammar_bytes,
                     on_token: &mut |next_token| match render.push(
                         &self.tokenizer,
                         next_token,
@@ -3301,7 +3321,7 @@ impl Engine {
             )),
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
-                    .map_err(|e| EngineError::Grammar(format!("invalid GBNF grammar: {e}")))?;
+                    .map_err(|e| EngineError::Grammar(GrammarError::Invalid(e.to_string())))?;
                 Some(crate::sampling::grammar::GrammarSampler::new(
                     crate::sampling::grammar::Grammar::Gbnf(gram),
                     self.grammar_vocab(),
@@ -3325,8 +3345,15 @@ impl Engine {
         // top-of-loop check (its first iteration), exactly as the old inline
         // loop did -- including reporting `MaxTokens` for a zero-token budget.
         let mut mask_scratch: Vec<bool> = Vec::new();
+        let mut grammar_bytes = Vec::new();
         let mut reason = StopReason::MaxTokens;
-        for _ in 0..sampling.max_tokens {
+        // Never decode past the context: a routed request whose prompt
+        // nearly fills it ends with `MaxTokens` ("length"), exactly as the
+        // direct handler does, instead of a forward error.
+        let budget = sampling
+            .max_tokens
+            .min(self.config.max_seq_len.saturating_sub(all_tokens.len()));
+        for _ in 0..budget {
             if let Some(stop) = self.decode_step(
                 &mut ctx,
                 &mut sampler,
@@ -3336,6 +3363,7 @@ impl Engine {
                 DecodePolicy {
                     stop_token_ids: &sampling.stop_token_ids,
                     on_token: &mut on_token,
+                    grammar_bytes: &mut grammar_bytes,
                 },
             )? {
                 reason = stop;
@@ -3418,11 +3446,14 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
 }
 
 /// The one per-token render step, shared by `Engine::generate`,
-/// `render_reply` (`--mtp`/`--dspark`), `ChatEngine::chat_with_prefix` and
-/// both streams: byte-safe streaming decode (with partial UTF-8 kept across
-/// tokens) straight into the [`StopFilter`]'s buffer.
+/// `render_reply` (`--mtp`/`--dspark`), `ChatEngine::chat_with_prefix`, both
+/// engine streams, the OpenAI server handlers and the cluster gateway:
+/// byte-safe streaming decode (with partial UTF-8 kept across tokens)
+/// straight into the [`StopFilter`]'s buffer, stop-pattern hold-back, and the
+/// end-of-text tail (a character the text ended inside as U+FFFD; nothing
+/// after a stop pattern).
 #[derive(Default)]
-struct ReplyRenderer {
+pub(crate) struct ReplyRenderer {
     stop: StopFilter,
     pending: Vec<u8>,
 }
@@ -3432,17 +3463,36 @@ impl ReplyRenderer {
     /// `Ok(true)` when a stop pattern ended the text. On an undecodable token
     /// the filter is aborted (nothing it held is released) and the error
     /// returned for the caller to report.
-    fn push(
+    pub(crate) fn push(
         &mut self,
         tokenizer: &Tokenizer,
         token: u32,
         patterns: &[&str],
         out: &mut String,
     ) -> Result<bool, crate::tokenizer::TokenizerError> {
+        self.push_raw(tokenizer, token, patterns, out, None)
+    }
+
+    /// [`Self::push`] that also appends the token's own decoded text (before
+    /// any stop-pattern hold-back) to `raw`, for a grammar recorder or a
+    /// tool-call accumulator that must see every piece as it is decoded.
+    pub(crate) fn push_raw(
+        &mut self,
+        tokenizer: &Tokenizer,
+        token: u32,
+        patterns: &[&str],
+        out: &mut String,
+        raw: Option<&mut String>,
+    ) -> Result<bool, crate::tokenizer::TokenizerError> {
         // Decode straight into the filter's own buffer (no scratch copy).
         let pending = &mut self.pending;
         let result = self.stop.push_with(patterns, out, |buf| {
-            tokenizer.decode_token_streaming_into(token, pending, buf)
+            let start = buf.len();
+            tokenizer.decode_token_streaming_into(token, pending, buf)?;
+            if let Some(raw) = raw {
+                raw.push_str(&buf[start..]);
+            }
+            Ok(())
         });
         if result.is_err() {
             self.stop.abort();
@@ -3468,7 +3518,7 @@ impl ReplyRenderer {
 
     /// End of text: leftover bytes, then whatever the filter held back
     /// (nothing after a stop pattern or an error).
-    fn finish(&mut self, patterns: &[&str]) -> Option<String> {
+    pub(crate) fn finish(&mut self, patterns: &[&str]) -> Option<String> {
         self.stop.finish(&mut self.pending, patterns)
     }
 }

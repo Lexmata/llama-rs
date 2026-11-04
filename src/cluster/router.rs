@@ -131,6 +131,20 @@ async fn acquire_peer(
     (peers[i].clone(), permit)
 }
 
+/// Poll `peer` until it reports no generation in flight (or stops
+/// answering), bounded so a stuck peer cannot hold its slot forever.
+async fn wait_until_idle(peer: &dyn PeerTransport) {
+    const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    const LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    while tokio::time::Instant::now() < deadline {
+        match peer.status().await {
+            Ok(status) if status.in_flight > 0 => tokio::time::sleep(POLL).await,
+            _ => return,
+        }
+    }
+}
+
 impl Router {
     /// Build a gateway from a resolved config, a tokenizer and the
     /// checkpoint's chat configuration.
@@ -188,9 +202,9 @@ impl Router {
             .tokenizer
             .encode(&prompt, self.tokenizer.default_add_bos())?;
         if prompt_tokens.is_empty() {
-            return Err(ClusterError::Status(tonic::Status::invalid_argument(
-                crate::cluster::client_errors::EMPTY_PROMPT,
-            )));
+            return Err(ClusterError::Status(
+                crate::cluster::client_errors::Kind::EmptyPrompt.status(),
+            ));
         }
         let prompt_len = prompt_tokens.len();
 
@@ -227,44 +241,49 @@ impl Router {
             .collect();
 
         let start = self.rr.fetch_add(1, Ordering::Relaxed);
-        let peers = self.peers.clone();
-        let slots = self.slots.clone();
         let tokenizer = self.tokenizer.clone();
         let eog_ids = self.eog_ids.clone();
         let (tx, rx) = mpsc::channel(CHUNK_BUFFER);
 
+        // Take the first idle peer from the round-robin cursor (or the first
+        // to free up). Each permit guards one replica's single-sequence KV, so
+        // a second overlapping `Generate` on that peer cannot corrupt the
+        // first. The peer's acceptance is awaited here, before the stream is
+        // handed back: a refusal before any work (a prompt over its context,
+        // a busy or unreachable peer) is this call's `Err`, so the gateway
+        // answers it with a 4xx/502 instead of a committed 200.
+        let (peer, permit) = acquire_peer(&self.peers, &self.slots, start).await;
+        let mut stream = peer
+            .generate(proto::GenerateRequest {
+                token_ids: prompt_tokens,
+                sampling: Some(to_proto_sampling(&sampling)),
+                sequence_id: 0,
+                position: 0,
+            })
+            .await?;
+
         tokio::spawn(async move {
-            // Take the first idle peer, starting at the round-robin cursor;
-            // only when every peer is busy wait for the cursor's own. Each
-            // permit guards one replica's single-sequence KV, so a second
-            // overlapping `Generate` on that peer cannot corrupt the first.
-            let (peer, _permit) = acquire_peer(&peers, &slots, start).await;
-
-            let mut stream = match peer
-                .generate(proto::GenerateRequest {
-                    token_ids: prompt_tokens,
-                    sampling: Some(to_proto_sampling(&sampling)),
-                    sequence_id: 0,
-                    position: 0,
-                })
-                .await
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
-                }
-            };
-
             let stop_refs: Vec<&str> = stops.iter().map(String::as_str).collect();
-            let mut pending: Vec<u8> = Vec::new();
-            let mut leftover = String::new();
+            // The shared per-token renderer: byte-safe decode, stop hold-back
+            // and the end-of-text tail, exactly as the direct handlers.
+            let mut render = crate::engine::ReplyRenderer::default();
             let mut completion_tokens = 0usize;
             let mut finish_reason = "length".to_string();
             let mut first = true;
-            // A stop sequence (not an end id) ended the text.
-            let mut stop_sequence_hit = false;
+            // Send one delta (the reply's first text trimmed at the start),
+            // returning false when the consumer has hung up.
+            let send = |text: String, first: &mut bool| {
+                let text = if *first && !text.is_empty() {
+                    *first = false;
+                    text.trim_start().to_string()
+                } else {
+                    text
+                };
+                let tx = tx.clone();
+                async move { text.is_empty() || tx.send(Ok(ChatEvent::Delta(text))).await.is_ok() }
+            };
 
+            let mut hung_up = false;
             while let Some(item) = stream.next().await {
                 let chunk = match item {
                     Ok(c) => c,
@@ -285,8 +304,13 @@ impl Router {
                     finish_reason = "stop".to_string();
                     break;
                 }
-                let piece = match tokenizer.decode_token_streaming(chunk.token_id, &mut pending) {
-                    Ok(p) => p,
+                // Count every generated token before the stop check, matching
+                // the direct handlers: the token that *completes* a stop
+                // sequence is counted too, so the usage blocks agree.
+                completion_tokens += 1;
+                let mut out = String::new();
+                let stopped = match render.push(&tokenizer, chunk.token_id, &stop_refs, &mut out) {
+                    Ok(stopped) => stopped,
                     Err(e) => {
                         // Dropping the token silently would corrupt the text
                         // stream without a trace; surface it instead.
@@ -294,55 +318,32 @@ impl Router {
                         return;
                     }
                 };
-                // Count every generated token before the stop check, matching
-                // the direct streaming handler: the token that *completes* a
-                // stop sequence is counted too, so the two usage blocks agree.
-                // (A byte-fallback token can also decode to nothing until its
-                // continuation arrives; the direct handler counts it, so count
-                // it here too.)
-                completion_tokens += 1;
-                if piece.is_empty() {
-                    continue;
-                }
-
-                let mut buf = std::mem::take(&mut leftover);
-                buf.push_str(&piece);
-                let (emit_end, full_stop) = crate::server::stop_boundary(&buf, &stop_refs);
-                if emit_end > 0 {
-                    let mut text = buf[..emit_end].to_string();
-                    if first {
-                        first = false;
-                        text = text.trim_start().to_string();
-                    }
-                    if !text.is_empty() && tx.send(Ok(ChatEvent::Delta(text))).await.is_err() {
-                        return; // consumer hung up; dropping the peer stream cancels it
-                    }
-                }
-                if full_stop.is_some() {
-                    finish_reason = "stop".to_string();
-                    stop_sequence_hit = true;
-                    leftover.clear();
+                if !send(out, &mut first).await {
+                    hung_up = true;
                     break;
                 }
-                leftover = buf[emit_end..].to_string();
+                if stopped {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
             }
 
-            // Bytes of a character the stream ended inside come out as
-            // U+FFFD, as the direct paths do, never dropped — at an end id
-            // too; only a stop sequence already ended the text.
-            if !stop_sequence_hit {
-                leftover.push_str(&tokenizer.finish_streaming(&mut pending));
+            if hung_up {
+                // Dropping the stream cancels the peer's generation, but the
+                // peer notices only at its next token (possibly after a long
+                // prefill). Hold this peer's slot until it reports idle, so
+                // the next request routed here is not refused as busy.
+                drop(stream);
+                wait_until_idle(&*peer).await;
+                drop(permit);
+                return;
             }
-            // Flush a held-back tail that never became a stop sequence.
-            if !leftover.is_empty() {
-                let text = if first {
-                    leftover.trim_start().to_string()
-                } else {
-                    leftover
-                };
-                if !text.is_empty() {
-                    let _ = tx.send(Ok(ChatEvent::Delta(text))).await;
-                }
+            drop(permit);
+
+            // Held-back text and a character the stream ended inside (as
+            // U+FFFD); nothing after a stop sequence.
+            if let Some(rest) = render.finish(&stop_refs) {
+                let _ = send(rest, &mut first).await;
             }
 
             let _ = tx

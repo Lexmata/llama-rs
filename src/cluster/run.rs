@@ -450,7 +450,7 @@ fn sse_response(
                             &state.id,
                             "invalid_request_error",
                             "invalid_request",
-                            crate::cluster::client_errors::local_message(s.message()),
+                            crate::cluster::client_errors::local_message(&s),
                         ));
                         state.stage = SseStage::Draining;
                         return Some((
@@ -593,7 +593,7 @@ fn gateway_error(e: ClusterError) -> Response {
         ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => (
             axum::http::StatusCode::BAD_REQUEST,
             Json(ErrorResponse::new(
-                crate::cluster::client_errors::local_message(s.message()),
+                crate::cluster::client_errors::local_message(s),
                 "invalid_request_error",
             )),
         )
