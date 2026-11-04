@@ -1611,9 +1611,16 @@ impl Tokenizer {
             }
         }
 
+        // Without a configured BOS/EOS, use an id no token has rather than 0:
+        // rank 0 is a real byte token, and treating it as BOS/EOS would make
+        // it special on some paths (EOS checks, grammar) and text on others.
+        if eos_token_id.is_none() {
+            tracing::warn!("tiktoken tokenizer_config.json names no eos_token; no EOS id");
+        }
+        let has_bos = bos_token_id.is_some();
         let special_tokens = SpecialTokens {
-            bos_token_id: bos_token_id.unwrap_or(0),
-            eos_token_id: eos_token_id.unwrap_or(0),
+            bos_token_id: bos_token_id.unwrap_or(u32::MAX),
+            eos_token_id: eos_token_id.unwrap_or(u32::MAX),
             pad_token_id: None,
             unk_token_id: None,
         };
@@ -1625,7 +1632,7 @@ impl Tokenizer {
             merges: HashMap::new(),
             special_tokens,
             add_space_prefix: false,
-            has_explicit_bos: true,
+            has_explicit_bos: has_bos,
             tokenizer_type: TokenizerType::TikToken,
             vocab_size: max_id as usize,
             token_types: Vec::new(),
@@ -2871,7 +2878,6 @@ mod tests {
         assert_eq!(result, vec!["Hello", " world"]);
     }
 
-    /// TikToken loading: tiktoken.model + tokenizer_config.json specials.
     /// tiktoken decodes by the shared rule: a gap id is unknown on both the
     /// batch and streaming paths, and bytes split by a special token are
     /// finished at it, identically in batch and streaming.
@@ -2904,16 +2910,24 @@ mod tests {
             assert_eq!(tok.decode(ids).unwrap(), stream(ids).unwrap(), "{ids:?}");
         }
         assert_eq!(tok.decode(&[3, 4]).unwrap(), "\u{4E2D}");
-        assert_ne!(
+        // Exact text, so a change to the shared rule cannot pass silently.
+        assert_eq!(
             tok.decode(&[3, 100, 4]).unwrap(),
-            "\u{4E2D}",
-            "joined across a special"
+            "\u{FFFD}\u{FFFD}\u{FFFD}"
         );
+        assert_eq!(
+            tok.decode(&[5, 3, 100, 4, 5]).unwrap(),
+            "hi\u{FFFD}\u{FFFD}\u{FFFD}hi"
+        );
+        // Rank 0 ("h") is ordinary text: no BOS/EOS defaults to it.
+        assert!(!tok.is_special_token(0));
+        assert_eq!(tok.decode(&[0, 1]).unwrap(), "hi");
         // The gap id is unknown on both paths.
         assert!(tok.decode(&[5, 2]).is_err());
         assert!(tok.decode_token_streaming(2, &mut Vec::new()).is_err());
     }
 
+    /// TikToken loading: tiktoken.model + tokenizer_config.json specials.
     #[test]
     fn test_from_tiktoken_model() {
         let dir = tempfile::TempDir::new().unwrap();

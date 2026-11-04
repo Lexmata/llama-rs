@@ -217,21 +217,26 @@ impl TikTokenVocab {
             .map(Vec::as_slice)
     }
 
-    /// Plain concatenation of the tokens' bytes, specials skipped (tests
-    /// only; production decoding goes through `Tokenizer::decode`).
-    #[cfg(test)]
-    fn decode(&self, ids: &[u32]) -> TokenizerResult<String> {
-        let mut bytes = Vec::new();
+    /// Decode `ids` by the tokenizer's shared rule (the same text
+    /// `Tokenizer::decode` produces): bytes are joined into characters, a
+    /// special token ends any byte sequence before it (unfinished bytes there
+    /// become U+FFFD) and contributes no text, and a gap id is an error.
+    pub fn decode(&self, ids: &[u32]) -> TokenizerResult<String> {
+        let mut pending = Vec::new();
+        let mut text = String::new();
         for &id in ids {
             if self.id_to_special.contains_key(&id) {
+                super::drain_utf8_lossy_into(&mut pending, &mut text);
                 continue;
             }
             let tok = self.bytes_of(id).ok_or_else(|| {
                 TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {id}"))
             })?;
-            bytes.extend_from_slice(tok);
+            pending.extend_from_slice(tok);
+            super::flush_valid_utf8_into(&mut pending, &mut text);
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        super::drain_utf8_lossy_into(&mut pending, &mut text);
+        Ok(text)
     }
 }
 

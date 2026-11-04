@@ -3398,7 +3398,6 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
 struct ReplyRenderer {
     stop: StopFilter,
     pending: Vec<u8>,
-    scratch: String,
 }
 
 impl ReplyRenderer {
@@ -3413,19 +3412,26 @@ impl ReplyRenderer {
         patterns: &[&str],
         out: &mut String,
     ) -> Result<bool, crate::tokenizer::TokenizerError> {
-        self.scratch.clear();
-        match tokenizer.decode_token_streaming_into(token, &mut self.pending, &mut self.scratch) {
-            Ok(()) => Ok(self.stop.push_into(&self.scratch, patterns, out)),
-            Err(e) => {
-                self.stop.abort();
-                Err(e)
-            }
+        // Decode straight into the filter's own buffer (no scratch copy).
+        let pending = &mut self.pending;
+        let result = self.stop.push_with(patterns, out, |buf| {
+            tokenizer.decode_token_streaming_into(token, pending, buf)
+        });
+        if result.is_err() {
+            self.stop.abort();
         }
+        result
     }
 
-    /// Feed literal text (a reply prefix) through the filter.
-    fn push_text(&mut self, text: &str, patterns: &[&str], out: &mut String) -> bool {
-        self.stop.push_into(text, patterns, out)
+    /// A renderer whose text starts with `prefix` (the start of a chat
+    /// reply): the prefix goes through the stop filter like generated text,
+    /// so a stop pattern beginning in it and ending in generated text is
+    /// caught. Also returns whether a stop pattern inside the prefix already
+    /// ended the reply.
+    fn with_prefix(prefix: &str, patterns: &[&str], out: &mut String) -> (Self, bool) {
+        let mut render = Self::default();
+        let stopped = render.stop.push_into(prefix, patterns, out);
+        (render, stopped)
     }
 
     /// The stream failed: nothing held back is released.
@@ -3438,16 +3444,6 @@ impl ReplyRenderer {
     fn finish(&mut self, patterns: &[&str]) -> Option<String> {
         self.stop.finish(&mut self.pending, patterns)
     }
-}
-
-/// A renderer whose text starts with `prefix` (the start of a chat reply):
-/// the prefix goes through the stop filter like generated text, so a stop
-/// pattern beginning in it and ending in generated text is caught. Returns
-/// whether a stop pattern inside the prefix already ended the reply.
-fn seed_with_prefix(prefix: &str, patterns: &[&str], out: &mut String) -> (ReplyRenderer, bool) {
-    let mut render = ReplyRenderer::default();
-    let stopped = render.push_text(prefix, patterns, out);
-    (render, stopped)
 }
 
 /// Streamed text with stop-pattern handling shared by [`GenerationStream`]
@@ -3468,10 +3464,31 @@ struct StopFilter {
 impl StopFilter {
     /// Append `piece`; returns the text now safe to emit and whether a stop
     /// pattern ended the stream.
+    #[cfg(test)]
     fn push(&mut self, piece: &str, patterns: &[&str]) -> (String, bool) {
         let mut out = String::new();
         let stopped = self.push_into(piece, patterns, &mut out);
         (out, stopped)
+    }
+
+    /// Like [`Self::push_into`], with the new text written straight into the
+    /// filter's buffer by `write` (a decoder), avoiding an intermediate copy.
+    /// A `write` error leaves the buffer as it was and is returned.
+    fn push_with<E>(
+        &mut self,
+        patterns: &[&str],
+        out: &mut String,
+        write: impl FnOnce(&mut String) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if self.stopped {
+            return Ok(true);
+        }
+        let prev = self.text.len();
+        if let Err(e) = write(&mut self.text) {
+            self.text.truncate(prev);
+            return Err(e);
+        }
+        Ok(self.release(prev, patterns, out))
     }
 
     /// [`Self::push`] appending the releasable text to `out` in place (no
@@ -3482,9 +3499,15 @@ impl StopFilter {
         if self.stopped {
             return true;
         }
-        let max_len = *self.max_len.get_or_insert_with(|| max_stop_len(patterns));
         let prev = self.text.len();
         self.text.push_str(piece);
+        self.release(prev, patterns, out)
+    }
+
+    /// After text was appended at `prev`: stop at a pattern involving the new
+    /// text, or release what can no longer start one; trims the buffer.
+    fn release(&mut self, prev: usize, patterns: &[&str], out: &mut String) -> bool {
+        let max_len = *self.max_len.get_or_insert_with(|| max_stop_len(patterns));
         if let Some(idx) = earliest_stop_within(&self.text, prev, patterns, max_len) {
             out.push_str(&self.text[self.emitted..idx.max(self.emitted)]);
             self.emitted = self.text.len();
@@ -3519,8 +3542,7 @@ impl StopFilter {
         let mut out = String::new();
         if !pending.is_empty() {
             let tail = String::from_utf8_lossy(&std::mem::take(pending)).into_owned();
-            let (emit, stopped) = self.push(&tail, patterns);
-            out.push_str(&emit);
+            let stopped = self.push_into(&tail, patterns, &mut out);
             if stopped {
                 return (!out.is_empty()).then_some(out);
             }
@@ -3814,7 +3836,8 @@ impl ChatEngine {
         // The same renderer the streams use, so stop patterns, held-back
         // prefixes, leftover bytes and decode errors end every path alike.
         let patterns = self.engine.chat_template.stop_patterns();
-        let (mut render, prefix_stopped) = seed_with_prefix(prefix, patterns, &mut response_text);
+        let (mut render, prefix_stopped) =
+            ReplyRenderer::with_prefix(prefix, patterns, &mut response_text);
         if prefix_stopped {
             return Ok(self.finish_turn(response_text));
         }
@@ -3872,7 +3895,7 @@ impl ChatEngine {
         // The same seeding the generating path uses.
         let patterns = self.engine.chat_template.stop_patterns();
         let mut text = String::new();
-        let (mut render, stopped) = seed_with_prefix(prefix, patterns, &mut text);
+        let (mut render, stopped) = ReplyRenderer::with_prefix(prefix, patterns, &mut text);
         if !stopped && let Some(rest) = render.finish(patterns) {
             text.push_str(&rest);
         }
@@ -4177,7 +4200,8 @@ impl<'a> Iterator for ChatStream<'a> {
                     }
                     self.remaining -= 1;
                     if out.is_empty() {
-                        // Held back as a possible stop-pattern prefix.
+                        // Pending bytes, or held back as a possible
+                        // stop-pattern prefix.
                         continue;
                     }
                     Some(Ok(out))
