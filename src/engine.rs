@@ -2499,23 +2499,18 @@ impl Engine {
         Ok(trimmed.trim().to_string())
     }
 
-    /// Generate text from a prompt.
+    /// Create an [`InferenceContext`] for this engine's model, honouring the
+    /// configured KV cache type.
     ///
-    /// The prompt is automatically wrapped with the detected chat template
-    /// unless it already contains chat formatting tokens.
-    ///
-    /// Create an InferenceContext respecting the configured KV cache type.
+    /// Always the model's own context, so model-specific state (recurrent,
+    /// MLA, V4/V4.1, Qwen4Exp, a device engine's or a shard cluster's no-KV
+    /// context) is never lost; a TurboQuant cache is attached only where the
+    /// context is on the generic KV path (see
+    /// [`InferenceContext::with_turboquant`]).
     pub fn create_inference_context(&self) -> InferenceContext {
-        // Always the model's own context, so model-specific state (recurrent,
-        // MLA, V4/V4.1, Qwen4Exp) is never lost. A TurboQuant cache is added
-        // only for a model that reads the host KV cache on the generic path;
-        // a device engine, a sharded model or Qwen4Exp keeps its attention
-        // state elsewhere and gets its own no-KV context unchanged.
-        let ctx = self.model.create_context(self.backend.clone());
-        if !self.model.uses_host_kv_cache() {
-            return ctx;
-        }
-        ctx.with_turboquant(&self.config, self.engine_config.kv_cache_type)
+        self.model
+            .create_context(self.backend.clone())
+            .with_turboquant(&self.config, self.engine_config.kv_cache_type)
     }
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`

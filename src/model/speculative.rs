@@ -106,19 +106,18 @@ impl SpeculativeStats {
     }
 }
 
-/// Refuse a model whose KV lives outside the host context. Draft/verify
-/// rollback here rewinds `ctx.position` and `ctx.kv_cache.seq_len`; a device
-/// engine (CUDA, Metal, ...) or a sharded model cannot be rewound that way,
-/// so verification would run over the rejected draft tokens' KV. Those
-/// models speculate through [`Model::mtp_generate`] instead.
-fn require_host_kv(model: &dyn Model, role: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if model.uses_host_kv_cache() {
+/// Refuse a model that draft rollback cannot rewind. Rollback here moves
+/// `ctx.position` and `ctx.kv_cache.seq_len` back, which undoes a forward
+/// only when the generic host KV cache is the model's sole per-sequence
+/// state ([`Model::supports_speculative_rollback`]).
+fn require_rollback(model: &dyn Model, role: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if model.supports_speculative_rollback() {
         Ok(())
     } else {
         Err(format!(
-            "speculative decoding needs a {role} model whose KV cache is the host \
-             context's ({:?} keeps its KV on the device or on shards); use \
-             Model::mtp_generate for it",
+            "speculative decoding cannot use this {role} model ({:?}): its sequence \
+             state (recurrent, MLA/V4, device or sharded KV) is not rewound by \
+             resetting the context position",
             model.architecture()
         )
         .into())
@@ -180,8 +179,8 @@ impl SpeculativeDecoder {
         max_tokens: usize,
         eos_token: u32,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-        require_host_kv(draft_model, "draft")?;
-        require_host_kv(target_model, "target")?;
+        require_rollback(draft_model, "draft")?;
+        require_rollback(target_model, "target")?;
         let context_limit = draft_model
             .config()
             .max_seq_len
@@ -190,6 +189,8 @@ impl SpeculativeDecoder {
         let mut generated = 0;
 
         while generated < max_tokens {
+            // Invariant: at the top of a round `draft_ctx` holds every
+            // committed token except the last, which the round feeds first.
             // Step 1: Generate K speculative tokens with draft model
             let mut draft_tokens = Vec::with_capacity(self.config.num_speculative);
             let mut draft_probs = Vec::with_capacity(self.config.num_speculative);
@@ -300,8 +301,20 @@ impl SpeculativeDecoder {
 
             self.stats.batches += 1;
 
-            // Sync KV caches (in practice, draft cache would need to be aligned with target)
-            // This is simplified - full implementation would manage cache states more carefully
+            // Restore the invariant for the next round: the draft context
+            // holds every committed token but the last. It consumed this
+            // round's first input and the drafts before the last one, which
+            // agree with `output_tokens` up to the first rejection, so rewind
+            // past rejected drafts, or feed whatever committed tokens it has
+            // not seen (the last accepted draft when all were accepted).
+            let keep = output_tokens.len() - 1;
+            if draft_ctx.position > keep {
+                draft_ctx.position = keep;
+                draft_ctx.kv_cache.seq_len = keep;
+            } else if draft_ctx.position < keep {
+                let missing = output_tokens[draft_ctx.position..keep].to_vec();
+                draft_model.forward(&missing, draft_ctx)?;
+            }
         }
 
         Ok(output_tokens)
@@ -333,7 +346,7 @@ impl SpeculativeDecoder {
         eos_token: u32,
         draft_layers: usize,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-        require_host_kv(model, "model")?;
+        require_rollback(model, "model")?;
         let mut output_tokens = input_tokens.to_vec();
         let mut generated = 0;
 
@@ -785,8 +798,8 @@ mod tests {
     use crate::sampling::SamplerConfig;
     use crate::tensor::DType;
 
-    /// A model whose KV is not the host context's (a device engine or a
-    /// sharded model). Its forward must never run under speculation.
+    /// A model whose sequence state rollback cannot rewind. Its forward must
+    /// never run under speculation.
     struct DeviceKvModel(ModelConfig);
     impl Model for DeviceKvModel {
         fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
@@ -798,8 +811,90 @@ mod tests {
         fn architecture(&self) -> crate::model::Architecture {
             crate::model::Architecture::Llama
         }
-        fn uses_host_kv_cache(&self) -> bool {
+        fn supports_speculative_rollback(&self) -> bool {
             false
+        }
+    }
+
+    /// A rewindable model with fixed logits: `favored` gets `high`, every
+    /// other token 0. Its forward only advances the context, like a host
+    /// KV cache would.
+    struct FixedLogits {
+        config: ModelConfig,
+        favored: usize,
+        high: f32,
+    }
+    impl Model for FixedLogits {
+        fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+            ctx.position += tokens.len();
+            ctx.kv_cache.seq_len = ctx.position;
+            let mut logits = vec![0.0f32; self.config.vocab_size];
+            logits[self.favored] = self.high;
+            Ok(Tensor::from_f32(&logits, vec![self.config.vocab_size])?)
+        }
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+        fn architecture(&self) -> crate::model::Architecture {
+            crate::model::Architecture::Llama
+        }
+        fn supports_speculative_rollback(&self) -> bool {
+            true
+        }
+    }
+
+    /// After `generate`, the draft context holds every committed token but
+    /// the last, whether drafts were all accepted or rejected each round.
+    #[test]
+    fn draft_context_tracks_the_committed_sequence() {
+        let config = ModelConfig {
+            max_seq_len: 256,
+            vocab_size: 4,
+            ..Default::default()
+        };
+        let draft = FixedLogits {
+            config: config.clone(),
+            favored: 1,
+            high: 10.0,
+        };
+        let backend: std::sync::Arc<dyn crate::backend::Backend> =
+            std::sync::Arc::from(crate::backend::default_backend());
+        // Identical target: every draft is accepted. Opposed target (the
+        // draft's token nearly impossible): every first draft is rejected.
+        for (target_favored, target_high) in [(1, 10.0), (2, 30.0)] {
+            let target = FixedLogits {
+                config: config.clone(),
+                favored: target_favored,
+                high: target_high,
+            };
+            let prompt = [3u32, 0, 3];
+            let mut draft_ctx = InferenceContext::new_no_kv(&config, backend.clone());
+            let mut target_ctx = InferenceContext::new_no_kv(&config, backend.clone());
+            // Both contexts start holding the prompt but its last token.
+            draft_ctx.position = prompt.len() - 1;
+            target_ctx.position = prompt.len() - 1;
+            let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
+            let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
+            let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
+            let out = dec
+                .generate(
+                    &draft,
+                    &target,
+                    &mut draft_ctx,
+                    &mut target_ctx,
+                    &mut ds,
+                    &mut ts,
+                    &prompt,
+                    12,
+                    u32::MAX,
+                )
+                .unwrap();
+            assert!(out.len() > prompt.len());
+            assert_eq!(
+                draft_ctx.position,
+                out.len() - 1,
+                "target favours {target_favored}: draft context drifted from the output"
+            );
         }
     }
 
@@ -820,7 +915,7 @@ mod tests {
         let err = dec
             .generate_self_speculative(&model, &mut ctx, &mut s1, &mut s2, &[1], 4, 0, 1)
             .unwrap_err();
-        assert!(err.to_string().contains("mtp_generate"), "{err}");
+        assert!(err.to_string().contains("this model model"), "{err}");
         let err = dec
             .generate(
                 &model,

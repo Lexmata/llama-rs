@@ -622,12 +622,6 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
             .unwrap_or_else(|| crate::model::InferenceContext::new_no_kv(&self.config, backend))
     }
 
-    /// Always `false`: a wrapped engine keeps its KV on the device and only
-    /// ever sees token ids, never the host context.
-    fn uses_host_kv_cache(&self) -> bool {
-        false
-    }
-
     /// Delegates to the wrapped `GpuInference`'s VRAM cache counters (see
     /// `GpuInference::vram_cache_stats`), so `Engine::vram_cache_stats` can
     /// reach them through the `dyn Model` handle without downcasting.
@@ -730,7 +724,7 @@ mod tests {
             config,
             crate::model::Architecture::Llama,
         );
-        assert!(!w.uses_host_kv_cache());
+        assert!(!w.supports_speculative_rollback());
         let ctx = w.create_context(std::sync::Arc::from(crate::backend::default_backend()));
         assert!(ctx.kv_cache.k_cache.is_empty() && ctx.kv_cache.v_cache.is_empty());
     }

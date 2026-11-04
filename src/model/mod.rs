@@ -687,10 +687,10 @@ impl InferenceContext {
 
     /// Attach a TurboQuant KV cache for `cache_type` (no-op for `F32`).
     ///
-    /// Only a context on the generic KV path gets one: a context carrying
-    /// MLA, V4/V4.1 or Qwen4Exp attention state, or with no generic KV
-    /// layers at all, is returned unchanged, since its model never reads
-    /// `kv_cache`. The TurboQuant cache stores keys and values with one
+    /// Only a context on the plain generic KV path gets one: a context
+    /// carrying recurrent, MLA, V4/V4.1 or Qwen4Exp state, or with no
+    /// generic KV layers at all (a device engine's or a shard cluster's), is
+    /// returned unchanged. The TurboQuant cache stores keys and values with one
     /// head width, so a model whose value heads differ from its key heads
     /// keeps the f32 cache alone.
     pub fn with_turboquant(mut self, config: &ModelConfig, cache_type: KVCacheType) -> Self {
@@ -698,6 +698,7 @@ impl InferenceContext {
             return self;
         };
         let generic_kv = self.kv_cache.num_layers > 0
+            && self.recurrent_state.is_none()
             && self.mla_cache.is_none()
             && self.mla_v4_cache.is_none()
             && self.v41_cache.is_none()
@@ -880,12 +881,14 @@ pub trait Model: Send + Sync {
         InferenceContext::new(self.config(), backend)
     }
 
-    /// Whether this model's forward reads `ctx.kv_cache`. `false` for
-    /// engines that keep attention state elsewhere (a fused GPU engine's
-    /// VRAM caches); callers must then use [`Self::create_context`] rather
-    /// than build a host cache (generic or TurboQuant) nothing reads.
-    fn uses_host_kv_cache(&self) -> bool {
-        true
+    /// Whether rewinding `ctx.position` and `ctx.kv_cache.seq_len` fully
+    /// undoes a forward over tokens past that point, i.e. the generic host
+    /// KV cache is the model's only per-sequence state. Speculative decoding
+    /// rolls drafts back exactly that way, so it refuses models that return
+    /// `false` (the default): MLA/V4 caches, recurrent (DeltaNet/SSM) state,
+    /// device-side KV and sharded KV are not rewound by it.
+    fn supports_speculative_rollback(&self) -> bool {
+        false
     }
 
     /// Release whatever per-sequence state this model keeps OUTSIDE `ctx` for
@@ -1041,8 +1044,8 @@ mod tests {
         assert_eq!(kv_cache_bytes(&config, &[true, false, true]), allocated);
     }
 
-    /// TurboQuant attaches to a generic-KV context (recurrent state kept)
-    /// and leaves a no-KV or mismatched-width context alone.
+    /// TurboQuant attaches only to a plain generic-KV context; recurrent,
+    /// no-KV and mismatched-width contexts are left as built.
     #[test]
     fn with_turboquant_keeps_model_state_and_skips_non_generic_contexts() {
         let tq = KVCacheType::TurboQuantMSE { bits: 3 };
@@ -1062,11 +1065,13 @@ mod tests {
             &tiny_deltanet_recurrent_config(),
         )
         .with_turboquant(&config, tq);
-        assert!(ctx.tq_cache.is_some());
+        assert!(ctx.tq_cache.is_none(), "hybrid contexts keep the f32 cache");
         assert!(
             ctx.recurrent_state.is_some(),
             "recurrent state must survive"
         );
+        let ctx = InferenceContext::new(&config, backend()).with_turboquant(&config, tq);
+        assert!(ctx.tq_cache.is_some());
         let ctx = InferenceContext::new_no_kv(&config, backend()).with_turboquant(&config, tq);
         assert!(ctx.tq_cache.is_none(), "no generic KV, nothing to quantize");
         let wide_v = ModelConfig {

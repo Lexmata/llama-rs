@@ -4492,11 +4492,6 @@ impl Model for Qwen4ExpModel {
         Architecture::Qwen4Exp
     }
 
-    /// Attention state lives in `Qwen4ExpState`; `ctx.kv_cache` is never read.
-    fn uses_host_kv_cache(&self) -> bool {
-        false
-    }
-
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         match &self.recurrent_config {
             // `no_kv`: Qwen4Exp keeps its QSA indexer keys in `Qwen4ExpState`

@@ -1124,11 +1124,11 @@ impl SpeculativeBackend for CpuMtpDriver<'_> {
 
 impl Model for DeepSeekModel {
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        // The standard kv_cache stays unused (MLA K/V head dims differ);
-        // attention state lives in the context's mla_cache instead.
+        // The standard kv_cache is never read (MLA K/V head dims differ), so
+        // it is left unallocated; attention state lives in mla_cache.
         // `create_mla_cache` (not a bare `MlaKvCache::new`) so any loaded
         // DSA indexer's key cache gets allocated too.
-        let mut ctx = InferenceContext::new(&self.config, backend);
+        let mut ctx = InferenceContext::new_no_kv(&self.config, backend);
         ctx.mla_cache = Some(self.create_mla_cache());
         ctx
     }

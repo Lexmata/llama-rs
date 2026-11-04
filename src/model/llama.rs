@@ -825,6 +825,12 @@ impl LlamaModel {
 }
 
 impl Model for LlamaModel {
+    /// Only a model without recurrent layers: DeltaNet/SSM state is not
+    /// rewound by moving `ctx.position` back.
+    fn supports_speculative_rollback(&self) -> bool {
+        self.recurrent_config.is_none()
+    }
+
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         self.create_context(backend)
     }

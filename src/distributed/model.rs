@@ -320,11 +320,6 @@ impl Model for DistributedModel {
         self.empty_context(backend)
     }
 
-    /// The shards hold the KV; the coordinator's context has none.
-    fn uses_host_kv_cache(&self) -> bool {
-        false
-    }
-
     fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let hidden = self.run_pipeline(tokens, ctx)?;
         self.compute_logits(&hidden, ctx.backend.as_ref())

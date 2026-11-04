@@ -900,6 +900,23 @@ impl ModelConfig {
                         reader.num_kv_heads, reader.head_dim, owner.num_kv_heads, owner.head_dim
                     ));
                 }
+                // Cached keys are stored rotated, so the reader must share the
+                // owner's attention type and RoPE.
+                if reader.layer_type != owner.layer_type
+                    || reader.rope_dims != owner.rope_dims
+                    || reader.rope_freq_base != owner.rope_freq_base
+                {
+                    return Err(format!(
+                        "kv_source_layer[{i}] = {src}: layer {i} ({:?}, rope base {}, {} dims) \
+                         cannot read keys cached by layer {src} ({:?}, rope base {}, {} dims)",
+                        reader.layer_type,
+                        reader.rope_freq_base,
+                        reader.rope_dims,
+                        owner.layer_type,
+                        owner.rope_freq_base,
+                        owner.rope_dims
+                    ));
+                }
             }
         }
         Ok(())
@@ -1618,6 +1635,25 @@ mod tests {
             cfg.validate_kv_source_layer()
                 .unwrap_err()
                 .contains("kv_source_layer[2] = 0")
+        );
+        // Same geometry but a different RoPE base: the cached keys were
+        // rotated for the owner, so the reader cannot share them.
+        let mut other_rope = layer(2, 8);
+        other_rope.rope_freq_base = 1_000_000.0;
+        cfg.attention_layer_configs = Some(vec![layer(2, 8), other_rope, layer(1, 4), layer(2, 8)]);
+        cfg.kv_source_layer = Some(vec![0, 0, 2, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("rope base")
+        );
+        let mut sliding = layer(2, 8);
+        sliding.layer_type = AttentionLayerType::Sliding;
+        cfg.attention_layer_configs = Some(vec![layer(2, 8), layer(2, 8), layer(1, 4), sliding]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("Sliding")
         );
         cfg.attention_layer_configs = Some(vec![layer(2, 8); 3]);
         cfg.kv_source_layer = Some(vec![0, 1, 2, 3]);
