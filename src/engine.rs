@@ -3127,7 +3127,7 @@ impl Engine {
         if self.engine_config.use_mtp {
             if !self.sampler_config.is_greedy() {
                 tracing::warn!(
-                    "--mtp requires greedy decoding (temperature 0); \
+                    "--mtp requires greedy decoding (temperature 0 or top-k 1, Mirostat off); \
                      running plain decode"
                 );
             } else {
@@ -3166,7 +3166,7 @@ impl Engine {
         if self.engine_config.use_dspark {
             if !self.sampler_config.is_greedy() {
                 tracing::warn!(
-                    "--dspark requires greedy decoding (temperature 0); \
+                    "--dspark requires greedy decoding (temperature 0 or top-k 1, Mirostat off); \
                      running plain decode"
                 );
             } else {
@@ -3717,6 +3717,8 @@ impl ChatEngine {
             .sample(&prefill_logits, &self.conversation_tokens);
 
         if first_token == eos_id {
+            // Not committed to the conversation: no penalty for later turns.
+            self.sampler.forget(first_token);
             self.is_first_turn = false;
             return Ok(response_text);
         }
@@ -3752,6 +3754,7 @@ impl ChatEngine {
             let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
 
             if next_token == eos_id {
+                self.sampler.forget(next_token);
                 break;
             }
 
@@ -3836,6 +3839,8 @@ impl ChatEngine {
                 tracing::warn!("Context full, resetting conversation");
                 self.conversation_tokens.clear();
                 self.ctx.reset();
+                // The penalties described the dropped history.
+                self.sampler.reset();
             } else {
                 tracing::info!("Trimming {} tokens from context", excess);
                 self.conversation_tokens = self.conversation_tokens[excess..].to_vec();
@@ -3920,6 +3925,9 @@ impl<'a> Iterator for ChatStream<'a> {
                 .special_tokens
                 .eos_token_id
         {
+            // The EOS ends the turn without joining the conversation, so it
+            // must not carry a penalty into the next one.
+            self.chat_engine.sampler.forget(next_token);
             self.done = true;
             return None;
         }
@@ -5262,14 +5270,7 @@ mod tests {
                 &fed[fed.len() - 1..]
             };
             let logits = engine.model().forward(input, &mut ctx).unwrap();
-            let next = logits
-                .as_f32()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap();
+            let next = crate::sampling::argmax(logits.as_f32().unwrap()).unwrap() as u32;
             if next == engine.tokenizer().special_tokens.eos_token_id {
                 break;
             }

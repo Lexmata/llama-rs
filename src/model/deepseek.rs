@@ -2380,12 +2380,7 @@ mod tests {
                 .unwrap();
             for _ in 0..6 {
                 let l = logits.as_f32().unwrap();
-                let t = l
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                let t = crate::sampling::argmax(l).unwrap() as u32;
                 plain.push(t);
                 logits = model
                     .forward_with_mla_cache(&[t], &mut cache, &backend)
@@ -2461,12 +2456,7 @@ mod tests {
                 .unwrap();
             for _ in 0..6 {
                 let l = logits.as_f32().unwrap();
-                let t = l
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                let t = crate::sampling::argmax(l).unwrap() as u32;
                 plain2.push(t);
                 logits = model2
                     .forward_with_mla_cache(&[t], &mut cache, &backend)

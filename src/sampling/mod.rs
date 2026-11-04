@@ -207,10 +207,12 @@ impl Sampler {
     pub fn sample(&mut self, logits: &Tensor, recent_tokens: &[u32]) -> u32 {
         let logits_data = logits.as_f32().expect("Logits must be F32");
         let vocab_size = logits_data.len();
-        // Nothing to choose from (a degenerate head): token 0, uncounted,
-        // rather than an underflowing index, and say so.
+        // Nothing to choose from (a degenerate head): token 0 rather than an
+        // underflowing index, and say so. It is counted like any pick, so a
+        // caller's `forget` stays balanced.
         if vocab_size == 0 {
             tracing::error!("Sampler::sample got an empty logits row; returning token 0");
+            self.count_token(0);
             return 0;
         }
 
@@ -219,8 +221,12 @@ impl Sampler {
         // top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         // eprintln!("Top 5 logits: {:?}", &top5[..5.min(top5.len())]);
 
-        // Copy logits to work with
-        let mut probs: Vec<f32> = logits_data.to_vec();
+        // Copy logits to work with. A NaN logit can never be picked (and
+        // cannot poison the softmax of every other one) on any path.
+        let mut probs: Vec<f32> = logits_data
+            .iter()
+            .map(|&l| if l.is_nan() { f32::NEG_INFINITY } else { l })
+            .collect();
 
         // Apply repetition penalty
         if self.config.repeat_penalty != 1.0 {
@@ -545,9 +551,10 @@ impl Sampler {
         }
     }
 
-    /// Undo the count of a sampled token that was not committed to the
-    /// sequence (an end-of-turn EOS the caller drops), so it does not carry a
-    /// frequency/presence penalty into later turns.
+    /// Undo the frequency/presence count of a sampled token that was not
+    /// committed to the sequence (an end-of-turn EOS the caller drops), so it
+    /// does not carry a penalty into later turns. Only the count is undone:
+    /// the RNG draw and any Mirostat `mu` update of that sample remain.
     pub fn forget(&mut self, token: u32) {
         if let Some(count) = self.token_counts.get_mut(token as usize) {
             *count = count.saturating_sub(1);

@@ -5123,8 +5123,9 @@ impl DeepSeekV41Model {
             if bonus == eos_token {
                 break;
             }
-            if !emitted_bonus {
-                // Max tokens reached: the cache state no longer matters.
+            if !emitted_bonus || generated.len() >= max_tokens {
+                // Max tokens reached: the cache state no longer matters, so
+                // skip the commit forward and the next sample.
                 break;
             }
             // Commit the emitted mainstream `[next, d_1..d_k, bonus]`
@@ -6355,13 +6356,7 @@ mod tests {
             max_abs_diff < 1e-3,
             "fused vs CPU logits must agree within 1e-3, max diff {max_abs_diff}"
         );
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap()
-        };
+        let argmax = |v: &[f32]| crate::sampling::argmax(v).unwrap();
         assert_eq!(
             argmax(&fused_logits),
             argmax(&cpu_logits),

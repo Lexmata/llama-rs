@@ -1987,13 +1987,7 @@ mod tests {
         );
 
         // Argmax parity (the decode-relevant invariant) stated explicitly.
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap()
-        };
+        let argmax = |v: &[f32]| crate::sampling::argmax(v).unwrap();
         assert_eq!(
             argmax(&fused_logits),
             argmax(&cpu_logits),
