@@ -197,8 +197,9 @@ impl SpeculativeDecoder {
     /// Both contexts must hold `input_tokens` except its last token
     /// (`position == input_tokens.len() - 1`): each round feeds the last
     /// committed token first. Generation stops after `max_tokens` new
-    /// tokens or at the first committed `eos_token`. On `Ok`, both contexts
-    /// again hold the output except its last token, so a later call can
+    /// tokens or at the first committed `eos_token`. On `Ok`, the target
+    /// context again holds the output except its last token, and so does the
+    /// draft context unless drafting stopped (see below), so a later call can
     /// continue from it; after an `Err` their state is unspecified.
     ///
     /// The draft vocabulary may be smaller than the target's (same-tokenizer
@@ -207,7 +208,7 @@ impl SpeculativeDecoder {
     /// embed, or when the draft's context length is reached; the target then
     /// decodes the rest alone (up to its own context length, counted in
     /// [`SpeculativeStats::target_only_tokens`]) and the draft context is
-    /// left where it stopped.
+    /// left where drafting stopped (at most at its own context limit).
     ///
     /// # Errors
     /// A model that does not [`Model::supports_speculative_rollback`], an
@@ -307,13 +308,15 @@ impl SpeculativeDecoder {
                 eos_token,
             )?;
 
+            // A target-only id ends drafting, and the draft context cannot
+            // take it, so it is not resynced. Reaching the draft's context
+            // limit is handled at the top of the next round: the resync below
+            // still positions the draft (it can hold `len - 1` tokens).
             if draft_usable
-                && (output_tokens.len() >= draft_limit
-                    || output_tokens[committed_from..]
-                        .iter()
-                        .any(|&t| (t as usize) >= draft_vocab))
+                && output_tokens[committed_from..]
+                    .iter()
+                    .any(|&t| (t as usize) >= draft_vocab)
             {
-                // No further draft round: skip the resync below too.
                 draft_usable = false;
             }
 
@@ -324,7 +327,7 @@ impl SpeculativeDecoder {
             // `output_tokens` up to the first mismatch, so rewind past the
             // rejected drafts, or feed the committed tokens it has not seen
             // (the last draft when all were accepted).
-            if draft_usable {
+            if draft_usable && output_tokens.len() - 1 <= draft_limit {
                 let keep = output_tokens.len() - 1;
                 if draft_ctx.position > keep {
                     draft_ctx.rewind_to(keep);
@@ -520,7 +523,8 @@ impl SpeculativeDecoder {
         // Counted here and folded into `self.stats` only once the verify
         // succeeded, so a failed round leaves the stats consistent.
         let (mut accepted, mut rejected) = (0usize, 0usize);
-        target.forward_verify(&inputs, ctx, &mut |logits| {
+        let (len_before, generated_before) = (output_tokens.len(), *generated);
+        let verified = target.forward_verify(&inputs, ctx, &mut |logits| {
             let i = step;
             step += 1;
             let token = sampler.sample(logits, output_tokens);
@@ -537,7 +541,14 @@ impl SpeculativeDecoder {
                 return false;
             }
             matched && *generated < max_tokens
-        })?;
+        });
+        if let Err(e) = verified {
+            // Undo this round's commits so the output, the budget and the
+            // stats agree with each other after the error.
+            output_tokens.truncate(len_before);
+            *generated = generated_before;
+            return Err(e.into());
+        }
         // Every verify must commit at least the first position; a model that
         // returned without handing over logits would otherwise repeat the
         // same round forever.
@@ -747,7 +758,7 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
         // Draft t+2 from (hidden@next's predecessor, emb(next)).
         let draft_start = std::time::Instant::now();
         let draft_logits = driver.draft(&hidden, next)?;
-        let draft = argmax_logit(&draft_logits, sampler.vocab_size())?;
+        let draft = argmax_logit(&draft_logits, 0)?;
         stats.draft_time += draft_start.elapsed();
         stats.drafted += 1;
 

@@ -768,7 +768,7 @@ impl InferenceContext {
         }
         if config.key_length != config.value_length {
             return Some(
-                "TurboQuant KV cache needs key_length == value_length; using the f32 cache",
+                "TurboQuant KV cache needs key_length == value_length; using the generic cache",
             );
         }
         None

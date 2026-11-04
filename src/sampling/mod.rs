@@ -146,11 +146,6 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// The vocabulary this sampler picks from (logits past it are ignored).
-    pub fn vocab_size(&self) -> usize {
-        self.token_counts.len()
-    }
-
     /// Create a new sampler
     pub fn new(config: SamplerConfig, vocab_size: usize) -> Self {
         let rng = match config.seed {
@@ -192,14 +187,6 @@ impl Sampler {
     /// Selected token ID
     pub fn sample(&mut self, logits: &Tensor, recent_tokens: &[u32]) -> u32 {
         let logits_data = logits.as_f32().expect("Logits must be F32");
-        // Only the sampler's vocabulary: an LM head padded past it must not
-        // yield an id the model cannot embed (or index `token_counts` past
-        // its end).
-        let limit = match self.token_counts.len() {
-            0 => logits_data.len(),
-            n => n.min(logits_data.len()),
-        };
-        let logits_data = &logits_data[..limit];
         let vocab_size = logits_data.len();
 
         // Debug: show top 5 tokens before sampling
@@ -276,7 +263,7 @@ impl Sampler {
                     break;
                 }
             }
-            self.token_counts[chosen] += 1;
+            self.count_token(chosen);
             return chosen as u32;
         }
 
@@ -353,14 +340,14 @@ impl Sampler {
             cumsum += probs[i];
             if r < cumsum {
                 let token_id = i as u32;
-                self.token_counts[i] += 1;
+                self.count_token(i);
                 return token_id;
             }
         }
 
         // Fallback to last token in filtered set
         let token_id = *indices.last().unwrap() as u32;
-        self.token_counts[token_id as usize] += 1;
+        self.count_token(token_id as usize);
         token_id
     }
 
@@ -509,7 +496,7 @@ impl Sampler {
         // Clamp mu to reasonable bounds
         self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
 
-        self.token_counts[token_id] += 1;
+        self.count_token(token_id);
         token_id as u32
     }
 
@@ -534,14 +521,27 @@ impl Sampler {
         }
     }
 
+    /// Count a sampled token for the frequency/presence penalties. The
+    /// counts grow to fit: logits may be wider than the `vocab_size` the
+    /// sampler was built with (an LM head padded past metadata that is
+    /// stale or defaulted), and every logit stays sampleable.
+    fn count_token(&mut self, token: usize) {
+        if token >= self.token_counts.len() {
+            self.token_counts.resize(token + 1, 0);
+        }
+        self.token_counts[token] += 1;
+    }
+
     /// Apply frequency and presence penalties
     fn apply_frequency_presence_penalty(&self, logits: &mut [f32]) {
-        for (i, &count) in self.token_counts.iter().enumerate() {
+        // Counts may cover more ids than these logits (a narrower head);
+        // only penalise the ids present.
+        for (logit, &count) in logits.iter_mut().zip(self.token_counts.iter()) {
             if count > 0 {
                 // Frequency penalty: scales with count
-                logits[i] -= self.config.frequency_penalty * count as f32;
+                *logit -= self.config.frequency_penalty * count as f32;
                 // Presence penalty: constant if present
-                logits[i] -= self.config.presence_penalty;
+                *logit -= self.config.presence_penalty;
             }
         }
     }
@@ -551,18 +551,31 @@ impl Sampler {
 mod tests {
     use super::*;
 
-    /// Logits past the sampler's vocabulary (a padded LM head) are never
-    /// picked, whatever their value.
+    /// Logits wider than the sampler's `vocab_size` (padded head, stale
+    /// metadata) stay sampleable and never index the counts out of bounds,
+    /// and narrower logits never index the penalties out of bounds.
     #[test]
-    fn padded_logits_past_the_vocabulary_are_ignored() {
-        let logits = Tensor::from_f32(&[0.1, 2.0, 0.3, 50.0, 60.0], vec![5]).unwrap();
+    fn logits_wider_or_narrower_than_the_vocabulary_are_safe() {
+        let wide = Tensor::from_f32(&[0.1, 2.0, 0.3, 50.0, 60.0], vec![5]).unwrap();
         let mut greedy = Sampler::new(SamplerConfig::greedy(), 3);
-        assert_eq!(greedy.vocab_size(), 3);
-        assert_eq!(greedy.sample(&logits, &[]), 1);
-        let mut creative = Sampler::new(SamplerConfig::creative(), 3);
-        for _ in 0..50 {
-            assert!(creative.sample(&logits, &[]) < 3);
+        assert_eq!(greedy.sample(&wide, &[]), 4);
+        let mut creative = Sampler::new(
+            SamplerConfig {
+                frequency_penalty: 0.5,
+                presence_penalty: 0.5,
+                ..SamplerConfig::creative()
+            },
+            3,
+        );
+        for _ in 0..20 {
+            assert!(creative.sample(&wide, &[]) < 5);
         }
+        let narrow = Tensor::from_f32(&[1.0, 0.5], vec![2]).unwrap();
+        for _ in 0..5 {
+            assert!(creative.sample(&narrow, &[]) < 2);
+        }
+        let mut empty = Sampler::new(SamplerConfig::creative(), 0);
+        assert!(empty.sample(&wide, &[]) < 5);
     }
 
     #[test]
