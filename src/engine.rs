@@ -3181,11 +3181,12 @@ impl Engine {
         let stop_patterns = self.chat_template.stop_patterns();
         let mut mask_scratch: Vec<bool> = Vec::new();
         // A token that cannot be decoded ends generation (its text is lost, so
-        // a stop pattern spanning it could not be detected); the text before
-        // it is returned, as a stream would have yielded it.
+        // a stop pattern spanning it could not be detected); the text the
+        // filter had released before it is returned, as a stream yields it.
         let mut decode_error = None;
         let mut pending_bytes = Vec::new();
-        let mut stopped_on_pattern = false;
+        // The streams' filter: same stop, hold-back and end-of-text rules.
+        let mut stop = StopFilter::default();
 
         for _ in 0..max_tokens {
             let step = self.decode_step(
@@ -3204,21 +3205,13 @@ impl Engine {
                             Ok(text) => text,
                             Err(e) => {
                                 decode_error = Some(e);
+                                stop.abort();
                                 return false;
                             }
                         };
-                        // Stop patterns. Earlier text holds no full pattern, so
-                        // only a match involving the new text can appear
-                        // (`earliest_stop` scans just that window).
-                        let prev_len = output.len();
-                        output.push_str(&text);
-                        if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
-                            // Keep only the text before the stop pattern.
-                            output.truncate(idx);
-                            stopped_on_pattern = true;
-                            return false;
-                        }
-                        true
+                        let (emit, stopped) = stop.push(&text, stop_patterns);
+                        output.push_str(&emit);
+                        !stopped
                     },
                 },
             )?;
@@ -3230,13 +3223,9 @@ impl Engine {
             // As a stream would have yielded the text before the error, keep
             // what was generated and say why it stopped.
             tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
-        } else if !stopped_on_pattern && !pending_bytes.is_empty() {
-            // Partial UTF-8 at the end, decoded lossily, then stop-checked.
-            let prev_len = output.len();
-            output.push_str(&String::from_utf8_lossy(&pending_bytes));
-            if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
-                output.truncate(idx);
-            }
+        }
+        if let Some(rest) = stop.finish(&mut pending_bytes, stop_patterns) {
+            output.push_str(&rest);
         }
 
         Ok(output.trim().to_string())
@@ -3672,8 +3661,9 @@ impl<'a> Iterator for GenerationStream<'a> {
 // ChatEngine
 // ============================================================================
 
-/// Spare positions kept free when the chat history is trimmed or a fresh
-/// context is sized, so the next turn is not immediately over the limit.
+/// Spare positions kept free when the chat history is trimmed, so the next
+/// turn is not immediately over the limit. (A fresh context's first-turn
+/// prompt is checked against the hard limit.)
 const CONTEXT_SLACK: usize = 100;
 
 /// High-level chat engine that maintains conversation state.
@@ -3755,9 +3745,10 @@ impl ChatEngine {
         }
         let mut logits = prefill_logits;
         let mut pending_bytes = Vec::new();
-        // Leftover partial bytes are added only when the turn ran out of
-        // budget or hit EOS, not after a stop pattern or a decode error.
-        let mut cut = false;
+        // The same filter the streams use, so stop patterns, held-back
+        // prefixes, leftover bytes and decode errors end every path alike.
+        let mut stop = StopFilter::default();
+        let patterns = self.engine.chat_template.stop_patterns();
         for step in 0..max_tokens {
             if step > 0 {
                 let last_token = *self
@@ -3784,27 +3775,19 @@ impl ChatEngine {
                     // or counting a token nobody saw.
                     tracing::warn!("chat turn stopped at a token that cannot be decoded: {e}");
                     self.sampler.forget(next_token);
-                    cut = true;
+                    stop.abort();
                     break;
                 }
             };
             self.conversation_tokens.push(next_token);
-            let prev_len = response_text.len();
-            response_text.push_str(&text);
-            // Only the newly appended text can complete a stop pattern.
-            if let Some(idx) = earliest_stop(
-                &response_text,
-                prev_len,
-                self.engine.chat_template.stop_patterns(),
-            ) {
-                response_text.truncate(idx);
-                cut = true;
+            let (emit, stopped) = stop.push(&text, patterns);
+            response_text.push_str(&emit);
+            if stopped {
                 break;
             }
         }
-        if !cut && !pending_bytes.is_empty() {
-            // Partial UTF-8 at the end of the turn, decoded lossily.
-            response_text.push_str(&String::from_utf8_lossy(&pending_bytes));
+        if let Some(rest) = stop.finish(&mut pending_bytes, patterns) {
+            response_text.push_str(&rest);
         }
         Ok(self.finish_turn(response_text))
     }

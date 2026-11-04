@@ -286,36 +286,37 @@ pub type TokenizerResult<T> = Result<T, TokenizerError>;
 /// Drain every complete character from `buf`: valid UTF-8 is returned as
 /// is, each invalid byte sequence becomes one U+FFFD (as lossy decoding
 /// would), and only a genuinely incomplete trailing sequence (the start of a
-/// 2-4 byte character, at most 3 bytes) is left in `buf` for the next call.
-/// `Utf8Error::error_len` tells the two apart, so invalid bytes never hold
-/// back the valid text after them.
+/// 2-4 byte character, at most 3 bytes) is left in `buf` for the next call,
+/// so invalid bytes never hold back the valid text after them.
 fn flush_valid_utf8(buf: &mut Vec<u8>) -> String {
     let mut out = String::new();
-    let mut start = 0;
-    while start < buf.len() {
-        match std::str::from_utf8(&buf[start..]) {
-            Ok(rest) => {
-                out.push_str(rest);
-                start = buf.len();
-            }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                // Valid by construction: `valid_up_to` bytes are UTF-8.
-                out.push_str(std::str::from_utf8(&buf[start..start + valid]).unwrap_or_default());
-                start += valid;
-                match e.error_len() {
-                    // Invalid (not just unfinished): one replacement char.
-                    Some(len) => {
-                        out.push('\u{FFFD}');
-                        start += len;
-                    }
-                    // An incomplete character at the end: wait for more bytes.
-                    None => break,
-                }
-            }
+    let mut keep = 0;
+    let mut chunks = buf.utf8_chunks().peekable();
+    while let Some(chunk) = chunks.next() {
+        out.push_str(chunk.valid());
+        let invalid = chunk.invalid();
+        if invalid.is_empty() {
+            continue;
+        }
+        let incomplete_tail = chunks.peek().is_none()
+            && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none());
+        if incomplete_tail {
+            keep = invalid.len();
+        } else {
+            out.push('\u{FFFD}');
         }
     }
-    buf.drain(..start);
+    let drained = buf.len() - keep;
+    buf.drain(..drained);
+    out
+}
+
+/// Drain all of `buf` at a text boundary (a special token, or a whole-text
+/// SentencePiece piece): complete characters as is, and any unfinished or
+/// invalid bytes as U+FFFD, so they are not emitted after later text.
+fn drain_utf8_lossy(buf: &mut Vec<u8>) -> String {
+    let out = String::from_utf8_lossy(buf).into_owned();
+    buf.clear();
     out
 }
 
@@ -1469,7 +1470,7 @@ impl Tokenizer {
     ) -> TokenizerResult<String> {
         if let Some(ref tt) = self.tiktoken {
             if tt.id_to_special.contains_key(&token_id) {
-                return Ok(flush_valid_utf8(pending));
+                return Ok(drain_utf8_lossy(pending));
             }
             let bytes = tt.id_to_bytes.get(token_id as usize).ok_or_else(|| {
                 TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
@@ -1478,9 +1479,9 @@ impl Tokenizer {
             return Ok(flush_valid_utf8(pending));
         }
         if self.is_special_token(token_id) || self.get_token_type(token_id) == TokenType::Control {
-            // Flush any pending bytes before emitting nothing
-            let flushed = flush_valid_utf8(pending);
-            return Ok(flushed);
+            // A special token ends any byte sequence before it: finish the
+            // pending bytes here, never joined with bytes that follow it.
+            return Ok(drain_utf8_lossy(pending));
         }
 
         let token_str = self.id_to_token.get(token_id as usize).ok_or_else(|| {
@@ -1510,8 +1511,9 @@ impl Tokenizer {
             }
             Ok(flush_valid_utf8(pending))
         } else {
-            // SentencePiece: flush pending, then return token text
-            let mut result = flush_valid_utf8(pending);
+            // SentencePiece: a text piece ends any byte sequence before it, so
+            // finish the pending bytes first and keep the model's order.
+            let mut result = drain_utf8_lossy(pending);
             result.push_str(&token_str.replace('▁', " "));
             Ok(result)
         }
@@ -2489,6 +2491,17 @@ impl TokenizerType {
 mod tests {
     use super::*;
 
+    /// At a text boundary pending bytes are finished, never carried past it
+    /// (an unfinished character becomes U+FFFD before the later text).
+    #[test]
+    fn drain_utf8_lossy_finishes_pending_bytes() {
+        let mut buf = vec![0xE4, 0xB8];
+        assert_eq!(drain_utf8_lossy(&mut buf), "\u{FFFD}");
+        assert!(buf.is_empty());
+        let mut buf = "ok".as_bytes().to_vec();
+        assert_eq!(drain_utf8_lossy(&mut buf), "ok");
+    }
+
     #[test]
     fn flush_valid_utf8_separates_invalid_from_incomplete() {
         // A stray continuation byte is invalid: replaced, and the text after
@@ -2504,8 +2517,8 @@ mod tests {
         buf.push(0xAD);
         assert_eq!(flush_valid_utf8(&mut buf), "\u{4E2D}");
         assert!(buf.is_empty());
-        // Invalid bytes in the middle of longer text: one replacement each
-        // run, everything valid emitted.
+        // Invalid bytes in the middle of longer text: one replacement per
+        // invalid byte (as `from_utf8_lossy`), everything valid emitted.
         let mut buf = b"x".to_vec();
         buf.extend_from_slice(&[0xFF, 0xFE]);
         buf.extend_from_slice(b"User:");
