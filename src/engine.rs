@@ -3120,9 +3120,12 @@ impl Engine {
         // decode" as an observable property — and that property is exactly
         // what this project's MTP tests assert. Greedy is the only setting
         // where there is no RNG draw order to diverge on, so it's the only
-        // setting where the identity is literally checkable.
+        // setting where the identity is literally checkable. Greedy does keep
+        // penalty counts, so the identity also needs every committed position
+        // sampled exactly once -- which `mtp_generate` and `dspark_generate`
+        // both guarantee (a rejected position's sample is the token they emit).
         if self.engine_config.use_mtp {
-            if self.sampler_config.temperature != 0.0 {
+            if !self.sampler_config.is_greedy() {
                 tracing::warn!(
                     "--mtp requires greedy decoding (temperature 0); \
                      running plain decode"
@@ -3161,7 +3164,7 @@ impl Engine {
         // model/backend pair cannot draft" and is a fall-back, not an
         // error.
         if self.engine_config.use_dspark {
-            if self.sampler_config.temperature != 0.0 {
+            if !self.sampler_config.is_greedy() {
                 tracing::warn!(
                     "--dspark requires greedy decoding (temperature 0); \
                      running plain decode"
@@ -3611,6 +3614,9 @@ impl ChatEngine {
             .sample(&prefill_logits, &self.conversation_tokens);
 
         if first_token == eos_id {
+            // The EOS is not committed to the conversation, so it must not
+            // carry a penalty into the next turn.
+            self.sampler.forget(first_token);
             self.is_first_turn = false;
             return Ok(response_text);
         }
@@ -3648,6 +3654,7 @@ impl ChatEngine {
             let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
 
             if next_token == eos_id {
+                self.sampler.forget(next_token);
                 break;
             }
 

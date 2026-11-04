@@ -5089,17 +5089,25 @@ impl DeepSeekV41Model {
             generated.push(next);
             all_tokens.push(next);
             let mut accepted = 0;
+            let mut mismatch = None;
             while accepted < n_verify {
                 let verified = sampler.sample(&rows[accepted], &all_tokens);
                 if verified != block_ids[accepted + 1] {
+                    mismatch = Some(verified);
                     break;
                 }
                 stats.accepted += 1;
                 all_tokens.push(verified);
                 accepted += 1;
             }
-            // Bonus: the main sample at the first unverified position.
-            let bonus = sampler.sample(&rows[accepted], &all_tokens);
+            // Bonus: the main sample at the first unverified position. On a
+            // mismatch that sample was already drawn; drawing it again would
+            // count it twice (penalties) or draw the RNG twice, so a committed
+            // position is sampled exactly once, as in plain decoding.
+            let bonus = match mismatch {
+                Some(verified) => verified,
+                None => sampler.sample(&rows[accepted], &all_tokens),
+            };
             all_tokens.push(bonus);
             for i in 0..accepted {
                 if generated.len() >= max_tokens {

@@ -329,10 +329,11 @@ impl SpeculativeDecoder {
             // `output_tokens` up to the first mismatch, so rewind past the
             // rejected drafts, or feed the committed tokens it has not seen
             // (the last draft when all were accepted).
-            if draft_usable {
-                let keep = output_tokens.len() - 1;
-                // Drafting kept `len + drafts < draft_limit`, so `keep` fits.
-                debug_assert!(keep <= draft_limit);
+            // Drafting kept `len + drafts < draft_limit`, so `keep` fits; the
+            // check stays at run time so a broken invariant skips the resync
+            // instead of overrunning the draft's context.
+            let keep = output_tokens.len() - 1;
+            if draft_usable && keep <= draft_limit {
                 if draft_ctx.position > keep {
                     draft_ctx.rewind_to(keep);
                 } else if draft_ctx.position < keep {
@@ -527,8 +528,7 @@ impl SpeculativeDecoder {
         // Counted here and folded into `self.stats` only once the verify
         // succeeded, so a failed round leaves the stats consistent.
         let (mut accepted, mut rejected) = (0usize, 0usize);
-        let (len_before, generated_before) = (output_tokens.len(), *generated);
-        let verified = target.forward_verify(&inputs, ctx, &mut |logits| {
+        target.forward_verify(&inputs, ctx, &mut |logits| {
             let i = step;
             step += 1;
             let token = sampler.sample(logits, output_tokens);
@@ -545,15 +545,7 @@ impl SpeculativeDecoder {
                 return false;
             }
             matched && *generated < max_tokens
-        });
-        if let Err(e) = verified {
-            // Undo this round's commits and positions, so the context is back
-            // where the round started (holding the output but its last token).
-            output_tokens.truncate(len_before);
-            *generated = generated_before;
-            ctx.rewind_to(len_before - 1);
-            return Err(e.into());
-        }
+        })?;
         // Every verify must commit at least the first position; a model that
         // returned without handing over logits would otherwise repeat the
         // same round forever.
@@ -695,11 +687,7 @@ pub(crate) fn argmax_logit(logits: &Tensor, vocab: usize) -> ModelResult<u32> {
         0 => d,
         n => &d[..n.min(d.len())],
     };
-    Ok(d.iter()
-        .enumerate()
-        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|(i, _)| i as u32)
-        .unwrap_or(0))
+    Ok(crate::sampling::argmax(d).map_or(0, |i| i as u32))
 }
 
 /// MTP speculative decoding with draft length 1, over any

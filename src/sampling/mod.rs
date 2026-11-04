@@ -79,6 +79,13 @@ impl Default for SamplerConfig {
 }
 
 impl SamplerConfig {
+    /// Whether sampling with this config is deterministic argmax
+    /// (temperature 0, or top-k 1, with Mirostat off), as `Sampler::sample`
+    /// treats it.
+    pub fn is_greedy(&self) -> bool {
+        self.mirostat.is_none() && (self.temperature == 0.0 || self.top_k == 1)
+    }
+
     /// Create a greedy sampling config (always picks most likely token)
     pub fn greedy() -> Self {
         Self {
@@ -145,6 +152,18 @@ pub struct Sampler {
     mirostat_mu: f32,
 }
 
+/// Index of the largest value, ignoring NaN (a NaN never wins, so one bad
+/// logit cannot steer the pick). `None` for an empty slice or all-NaN input.
+/// The one argmax shared by greedy sampling and speculative drafts.
+pub fn argmax(values: &[f32]) -> Option<usize> {
+    values
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| !v.is_nan())
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(i, _)| i)
+}
+
 impl Sampler {
     /// Create a new sampler
     pub fn new(config: SamplerConfig, vocab_size: usize) -> Self {
@@ -189,8 +208,9 @@ impl Sampler {
         let logits_data = logits.as_f32().expect("Logits must be F32");
         let vocab_size = logits_data.len();
         // Nothing to choose from (a degenerate head): token 0, uncounted,
-        // rather than an underflowing index.
+        // rather than an underflowing index, and say so.
         if vocab_size == 0 {
+            tracing::error!("Sampler::sample got an empty logits row; returning token 0");
             return 0;
         }
 
@@ -220,13 +240,8 @@ impl Sampler {
         // Greedy decoding: argmax is invariant under temperature scaling and
         // softmax (both monotonic), so pick straight from the penalized logits
         // and skip those transforms entirely.
-        if self.config.temperature == 0.0 || self.config.top_k == 1 {
-            let token = probs
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-                .map(|(i, _)| i)
-                .unwrap_or(0);
+        if self.config.is_greedy() {
+            let token = argmax(&probs).unwrap_or(0);
             // Count it like every other path, so frequency/presence
             // penalties build up under greedy decoding too.
             self.count_token(token);
@@ -530,6 +545,15 @@ impl Sampler {
         }
     }
 
+    /// Undo the count of a sampled token that was not committed to the
+    /// sequence (an end-of-turn EOS the caller drops), so it does not carry a
+    /// frequency/presence penalty into later turns.
+    pub fn forget(&mut self, token: u32) {
+        if let Some(count) = self.token_counts.get_mut(token as usize) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
     /// Count a sampled token for the frequency/presence penalties. The
     /// counts grow to fit: logits may be wider than the `vocab_size` the
     /// sampler was built with (an LM head padded past metadata that is
@@ -559,6 +583,30 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `argmax` ignores NaN; `forget` undoes a count.
+    #[test]
+    fn argmax_ignores_nan_and_forget_undoes_a_count() {
+        assert_eq!(argmax(&[1.0, f32::NAN, 0.5]), Some(0));
+        assert_eq!(argmax(&[f32::NAN, 0.5, 2.0]), Some(2));
+        assert_eq!(argmax(&[f32::NAN]), None);
+        assert_eq!(argmax(&[]), None);
+        let logits = Tensor::from_f32(&[1.0, 0.9], vec![2]).unwrap();
+        let mut greedy = Sampler::new(
+            SamplerConfig {
+                frequency_penalty: 0.5,
+                ..SamplerConfig::greedy()
+            },
+            2,
+        );
+        assert_eq!(greedy.sample(&logits, &[]), 0);
+        greedy.forget(0);
+        assert_eq!(
+            greedy.sample(&logits, &[]),
+            0,
+            "the forgotten pick carries no penalty"
+        );
+    }
 
     /// Greedy decoding counts its picks, so a frequency penalty moves it off
     /// a token it keeps choosing; an empty logits row yields token 0.

@@ -1921,12 +1921,7 @@ fn run_benchmark(
             let logits = model.forward(&[last_token], &mut ctx)?;
             // Simple argmax instead of full sampling
             let logits_data = logits.as_f32()?;
-            last_token = logits_data
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            last_token = llama_rs::sampling::argmax(logits_data).map_or(0, |i| i as u32);
         }
         let gen_time = start.elapsed();
         gen_times.push(gen_time);
