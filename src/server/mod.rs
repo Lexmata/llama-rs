@@ -52,8 +52,7 @@ pub use types::*;
 pub(crate) use handlers::chat_completions as handlers_chat_completions;
 #[cfg(feature = "cluster")]
 pub(crate) use handlers::{
-    OPENAI_ADD_BOS, chunk_event, forced_function, parse_tool_calls, render_chat_prompt,
-    stop_boundary,
+    chunk_event, forced_function, parse_tool_calls, render_chat_prompt, stop_boundary,
 };
 
 #[cfg(feature = "rag")]

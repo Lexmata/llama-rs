@@ -2565,6 +2565,19 @@ fn qe_tensor(b: GgufBuilder, name: &str, dims: &[u64], seed: u32) -> GgufBuilder
 ///
 /// Returns the owning `TempDir` (keep it alive) and the GGUF path.
 pub fn write_tiny_qwen4exp_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_qwen4exp_gguf_inner(false)
+}
+
+/// [`write_tiny_qwen4exp_gguf`] plus an explicit BOS (`<tok1>`,
+/// `add_bos_token = true`). The `<tokN>` vocabulary encodes no text, so a
+/// rendered chat prompt is only non-empty through its BOS; the text-chat
+/// (cluster gateway) tests use this one.
+#[allow(dead_code)]
+pub fn write_tiny_qwen4exp_chat_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
+    write_tiny_qwen4exp_gguf_inner(true)
+}
+
+fn write_tiny_qwen4exp_gguf_inner(chat_bos: bool) -> (tempfile::TempDir, std::path::PathBuf) {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("tiny_qwen4exp.gguf");
 
@@ -2706,6 +2719,11 @@ pub fn write_tiny_qwen4exp_gguf() -> (tempfile::TempDir, std::path::PathBuf) {
                     .collect(),
             }),
         );
+    if chat_bos {
+        b = b
+            .metadata("tokenizer.ggml.bos_token_id", MetadataValue::Uint32(1))
+            .metadata("tokenizer.ggml.add_bos_token", MetadataValue::Bool(true));
+    }
 
     let hc_dim = (QE_HC * QE_N_EMBD) as u64;
     b = qe_tensor(

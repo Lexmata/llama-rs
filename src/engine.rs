@@ -1296,13 +1296,9 @@ impl Engine {
     /// Shared by every GGUF-backed constructor so they cannot drift.
     fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
         let chat_template = ChatTemplate::detect(gguf);
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise fall
-        // back to the tokenizer-family default: non-byte-level models add BOS
-        // when they define one, byte-level BPE models (Qwen, GPT-2, ...) do not.
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or_else(|| tokenizer.default_add_bos());
+        // The tokenizer's single BOS policy (it already reads the GGUF's
+        // `add_bos_token` key).
+        let add_bos = tokenizer.default_add_bos();
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
             top_k: config.top_k,

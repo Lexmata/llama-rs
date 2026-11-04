@@ -160,12 +160,10 @@ impl Router {
     /// started is delivered as an `Err` item from [`ChatStream::next`].
     pub async fn chat(&self, req: OpenAiChatRequest) -> Result<ChatStream, ClusterError> {
         let prompt = self.render_prompt(&req);
-        // The server's OpenAI path always encodes with BOS on (the
-        // `add_bos_token` metadata key is already handled inside `encode`), so
-        // the gateway uses the same constant rather than re-deriving it.
+        // The model's BOS policy, the same call the direct OpenAI path makes.
         let prompt_tokens = self
             .tokenizer
-            .encode(&prompt, crate::server::OPENAI_ADD_BOS)?;
+            .encode(&prompt, self.tokenizer.default_add_bos())?;
         if prompt_tokens.is_empty() {
             return Err(ClusterError::Status(tonic::Status::invalid_argument(
                 "the request rendered to an empty prompt",
@@ -379,7 +377,7 @@ mod tests {
     /// Tiny synthetic `qwen4exp` checkpoint, the same fixture every
     /// engine-level qwen4exp test loads.
     fn tiny_qwen4exp_model() -> (tempfile::TempDir, PathBuf) {
-        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf_for_chat as write_qwen4exp_model_gguf;
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tiny_qwen4exp.gguf");
         write_qwen4exp_model_gguf(&path, 8, 1, 2);

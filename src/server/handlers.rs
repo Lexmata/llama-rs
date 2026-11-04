@@ -891,17 +891,6 @@ pub async fn reload_model_from_path(
 // Internal helpers
 // =============================================================================
 
-/// The BOS policy a direct OpenAI request encodes with.
-///
-/// The server's handlers call `tokenizer.encode(prompt, true)` unconditionally
-/// rather than consulting `state.add_bos`: the `tokenizer.ggml.add_bos_token`
-/// key is already folded into `Tokenizer::encode`'s byte-level-BPE / explicit
-/// BOS handling, so the handler's literal `true` is the effective policy. The
-/// cluster router shares this constant so its parity with the direct path is
-/// real rather than test-only configuration.
-#[cfg(feature = "cluster")]
-pub(crate) const OPENAI_ADD_BOS: bool = true;
-
 /// Render a chat request exactly as the direct OpenAI handler does, so the
 /// gateway router and `POST /v1/chat/completions` cannot drift: the gateway
 /// calls this same function, so their prompts agree by construction.
@@ -1116,7 +1105,8 @@ async fn generate_response(
         None
     };
 
-    let prompt_tokens = tokenizer.encode(prompt, true)?;
+    // The model's BOS policy, as for every other entry point.
+    let prompt_tokens = tokenizer.encode(prompt, tokenizer.default_add_bos())?;
     let prompt_len = prompt_tokens.len();
     let mut all_tokens = prompt_tokens.clone();
 
@@ -1432,7 +1422,14 @@ async fn stream_chat_completion(
             None
         };
 
-        let prompt_tokens = tokenizer.encode(&prompt, true).unwrap_or_default();
+        let prompt_tokens = match tokenizer.encode(&prompt, tokenizer.default_add_bos()) {
+            Ok(t) => t,
+            Err(e) => {
+                // Never generate from an empty prompt: report the failure.
+                let _ = tx.blocking_send(StreamMsg::Error(format!("tokenization failed: {e}")));
+                return;
+            }
+        };
         let prompt_len = prompt_tokens.len();
         let mut all_tokens = prompt_tokens.clone();
 
@@ -1442,14 +1439,12 @@ async fn stream_chat_completion(
             if prefill_len > 0
                 && model
                     .forward(&prompt_tokens[..prefill_len], &mut ctx)
+                    .map_err(|e| {
+                        let _ = tx
+                            .blocking_send(StreamMsg::Error(format!("prompt prefill failed: {e}")));
+                    })
                     .is_err()
             {
-                let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
-                    finish_reason: "stop".to_string(),
-                    tool_calls: None,
-                    prompt_tokens: prompt_len,
-                    completion_tokens: 0,
-                }));
                 return;
             }
         }
@@ -1466,6 +1461,9 @@ async fn stream_chat_completion(
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
         let mut first_emit = true;
+        // Set when generation fails mid-stream: the client gets the text
+        // produced so far, then an error event instead of a normal finish.
+        let mut failure: Option<String> = None;
 
         // Send a content delta, returning false if the client has gone away.
         let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
@@ -1487,7 +1485,7 @@ async fn stream_chat_completion(
                 Ok(l) => l,
                 Err(e) => {
                     tracing::error!("streaming forward pass failed: {}", e);
-                    finish_reason = "stop";
+                    failure = Some(format!("forward pass failed: {e}"));
                     break;
                 }
             };
@@ -1505,11 +1503,11 @@ async fn stream_chat_completion(
                             // A dead end, not a completion: tell the client
                             // with an error event instead of a normal stop.
                             tracing::error!("the grammar admits no next token; ending the stream");
-                            let _ = tx.blocking_send(StreamMsg::Error(
+                            failure = Some(
                                 "the grammar admits no next token; generation cannot continue"
                                     .to_string(),
-                            ));
-                            return;
+                            );
+                            break;
                         }
                         match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
                         {
@@ -1568,6 +1566,12 @@ async fn stream_chat_completion(
 
         // Flush any held-back tail that never became a stop sequence.
         if !has_tools && !leftover.is_empty() && !emit(&tx, leftover.clone()) {
+            return;
+        }
+        if let Some(message) = failure {
+            // The text produced so far is real output; a tool-call body is
+            // incomplete by definition, so it is not resolved.
+            let _ = tx.blocking_send(StreamMsg::Error(message));
             return;
         }
 

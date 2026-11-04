@@ -1722,9 +1722,10 @@ impl Tokenizer {
     /// validator then rejects. This mirrors the skip rule used by
     /// [`Tokenizer::decode`] and [`Tokenizer::decode_token_streaming`]:
     /// everything except special and control tokens is decoded. Special and
-    /// control tokens instead keep their raw piece (not `decode`'s empty
-    /// string) so the mask rejects them wherever they cannot continue a
-    /// document; an absent or undecodable id yields `""`.
+    /// control tokens yield `""`, exactly what the recorder sees for them;
+    /// the grammar sampler never admits an empty piece (it would not advance
+    /// the grammar), so they are always masked. An absent id also yields
+    /// `""`.
     ///
     /// This is a conservative approximation of the streaming validator: a token
     /// that ends mid-UTF-8 decodes here (lossily) to `U+FFFD`, while the
@@ -1732,7 +1733,7 @@ impl Tokenizer {
     /// structural character, so mask and validator cannot disagree on shape.
     pub(crate) fn grammar_piece(&self, id: u32) -> String {
         if self.decodes_as_special(id) {
-            self.get_token(id).unwrap_or("").to_string()
+            String::new()
         } else {
             self.decode(&[id])
                 .unwrap_or_else(|_| self.get_token(id).unwrap_or("").to_string())
@@ -2564,6 +2565,24 @@ impl Tokenizer {
                     .unwrap_or(true);
                 Some(PostProcessor::ByteLevel { trim_offsets })
             }
+            // `Sequence[ByteLevel, TemplateProcessing]` (Llama-3): the template
+            // is the step that adds specials, so it is the one kept.
+            "Sequence" => {
+                let parsed: Vec<PostProcessor> = value
+                    .get("processors")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|p| Self::parse_post_processor(p, token_to_id))
+                    .collect();
+                let template = parsed
+                    .iter()
+                    .position(|p| matches!(p, PostProcessor::TemplateProcessing { .. }));
+                let mut parsed = parsed;
+                match template {
+                    Some(i) => Some(parsed.swap_remove(i)),
+                    None => parsed.into_iter().next(),
+                }
+            }
             "BertProcessing" => {
                 let mut single = Vec::new();
                 let mut pair = Vec::new();
@@ -3021,6 +3040,32 @@ mod tests {
         assert!(!tok.default_add_bos());
     }
 
+    /// Llama-3's post-processor is `Sequence[ByteLevel, TemplateProcessing]`;
+    /// the template inside it is found, so the BOS-leading template rule
+    /// keeps prepending `<|begin_of_text|>`.
+    #[test]
+    fn sequence_post_processor_keeps_the_llama3_template() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<|begin_of_text|>": 1}, "merges": []},
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "added_tokens": [{"id": 1, "content": "<|begin_of_text|>", "special": true}],
+            "post_processor": {
+                "type": "Sequence",
+                "processors": [
+                    {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": false, "use_regex": true},
+                    {"type": "TemplateProcessing",
+                     "single": [{"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                                {"Sequence": {"id": "A", "type_id": 0}}],
+                     "pair": []}
+                ]
+            }
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert!(tok.is_byte_level_bpe());
+        assert!(tok.has_post_processor_template());
+        assert!(tok.default_add_bos());
+    }
+
     /// tokenizer_config.json's `add_bos_token` is the model's stated policy.
     #[test]
     fn hf_config_add_bos_token_is_honoured() {
@@ -3117,10 +3162,10 @@ mod tests {
         // Byte fallback `<0x0A>` must decode too, or the mask admits a newline
         // the validator rejects inside a JSON string.
         assert_eq!(tok.grammar_piece(7), "\n");
-        // Special (bos/eos/unk) and control pieces stay raw so they remain
-        // unselectable where they cannot extend the document.
-        assert_eq!(tok.grammar_piece(0), "<s>");
-        assert_eq!(tok.grammar_piece(6), "<|im_end|>");
+        // Special (bos/eos/unk) and control pieces are empty, exactly what
+        // the recorder sees for them; the sampler never admits an empty piece.
+        assert_eq!(tok.grammar_piece(0), "");
+        assert_eq!(tok.grammar_piece(6), "");
         // Unknown/absent ids contribute nothing rather than panicking.
         assert_eq!(tok.grammar_piece(vocab.len() as u32), "");
     }

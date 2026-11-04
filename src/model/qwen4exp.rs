@@ -6402,6 +6402,31 @@ pub(crate) mod tests {
         write_qwen4exp_model_gguf_with_scale(path, ple_rows, table_seed, ratio, None);
     }
 
+    /// As [`write_qwen4exp_model_gguf`], plus an explicit BOS (`<tok1>`,
+    /// `add_bos_token = true`) so a chat prompt over the `<tokN>` vocabulary
+    /// is non-empty. Only the cluster tests, which drive the text chat path,
+    /// use it.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn write_qwen4exp_model_gguf_for_chat(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        write_qwen4exp_model_gguf_inner_meta(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            false,
+            QE_HEAD_DIM,
+            1,
+            None,
+            true,
+        );
+    }
+
     /// As [`write_qwen4exp_model_gguf`], plus a real `tokenizer.chat_template`
     /// and the special-token metadata a Jinja-rendering caller needs. Separate
     /// from the ID-parity fixture so nothing that loads the plain checkpoint
@@ -6426,6 +6451,7 @@ pub(crate) mod tests {
                 "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
                  {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
             ),
+            true,
         );
     }
 
@@ -6522,6 +6548,7 @@ pub(crate) mod tests {
             1,
             Some(geometry),
             None,
+            false,
         );
     }
 
@@ -6553,6 +6580,7 @@ pub(crate) mod tests {
         rope_dims: usize,
         expert_used: usize,
         chat_template: Option<&str>,
+        chat_bos: bool,
     ) {
         write_qwen4exp_model_gguf_override(
             path,
@@ -6565,6 +6593,7 @@ pub(crate) mod tests {
             expert_used,
             None,
             chat_template,
+            chat_bos,
         )
     }
 
@@ -6589,6 +6618,7 @@ pub(crate) mod tests {
             rope_dims,
             expert_used,
             None,
+            false,
         )
     }
 
@@ -6604,6 +6634,7 @@ pub(crate) mod tests {
         expert_used: usize,
         geometry: Option<GeometryOverride>,
         chat_template: Option<&str>,
+        chat_bos: bool,
     ) {
         // Only the *metadata* value is perturbed; every tensor keeps its
         // well-formed shape, so the loaded tensors disagree with the declared
@@ -6776,6 +6807,13 @@ pub(crate) mod tests {
                 "tokenizer.chat_template",
                 MetadataValue::String(template.to_string()),
             );
+        }
+        // The chat fixtures' vocabulary (`<tokN>` pieces) encodes no text,
+        // so a rendered prompt is only non-empty through its BOS: name one.
+        if chat_bos {
+            b = b
+                .metadata("tokenizer.ggml.bos_token_id", MetadataValue::Uint32(1))
+                .metadata("tokenizer.ggml.add_bos_token", MetadataValue::Bool(true));
         }
 
         let hc_dim = (QE_HC * QE_N_EMBD) as u64;

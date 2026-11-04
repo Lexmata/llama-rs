@@ -592,6 +592,8 @@ pub struct RegexGrammar {
 struct RegexNfa {
     states: Vec<NfaState>,
     start: usize,
+    /// The accepting state of the Thompson construction.
+    accept: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -680,6 +682,16 @@ impl RegexGrammar {
             }
         }
         true
+    }
+
+    /// Whether the input consumed so far matches the whole pattern. A
+    /// pattern outside the supported subset (no compiled NFA) is
+    /// permissive and always matches.
+    pub fn is_accepting(&self) -> bool {
+        match &self.nfa {
+            None => true,
+            Some(n) => self.active.contains(&n.accept),
+        }
     }
 
     /// Advance state after accepting a character
@@ -874,8 +886,12 @@ fn compile_regex(pattern: &str) -> Option<RegexNfa> {
         return None; // trailing unparsed input
     }
     let mut states: Vec<NfaState> = Vec::new();
-    let (start, _accept) = build_nfa(&ast, &mut states);
-    Some(RegexNfa { states, start })
+    let (start, accept) = build_nfa(&ast, &mut states);
+    Some(RegexNfa {
+        states,
+        start,
+        accept,
+    })
 }
 
 fn new_state(states: &mut Vec<NfaState>) -> usize {
@@ -1048,6 +1064,18 @@ impl NormGrammar {
     /// results from consuming one matching char) reachable from `stacks` by
     /// expanding nonterminals/alternatives, and whether any stack can complete.
     fn shifts(&self, stacks: &[Vec<Frame>]) -> Vec<(CharMatcher, Vec<Frame>)> {
+        self.expand(stacks).0
+    }
+
+    /// Whether some derivation from `stacks` is complete: the input so far
+    /// is a full sentence of the grammar.
+    fn can_complete(&self, stacks: &[Vec<Frame>]) -> bool {
+        self.expand(stacks).1
+    }
+
+    /// [`Self::shifts`] plus whether any expanded stack is empty (complete).
+    fn expand(&self, stacks: &[Vec<Frame>]) -> (Vec<(CharMatcher, Vec<Frame>)>, bool) {
+        let mut completes = false;
         let mut work: Vec<Vec<Frame>> = stacks.to_vec();
         let mut seen: HashSet<Vec<Frame>> = HashSet::new();
         let mut shifts: Vec<(CharMatcher, Vec<Frame>)> = Vec::new();
@@ -1064,6 +1092,7 @@ impl NormGrammar {
             match stack.last().copied() {
                 None => {
                     // Empty stack => this derivation can complete. No shift.
+                    completes = true;
                 }
                 Some((r, a, i)) => {
                     let alt = &self.rules[r][a];
@@ -1094,7 +1123,7 @@ impl NormGrammar {
                 }
             }
         }
-        shifts
+        (shifts, completes)
     }
 
     /// Advance the stack-set by consuming one character.
@@ -1382,6 +1411,16 @@ impl GbnfGrammar {
         }
     }
 
+    /// Whether the input consumed so far is a complete sentence of the
+    /// grammar. A grammar that isn't fully buildable is permissive and
+    /// always counts as complete.
+    pub fn is_accepting(&self) -> bool {
+        match &self.norm {
+            None => true,
+            Some(n) => n.can_complete(&self.state.stacks),
+        }
+    }
+
     /// Advance the parse-stack set by one character.
     pub fn step_char(&mut self, c: char) {
         if let Some(n) = &self.norm {
@@ -1617,14 +1656,20 @@ impl GrammarSampler {
     }
 
     /// Whether a state that admits no further token ends the output as
-    /// complete. Regex and GBNF have no separate accept test here
-    /// ([`Self::is_complete`] is always false for them), so once something
-    /// was generated, a grammar that cannot be extended has matched as far
-    /// as it goes: the output is done, not failed. JSON and choice grammars
-    /// report completion through [`Self::is_complete`], and an empty mask
-    /// before any output is never complete.
+    /// complete: a regex or GBNF grammar whose consumed input is a full
+    /// match (its accept state is reached) is done, not failed. A dead end
+    /// short of a match is never complete, nor is an empty mask before any
+    /// output; JSON and choice grammars report completion through
+    /// [`Self::is_complete`].
     pub fn exhausted_is_complete(&self) -> bool {
-        !self.generated.is_empty() && matches!(self.grammar, Grammar::Regex(_) | Grammar::Gbnf(_))
+        if self.generated.is_empty() {
+            return false;
+        }
+        match &self.grammar {
+            Grammar::Regex(r) => r.is_accepting(),
+            Grammar::Gbnf(g) => g.is_accepting(),
+            _ => false,
+        }
     }
 
     /// Check if generation is complete according to grammar.
@@ -1907,6 +1952,22 @@ mod tests {
         assert!(!re.exhausted_is_complete(), "nothing generated yet");
         re.record_token("5");
         assert!(re.exhausted_is_complete());
+        // A dead end short of a match is not complete: `ab|ac` after "a".
+        let mut partial =
+            GrammarSampler::new(Grammar::Regex(RegexGrammar::new("ab|ac")), vocab.clone());
+        partial.record_token("a");
+        assert!(
+            !partial.exhausted_is_complete(),
+            "\"a\" does not match ab|ac"
+        );
+        // GBNF: a full sentence completes, a prefix does not.
+        let g = GbnfGrammar::parse(r#"root ::= "yes" | "no""#).expect("gbnf");
+        let mut full = GrammarSampler::new(Grammar::Gbnf(g.clone()), vocab.clone());
+        full.record_token("yes");
+        assert!(full.exhausted_is_complete());
+        let mut prefix = GrammarSampler::new(Grammar::Gbnf(g), vocab.clone());
+        prefix.record_token("ye");
+        assert!(!prefix.exhausted_is_complete());
         let mut json = GrammarSampler::json(vocab);
         json.record_token("5");
         assert!(

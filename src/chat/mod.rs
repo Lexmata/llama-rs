@@ -107,7 +107,7 @@ pub struct ChatSetup {
     pub tool_format: ToolFormat,
     pub eog_ids: Vec<u32>,
     /// `tokenizer.ggml.add_bos_token`: whether prompts get a BOS prepended.
-    /// Without the key, [`Tokenizer::default_add_bos`] decides (as in `Engine`).
+    /// [`Tokenizer::default_add_bos`], the policy `Engine` uses too.
     pub add_bos: bool,
 }
 
@@ -131,12 +131,8 @@ impl ChatSetup {
             (Some(_), Some(src)) => ToolFormat::detect(src),
             _ => ToolFormat::Generic,
         };
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            // The same fallback the engine uses, so the chat/Anthropic path
-            // and `Engine` agree on BOS for a file without the key.
-            .unwrap_or_else(|| tokenizer.default_add_bos());
+        // The tokenizer's single BOS policy (it reads `add_bos_token` itself).
+        let add_bos = tokenizer.default_add_bos();
         Self {
             renderer,
             tool_format,

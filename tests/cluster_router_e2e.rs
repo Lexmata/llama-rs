@@ -175,7 +175,7 @@ fn spawn_pair(model: &str) -> (Role, Role) {
 fn gateway_role_serves_openai_and_worker_role_serves_grpc() {
     // The tiny synthetic `qwen4exp` fixture every engine-level cluster test
     // loads; the `TempDir` must outlive both processes.
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let (_worker, gateway) = spawn_pair(&model);
 
@@ -199,7 +199,7 @@ fn gateway_role_serves_openai_and_worker_role_serves_grpc() {
 /// client would wait forever on.
 #[test]
 fn gateway_streams_openai_sse() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let (_worker, gateway) = spawn_pair(&model);
 
@@ -231,7 +231,7 @@ fn gateway_streams_openai_sse() {
 /// This is the fix for "the binary only reads flags".
 #[test]
 fn cluster_role_can_come_from_the_config_file() {
-    let (dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
 
     let secret_path = dir.path().join("cluster.secret");
@@ -272,7 +272,7 @@ fn cluster_role_can_come_from_the_config_file() {
 /// (the fused engine's documented tiering), so the load must not fail.
 #[test]
 fn worker_role_accepts_the_gpu_flag() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
 
     let worker = spawn_role(
