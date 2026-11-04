@@ -483,11 +483,12 @@ pub async fn embeddings(
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
     };
 
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let model_name = state.model_name.read().await;
+    // Values, not guards held across the embedding work.
+    let model = state.model.read().await.clone();
+    let tokenizer = state.tokenizer.read().await.clone();
+    let config = state.config.read().await.clone();
+    let backend = state.backend.read().await.clone();
+    let model_name = state.model_name.read().await.clone();
 
     let embed_config = EmbeddingConfig::default();
     let extractor = EmbeddingExtractor::new(embed_config, &config);
@@ -645,10 +646,13 @@ pub async fn chat_completions(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    let chat_template = state.chat_template.read().await;
-    let model_name = state.model_name.read().await;
-
-    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
+    // Values, not guards: nothing here holds a lock across the generation,
+    // so a hot-swap writer never waits behind a long reply.
+    let prompt = {
+        let chat_template = state.chat_template.read().await;
+        render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
+    };
+    let model_name = state.model_name.read().await.clone();
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -759,7 +763,8 @@ pub async fn completions(
 
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
-    let model_name = state.model_name.read().await;
+    // A value, not a guard held across the generation (see chat).
+    let model_name = state.model_name.read().await.clone();
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,

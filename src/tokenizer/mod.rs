@@ -482,6 +482,9 @@ pub struct Tokenizer {
     /// built once on first use (see [`Tokenizer::grammar_vocab`]). It lives
     /// and dies with the tokenizer, so a hot-swap replaces it too.
     grammar_vocab_cache: std::sync::Mutex<HashMap<GrammarVocabKey, GrammarVocabCell>>,
+    /// The longest vocabulary piece, in chars (computed on first use): the
+    /// greedy SentencePiece matcher never tries a longer substring.
+    max_piece_chars: std::sync::OnceLock<usize>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -513,6 +516,7 @@ impl Tokenizer {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
+            max_piece_chars: std::sync::OnceLock::new(),
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -657,6 +661,7 @@ impl Tokenizer {
             plain_special_ids,
             add_bos_hint,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
+            max_piece_chars: std::sync::OnceLock::new(),
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -1117,6 +1122,17 @@ impl Tokenizer {
         };
         let chars: Vec<char> = text_with_prefix.chars().collect();
         let mut pos = 0;
+        // No piece is longer than this, so no longer substring is tried: the
+        // match is linear in the text (times the longest piece), not
+        // quadratic in a long word.
+        let max_piece = *self.max_piece_chars.get_or_init(|| {
+            self.token_to_id
+                .keys()
+                .map(|k| k.chars().count())
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        });
 
         while pos < chars.len() {
             let mut best_len = 0;
@@ -1124,7 +1140,8 @@ impl Tokenizer {
 
             // Try to find the longest matching token starting at current position
             // Try lengths from longest to shortest for efficiency
-            for end in (pos + 1..=chars.len()).rev() {
+            let last = chars.len().min(pos + max_piece);
+            for end in (pos + 1..=last).rev() {
                 let substr: String = chars[pos..end].iter().collect();
 
                 // Try with SentencePiece space marker
@@ -1323,14 +1340,81 @@ impl Tokenizer {
     }
 
     /// Apply BPE merges iteratively until no more merges are possible.
+    /// Apply BPE merges: repeatedly merge the adjacent pair with the lowest
+    /// merge priority, the leftmost among equals, until none applies.
+    ///
+    /// O(n log n) in the symbol count: a min-heap of candidate pairs over a
+    /// linked list of symbols, with stale candidates (a side already merged
+    /// away or changed) skipped when popped. A single long pre-token (one
+    /// 100k-letter "word") stays fast; the naive rescan-and-remove loop was
+    /// quadratic.
     fn apply_bpe_merges(&self, tokens: &mut Vec<u32>) {
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        let n = tokens.len();
+        if n < 2 {
+            return;
+        }
+        let mut next: Vec<usize> = (1..=n).collect(); // n = end
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect(); // usize::MAX = none
+        let mut alive = vec![true; n];
+        // (priority, left position, left id, right id): the heap pops the
+        // lowest priority, then the leftmost position.
+        let mut heap: BinaryHeap<Reverse<(usize, usize, u32, u32)>> = BinaryHeap::new();
+        let push = |heap: &mut BinaryHeap<Reverse<(usize, usize, u32, u32)>>,
+                    tokens: &[u32],
+                    left: usize,
+                    right: usize| {
+            if let Some(&(_, priority)) = self.merges.get(&(tokens[left], tokens[right])) {
+                heap.push(Reverse((priority, left, tokens[left], tokens[right])));
+            }
+        };
+        for i in 0..n - 1 {
+            push(&mut heap, tokens, i, i + 1);
+        }
+        while let Some(Reverse((_, left, left_id, right_id))) = heap.pop() {
+            let right = next[left];
+            // Stale: a side was merged away, or the pair has since changed.
+            if !alive[left] || right >= n || tokens[left] != left_id || tokens[right] != right_id {
+                continue;
+            }
+            let Some(&(merged, _)) = self.merges.get(&(left_id, right_id)) else {
+                continue;
+            };
+            tokens[left] = merged;
+            alive[right] = false;
+            let after = next[right];
+            next[left] = after;
+            if after < n {
+                prev[after] = left;
+            }
+            let before = prev[left];
+            if before != usize::MAX {
+                push(&mut heap, tokens, before, left);
+            }
+            if after < n {
+                push(&mut heap, tokens, left, after);
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            out.push(tokens[i]);
+            i = next[i];
+        }
+        *tokens = out;
+    }
+
+    /// The reference merge loop (rescan and remove), kept to check
+    /// [`Self::apply_bpe_merges`] against.
+    #[cfg(test)]
+    fn apply_bpe_merges_reference(&self, tokens: &mut Vec<u32>) {
         loop {
             if tokens.len() < 2 {
                 break;
             }
-
             let mut best_merge: Option<(usize, u32, usize)> = None;
-
             for i in 0..tokens.len() - 1 {
                 let pair = (tokens[i], tokens[i + 1]);
                 if let Some(&(merged_id, priority)) = self.merges.get(&pair)
@@ -1339,7 +1423,6 @@ impl Tokenizer {
                     best_merge = Some((i, merged_id, priority));
                 }
             }
-
             match best_merge {
                 Some((pos, merged_id, _)) => {
                     tokens[pos] = merged_id;
@@ -2100,6 +2183,7 @@ impl Tokenizer {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
+            max_piece_chars: std::sync::OnceLock::new(),
         })
     }
 
@@ -2509,6 +2593,7 @@ impl Tokenizer {
             plain_special_ids,
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
+            max_piece_chars: std::sync::OnceLock::new(),
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -3044,6 +3129,7 @@ mod tests {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
+            max_piece_chars: std::sync::OnceLock::new(),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()
@@ -3272,6 +3358,55 @@ mod tests {
         assert!(gs.get_token_mask()[4], "the continuation byte completes é");
         gs.record_token_id(4);
         assert!(gs.is_complete());
+    }
+
+    /// The greedy SentencePiece matcher never tries a substring longer than
+    /// the longest piece, so one long word encodes in linear time.
+    #[test]
+    fn sentencepiece_long_word_is_linear() {
+        let vocab = ["<unk>", "<s>", "</s>", "a", "aa", "\u{2581}a"];
+        let tok = Tokenizer::for_test(&vocab, vec![TokenType::Normal; vocab.len()]);
+        let word = "a".repeat(60_000);
+        let start = std::time::Instant::now();
+        let ids = tok.encode_sentencepiece(&word, false).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(ids, vec![4u32; 30_000], "greedy longest match: aa x 30000");
+    }
+
+    /// The heap merge equals the reference rescan on varied inputs
+    /// (repeats, overlapping pairs, equal priorities), and a long single
+    /// word is fast.
+    #[test]
+    fn bpe_merges_match_the_reference_and_scale() {
+        let mut tok = Tokenizer::empty_for_test();
+        // Symbols 0..4; merges a+a=5 (p0), b+b=6 (p1), 5+b=7 (p2), a+b=8 (p1), 6+6=9 (p3).
+        tok.merges.insert((0, 0), (5, 0));
+        tok.merges.insert((1, 1), (6, 1));
+        tok.merges.insert((5, 1), (7, 2));
+        tok.merges.insert((0, 1), (8, 1));
+        tok.merges.insert((6, 6), (9, 3));
+        let mut seed = 0x9E37_79B9u32;
+        for len in 0..40 {
+            for _ in 0..20 {
+                let input: Vec<u32> = (0..len)
+                    .map(|_| {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed % 3
+                    })
+                    .collect();
+                let mut fast = input.clone();
+                let mut slow = input.clone();
+                tok.apply_bpe_merges(&mut fast);
+                tok.apply_bpe_merges_reference(&mut slow);
+                assert_eq!(fast, slow, "input {input:?}");
+            }
+        }
+        let mut long = vec![0u32; 200_000];
+        let start = std::time::Instant::now();
+        tok.apply_bpe_merges(&mut long);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     /// `finish_streaming` ends a stream mid-character with U+FFFD, never

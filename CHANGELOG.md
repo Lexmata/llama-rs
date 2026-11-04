@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Tokenizer: BPE merging is O(n log n) (a priority queue over linked symbols, same lowest-priority-leftmost rule) instead of a quadratic rescan, and the greedy SentencePiece matcher never tries a substring longer than the longest vocabulary piece, so one very long word (e.g. a 128k-character Jev `state`) no longer stalls encoding.
+- OpenAI chat and completions handlers clone the chat template, model name and model state they need instead of holding read guards across the generation, so a hot-swap never waits behind a long reply.
+
 - Byte-aware grammars use each token's real raw bytes (`<0xNN>` pieces, GPT-2 byte-level fragments and tiktoken bytes, continuation bytes included), so a character started under a grammar can be completed; a token leaving an incomplete character is admitted only where the grammar can still take a character; the mask reuses one scratch buffer per pass; the vocabulary is built with one decode per id. `GrammarSampler::json` takes a `&GrammarVocab` and is again the one tools-grammar constructor (`GrammarVocab::from_pieces` for whole-text vocabularies).
 - The non-streaming OpenAI paths move their inference slot into the blocking generation (the concurrency limit holds while the work runs) and stop at the next step once the client disconnects.
 - Streaming replies (direct and gateway) are trimmed exactly like the non-streaming reply, trailing whitespace included (`ReplyTrim`).
