@@ -283,26 +283,104 @@ impl RawEntries {
 /// anywhere inside the JSON value `raw`, which is rendered into the prompt
 /// verbatim: a model must never see an object the request's own validation
 /// (which keeps only the last duplicate) measured differently.
-fn nested_duplicate(raw: &str, path: &str) -> Option<String> {
-    let trimmed = raw.trim_start();
-    if trimmed.starts_with('{') {
-        let entries = RawEntries::parse(raw)?;
-        if let Some(key) = entries.duplicate() {
-            return Some(format!("{path}.{key}"));
+///
+/// One streaming pass over `raw`: scalars are skipped without allocation and
+/// only the current path's segments are kept, so the cost is linear in the
+/// input whatever its nesting.
+fn nested_duplicate(raw: &str, root: &str) -> Option<String> {
+    use std::cell::RefCell;
+
+    struct Walk<'a> {
+        path: &'a RefCell<Vec<String>>,
+        found: &'a RefCell<Option<String>>,
+    }
+
+    impl Walk<'_> {
+        fn record(&self, last: &str) {
+            let mut found = self.found.borrow_mut();
+            if found.is_none() {
+                let mut p: String = self.path.borrow().concat();
+                p.push_str(last);
+                *found = Some(p);
+            }
         }
-        return entries
-            .0
-            .iter()
-            .find_map(|(k, v)| nested_duplicate(v.get(), &format!("{path}.{k}")));
     }
-    if trimmed.starts_with('[') {
-        let items: Vec<Box<RawValue>> = serde_json::from_str(raw).ok()?;
-        return items
-            .iter()
-            .enumerate()
-            .find_map(|(i, v)| nested_duplicate(v.get(), &format!("{path}[{i}]")));
+
+    impl<'de> serde::de::DeserializeSeed<'de> for Walk<'_> {
+        type Value = ();
+        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+            d.deserialize_any(self)
+        }
     }
-    None
+
+    impl<'de> serde::de::Visitor<'de> for Walk<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("any JSON value")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E>(self, _: &str) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E>(self) -> Result<(), E> {
+            Ok(())
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(key) = map.next_key::<String>()? {
+                let segment = format!(".{key}");
+                if !seen.insert(key) {
+                    self.record(&segment);
+                }
+                self.path.borrow_mut().push(segment);
+                map.next_value_seed(Walk {
+                    path: self.path,
+                    found: self.found,
+                })?;
+                self.path.borrow_mut().pop();
+            }
+            Ok(())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+            let mut i = 0usize;
+            loop {
+                self.path.borrow_mut().push(format!("[{i}]"));
+                let more = seq.next_element_seed(Walk {
+                    path: self.path,
+                    found: self.found,
+                })?;
+                self.path.borrow_mut().pop();
+                if more.is_none() {
+                    return Ok(());
+                }
+                i += 1;
+            }
+        }
+    }
+
+    let path = RefCell::new(vec![root.to_string()]);
+    let found = RefCell::new(None);
+    let mut de = serde_json::Deserializer::from_str(raw);
+    serde::de::DeserializeSeed::deserialize(
+        Walk {
+            path: &path,
+            found: &found,
+        },
+        &mut de,
+    )
+    .ok()?;
+    found.into_inner()
 }
 
 /// Parse and validate a request body, enforcing all limits.
@@ -329,11 +407,7 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
         .ok_or_else(|| rerr("state is required", "state"))?;
     let state: Value = serde_json::from_str(state_raw.get())
         .map_err(|e| rerr(format!("invalid state: {e}"), "state"))?;
-    // The raw state text is what the model sees: an object duplicated
-    // anywhere in it is ambiguous, so it is refused like the top level.
-    if let Some(path) = nested_duplicate(state_raw.get(), "state") {
-        return Err(rerr(format!("duplicate key '{path}'"), path));
-    }
+
     let state_empty = match &state {
         Value::String(s) => s.trim().is_empty(),
         Value::Object(m) => m.is_empty(),
@@ -350,6 +424,12 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
             format!("state exceeds {MAX_SERIALIZED_CHARS} characters"),
             "state",
         ));
+    }
+    // The raw state text is what the model sees: a key duplicated anywhere
+    // in it is ambiguous, so it is refused like one at the top level
+    // (checked after the size limit, in one linear pass).
+    if let Some(path) = nested_duplicate(state_raw.get(), "state") {
+        return Err(rerr(format!("duplicate key '{path}'"), path));
     }
     let state_text = state_raw.get().to_string();
 

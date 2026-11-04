@@ -56,10 +56,6 @@ pub enum EngineError {
     #[error("Grammar error: {0}")]
     Grammar(GrammarError),
 
-    /// The caller cancelled generation (its consumer went away).
-    #[error("generation cancelled")]
-    Cancelled,
-
     /// The prompt leaves no room in the context to generate.
     #[error(
         "the prompt is {prompt} tokens, which does not fit the {context}-token context with room to generate"
@@ -119,19 +115,20 @@ fn forward_prefill(
     ctx: &mut InferenceContext,
     chunk: usize,
 ) -> Result<crate::tensor::Tensor, EngineError> {
-    forward_prefill_cancellable(model, tokens, ctx, chunk, &|| false)
+    forward_prefill_cancellable(model, tokens, ctx, chunk, &|| false)?
+        .ok_or_else(|| EngineError::Other("prefill was cancelled".into()))
 }
 
-/// [`forward_prefill`] that checks `cancelled` before each chunk and stops
-/// with [`EngineError::Cancelled`], so an abandoned long prefill ends at
-/// the next chunk boundary rather than running to completion.
+/// [`forward_prefill`] that checks `cancelled` before each chunk and returns
+/// `Ok(None)` once it is set, so an abandoned long prefill ends at the next
+/// chunk boundary rather than running to completion.
 fn forward_prefill_cancellable(
     model: &dyn Model,
     tokens: &[u32],
     ctx: &mut InferenceContext,
     chunk: usize,
     cancelled: &dyn Fn() -> bool,
-) -> Result<crate::tensor::Tensor, EngineError> {
+) -> Result<Option<crate::tensor::Tensor>, EngineError> {
     let chunk = if model.architecture() == Architecture::Qwen4Exp {
         chunk.max(1)
     } else {
@@ -140,11 +137,13 @@ fn forward_prefill_cancellable(
     let mut logits = None;
     for part in tokens.chunks(chunk) {
         if cancelled() {
-            return Err(EngineError::Cancelled);
+            return Ok(None);
         }
         logits = Some(model.forward(part, ctx)?);
     }
-    logits.ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
+    logits
+        .map(Some)
+        .ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
 }
 
 // ============================================================================
@@ -3133,8 +3132,8 @@ impl Engine {
             PREFILL_CHUNK,
             policy.cancelled,
         ) {
-            Ok(logits) => logits,
-            Err(EngineError::Cancelled) => return Ok(Some(StopReason::Callback)),
+            Ok(Some(logits)) => logits,
+            Ok(None) => return Ok(Some(StopReason::Callback)),
             Err(e) => return Err(e),
         };
 

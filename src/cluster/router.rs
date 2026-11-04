@@ -131,6 +131,30 @@ async fn acquire_peer(
     (peers[i].clone(), permit)
 }
 
+/// The socket addresses a seed resolves to (scheme stripped), or none when
+/// it does not resolve at startup (it is then compared by its text).
+fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let host_port = seed
+        .split_once("://")
+        .map_or(seed, |(_, rest)| rest)
+        .trim_end_matches('/');
+    host_port
+        .to_socket_addrs()
+        .map(|it| {
+            it.map(|a| match a {
+                // `localhost` may resolve to both families; compare by port
+                // and loopback-ness so `::1` and `127.0.0.1` are one worker.
+                std::net::SocketAddr::V6(v6) if v6.ip().is_loopback() => {
+                    std::net::SocketAddr::from(([127, 0, 0, 1], v6.port()))
+                }
+                other => other,
+            })
+            .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Poll `peer` until it reports no generation in flight (or stops
 /// answering), bounded so a stuck peer cannot hold its slot forever.
 async fn wait_until_idle(peer: &dyn PeerTransport) {
@@ -171,14 +195,23 @@ impl Router {
         if cfg.seeds.is_empty() {
             return Err(ClusterError::Config(ConfigError::NoSeeds));
         }
-        // One slot per distinct worker: a seed listed twice is one
+        // One slot per distinct worker: a seed that names a worker already
+        // listed (the same text, or another spelling resolving to the same
+        // socket address, e.g. `localhost:9000` and `127.0.0.1:9000`) is one
         // single-sequence replica, never two concurrent slots on it.
         let mut seeds: Vec<&String> = Vec::with_capacity(cfg.seeds.len());
+        let mut seen: Vec<std::collections::HashSet<std::net::SocketAddr>> = Vec::new();
         for seed in &cfg.seeds {
-            if seeds.contains(&seed) {
-                tracing::warn!("cluster seed {seed} is listed more than once; using it once");
+            let addrs = seed_addresses(seed);
+            let same = seeds
+                .iter()
+                .zip(&seen)
+                .any(|(s, a)| *s == seed || (!addrs.is_empty() && !a.is_disjoint(&addrs)));
+            if same {
+                tracing::warn!("cluster seed {seed} names a worker already listed; using it once");
             } else {
                 seeds.push(seed);
+                seen.push(addrs);
             }
         }
         let peers: Vec<Arc<dyn PeerTransport>> = seeds
@@ -362,8 +395,14 @@ impl Router {
             }
 
             // Dropping the stream cancels a peer this task stopped reading
-            // early (it notices at its next forward step).
+            // early (it notices at its next forward step). A peer that
+            // already finished is idle: its slot is released at once, before
+            // anything that can wait on a slow client.
             drop(stream);
+            let mut permit = Some(permit);
+            if peer_finished {
+                permit = None;
+            }
 
             // The reply is complete: finish it for the client first, so the
             // response never waits on the peer winding down.
@@ -387,13 +426,12 @@ impl Router {
             }
             drop(tx);
 
-            // Only then release the peer's slot: a peer still winding down is
-            // held until it reports idle, so the next request routed here is
-            // not refused as busy.
-            if !peer_finished {
+            // A peer still winding down keeps its slot until it reports idle,
+            // so the next request routed here is not refused as busy.
+            if let Some(permit) = permit {
                 wait_until_idle(&*peer).await;
+                drop(permit);
             }
-            drop(permit);
         });
 
         Ok(ChatStream { rx })
@@ -860,7 +898,8 @@ mod tests {
         drop((h0, got));
     }
 
-    /// A seed listed twice is one worker: one slot, not two concurrent ones.
+    /// A seed listed twice, or spelled differently for the same address, is
+    /// one worker: one slot, not two concurrent ones.
     #[test]
     fn duplicate_seeds_are_used_once() {
         let (_dir, path) = tiny_qwen4exp_model();
@@ -868,6 +907,7 @@ mod tests {
         let chat = chat_setup_of(&path, &tokenizer);
         let mut cfg = seed_cfg("127.0.0.1:1");
         cfg.seeds.push("127.0.0.1:1".to_string());
+        cfg.seeds.push("localhost:1".to_string());
         let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
         assert_eq!(router.peers.len(), 1);
         assert_eq!(router.slots.len(), 1);

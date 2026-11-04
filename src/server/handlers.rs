@@ -43,34 +43,36 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
 /// [`json_grammar_sampler`] over `state`'s cached grammar vocabulary: built
 /// once per loaded tokenizer (keyed by its `Arc` and the vocab size, and
 /// cleared on a hot-swap) instead of decoding the whole vocabulary on every
-/// tools request. The build runs off the async runtime, with the cache lock
-/// held only to read or store the `Arc` (two first requests may both build;
-/// the results are identical).
+/// tools request. Single-flight: concurrent first requests share one build
+/// (an async once-cell), which runs off the async runtime; the cache lock is
+/// held only to fetch or install the cell.
 async fn cached_json_grammar_sampler(
     state: &AppState,
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
     let key = (Arc::as_ptr(tokenizer) as usize, vocab_size);
-    let lock = || {
-        state
+    let cell = {
+        let mut cache = state
             .grammar_vocab
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    };
-    let cached = match lock().as_ref() {
-        Some((k, v)) if *k == key => Some(v.clone()),
-        _ => None,
-    };
-    let vocab = match cached {
-        Some(v) => v,
-        None => {
-            let tok = Arc::clone(tokenizer);
-            let v = tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?;
-            *lock() = Some((key, v.clone()));
-            v
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.as_ref() {
+            Some((k, cell)) if *k == key => cell.clone(),
+            _ => {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                *cache = Some((key, cell.clone()));
+                cell
+            }
         }
     };
+    let vocab = cell
+        .get_or_try_init(|| {
+            let tok = Arc::clone(tokenizer);
+            tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size))
+        })
+        .await?
+        .clone();
     Ok(GrammarSampler::new(
         Grammar::Json(JsonGrammar::any()),
         vocab,
@@ -81,9 +83,9 @@ async fn cached_json_grammar_sampler(
 // Application State
 // =============================================================================
 
-/// A cached grammar vocabulary and its key (tokenizer `Arc` address, vocab
-/// size).
-pub(crate) type GrammarVocabEntry = ((usize, usize), Arc<[String]>);
+/// A cached grammar vocabulary (built once, shared by concurrent first
+/// requests) and its key (tokenizer `Arc` address, vocab size).
+pub(crate) type GrammarVocabEntry = ((usize, usize), Arc<tokio::sync::OnceCell<Arc<[String]>>>);
 
 /// Shared application state.
 ///
@@ -1153,13 +1155,6 @@ async fn generate_response(
     let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
     let mut sampler = Sampler::new(sampler_config, config.vocab_size);
 
-    // Optional grammar sampler for structured JSON output
-    let mut grammar_sampler = if use_json_grammar {
-        Some(cached_json_grammar_sampler(state, &tokenizer, config.vocab_size).await?)
-    } else {
-        None
-    };
-
     // The model's BOS policy, as for every other entry point, encoded off
     // the async runtime (CPU work proportional to the prompt). A prompt that
     // cannot be tokenized is the client's error (a 400), as when streaming.
@@ -1179,6 +1174,14 @@ async fn generate_response(
     }
     // Never decode past the context: the reply ends with "length" there.
     let max_tokens = max_tokens.min(config.max_seq_len - prompt_len);
+
+    // Optional grammar sampler for structured JSON output, built only for a
+    // prompt that passed its checks (a cold cache decodes the whole vocab).
+    let mut grammar_sampler = if use_json_grammar {
+        Some(cached_json_grammar_sampler(state, &tokenizer, config.vocab_size).await?)
+    } else {
+        None
+    };
 
     // Prefill: run a single batched forward pass over every prompt token except
     // the last one so the KV cache advances correctly. Errors are propagated
@@ -1479,7 +1482,8 @@ async fn stream_chat_completion(
             return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
         }
         Err(e) => {
-            let error = ErrorResponse::new(format!("tokenization panicked: {e}"), "server_error");
+            tracing::error!("tokenization task failed: {e}");
+            let error = ErrorResponse::new("tokenization failed", "server_error");
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
         }
     };
@@ -1496,8 +1500,9 @@ async fn stream_chat_completion(
         match cached_json_grammar_sampler(&state, &tokenizer, vocab_size).await {
             Ok(g) => Some(g),
             Err(e) => {
-                let error =
-                    ErrorResponse::new(format!("grammar setup failed: {e}"), "server_error");
+                // The panic text stays in the log; the client gets a fixed message.
+                tracing::error!("grammar setup task failed: {e}");
+                let error = ErrorResponse::new("grammar setup failed", "server_error");
                 return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
             }
         }

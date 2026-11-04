@@ -342,17 +342,6 @@ pub async fn resolve_jev_addr(
     Ok(chosen)
 }
 
-/// Bind `config.host:config.port` and serve `state` until the process ends.
-/// `on_listening` runs once the socket is bound.
-pub async fn serve_jev(
-    state: Arc<JevState>,
-    config: &ServerConfig,
-    on_listening: impl FnOnce(SocketAddr),
-) -> Result<(), Box<dyn std::error::Error>> {
-    let addr = resolve_jev_addr(config).await?;
-    serve_jev_at(state, addr, on_listening).await
-}
-
 /// Bind `addr` (from [`resolve_jev_addr`]) and serve `state` until the
 /// process ends. `on_listening` runs once the socket is bound.
 pub async fn serve_jev_at(
@@ -367,7 +356,8 @@ pub async fn serve_jev_at(
     let app = build_jev_router(state).layer(cors);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    tracing::info!("Jev server listening on http://{bound} (POST /v1/systemone)");
+    // The caller logs the milestone (`run_jev_server_with` on the startup
+    // target), so it is reported once.
     on_listening(bound);
     axum::serve(listener, app).await?;
     Ok(())
