@@ -111,15 +111,7 @@ impl Drop for Admission {
     }
 }
 
-/// Sets its flag when dropped: the handler future is dropped when the client
-/// disconnects, which tells the blocking task to stop.
-struct CancelOnDrop(Arc<AtomicBool>);
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
-    }
-}
+use super::handlers::CancelOnDrop;
 
 fn error_response(
     status: StatusCode,

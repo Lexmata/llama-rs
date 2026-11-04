@@ -281,6 +281,24 @@ impl SpecialTokens {
     }
 }
 
+/// A token's contribution to decoded text (see `Tokenizer::raw_piece`).
+enum RawPiece<'a> {
+    /// Raw bytes that join pending ones into characters.
+    Bytes(std::borrow::Cow<'a, [u8]>),
+    /// Whole text that ends any pending bytes.
+    Text(String),
+}
+
+/// The longest key of `token_to_id`, in chars (at least 1).
+fn longest_piece_chars(token_to_id: &HashMap<String, u32>) -> usize {
+    token_to_id
+        .keys()
+        .map(|k| k.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1)
+}
+
 /// One cached grammar vocabulary, built once (concurrent first callers wait).
 type GrammarVocabCell =
     std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::sampling::grammar::GrammarVocab>>>;
@@ -482,9 +500,10 @@ pub struct Tokenizer {
     /// built once on first use (see [`Tokenizer::grammar_vocab`]). It lives
     /// and dies with the tokenizer, so a hot-swap replaces it too.
     grammar_vocab_cache: std::sync::Mutex<HashMap<GrammarVocabKey, GrammarVocabCell>>,
-    /// The longest vocabulary piece, in chars (computed on first use): the
-    /// greedy SentencePiece matcher never tries a longer substring.
-    max_piece_chars: std::sync::OnceLock<usize>,
+    /// The longest vocabulary piece, in chars (computed when the vocabulary
+    /// is built): the greedy SentencePiece matcher never tries a longer
+    /// substring.
+    max_piece_chars: usize,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -516,7 +535,7 @@ impl Tokenizer {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
-            max_piece_chars: std::sync::OnceLock::new(),
+            max_piece_chars: 1,
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -536,6 +555,7 @@ impl Tokenizer {
             id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
             token_types,
             vocab_size: vocab.len(),
+            max_piece_chars: vocab.iter().map(|t| t.chars().count()).max().unwrap_or(1),
             ..Self::empty_for_test()
         }
     }
@@ -640,6 +660,7 @@ impl Tokenizer {
             .collect();
         control_token_strings.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
+        let max_piece_chars = longest_piece_chars(&token_to_id);
         Ok(Self {
             token_to_id,
             id_to_token,
@@ -661,7 +682,7 @@ impl Tokenizer {
             plain_special_ids,
             add_bos_hint,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
-            max_piece_chars: std::sync::OnceLock::new(),
+            max_piece_chars,
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -1125,14 +1146,7 @@ impl Tokenizer {
         // No piece is longer than this, so no longer substring is tried: the
         // match is linear in the text (times the longest piece), not
         // quadratic in a long word.
-        let max_piece = *self.max_piece_chars.get_or_init(|| {
-            self.token_to_id
-                .keys()
-                .map(|k| k.chars().count())
-                .max()
-                .unwrap_or(1)
-                .max(1)
-        });
+        let max_piece = self.max_piece_chars;
 
         while pos < chars.len() {
             let mut best_len = 0;
@@ -1765,42 +1779,57 @@ impl Tokenizer {
             return Ok(());
         }
 
-        let token_str = self.id_to_token.get(token_id as usize).ok_or_else(|| {
-            TokenizerError::InvalidToken(format!("Unknown token ID: {}", token_id))
-        })?;
+        match self.raw_piece(token_id) {
+            None => Err(TokenizerError::InvalidToken(format!(
+                "Unknown token ID: {}",
+                token_id
+            ))),
+            // Bytes join any pending ones into characters.
+            Some(RawPiece::Bytes(bytes)) => {
+                pending.extend_from_slice(&bytes);
+                flush_valid_utf8_into(pending, out);
+                Ok(())
+            }
+            // SentencePiece: a text piece ends any byte sequence before it, so
+            // finish the pending bytes first and keep the model's order.
+            Some(RawPiece::Text(text)) => {
+                drain_utf8_lossy_into(pending, out);
+                out.push_str(&text);
+                Ok(())
+            }
+        }
+    }
 
-        // Handle <0x??> byte fallback tokens
+    /// What a (non-special, non-tiktoken) token contributes to the decoded
+    /// text: raw bytes that join neighbours into characters (a `<0xNN>`
+    /// byte-fallback piece, a GPT-2 byte-level piece), or a SentencePiece
+    /// text piece (`▁` as a space) that ends any pending bytes. `None` for an
+    /// id past the vocabulary. The one byte rule the streaming decode and the
+    /// grammar's raw bytes share.
+    fn raw_piece(&self, id: u32) -> Option<RawPiece<'_>> {
+        let token_str = self.id_to_token.get(id as usize)?;
         if token_str.starts_with("<0x")
             && token_str.ends_with('>')
             && token_str.len() == 6
             && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
         {
-            pending.push(byte);
-            flush_valid_utf8_into(pending, out);
-            return Ok(());
+            return Some(RawPiece::Bytes(std::borrow::Cow::Owned(vec![byte])));
         }
-
         if let Some(ref u2b) = self.gpt2_unicode_to_byte {
-            // GPT-2: each char maps to a byte
+            // GPT-2: each char maps to a byte.
+            let mut bytes = Vec::with_capacity(token_str.len());
             for ch in token_str.chars() {
-                if let Some(&b) = u2b.get(&ch) {
-                    pending.push(b);
-                } else {
-                    let mut buf = [0u8; 4];
-                    let encoded = ch.encode_utf8(&mut buf);
-                    pending.extend_from_slice(encoded.as_bytes());
+                match u2b.get(&ch) {
+                    Some(&b) => bytes.push(b),
+                    None => {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
                 }
             }
-            flush_valid_utf8_into(pending, out);
-        } else {
-            // SentencePiece: a text piece ends any byte sequence before it, so
-            // finish the pending bytes first and keep the model's order.
-            drain_utf8_lossy_into(pending, out);
-            for ch in token_str.chars() {
-                out.push(if ch == '\u{2581}' { ' ' } else { ch });
-            }
+            return Some(RawPiece::Bytes(std::borrow::Cow::Owned(bytes)));
         }
-        Ok(())
+        Some(RawPiece::Text(token_str.replace('\u{2581}', " ")))
     }
 
     /// Whether `id` ends generation: the EOS or one of the extra
@@ -1957,28 +1986,10 @@ impl Tokenizer {
                 .filter(|_| !tt.id_to_special.contains_key(&id))
                 .map(<[u8]>::to_vec);
         }
-        let token_str = self.id_to_token.get(id as usize)?;
-        if token_str.starts_with("<0x")
-            && token_str.ends_with('>')
-            && token_str.len() == 6
-            && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
-        {
-            return Some(vec![byte]);
-        }
-        let bytes = if let Some(ref u2b) = self.gpt2_unicode_to_byte {
-            let mut out = Vec::with_capacity(token_str.len());
-            for ch in token_str.chars() {
-                match u2b.get(&ch) {
-                    Some(&b) => out.push(b),
-                    None => {
-                        let mut buf = [0u8; 4];
-                        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
-                    }
-                }
-            }
-            out
-        } else {
-            token_str.replace('\u{2581}', " ").into_bytes()
+        // The decoder's own rule (`raw_piece`), never a second copy of it.
+        let bytes = match self.raw_piece(id)? {
+            RawPiece::Bytes(bytes) => bytes.into_owned(),
+            RawPiece::Text(text) => text.into_bytes(),
         };
         (!bytes.is_empty()).then_some(bytes)
     }
@@ -2183,7 +2194,8 @@ impl Tokenizer {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
-            max_piece_chars: std::sync::OnceLock::new(),
+            // tiktoken encodes through its own ranks, never the greedy matcher.
+            max_piece_chars: 1,
         })
     }
 
@@ -2572,6 +2584,7 @@ impl Tokenizer {
             .collect();
         control_token_strings.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
 
+        let max_piece_chars = longest_piece_chars(&token_to_id);
         Ok(Self {
             token_to_id,
             id_to_token,
@@ -2593,7 +2606,7 @@ impl Tokenizer {
             plain_special_ids,
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
-            max_piece_chars: std::sync::OnceLock::new(),
+            max_piece_chars,
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -3129,7 +3142,7 @@ mod tests {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
-            max_piece_chars: std::sync::OnceLock::new(),
+            max_piece_chars: vocab.iter().map(|t| t.chars().count()).max().unwrap_or(1),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()

@@ -1564,13 +1564,6 @@ impl GrammarSampler {
         s
     }
 
-    /// The raw bytes token `i` contributes.
-    fn token_bytes(&self, i: usize) -> &[u8] {
-        match self.partial.get(&(i as u32)) {
-            Some(bytes) => bytes,
-            None => self.vocab[i].as_bytes(),
-        }
-    }
 
     /// Whether appending `text` keeps the grammar viable.
     fn text_viable(&self, text: &str) -> bool {
@@ -1627,11 +1620,11 @@ impl GrammarSampler {
         }
         match split_utf8(&pending) {
             Some((text, tail)) => {
-                let done = text.len();
+                // The validated text, copied once before the buffer is
+                // drained down to the incomplete tail.
+                let text = text.to_string();
                 let tail_len = tail.len();
-                if done > 0 {
-                    // `pending[..done]` is valid UTF-8 (split_utf8 checked it).
-                    let text = String::from_utf8_lossy(&pending[..done]).into_owned();
+                if !text.is_empty() {
                     self.record_token(&text);
                 }
                 pending.drain(..pending.len() - tail_len);
@@ -1697,13 +1690,17 @@ impl GrammarSampler {
             // by its text directly.
             let mut scratch: Vec<u8> = Vec::with_capacity(self.pending.len() + 16);
             for (i, allowed) in mask.iter_mut().enumerate() {
-                let is_partial = self.partial.contains_key(&(i as u32));
-                if self.pending.is_empty() && !is_partial {
+                // One lookup: a partial token's bytes, else its text's.
+                let partial = self.partial.get(&(i as u32));
+                if self.pending.is_empty() && partial.is_none() {
                     let piece = &self.vocab[i];
                     *allowed = !piece.is_empty() && self.text_viable(piece);
                     continue;
                 }
-                let own = self.token_bytes(i);
+                let own: &[u8] = match partial {
+                    Some(bytes) => bytes,
+                    None => self.vocab[i].as_bytes(),
+                };
                 if own.is_empty() {
                     *allowed = false;
                     continue;
@@ -1720,7 +1717,9 @@ impl GrammarSampler {
                     None => false,
                 };
             }
-            if self.is_accepting() {
+            // Never end while a character is half written (it would come
+            // out as U+FFFD, which the grammar never checked).
+            if self.pending.is_empty() && self.is_accepting() {
                 for &id in &self.end_ids {
                     if let Some(allowed) = mask.get_mut(id as usize) {
                         *allowed = true;
@@ -1916,7 +1915,8 @@ impl GrammarSampler {
     /// output; JSON and choice grammars report completion through
     /// [`Self::is_complete`].
     pub fn exhausted_is_complete(&self) -> bool {
-        if self.generated.is_empty() {
+        // Not with a character half written (see the end-id rule).
+        if self.generated.is_empty() || !self.pending.is_empty() {
             return false;
         }
         matches!(self.grammar, Grammar::Regex(_) | Grammar::Gbnf(_)) && self.is_accepting()

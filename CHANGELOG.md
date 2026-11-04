@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- OpenAI server: one shared decode step (`ServerDecoder`) drives both the non-streaming and the streaming loop (forward, in-place grammar mask with a reused buffer, sample, end ids, render, grammar record). The streaming worker now holds the inference slot itself and checks for a gone client every step, so a tools stream (which sends nothing until the end) no longer decodes on unobserved after a disconnect.
+- Hot-swap is atomic: every model-state write lock is taken before anything is assigned, and requests read one consistent snapshot (`ServingSnapshot`), so no request ever pairs the new model with the old tokenizer or template.
+- Grammars never end (end ids, exhausted-complete) while a character is half written; the byte mask does one lookup per token.
+- Tokenizer: the streaming decode and the grammar's raw bytes share one byte rule (`raw_piece`); the longest-piece bound is computed when the vocabulary is built. One `CancelOnDrop` serves the OpenAI handlers and `/v1/systemone`.
+
 - Tokenizer: BPE merging is O(n log n) (a priority queue over linked symbols, same lowest-priority-leftmost rule) instead of a quadratic rescan, and the greedy SentencePiece matcher never tries a substring longer than the longest vocabulary piece, so one very long word (e.g. a 128k-character Jev `state`) no longer stalls encoding.
 - OpenAI chat and completions handlers clone the chat template, model name and model state they need instead of holding read guards across the generation, so a hot-swap never waits behind a long reply.
 

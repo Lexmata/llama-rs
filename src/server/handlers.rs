@@ -483,12 +483,16 @@ pub async fn embeddings(
         EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
     };
 
-    // Values, not guards held across the embedding work.
-    let model = state.model.read().await.clone();
-    let tokenizer = state.tokenizer.read().await.clone();
-    let config = state.config.read().await.clone();
-    let backend = state.backend.read().await.clone();
-    let model_name = state.model_name.read().await.clone();
+    // One consistent snapshot (the model and its own tokenizer, never a mix
+    // across a hot-swap); values, not guards held across the embedding work.
+    let ServingSnapshot {
+        model,
+        tokenizer,
+        config,
+        model_name,
+        backend,
+        ..
+    } = snapshot(&state).await;
 
     let embed_config = EmbeddingConfig::default();
     let extractor = EmbeddingExtractor::new(embed_config, &config);
@@ -646,13 +650,15 @@ pub async fn chat_completions(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    // Values, not guards: nothing here holds a lock across the generation,
-    // so a hot-swap writer never waits behind a long reply.
-    let prompt = {
-        let chat_template = state.chat_template.read().await;
-        render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
-    };
-    let model_name = state.model_name.read().await.clone();
+    // One consistent snapshot (values, not guards held across the
+    // generation, so a hot-swap writer never waits behind a long reply).
+    let snap = snapshot(&state).await;
+    let prompt = render_chat_prompt(
+        &request.messages,
+        &snap.chat_template,
+        request.tools.as_deref(),
+    );
+    let model_name = snap.model_name.clone();
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -666,7 +672,7 @@ pub async fn chat_completions(
     let forced_function = forced_function(&request.tool_choice);
 
     match generate_response(
-        &state,
+        snap,
         slot,
         &prompt,
         request.max_tokens,
@@ -763,8 +769,9 @@ pub async fn completions(
 
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
-    // A value, not a guard held across the generation (see chat).
-    let model_name = state.model_name.read().await.clone();
+    // One consistent snapshot (see chat).
+    let snap = snapshot(&state).await;
+    let model_name = snap.model_name.clone();
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -773,7 +780,7 @@ pub async fn completions(
     };
 
     match generate_response(
-        &state,
+        snap,
         slot,
         &request.prompt,
         request.max_tokens,
@@ -902,18 +909,34 @@ pub async fn reload_model_from_path(
         .to_string();
     let ctx_size = model_config.max_seq_len;
 
-    // Swap atomically
-    *state.model.write().await = gpu_model;
-    *state.tokenizer.write().await = Arc::new(tokenizer);
-    *state.config.write().await = model_config;
-    *state.model_name.write().await = name.clone();
-    *state.model_path.write().await = model_path.to_string();
-    *state.chat_template.write().await = chat_template;
-    *state.backend.write().await = backend;
-    *state.renderer.write().await = chat_setup.renderer;
-    *state.tool_format.write().await = chat_setup.tool_format;
-    *state.eog_ids.write().await = chat_setup.eog_ids;
-    *state.add_bos.write().await = chat_setup.add_bos;
+    // Swap atomically: every write lock is taken (in `snapshot`'s order)
+    // before anything is assigned, so a reader sees either the whole old
+    // model state or the whole new one, never a mix (the new model with the
+    // old tokenizer).
+    {
+        let mut model_w = state.model.write().await;
+        let mut tokenizer_w = state.tokenizer.write().await;
+        let mut config_w = state.config.write().await;
+        let mut model_name_w = state.model_name.write().await;
+        let mut model_path_w = state.model_path.write().await;
+        let mut chat_template_w = state.chat_template.write().await;
+        let mut backend_w = state.backend.write().await;
+        let mut renderer_w = state.renderer.write().await;
+        let mut tool_format_w = state.tool_format.write().await;
+        let mut eog_ids_w = state.eog_ids.write().await;
+        let mut add_bos_w = state.add_bos.write().await;
+        *model_w = gpu_model;
+        *tokenizer_w = Arc::new(tokenizer);
+        *config_w = model_config;
+        *model_name_w = name.clone();
+        *model_path_w = model_path.to_string();
+        *chat_template_w = chat_template;
+        *backend_w = backend;
+        *renderer_w = chat_setup.renderer;
+        *tool_format_w = chat_setup.tool_format;
+        *eog_ids_w = chat_setup.eog_ids;
+        *add_bos_w = chat_setup.add_bos;
+    }
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -922,6 +945,40 @@ pub async fn reload_model_from_path(
 // =============================================================================
 // Internal helpers
 // =============================================================================
+
+/// A consistent view of the loaded model for one request: everything a
+/// generation or embedding needs, cloned out of [`AppState`].
+pub(crate) struct ServingSnapshot {
+    pub(crate) model: Arc<dyn Model>,
+    pub(crate) tokenizer: Arc<Tokenizer>,
+    pub(crate) config: ModelConfig,
+    pub(crate) model_name: String,
+    pub(crate) chat_template: ChatTemplate,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) eog_ids: Vec<u32>,
+}
+
+/// Take a [`ServingSnapshot`]: every read lock is held together while the
+/// values are cloned, in the hot-swap's lock order (a subsequence of it, so
+/// no deadlock), so a request never mixes the old and the new model.
+pub(crate) async fn snapshot(state: &AppState) -> ServingSnapshot {
+    let model = state.model.read().await;
+    let tokenizer = state.tokenizer.read().await;
+    let config = state.config.read().await;
+    let model_name = state.model_name.read().await;
+    let chat_template = state.chat_template.read().await;
+    let backend = state.backend.read().await;
+    let eog_ids = state.eog_ids.read().await;
+    ServingSnapshot {
+        model: Arc::clone(&model),
+        tokenizer: Arc::clone(&tokenizer),
+        config: config.clone(),
+        model_name: model_name.clone(),
+        chat_template: chat_template.clone(),
+        backend: Arc::clone(&backend),
+        eog_ids: eog_ids.clone(),
+    }
+}
 
 /// Render a chat request exactly as the direct OpenAI handler does, so the
 /// gateway router and `POST /v1/chat/completions` cannot drift: the gateway
@@ -1111,9 +1168,14 @@ fn extract_json_from_text(text: &str) -> Option<String> {
     None
 }
 
-/// Generate text response using the model
+/// Generate a whole (non-streaming) reply from a consistent
+/// [`ServingSnapshot`]. The prompt is encoded and checked off the async
+/// runtime, the grammar (if any) is built after the checks, and the prefill
+/// and decode loop run on the blocking pool with the inference slot moved
+/// into them (released when the work ends, not when the client goes away;
+/// a client that goes away only sets the cancel flag the loop checks).
 async fn generate_response(
-    state: &AppState,
+    snap: ServingSnapshot,
     slot: (OwnedSemaphorePermit, OwnedQueueGuard),
     prompt: &str,
     max_tokens: usize,
@@ -1121,25 +1183,16 @@ async fn generate_response(
     stop_sequences: Option<&[String]>,
     use_json_grammar: bool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
-    // Everything the generation needs, cloned out of the shared state up
-    // front: no lock guard is held across an await or into the blocking
-    // generation (a hot-swap writer never waits behind a long reply).
-    let model = state.model.read().await.clone();
-    let tokenizer = state.tokenizer.read().await.clone();
-    let backend = state.backend.read().await.clone();
-    let (vocab_size, max_seq_len) = {
-        let config = state.config.read().await;
-        (config.vocab_size, config.max_seq_len)
-    };
-    let template_stops: Vec<String> = state
-        .chat_template
-        .read()
-        .await
-        .stop_patterns()
-        .iter()
-        .map(|p| p.to_string())
-        .collect();
-    let eog_ids = state.eog_ids.read().await.clone();
+    let ServingSnapshot {
+        model,
+        tokenizer,
+        config,
+        chat_template,
+        backend,
+        eog_ids,
+        ..
+    } = snap;
+    let (vocab_size, max_seq_len) = (config.vocab_size, config.max_seq_len);
 
     // The model's BOS policy, as for every other entry point, encoded off
     // the async runtime (CPU work proportional to the prompt). A prompt that
@@ -1151,38 +1204,31 @@ async fn generate_response(
     })
     .await?
     .map_err(|e| Box::new(RequestRefused(format!("tokenization failed: {e}"))))?;
-    let prompt_len = prompt_tokens.len();
     // A prompt the context cannot hold is refused, never prefilled with a
     // silently skipped middle.
-    if let Some(msg) = prompt_overflow(prompt_len, max_seq_len) {
+    if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
         return Err(Box::new(RequestRefused(msg)));
     }
     // Never decode past the context: the reply ends with "length" there.
-    let max_tokens = max_tokens.min(max_seq_len - prompt_len);
+    let max_tokens = max_tokens.min(max_seq_len - prompt_tokens.len());
 
     // Optional grammar sampler for structured JSON output, built only for a
     // prompt that passed its checks (a cold cache decodes the whole vocab).
-    let grammar_sampler = if use_json_grammar {
+    let grammar = if use_json_grammar {
         Some(cached_json_grammar_sampler(&tokenizer, vocab_size).await?)
     } else {
         None
     };
 
     // Chat-template patterns plus the caller's `stop`.
-    let stops: Vec<String> = template_stops
-        .into_iter()
+    let stops: Vec<String> = chat_template
+        .stop_patterns()
+        .iter()
+        .map(|p| p.to_string())
         .chain(stop_sequences.unwrap_or(&[]).iter().cloned())
         .filter(|p| !p.is_empty())
         .collect();
 
-    // The prefill and decode loop are CPU/GPU work for the whole reply: they
-    // run on the blocking pool, as the streaming path's do, never on an
-    // async runtime worker.
-    //
-    // The inference slot moves into the blocking task, so the concurrency
-    // limit holds for as long as the work runs; a client that goes away
-    // (axum drops this future) only sets the cancel flag, which the loop
-    // checks each step.
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     tokio::task::spawn_blocking(move || {
@@ -1194,7 +1240,7 @@ async fn generate_response(
             prompt_tokens,
             max_tokens,
             Sampler::new(sampler_config, vocab_size),
-            grammar_sampler,
+            grammar,
             &stops,
             &eog_ids,
             &cancelled,
@@ -1204,12 +1250,157 @@ async fn generate_response(
 }
 
 /// Sets its flag when dropped: the handler future is gone (a client that
-/// disconnected), so detached work it started should stop.
-struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
+/// disconnected), so detached work it started should stop. Shared by the
+/// OpenAI handlers and `/v1/systemone`.
+pub(super) struct CancelOnDrop(pub(super) Arc<std::sync::atomic::AtomicBool>);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// How one server decode step ended (see [`ServerDecoder::step`]).
+pub(crate) enum StepEnd {
+    /// The reply is over normally (end id, stop sequence, grammar done).
+    Stop,
+    /// Generation failed; `client` marks a failure the request caused.
+    Fail { message: String, client: bool },
+}
+
+/// The one per-token decode step of the OpenAI server's generation loops
+/// (non-streaming and streaming): forward the last token, mask the logits
+/// in place with the grammar (one reused mask buffer), sample, stop on an
+/// end-of-turn id, render the token (byte-safe decode, stop hold-back), and
+/// record it in the grammar. Both loops drive this, so a grammar, stop or
+/// decode rule cannot reach one path and miss the other.
+pub(crate) struct ServerDecoder<'a> {
+    model: Arc<dyn Model>,
+    ctx: SequenceGuard,
+    sampler: Sampler,
+    grammar: Option<GrammarSampler>,
+    render: crate::engine::ReplyRenderer,
+    tokenizer: &'a Tokenizer,
+    stop_refs: Vec<&'a str>,
+    eog_ids: &'a [u32],
+    all_tokens: Vec<u32>,
+    mask: Vec<bool>,
+    /// Generated tokens so far (the one completing a stop sequence counts).
+    pub(crate) completion_tokens: usize,
+}
+
+impl<'a> ServerDecoder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        model: Arc<dyn Model>,
+        backend: Arc<dyn Backend>,
+        tokenizer: &'a Tokenizer,
+        prompt_tokens: Vec<u32>,
+        sampler: Sampler,
+        grammar: Option<GrammarSampler>,
+        stops: &'a [String],
+        eog_ids: &'a [u32],
+    ) -> Self {
+        let ctx = SequenceGuard::new(model.clone(), backend);
+        Self {
+            model,
+            ctx,
+            sampler,
+            grammar,
+            render: crate::engine::ReplyRenderer::default(),
+            tokenizer,
+            stop_refs: stops.iter().map(String::as_str).collect(),
+            eog_ids,
+            all_tokens: prompt_tokens,
+            mask: Vec::new(),
+            completion_tokens: 0,
+        }
+    }
+
+    /// Prefill every prompt token except the last, so the KV cache advances.
+    pub(crate) fn prefill(&mut self) -> Result<(), String> {
+        let n = self.all_tokens.len();
+        if n > 1 {
+            self.model
+                .forward(&self.all_tokens[..n - 1], &mut self.ctx)
+                .map_err(|e| format!("prompt prefill failed: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// One token: the text it releases goes to `out`; `Some` ends the reply.
+    pub(crate) fn step(&mut self, out: &mut String) -> Option<StepEnd> {
+        let last = self
+            .all_tokens
+            .last()
+            .copied()
+            .unwrap_or_else(|| self.tokenizer.special_tokens.seed_token());
+        let mut logits = match self.model.forward(&[last], &mut self.ctx) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!("forward pass failed: {e}");
+                return Some(StepEnd::Fail {
+                    message: format!("forward pass failed: {e}"),
+                    client: false,
+                });
+            }
+        };
+        if let Some(gs) = self.grammar.as_ref() {
+            // In place, never a fallback to the unmasked logits (that could
+            // emit a token the grammar forbids).
+            let data = match logits.as_f32_mut() {
+                Ok(data) => data,
+                Err(e) => {
+                    return Some(StepEnd::Fail {
+                        message: format!("logits must be f32 under a grammar: {e}"),
+                        client: false,
+                    });
+                }
+            };
+            if !gs.apply_mask_into(data, &mut self.mask) {
+                if gs.exhausted_is_complete() {
+                    return Some(StepEnd::Stop);
+                }
+                return Some(StepEnd::Fail {
+                    message: "the grammar admits no next token; generation cannot continue"
+                        .to_string(),
+                    client: true,
+                });
+            }
+        }
+        let next = self.sampler.sample(&logits, &self.all_tokens);
+        // Every id that ends a turn for this model, not just `eos`: Llama 3
+        // ends on `<|eot_id|>`, GLM on `<|user|>`, Gemma on `<end_of_turn>`,
+        // and those decode to "" so no stop *pattern* can catch them either.
+        if self.eog_ids.contains(&next) {
+            return Some(StepEnd::Stop);
+        }
+        self.all_tokens.push(next);
+        self.completion_tokens += 1;
+        // An undecodable token is an error, never silently dropped text.
+        let stopped = match self.render.push(self.tokenizer, next, &self.stop_refs, out) {
+            Ok(stopped) => stopped,
+            Err(e) => {
+                return Some(StepEnd::Fail {
+                    message: format!("a generated token cannot be decoded: {e}"),
+                    client: false,
+                });
+            }
+        };
+        // Recorded by id: a split character is checked and recorded whole.
+        if let Some(gs) = self.grammar.as_mut() {
+            gs.record_token_id(next);
+        }
+        if stopped || self.grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
+            return Some(StepEnd::Stop);
+        }
+        None
+    }
+
+    /// Held-back text and a character the generation ended inside (as
+    /// U+FFFD); nothing after a stop sequence or an undecodable token.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        self.render.finish(&self.stop_refs)
     }
 }
 
@@ -1221,104 +1412,57 @@ fn generate_blocking(
     tokenizer: &Tokenizer,
     prompt_tokens: Vec<u32>,
     max_tokens: usize,
-    mut sampler: Sampler,
-    mut grammar_sampler: Option<GrammarSampler>,
+    sampler: Sampler,
+    grammar: Option<GrammarSampler>,
     stops: &[String],
     eog_ids: &[u32],
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
     let prompt_len = prompt_tokens.len();
-    let mut ctx = SequenceGuard::new(model.clone(), backend);
-    let mut all_tokens = prompt_tokens.clone();
-
-    // Prefill: run a single batched forward pass over every prompt token except
-    // the last one so the KV cache advances correctly. Errors are propagated
-    // (previously each token was forwarded individually with `let _ =`, which
-    // swallowed errors and could mis-advance the cache).
-    if prompt_tokens.len() > 1 {
-        model.forward(&prompt_tokens[..prompt_tokens.len() - 1], &mut ctx)?;
-    }
-    // Rendered through the shared per-token renderer (byte-safe decode, stop
-    // hold-back, end tail).
-    let stop_refs: Vec<&str> = stops.iter().map(String::as_str).collect();
-    let mut render = crate::engine::ReplyRenderer::default();
-
+    let mut dec = ServerDecoder::new(
+        model,
+        backend,
+        tokenizer,
+        prompt_tokens,
+        sampler,
+        grammar,
+        stops,
+        eog_ids,
+    );
+    dec.prefill()?;
     let mut response_text = String::new();
-    let mut completion_tokens = 0;
-    // Defaults to "length": if the loop exhausts `max_tokens` without hitting
-    // EOS or a stop sequence, the response was truncated by the token budget.
+    // Defaults to "length": the loop exhausted `max_tokens` without an end.
     let mut finish_reason = "length";
-
     for _ in 0..max_tokens {
         // The client went away: nobody will read the reply.
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
-        let last_token = all_tokens
-            .last()
-            .copied()
-            .unwrap_or_else(|| tokenizer.special_tokens.seed_token());
-
-        let logits = model.forward(&[last_token], &mut ctx)?;
-
-        // Apply grammar constraint if active, otherwise sample directly.
-        let next_token = if let Some(ref gs) = grammar_sampler {
-            let mut logit_data = logits.as_f32()?.to_vec();
-            if !gs.apply_mask(&mut logit_data) {
-                if gs.exhausted_is_complete() {
-                    finish_reason = "stop";
-                    break;
-                }
-                return Err(Box::new(RequestRefused(
-                    "the grammar admits no next token; generation cannot continue".to_string(),
-                )));
+        match dec.step(&mut response_text) {
+            None => {}
+            Some(StepEnd::Stop) => {
+                finish_reason = "stop";
+                break;
             }
-            let masked_logits =
-                crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            sampler.sample(&masked_logits, &all_tokens)
-        } else {
-            sampler.sample(&logits, &all_tokens)
-        };
-
-        // Every id that ends a turn for this model, not just `eos`: Llama 3
-        // ends on `<|eot_id|>`, GLM on `<|user|>`, Gemma on `<end_of_turn>`,
-        // and those decode to "" so no stop *pattern* can catch them either.
-        if eog_ids.contains(&next_token) {
-            finish_reason = "stop";
-            break;
-        }
-
-        // Count every generated token, the one completing a stop sequence
-        // too, as the streaming path and the gateway do.
-        all_tokens.push(next_token);
-        completion_tokens += 1;
-        // An undecodable token is an error, never silently dropped text.
-        let stopped = render.push(tokenizer, next_token, &stop_refs, &mut response_text)?;
-        // Recorded by id: a split character is checked and recorded whole.
-        if let Some(ref mut gs) = grammar_sampler {
-            gs.record_token_id(next_token);
-        }
-        if stopped {
-            finish_reason = "stop";
-            break;
-        }
-
-        if grammar_sampler.as_ref().is_some_and(|gs| gs.is_complete()) {
-            finish_reason = "stop";
-            break;
+            Some(StepEnd::Fail {
+                message,
+                client: true,
+            }) => {
+                return Err(Box::new(RequestRefused(message)));
+            }
+            Some(StepEnd::Fail {
+                message,
+                client: false,
+            }) => return Err(message.into()),
         }
     }
-    // Held-back text and a character the generation ended inside (as
-    // U+FFFD); nothing after a stop sequence.
-    if let Some(rest) = render.finish(&stop_refs) {
+    if let Some(rest) = dec.finish() {
         response_text.push_str(&rest);
     }
-
     Ok((
         response_text.trim().to_string(),
         prompt_len,
-        completion_tokens,
+        dec.completion_tokens,
         finish_reason.to_string(),
     ))
 }
@@ -1462,34 +1606,26 @@ async fn stream_chat_completion(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    // Clone everything the worker needs out of the shared state up front so no
-    // lock guard has to cross into the blocking thread.
-    let prompt = {
-        let chat_template = state.chat_template.read().await;
-        render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
-    };
-    let stops: Vec<String> = {
-        let chat_template = state.chat_template.read().await;
-        let mut v: Vec<String> = chat_template
-            .stop_patterns()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        if let Some(user) = request.stop.as_ref() {
-            v.extend(user.iter().cloned());
-        }
-        v
-    };
-
-    let model = state.model.read().await.clone();
-    let tokenizer = state.tokenizer.read().await.clone();
-    let backend = state.backend.read().await.clone();
-    let model_name = state.model_name.read().await.clone();
-    let eog_ids = state.eog_ids.read().await.clone();
-    let (vocab_size, max_seq_len) = {
-        let config = state.config.read().await;
-        (config.vocab_size, config.max_seq_len)
-    };
+    // One consistent snapshot of the loaded model (never the new model with
+    // the old tokenizer across a hot-swap); no lock guard crosses into the
+    // blocking thread.
+    let ServingSnapshot {
+        model,
+        tokenizer,
+        config,
+        model_name,
+        chat_template,
+        backend,
+        eog_ids,
+    } = snapshot(&state).await;
+    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
+    let stops: Vec<String> = chat_template
+        .stop_patterns()
+        .iter()
+        .map(|s| s.to_string())
+        .chain(request.stop.iter().flatten().cloned())
+        .collect();
+    let (vocab_size, max_seq_len) = (config.vocab_size, config.max_seq_len);
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -1557,54 +1693,39 @@ async fn stream_chat_completion(
     // Bounded channel applies backpressure: the worker's `blocking_send` parks
     // when the client is slow, so generation cannot outrun consumption.
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
+    let dec_prompt_len = prompt_tokens.len();
 
     tokio::task::spawn_blocking(move || {
-        // The guard releases the shards' sequence on EVERY exit from this
-        // worker: a finished answer, a stop sequence, a failed forward, or a
-        // client that hung up (which makes `emit` return false and the worker
-        // return early).
-        let mut ctx = SequenceGuard::new(model.clone(), backend);
-        let mut sampler = Sampler::new(sampler_config, vocab_size);
-
-        let mut grammar = grammar;
-
-        let prompt_len = prompt_tokens.len();
-        let mut all_tokens = prompt_tokens.clone();
-
-        // Prefill every prompt token except the last so the KV cache advances.
-        if prompt_tokens.len() > 1 {
-            let prefill_len = prompt_tokens.len() - 1;
-            if prefill_len > 0
-                && model
-                    .forward(&prompt_tokens[..prefill_len], &mut ctx)
-                    .map_err(|e| {
-                        let _ = tx.blocking_send(StreamMsg::Error {
-                            message: format!("prompt prefill failed: {e}"),
-                            client: false,
-                        });
-                    })
-                    .is_err()
-            {
-                return;
-            }
-        }
-
+        // The inference slot lives here, with the work: it is released when
+        // the generation ends, not when the SSE stream (the client) does.
+        let _slot = (permit, guard);
         // Tool-call turns are not cut by stop sequences: their JSON is parsed
         // whole after generation.
-        let stop_refs: Vec<&str> = if has_tools {
-            Vec::new()
-        } else {
-            stops.iter().map(|s| s.as_str()).collect()
-        };
-        // A real id to seed an empty sequence with (never the "no BOS" mark).
-        let bos = tokenizer.special_tokens.seed_token();
+        let stops: Vec<String> = if has_tools { Vec::new() } else { stops };
+        // The shared decode step (forward, in-place grammar mask, sample, end
+        // ids, render, grammar record); the sequence guard inside releases
+        // the shards' sequence on every exit.
+        let mut dec = ServerDecoder::new(
+            model,
+            backend,
+            &tokenizer,
+            prompt_tokens,
+            Sampler::new(sampler_config, vocab_size),
+            grammar,
+            &stops,
+            &eog_ids,
+        );
+        let prompt_len = dec_prompt_len;
+        if let Err(message) = dec.prefill() {
+            let _ = tx.blocking_send(StreamMsg::Error {
+                message,
+                client: false,
+            });
+            return;
+        }
 
-        // The shared per-token renderer: byte-safe decode, stop hold-back,
-        // end-of-text tail (nothing after a stop sequence).
-        let mut render = crate::engine::ReplyRenderer::default();
         // Full generated text, used to resolve tool calls post-generation.
         let mut full_text = String::new();
-        let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
         // Set when generation fails mid-stream: the client gets the text
         // produced so far, then an error event instead of a normal finish.
@@ -1624,78 +1745,14 @@ async fn stream_chat_completion(
         };
 
         for _ in 0..max_tokens {
-            let last = *all_tokens.last().unwrap_or(&bos);
-            let logits = match model.forward(&[last], &mut ctx) {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::error!("streaming forward pass failed: {}", e);
-                    failure = Some((format!("forward pass failed: {e}"), false));
-                    break;
-                }
-            };
-
-            // Sample, applying the grammar mask when tool calling is active.
-            let next_token = if let Some(ref gs) = grammar {
-                match logits.as_f32() {
-                    Ok(ld) => {
-                        let mut logit_data = ld.to_vec();
-                        if !gs.apply_mask(&mut logit_data) {
-                            if gs.exhausted_is_complete() {
-                                finish_reason = "stop";
-                                break;
-                            }
-                            // A dead end, not a completion: tell the client
-                            // with an error event instead of a normal stop.
-                            tracing::error!("the grammar admits no next token; ending the stream");
-                            // The request's grammar dead-ended: a client error.
-                            failure = Some((
-                                "the grammar admits no next token; generation cannot continue"
-                                    .to_string(),
-                                true,
-                            ));
-                            break;
-                        }
-                        match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
-                        {
-                            Ok(masked) => sampler.sample(&masked, &all_tokens),
-                            // Never fall back to the unmasked logits: that
-                            // could emit a token the grammar forbids.
-                            Err(e) => {
-                                failure = Some((format!("masked logits: {e}"), false));
-                                break;
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        failure = Some((format!("logits must be f32 under a grammar: {e}"), false));
-                        break;
-                    }
-                }
-            } else {
-                sampler.sample(&logits, &all_tokens)
-            };
-
-            if eog_ids.contains(&next_token) {
-                finish_reason = "stop";
-                break;
+            // The client went away (the SSE stream dropped its receiver):
+            // checked every step, since a tools turn sends nothing until the
+            // end and would otherwise decode to max_tokens unobserved.
+            if tx.is_closed() {
+                return;
             }
-
-            all_tokens.push(next_token);
-            completion_tokens += 1;
-
             let mut out = String::new();
-            let stopped = match render.push(&tokenizer, next_token, &stop_refs, &mut out) {
-                Ok(stopped) => stopped,
-                Err(e) => {
-                    // An undecodable token is an error, never dropped text.
-                    failure = Some((format!("a generated token cannot be decoded: {e}"), false));
-                    break;
-                }
-            };
-            // Recorded by id: a split character is checked and recorded whole.
-            if let Some(ref mut gs) = grammar {
-                gs.record_token_id(next_token);
-            }
+            let end = dec.step(&mut out);
             // Tool-call turns accumulate silently; the JSON is parsed and
             // surfaced as `tool_calls` in the final chunk (below) rather than
             // streamed as content deltas.
@@ -1704,22 +1761,25 @@ async fn stream_chat_completion(
             } else if !out.is_empty() && !emit(&tx, out) {
                 return; // client disconnected
             }
-            if stopped {
-                finish_reason = "stop";
-                break;
-            }
-
-            if grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
-                finish_reason = "stop";
-                break;
+            match end {
+                None => {}
+                Some(StepEnd::Stop) => {
+                    finish_reason = "stop";
+                    break;
+                }
+                Some(StepEnd::Fail { message, client }) => {
+                    failure = Some((message, client));
+                    break;
+                }
             }
         }
+        let completion_tokens = dec.completion_tokens;
 
         // Held-back text and a character the generation ended inside (as
         // U+FFFD) — at max_tokens, an end id, grammar completion or before an
         // error event alike (it is real output); nothing after a stop
         // sequence or an undecodable token (the renderer was aborted).
-        if let Some(rest) = render.finish(&stop_refs) {
+        if let Some(rest) = dec.finish() {
             if has_tools {
                 full_text.push_str(&rest);
             } else if !emit(&tx, rest) {
@@ -1762,15 +1822,7 @@ async fn stream_chat_completion(
         }));
     });
 
-    let stream = build_sse_stream(
-        request_id,
-        model_name,
-        created,
-        include_usage,
-        rx,
-        permit,
-        guard,
-    );
+    let stream = build_sse_stream(request_id, model_name, created, include_usage, rx);
     Ok(Sse::new(stream).into_response())
 }
 
@@ -1797,8 +1849,6 @@ struct SseState {
     include_usage: bool,
     // Any terminal usage chunk queued after the finish chunk.
     pending_usage: Option<Event>,
-    _permit: OwnedSemaphorePermit,
-    _guard: OwnedQueueGuard,
 }
 
 /// Build the OpenAI-compatible SSE stream: a leading role chunk, per-token
@@ -1812,8 +1862,6 @@ fn build_sse_stream(
     created: u64,
     include_usage: bool,
     rx: mpsc::Receiver<StreamMsg>,
-    permit: OwnedSemaphorePermit,
-    guard: OwnedQueueGuard,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     let init = SseState {
         stage: SseStage::Role,
@@ -1823,8 +1871,6 @@ fn build_sse_stream(
         created,
         include_usage,
         pending_usage: None,
-        _permit: permit,
-        _guard: guard,
     };
 
     stream::unfold(init, |mut st| async move {
@@ -2162,7 +2208,7 @@ pub async fn retrieve_and_generate(
     };
 
     let generated_text = match generate_response(
-        &app_state,
+        snapshot(&app_state).await,
         slot,
         &rag_response.output,
         max_tokens,
