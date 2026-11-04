@@ -59,6 +59,12 @@ fn last_load_use_gpu() -> Option<bool> {
 #[inline(always)]
 fn record_load_use_gpu(_use_gpu: bool) {}
 
+/// How long a `Generate` waits for a winding-down previous generation
+/// before refusing as busy.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Poll interval while waiting ([`BUSY_WAIT`]).
+const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// A replica worker: one loaded fused engine behind `Peer.Generate`.
 pub struct WorkerService {
     engine: Arc<Engine>,
@@ -284,11 +290,28 @@ impl Peer for WorkerService {
                 "M1 replica workers are single-sequence: sequence_id and position must be 0",
             ));
         }
-        if self.in_flight.fetch_add(1, Ordering::SeqCst) >= 1 {
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            return Err(Status::resource_exhausted(
-                "replica worker is single-sequence; a generation is already in flight",
+        // A prompt the KV cannot hold with room to generate is the client's
+        // error (a 400 at the gateway), refused before any work.
+        if req.token_ids.len() >= self.context_window as usize {
+            return Err(Status::invalid_argument(
+                crate::cluster::client_errors::PROMPT_TOO_LONG,
             ));
+        }
+        // The previous generation may still be winding down (a client that
+        // hung up is noticed at its next token, after the gateway already
+        // released its slot): wait briefly for it before refusing.
+        let deadline = tokio::time::Instant::now() + BUSY_WAIT;
+        while self
+            .in_flight
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(Status::resource_exhausted(
+                    "replica worker is single-sequence; a generation is already in flight",
+                ));
+            }
+            tokio::time::sleep(BUSY_POLL).await;
         }
         let guard = InFlightGuard {
             counter: self.in_flight.clone(),
@@ -301,7 +324,7 @@ impl Peer for WorkerService {
             tokio::sync::mpsc::channel::<Result<proto::TokenChunk, Status>>(CHUNK_BUFFER);
 
         tokio::task::spawn_blocking(move || {
-            let _guard = guard;
+            let guard = guard;
             let mut emit = |id: u32| -> bool {
                 tokens_generated.fetch_add(1, Ordering::Relaxed);
                 tx.blocking_send(Ok(proto::TokenChunk {
@@ -312,7 +335,12 @@ impl Peer for WorkerService {
                 .is_ok()
             };
 
-            match engine.generate_ids(&req.token_ids, sampling, &mut emit) {
+            let result = engine.generate_ids(&req.token_ids, sampling, &mut emit);
+            // Free the single-sequence slot before the final chunk: the
+            // gateway releases its permit on `done`, and a request it routes
+            // here right after must find the worker idle.
+            drop(guard);
+            match result {
                 Ok(reason) => {
                     let _ = tx.blocking_send(Ok(proto::TokenChunk {
                         token_id: 0,
@@ -323,8 +351,14 @@ impl Peer for WorkerService {
                 // A grammar the request supplied that cannot be served is
                 // the client's problem (a 400 at the gateway), not a peer
                 // outage to retry or eject the peer for.
-                Err(e @ crate::engine::EngineError::Grammar(_)) => {
-                    let _ = tx.blocking_send(Err(Status::invalid_argument(e.to_string())));
+                Err(crate::engine::EngineError::Grammar(msg)) => {
+                    use crate::cluster::client_errors::{GRAMMAR_DEAD_END, GRAMMAR_INVALID};
+                    let fixed = if msg.contains("admits no next token") {
+                        GRAMMAR_DEAD_END
+                    } else {
+                        GRAMMAR_INVALID
+                    };
+                    let _ = tx.blocking_send(Err(Status::invalid_argument(fixed)));
                 }
                 Err(e) => {
                     let _ =
@@ -698,6 +732,28 @@ mod tests {
             Ok(_) => panic!("a second concurrent Generate must be refused"),
         }
         drop(held);
+    }
+
+    /// A prompt the worker's context cannot hold (with room to generate) is
+    /// a client error, refused before any work.
+    #[tokio::test]
+    async fn worker_refuses_a_prompt_over_its_context() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let long: Vec<u32> = (0..64).map(|i| (i % 8) as u32).collect();
+        match svc
+            .generate(tonic::Request::new(generate_request(&long, 4)))
+            .await
+        {
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(
+                    status.message(),
+                    crate::cluster::client_errors::PROMPT_TOO_LONG
+                );
+            }
+            Ok(_) => panic!("a prompt over the context must be refused"),
+        }
     }
 
     #[tokio::test]

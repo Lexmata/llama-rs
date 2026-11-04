@@ -1108,6 +1108,8 @@ async fn generate_response(
     if let Some(msg) = prompt_overflow(prompt_len, config.max_seq_len) {
         return Err(Box::new(RequestRefused(msg)));
     }
+    // Never decode past the context: the reply ends with "length" there.
+    let max_tokens = max_tokens.min(config.max_seq_len - prompt_len);
 
     // Prefill: run a single batched forward pass over every prompt token except
     // the last one so the KV cache advances correctly. Errors are propagated
@@ -1449,6 +1451,24 @@ async fn stream_chat_completion(
         .map(|o| o.include_usage)
         .unwrap_or(false);
 
+    // Tokenize and check the prompt before the response is committed, so an
+    // invalid prompt is a 400 here exactly as on the non-streaming path,
+    // not a 200 followed by an error event.
+    let prompt_tokens = match tokenizer.encode(&prompt, tokenizer.default_add_bos()) {
+        Ok(t) => t,
+        Err(e) => {
+            let error =
+                ErrorResponse::new(format!("tokenization failed: {e}"), "invalid_request_error");
+            return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+        }
+    };
+    if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
+        let error = ErrorResponse::new(msg, "invalid_request_error");
+        return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+    }
+    // Never decode past the context: the reply ends with "length" there.
+    let max_tokens = max_tokens.min(max_seq_len - prompt_tokens.len());
+
     // Bounded channel applies backpressure: the worker's `blocking_send` parks
     // when the client is slow, so generation cannot outrun consumption.
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
@@ -1468,22 +1488,10 @@ async fn stream_chat_completion(
             None
         };
 
-        let prompt_tokens = match tokenizer.encode(&prompt, tokenizer.default_add_bos()) {
-            Ok(t) => t,
-            Err(e) => {
-                // Never generate from an empty prompt: report the failure.
-                let _ = tx.blocking_send(StreamMsg::Error(format!("tokenization failed: {e}")));
-                return;
-            }
-        };
         let prompt_len = prompt_tokens.len();
         let mut all_tokens = prompt_tokens.clone();
 
         // Prefill every prompt token except the last so the KV cache advances.
-        if let Some(msg) = prompt_overflow(prompt_len, max_seq_len) {
-            let _ = tx.blocking_send(StreamMsg::Error(msg));
-            return;
-        }
         if prompt_tokens.len() > 1 {
             let prefill_len = prompt_tokens.len() - 1;
             if prefill_len > 0
@@ -1511,6 +1519,8 @@ async fn stream_chat_completion(
         let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
         let mut first_emit = true;
+        // A stop sequence (not EOS) ended the text: nothing follows it.
+        let mut stop_sequence_hit = false;
         // Set when generation fails mid-stream: the client gets the text
         // produced so far, then an error event instead of a normal finish.
         let mut failure: Option<String> = None;
@@ -1601,6 +1611,7 @@ async fn stream_chat_completion(
                     }
                     if full_stop.is_some() {
                         finish_reason = "stop";
+                        stop_sequence_hit = true;
                         leftover.clear();
                         break;
                     }
@@ -1615,8 +1626,10 @@ async fn stream_chat_completion(
         }
 
         // A character the generation ended inside comes out as U+FFFD,
-        // never dropped (after a stop sequence the text is already over).
-        if finish_reason != "stop" {
+        // never dropped — whether it ended at max_tokens, EOS/end-of-turn
+        // or grammar completion. Only a stop sequence already ended the
+        // text, so nothing is appended after one.
+        if !stop_sequence_hit {
             let tail = tokenizer.finish_streaming(&mut pending_bytes);
             if !tail.is_empty() {
                 full_text.push_str(&tail);

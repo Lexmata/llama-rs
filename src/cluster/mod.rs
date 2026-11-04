@@ -46,9 +46,53 @@ pub use run::{RoleOptions, run_gateway, run_worker};
 pub use transport::{ClusterError, PeerTransport, TokenStream};
 pub use worker::WorkerService;
 
+/// The client-error messages a peer may answer `InvalidArgument` with, and
+/// the only text the gateway ever relays from one: a peer's message is
+/// matched against these locally defined strings, never echoed raw.
+pub(crate) mod client_errors {
+    /// The request rendered to no prompt tokens.
+    pub const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
+    /// The prompt leaves no room in the peer's context to generate.
+    pub const PROMPT_TOO_LONG: &str =
+        "the prompt does not fit the model's context with room to generate";
+    /// The request's grammar does not parse.
+    pub const GRAMMAR_INVALID: &str = "the request's grammar does not parse";
+    /// The grammar admits no next token.
+    pub const GRAMMAR_DEAD_END: &str =
+        "the grammar admits no next token; generation cannot continue";
+    /// Any other `InvalidArgument` from a peer.
+    pub const OTHER: &str = "the model peer rejected the request as invalid";
+
+    /// The locally defined message for a peer's `InvalidArgument` text.
+    pub fn local_message(peer_message: &str) -> &'static str {
+        [
+            EMPTY_PROMPT,
+            PROMPT_TOO_LONG,
+            GRAMMAR_INVALID,
+            GRAMMAR_DEAD_END,
+        ]
+        .into_iter()
+        .find(|m| peer_message.contains(m))
+        .unwrap_or(OTHER)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A peer's `InvalidArgument` text maps onto a locally defined message;
+    /// anything unknown (which could carry peer internals) is never echoed.
+    #[test]
+    fn peer_client_errors_map_to_local_messages() {
+        use client_errors::*;
+        assert_eq!(local_message(GRAMMAR_DEAD_END), GRAMMAR_DEAD_END);
+        assert_eq!(
+            local_message(&format!("status: {PROMPT_TOO_LONG}")),
+            PROMPT_TOO_LONG
+        );
+        assert_eq!(local_message("secret peer detail: user 7's output"), OTHER);
+    }
 
     #[test]
     fn peer_protocol_version_is_pinned() {

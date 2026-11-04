@@ -3309,8 +3309,15 @@ impl Engine {
             }
             None => None,
         };
-        // A complete match may stop on any end-of-generation id.
-        let mut grammar = grammar.map(|g| g.with_end_ids(self.tokenizer.eos_ids()));
+        // A complete match may stop on any end-of-generation id, the
+        // request's stop ids (a routed turn's end-of-turn ids) included.
+        let end_ids: Vec<u32> = self
+            .tokenizer
+            .eos_ids()
+            .into_iter()
+            .chain(sampling.stop_token_ids.iter().copied())
+            .collect();
+        let mut grammar = grammar.map(|g| g.with_end_ids(end_ids));
 
         let mut all_tokens: Vec<u32> = tokens.to_vec();
 

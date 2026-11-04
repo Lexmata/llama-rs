@@ -108,7 +108,8 @@ pub struct Router {
 }
 
 /// The first peer from `start` (round-robin order) whose slot is free,
-/// with its permit held; when every peer is busy, wait for `start`'s.
+/// with its permit held; when every peer is busy, the first one to free up
+/// (never stuck behind one long generation while another replica idles).
 async fn acquire_peer(
     peers: &[Arc<dyn PeerTransport>],
     slots: &[Arc<Semaphore>],
@@ -121,12 +122,12 @@ async fn acquire_peer(
             return (peers[i].clone(), permit);
         }
     }
-    let i = start % n;
-    let permit = slots[i]
-        .clone()
-        .acquire_owned()
-        .await
-        .expect("the router's own semaphores are never closed");
+    let waits = slots
+        .iter()
+        .map(|s| Box::pin(s.clone().acquire_owned()))
+        .collect::<Vec<_>>();
+    let (permit, i, _rest) = futures::future::select_all(waits).await;
+    let permit = permit.expect("the router's own semaphores are never closed");
     (peers[i].clone(), permit)
 }
 
@@ -175,7 +176,7 @@ impl Router {
     /// Route one OpenAI chat request and return its token stream.
     ///
     /// The request runs on the first idle peer from the round-robin cursor
-    /// (waiting for the cursor's peer when all are busy).
+    /// (or, when all are busy, the first to free up).
     ///
     /// Errors that can be decided before any peer work (an empty prompt, an
     /// unreachable address) come back here; a failure once the stream has
@@ -188,7 +189,7 @@ impl Router {
             .encode(&prompt, self.tokenizer.default_add_bos())?;
         if prompt_tokens.is_empty() {
             return Err(ClusterError::Status(tonic::Status::invalid_argument(
-                "the request rendered to an empty prompt",
+                crate::cluster::client_errors::EMPTY_PROMPT,
             )));
         }
         let prompt_len = prompt_tokens.len();
@@ -261,6 +262,8 @@ impl Router {
             let mut completion_tokens = 0usize;
             let mut finish_reason = "length".to_string();
             let mut first = true;
+            // A stop sequence (not an end id) ended the text.
+            let mut stop_sequence_hit = false;
 
             while let Some(item) = stream.next().await {
                 let chunk = match item {
@@ -317,6 +320,7 @@ impl Router {
                 }
                 if full_stop.is_some() {
                     finish_reason = "stop".to_string();
+                    stop_sequence_hit = true;
                     leftover.clear();
                     break;
                 }
@@ -324,9 +328,9 @@ impl Router {
             }
 
             // Bytes of a character the stream ended inside come out as
-            // U+FFFD, as the direct paths do, never dropped (a stop sequence
-            // already ended the text, so nothing is appended after one).
-            if finish_reason != "stop" {
+            // U+FFFD, as the direct paths do, never dropped — at an end id
+            // too; only a stop sequence already ended the text.
+            if !stop_sequence_hit {
                 leftover.push_str(&tokenizer.finish_streaming(&mut pending));
             }
             // Flush a held-back tail that never became a stop sequence.
@@ -783,7 +787,7 @@ mod tests {
         let (_p1, b) = super::acquire_peer(&peers, &slots, 0).await;
         let (_p2, c) = super::acquire_peer(&peers, &slots, 0).await;
         assert_eq!(free(&slots), vec![0, 0, 0], "all three replicas busy");
-        // A fourth waits until a slot frees.
+        // A fourth waits for whichever slot frees first, not the cursor's.
         drop(b);
         let (_p, d) = tokio::time::timeout(
             std::time::Duration::from_secs(5),
@@ -794,6 +798,24 @@ mod tests {
         assert_eq!(free(&slots), vec![0, 0, 0]);
         drop((a, c, d));
         assert_eq!(free(&slots), vec![1, 1, 1]);
+        // Head-of-line: cursor 0's peer stays busy while peer 2 frees; the
+        // waiter takes peer 2.
+        let (_q0, h0) = super::acquire_peer(&peers, &slots, 0).await;
+        let (_q1, _h1) = super::acquire_peer(&peers, &slots, 1).await;
+        let (_q2, h2) = super::acquire_peer(&peers, &slots, 2).await;
+        let waiter = tokio::spawn({
+            let peers = peers.clone();
+            let slots = slots.clone();
+            async move { super::acquire_peer(&peers, &slots, 0).await.1 }
+        });
+        tokio::task::yield_now().await;
+        drop(h2);
+        let got = tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the freed replica is taken while cursor 0 stays busy")
+            .unwrap();
+        assert_eq!(free(&slots), vec![0, 0, 0], "peer 2 re-taken");
+        drop((h0, got));
     }
 
     #[test]

@@ -440,6 +440,24 @@ fn sse_response(
                     // response is already committed as 200, so emit the
                     // structured error event (code + request id, no peer text)
                     // and then the sentinel.
+                    // A peer's client error mid-stream (a grammar dead end
+                    // after some tokens) is still the client's, not an
+                    // outage: say so, with the locally defined message.
+                    Some(Err(ClusterError::Status(s)))
+                        if s.code() == tonic::Code::InvalidArgument =>
+                    {
+                        state.queue.push_back(sse_error_event_typed(
+                            &state.id,
+                            "invalid_request_error",
+                            "invalid_request",
+                            crate::cluster::client_errors::local_message(s.message()),
+                        ));
+                        state.stage = SseStage::Draining;
+                        return Some((
+                            Ok(state.queue.pop_front().expect("queued an error event")),
+                            state,
+                        ));
+                    }
                     Some(Err(_)) | None => {
                         state.queue.push_back(sse_error_event(
                             &state.id,
@@ -473,11 +491,16 @@ fn sse_response(
 /// A structured SSE error event: a stable code and the request id, never the
 /// peer's raw status text (which could carry another request's output).
 fn sse_error_event(id: &str, code: &str, message: &str) -> Event {
+    sse_error_event_typed(id, "server_error", code, message)
+}
+
+/// [`sse_error_event`] with an explicit OpenAI error `type`.
+fn sse_error_event_typed(id: &str, error_type: &str, code: &str, message: &str) -> Event {
     let payload = serde_json::json!({
         "id": id,
         "error": {
             "message": message,
-            "type": "server_error",
+            "type": error_type,
             "code": code,
         },
     });
@@ -556,17 +579,23 @@ async fn collect(mut stream: ChatStream) -> Result<Completion, ClusterError> {
 
 /// Map a routed failure onto an HTTP status.
 ///
-/// A fault decided before any peer work — the router reports an invalid
-/// argument for an empty prompt, say — is the client's, so it is a 400 and its
-/// locally-built message is safe to return. Every other failure is downstream
-/// (an unreachable seed, a peer status, a transport error) and is a bad
-/// gateway; its body carries a stable code, never the peer's raw status text,
-/// which could carry another request's output.
+/// An `InvalidArgument` — decided by the router (an empty prompt) or by the
+/// peer (a prompt over its context, a grammar that does not parse or admits
+/// no token) — is the client's fault, so it is a 400. Its body is one of the
+/// locally defined [`client_errors`](crate::cluster::client_errors)
+/// messages, matched from the status text, never the text itself. Every
+/// other failure is downstream (an unreachable seed, a peer status, a
+/// transport error) and is a bad gateway; its body carries a stable code,
+/// never the peer's raw status text, which could carry another request's
+/// output.
 fn gateway_error(e: ClusterError) -> Response {
     match &e {
         ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => (
             axum::http::StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(e.to_string(), "invalid_request_error")),
+            Json(ErrorResponse::new(
+                crate::cluster::client_errors::local_message(s.message()),
+                "invalid_request_error",
+            )),
         )
             .into_response(),
         _ => {
