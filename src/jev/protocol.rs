@@ -353,14 +353,15 @@ fn nested_duplicate(raw: &str) -> Option<Vec<PathSeg>> {
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                if seen.contains(&key) {
+                // One copy per key: the set owns one, the path the other
+                // only while its value is walked.
+                if !seen.insert(key.clone()) {
                     let mut at = self.path.borrow().clone();
                     at.push(PathSeg::Key(key));
                     *self.found.borrow_mut() = Some(at);
                     return Err(serde::de::Error::custom(FOUND));
                 }
-                self.path.borrow_mut().push(PathSeg::Key(key.clone()));
-                seen.insert(key);
+                self.path.borrow_mut().push(PathSeg::Key(key));
                 map.next_value_seed(Walk {
                     path: self.path,
                     found: self.found,

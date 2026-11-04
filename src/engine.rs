@@ -3181,6 +3181,9 @@ impl Engine {
         // Wrap prompt with chat template
         let formatted = self.chat_template.wrap_prompt(prompt);
         let mut tokens = self.tokenizer.encode(&formatted, self.add_bos)?;
+        // A prompt with no room to generate is an error, not an empty reply,
+        // on every path (the MTP/DSpark branches below included).
+        self.check_prompt_fits(tokens.len())?;
 
         // MTP speculative decoding: greedy-only, DeepSeek models with a
         // loaded MTP head. Token-identical to the plain path by design.
@@ -3277,9 +3280,8 @@ impl Engine {
         let mut render = ReplyRenderer::default();
         let mut grammar_bytes = Vec::new();
 
-        // A prompt with no room to generate is an error, not an empty reply;
-        // otherwise never decode past the context (the reply ends there).
-        self.check_prompt_fits(tokens.len())?;
+        // Never decode past the context (the reply ends there); the prompt
+        // was checked to fit right after encoding.
         let max_tokens = max_tokens.min(self.config.max_seq_len - tokens.len());
         for _ in 0..max_tokens {
             let step = self.decode_step(
@@ -3574,6 +3576,13 @@ impl ReplyRenderer {
         self.stop.abort();
     }
 
+    /// A mid-stream failure: the text held back as a possible stop prefix is
+    /// real output, so it is returned (non-empty) to be yielded before the
+    /// error. The one rule every stream path shares.
+    pub(crate) fn flush_before_error(&mut self, patterns: &[&str]) -> Option<String> {
+        self.finish(patterns).filter(|rest| !rest.is_empty())
+    }
+
     /// End of text: leftover bytes, then whatever the filter held back
     /// (nothing after a stop pattern or an error).
     pub(crate) fn finish(&mut self, patterns: &[&str]) -> Option<String> {
@@ -3783,6 +3792,8 @@ pub struct GenerationStream<'a> {
     render: ReplyRenderer,
     /// A prompt-encoding failure, yielded as the first item.
     init_error: Option<EngineError>,
+    /// A mid-stream error, yielded after the held-back text before it.
+    pending_error: Option<EngineError>,
 }
 
 impl<'a> GenerationStream<'a> {
@@ -3828,6 +3839,7 @@ impl<'a> GenerationStream<'a> {
             done: false,
             render: ReplyRenderer::default(),
             init_error,
+            pending_error: None,
         }
     }
 }
@@ -3851,6 +3863,9 @@ impl<'a> Iterator for GenerationStream<'a> {
         if let Some(e) = self.init_error.take() {
             self.render.abort();
             self.done = true;
+            return Some(Err(e));
+        }
+        if let Some(e) = self.pending_error.take() {
             return Some(Err(e));
         }
         loop {
@@ -3885,8 +3900,8 @@ impl<'a> Iterator for GenerationStream<'a> {
                     // gateway do), then the error on the next call.
                     self.done = true;
                     let patterns = self.engine.chat_template.stop_patterns();
-                    if let Some(rest) = self.render.finish(patterns).filter(|r| !r.is_empty()) {
-                        self.init_error = Some(e);
+                    if let Some(rest) = self.render.flush_before_error(patterns) {
+                        self.pending_error = Some(e);
                         return Some(Ok(rest));
                     }
                     return Some(Err(e));
@@ -4384,7 +4399,7 @@ impl<'a> Iterator for ChatStream<'a> {
                         // Held-back text first (real output), then the error.
                         self.done = true;
                         let patterns = self.chat_engine.engine.chat_template.stop_patterns();
-                        if let Some(rest) = self.render.finish(patterns).filter(|r| !r.is_empty()) {
+                        if let Some(rest) = self.render.flush_before_error(patterns) {
                             self.pending_error = Some(EngineError::Model(e));
                             return Some(Ok(rest));
                         }

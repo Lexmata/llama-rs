@@ -48,8 +48,14 @@ async fn cached_json_grammar_sampler(
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
-    let tok = Arc::clone(tokenizer);
-    let vocab = tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?;
+    // Warm cache: no blocking-pool handoff for an `Arc` already built.
+    let vocab = match tokenizer.cached_grammar_vocab(vocab_size) {
+        Some(vocab) => vocab,
+        None => {
+            let tok = Arc::clone(tokenizer);
+            tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
+        }
+    };
     Ok(GrammarSampler::new(
         Grammar::Json(JsonGrammar::any()),
         vocab,

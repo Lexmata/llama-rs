@@ -159,11 +159,14 @@ async fn systemone(
         );
     };
     // Validation is several JSON passes over the body: off the async
-    // runtime's worker threads.
-    let parsed = tokio::task::spawn_blocking(move || parse_request(&body)).await;
-    let request = match parsed {
-        Ok(Ok(request)) => request,
-        Ok(Err(e)) => {
+    // runtime's worker threads. The admission travels with the parse and
+    // comes back with its result, so a client that disconnects mid-parse
+    // still holds its place until the parse ends (the queue counts work the
+    // blocking pool is actually doing).
+    let parsed = tokio::task::spawn_blocking(move || (parse_request(&body), admission)).await;
+    let (request, admission) = match parsed {
+        Ok((Ok(request), admission)) => (request, admission),
+        Ok((Err(e), _admission)) => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "invalid_request_error",

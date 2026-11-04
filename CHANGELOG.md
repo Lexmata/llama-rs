@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cluster seed deduplication compares hostnames normalised (scheme and trailing slashes stripped, host lowercased), so `http://W1:9000/` and `w1:9000` are one worker.
+- `/v1/systemone` holds its queue place for the whole off-runtime validation (a client that disconnects mid-parse no longer frees it early).
+- `Engine::generate` checks the prompt fits before the MTP/DSpark branches, so every path refuses a prompt with no room with `PromptTooLong`.
+- The tokenizer's grammar-vocabulary cache is keyed by vocab size and the special-token ids (one build per key, cleared when a mutation changes how pieces decode), and a warm cache is read without a blocking-pool handoff.
+- One flush-before-error rule (`ReplyRenderer::flush_before_error`) shared by `GenerationStream`, `ChatStream` and the gateway; each stream keeps a mid-stream error apart from its prompt-encoding error.
+
 - Every stream path flushes the text held back as a possible stop prefix before a mid-stream error: the cluster gateway, `Engine::generate_streaming` and `ChatEngine::chat_streaming` now match the direct OpenAI handler (the held text first, then the error).
 - The decoded grammar vocabulary is cached inside the `Tokenizer` (built once, shared by `Engine` and the OpenAI server), replacing the engine's and the server's separate caches and the hot-swap invalidation; `Engine::generate_ids` checks the prompt fits before building a grammar.
 - Cluster seed deduplication is order-independent: `localhost` is the IPv4 loopback, and `[::1]:P` / `127.0.0.1:P` stay distinct in any order.

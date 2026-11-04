@@ -281,6 +281,17 @@ impl SpecialTokens {
     }
 }
 
+/// One cached grammar vocabulary, built once (concurrent first callers wait).
+type GrammarVocabCell = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[String]>>>;
+
+/// What a cached grammar vocabulary depends on besides the vocabulary: the
+/// logit count and the special-token ids (which ids decode to nothing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GrammarVocabKey {
+    vocab_size: usize,
+    specials: (u32, u32, Option<u32>, Option<u32>),
+}
+
 /// Conventional BOS markers, tried in order when a tokenizer names no BOS.
 const CONVENTIONAL_BOS: &[&str] = &["<s>", "<|begin_of_text|>"];
 /// Conventional EOS markers, tried in order when a tokenizer names no EOS.
@@ -466,10 +477,10 @@ pub struct Tokenizer {
     /// (`tokenizer_config.json` / GGUF `add_bos_token`); see
     /// [`Tokenizer::default_add_bos`].
     add_bos_hint: Option<bool>,
-    /// The decoded grammar vocabulary, built once on first use (see
-    /// [`Tokenizer::grammar_vocab`]); it lives and dies with the tokenizer,
-    /// so a hot-swap that replaces the tokenizer replaces it too.
-    grammar_vocab_cache: std::sync::OnceLock<(usize, std::sync::Arc<[String]>)>,
+    /// The decoded grammar vocabularies, one per [`GrammarVocabKey`], each
+    /// built once on first use (see [`Tokenizer::grammar_vocab`]). It lives
+    /// and dies with the tokenizer, so a hot-swap replaces it too.
+    grammar_vocab_cache: std::sync::Mutex<HashMap<GrammarVocabKey, GrammarVocabCell>>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -500,7 +511,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
-            grammar_vocab_cache: std::sync::OnceLock::new(),
+            grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -644,7 +655,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids,
             add_bos_hint,
-            grammar_vocab_cache: std::sync::OnceLock::new(),
+            grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -1746,6 +1757,7 @@ impl Tokenizer {
             }
         }
         self.extra_eos_ids = extra;
+        self.clear_grammar_vocab_cache();
     }
 
     /// Record `id` (just named BOS/EOS) as a plain special when it is an
@@ -1753,6 +1765,7 @@ impl Tokenizer {
     pub(crate) fn note_plain_special(&mut self, id: u32) {
         if self.get_token_type(id) == TokenType::Normal && !self.plain_special_ids.contains(&id) {
             self.plain_special_ids.push(id);
+            self.clear_grammar_vocab_cache();
         }
     }
 
@@ -1798,15 +1811,49 @@ impl Tokenizer {
     /// grammar masks cannot drift. The first call is CPU work proportional
     /// to the vocabulary; later calls share the cached `Arc`.
     pub(crate) fn grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
-        // Built once per tokenizer (concurrent first callers wait for the
-        // one build); a different size than the cached one is built afresh.
-        let (size, vocab) = self
+        // One build per key; concurrent first callers for a key wait for
+        // that one build (the map lock is held only to fetch the cell).
+        let cell = self.grammar_vocab_cell(vocab_size);
+        std::sync::Arc::clone(cell.get_or_init(|| self.build_grammar_vocab(vocab_size)))
+    }
+
+    /// [`Self::grammar_vocab`] if it is already built, without blocking:
+    /// the fast path for a caller on an async runtime.
+    pub(crate) fn cached_grammar_vocab(
+        &self,
+        vocab_size: usize,
+    ) -> Option<std::sync::Arc<[String]>> {
+        self.grammar_vocab_cell(vocab_size).get().cloned()
+    }
+
+    /// The cache cell for `vocab_size` under the current special tokens
+    /// (they decide which ids decode to nothing), so a change to them can
+    /// never be served a stale vocabulary.
+    fn grammar_vocab_cell(&self, vocab_size: usize) -> GrammarVocabCell {
+        let st = &self.special_tokens;
+        let key = GrammarVocabKey {
+            vocab_size,
+            specials: (
+                st.bos_token_id,
+                st.eos_token_id,
+                st.pad_token_id,
+                st.unk_token_id,
+            ),
+        };
+        let mut cache = self
             .grammar_vocab_cache
-            .get_or_init(|| (vocab_size, self.build_grammar_vocab(vocab_size)));
-        if *size == vocab_size {
-            return std::sync::Arc::clone(vocab);
-        }
-        self.build_grammar_vocab(vocab_size)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(cache.entry(key).or_default())
+    }
+
+    /// Drop every cached grammar vocabulary (a mutation changed how pieces
+    /// decode).
+    fn clear_grammar_vocab_cache(&mut self) {
+        self.grammar_vocab_cache
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
     }
 
     fn build_grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
@@ -2021,7 +2068,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
-            grammar_vocab_cache: std::sync::OnceLock::new(),
+            grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
         })
     }
 
@@ -2430,7 +2477,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids,
             add_bos_hint: None,
-            grammar_vocab_cache: std::sync::OnceLock::new(),
+            grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -2965,7 +3012,7 @@ mod tests {
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
-            grammar_vocab_cache: std::sync::OnceLock::new(),
+            grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()
@@ -3142,6 +3189,22 @@ mod tests {
         tok.add_bos_hint = None;
         tok.has_explicit_bos = false;
         assert!(!tok.default_add_bos());
+    }
+
+    /// The grammar vocabulary is cached per size and per special tokens: a
+    /// second size is cached on its own, and a changed special token gets a
+    /// fresh build (never the stale one).
+    #[test]
+    fn grammar_vocab_cache_is_keyed_by_size_and_specials() {
+        let mut tok = Tokenizer::empty_for_test();
+        assert!(tok.cached_grammar_vocab(4).is_none(), "cold");
+        let a = tok.grammar_vocab(4);
+        assert!(std::sync::Arc::ptr_eq(&a, &tok.cached_grammar_vocab(4).unwrap()));
+        let b = tok.grammar_vocab(6);
+        assert_eq!(b.len(), 6);
+        assert!(std::sync::Arc::ptr_eq(&b, &tok.grammar_vocab(6)), "second size cached");
+        tok.special_tokens.eos_token_id = 3;
+        assert!(tok.cached_grammar_vocab(4).is_none(), "specials changed: rebuilt");
     }
 
     /// `finish_streaming` ends a stream mid-character with U+FFFD, never

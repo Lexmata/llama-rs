@@ -131,6 +131,20 @@ async fn acquire_peer(
     (peers[i].clone(), permit)
 }
 
+/// A seed's `host:port` for comparison: scheme and trailing slashes
+/// stripped and the host lowercased, so `http://W1:9000/` and `w1:9000` are
+/// one worker.
+fn normalized_seed(seed: &str) -> String {
+    let host_port = seed
+        .split_once("://")
+        .map_or(seed, |(_, rest)| rest)
+        .trim_end_matches('/');
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => format!("{}:{port}", host.to_ascii_lowercase()),
+        None => host_port.to_ascii_lowercase(),
+    }
+}
+
 /// The socket address a seed names (scheme stripped), without DNS: an IP
 /// literal is itself, and `localhost` is the IPv4 loopback (a worker listens
 /// there by default). Mapping it to one address keeps deduplication
@@ -204,18 +218,18 @@ impl Router {
         // done here) is one single-sequence replica, never two concurrent
         // slots on it. `[::1]:9000` and `127.0.0.1:9000` stay distinct.
         let mut seeds: Vec<&String> = Vec::with_capacity(cfg.seeds.len());
-        let mut seen: Vec<std::collections::HashSet<std::net::SocketAddr>> = Vec::new();
+        let mut seen: Vec<(String, std::collections::HashSet<std::net::SocketAddr>)> = Vec::new();
         for seed in &cfg.seeds {
             let addrs = seed_addresses(seed);
-            let same = seeds
+            let text = normalized_seed(seed);
+            let same = seen
                 .iter()
-                .zip(&seen)
-                .any(|(s, a)| *s == seed || (!addrs.is_empty() && !a.is_disjoint(&addrs)));
+                .any(|(t, a)| *t == text || (!addrs.is_empty() && !a.is_disjoint(&addrs)));
             if same {
                 tracing::warn!("cluster seed {seed} names a worker already listed; using it once");
             } else {
                 seeds.push(seed);
-                seen.push(addrs);
+                seen.push((text, addrs));
             }
         }
         let peers: Vec<Arc<dyn PeerTransport>> = seeds
@@ -416,7 +430,7 @@ impl Router {
                     // flush it before the error, as the direct handler does
                     // (nothing comes back after an undecodable token, whose
                     // renderer was aborted).
-                    if let Some(rest) = render.finish(&stop_refs) {
+                    if let Some(rest) = render.flush_before_error(&stop_refs) {
                         let _ = send(rest, &mut first).await;
                     }
                     let _ = tx.send(Err(e)).await;
@@ -920,9 +934,12 @@ mod tests {
         cfg.seeds.push("127.0.0.1:1".to_string());
         cfg.seeds.push("localhost:1".to_string());
         cfg.seeds.push("http://127.0.0.1:1".to_string());
+        cfg.seeds.push("http://WORKER-A:1/".to_string());
+        cfg.seeds.push("worker-a:1".to_string());
         let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
-        assert_eq!(router.peers.len(), 1);
-        assert_eq!(router.slots.len(), 1);
+        // The loopback worker once, the named worker once.
+        assert_eq!(router.peers.len(), 2);
+        assert_eq!(router.slots.len(), 2);
         // Two families of one port are two workers when named explicitly,
         // in any order and with `localhost` anywhere in the list.
         for seeds in [
