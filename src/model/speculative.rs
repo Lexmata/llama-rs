@@ -738,6 +738,9 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
             // than falling into the `< 2` branch below and having
             // `forward_batch(&[next])` reject with `ContextLengthExceeded`
             // — which would discard every token this run already produced.
+            // `next` itself was already sampled and needs no forward to
+            // emit, as plain decoding would emit it.
+            generated.push(next);
             break;
         }
         if driver.positions_remaining() < 2 {

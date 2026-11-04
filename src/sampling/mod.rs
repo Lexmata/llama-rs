@@ -227,21 +227,32 @@ impl Sampler {
         // top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         // eprintln!("Top 5 logits: {:?}", &top5[..5.min(top5.len())]);
 
-        // Copy logits to work with, made finite-safe for every path: a NaN
-        // can never be picked, a +inf (fp16 overflow) wins as the largest
-        // finite value instead of turning the softmax into NaN, and a row
-        // with no usable logit at all becomes uniform.
+        // A +inf logit (fp16 overflow) outranks every finite one under any
+        // temperature or penalty, and no transform can keep it finite (any
+        // scale-up turns a clamped value back into +inf and the softmax into
+        // NaN). So pick among the +inf entries directly: the first for greedy,
+        // uniformly otherwise.
+        let infinite: Vec<usize> = logits_data
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| **l == f32::INFINITY)
+            .map(|(i, _)| i)
+            .collect();
+        if !infinite.is_empty() {
+            let token = if self.config.is_greedy() || infinite.len() == 1 {
+                infinite[0]
+            } else {
+                infinite[self.rng.random_range(0..infinite.len())]
+            };
+            self.count_token(token);
+            return token as u32;
+        }
+
+        // Copy logits to work with, NaN-safe for every path: a NaN can never
+        // be picked, and a row with no usable logit at all becomes uniform.
         let mut probs: Vec<f32> = logits_data
             .iter()
-            .map(|&l| {
-                if l.is_nan() {
-                    f32::NEG_INFINITY
-                } else if l == f32::INFINITY {
-                    f32::MAX
-                } else {
-                    l
-                }
-            })
+            .map(|&l| if l.is_nan() { f32::NEG_INFINITY } else { l })
             .collect();
         if probs.iter().all(|&l| l == f32::NEG_INFINITY) {
             probs.fill(0.0);
@@ -625,6 +636,11 @@ mod tests {
                 ..SamplerConfig::creative()
             },
             SamplerConfig::mirostat_v2(5.0, 0.1),
+            SamplerConfig {
+                temperature: 0.7,
+                repeat_penalty: 0.9,
+                ..SamplerConfig::creative()
+            },
         ];
         for config in configs {
             let mut sampler = Sampler::new(config.clone(), 4);

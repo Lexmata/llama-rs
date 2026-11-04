@@ -5028,8 +5028,11 @@ impl DeepSeekV41Model {
             }
             let remaining = cache.max_seq_len.saturating_sub(cache.seq_len);
             if remaining == 0 {
-                // Context exhausted: stop cleanly with what exists rather
-                // than erroring mid-generation (mirrors `mtp_generate`).
+                // Context exhausted: stop cleanly rather than erroring
+                // mid-generation (mirrors `mtp_generate`). `next` was already
+                // sampled and needs no forward to emit, as plain decoding
+                // would emit it.
+                generated.push(next);
                 break;
             }
             if generated.len() + 1 >= max_tokens {
