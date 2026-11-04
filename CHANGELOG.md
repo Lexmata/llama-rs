@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Grammars: logits past the grammar vocabulary (a padded LM head) are never admissible, so a dead end is still reported; a step whose allowed logits are all NaN/-inf becomes uniform over the allowed ids only, never drawing a forbidden token.
+- `Engine::generate_streaming` applies the same prompt-fit rule and context cap as `generate`/`generate_ids`.
+- OpenAI handlers: a failed helper task on the non-streaming path answers with a fixed message too; the grammar-vocabulary cache holds the tokenizer it was built from (no stale match after a hot-swap) and is cleared as the new tokenizer goes in.
+- Cluster gateway: each idle-wait `Status` call is bounded (5 s); seed deduplication does no DNS (IP literals compare by address, `localhost` matches both loopbacks, `[::1]` and `127.0.0.1` stay distinct).
+- `/v1/systemone`: admission happens before validation (an overloaded request does not pay for parsing), validation runs off the async runtime, and a key duplicated anywhere inside a question (e.g. a structured choice option) is a `400`.
+
 - Cluster gateway: a peer that already finished releases its slot before the reply is finished for a slow client; seeds are deduplicated by resolved address (`localhost:9000` and `127.0.0.1:9000` are one worker).
 - OpenAI handlers: the tools grammar vocabulary is built single-flight (concurrent first requests share one off-runtime build) and only after the prompt checks pass; a failed tokenization or grammar-setup task answers with a fixed message (details logged).
 - `/v1/systemone`'s nested duplicate-key check is one linear pass, after the size limit.

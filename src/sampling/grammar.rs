@@ -1627,12 +1627,29 @@ impl GrammarSampler {
     pub fn apply_mask_into(&self, logits: &mut [f32], mask: &mut Vec<bool>) -> bool {
         self.get_token_mask_into(mask);
 
+        // An id past the grammar's vocabulary (a padded LM head) is never
+        // admissible under a grammar; without one nothing is constrained.
+        let beyond_allowed = matches!(self.grammar, Grammar::None);
         let mut any_allowed = false;
+        let mut any_usable = false;
         for (i, logit) in logits.iter_mut().enumerate() {
-            if mask.get(i).copied().unwrap_or(true) {
+            if mask.get(i).copied().unwrap_or(beyond_allowed) {
                 any_allowed = true;
+                if !logit.is_nan() && *logit != f32::NEG_INFINITY {
+                    any_usable = true;
+                }
             } else {
                 *logit = f32::NEG_INFINITY;
+            }
+        }
+        // Every allowed logit is NaN/-inf (a numerically broken step): make
+        // the allowed ids uniform, so the sampler's degenerate-row fallback
+        // can never pick a token the grammar forbids.
+        if any_allowed && !any_usable {
+            for (i, logit) in logits.iter_mut().enumerate() {
+                if mask.get(i).copied().unwrap_or(beyond_allowed) {
+                    *logit = 0.0;
+                }
             }
         }
         any_allowed
@@ -2018,6 +2035,27 @@ mod tests {
         let mask = re.get_token_mask();
         assert!(mask[2], "a complete match may end");
         assert!(mask[0] && mask[1], "and may still continue");
+    }
+
+    /// Logits past the grammar vocabulary (a padded head) are masked, and a
+    /// step whose allowed logits are all NaN stays inside the grammar.
+    #[test]
+    fn mask_covers_padded_ids_and_nan_rows() {
+        let sampler = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string()]),
+            vec!["y".to_string(), "x".to_string()],
+        );
+        let mut logits = vec![1.0, 2.0, 9.0, 9.0];
+        assert!(sampler.apply_mask(&mut logits));
+        assert_eq!(&logits[1..], &[f32::NEG_INFINITY; 3]);
+        let mut nan = vec![f32::NAN, f32::NAN, f32::NAN];
+        assert!(sampler.apply_mask(&mut nan));
+        assert_eq!(nan[0], 0.0, "the allowed id is usable");
+        assert_eq!(&nan[1..], &[f32::NEG_INFINITY; 2]);
+        // A dead end over the vocabulary is not hidden by padding.
+        let dead = GrammarSampler::json(vec!["x".to_string()]);
+        let mut logits = vec![1.0, 1.0, 1.0];
+        assert!(!dead.apply_mask(&mut logits));
     }
 
     /// An empty piece (a padded id) is never admissible under a grammar.

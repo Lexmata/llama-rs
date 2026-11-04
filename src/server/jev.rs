@@ -145,17 +145,8 @@ async fn systemone(
             return error_response(status, "invalid_request_error", &message, None);
         }
     };
-    let request = match parse_request(&body) {
-        Ok(request) => request,
-        Err(e) => {
-            return error_response(
-                StatusCode::BAD_REQUEST,
-                "invalid_request_error",
-                &e.message,
-                e.param.as_deref(),
-            );
-        }
-    };
+    // Admission first: a request about to be refused as overloaded does not
+    // pay for validating a body of up to 2 MiB.
     let Some(admission) = state.try_admit() else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -166,6 +157,29 @@ async fn systemone(
             ),
             None,
         );
+    };
+    // Validation is several JSON passes over the body: off the async
+    // runtime's worker threads.
+    let parsed = tokio::task::spawn_blocking(move || parse_request(&body)).await;
+    let request = match parsed {
+        Ok(Ok(request)) => request,
+        Ok(Err(e)) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &e.message,
+                e.param.as_deref(),
+            );
+        }
+        Err(e) => {
+            tracing::error!("systemone request validation task failed: {e}");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "request validation failed",
+                None,
+            );
+        }
     };
     // Wait for our turn in arrival order. If the client disconnects here,
     // this future is dropped together with `admission`, freeing the slot.

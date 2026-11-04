@@ -3825,12 +3825,17 @@ impl<'a> GenerationStream<'a> {
             }
         }
 
+        // The same prompt-fit rule and context cap as `generate` and
+        // `generate_ids`: a prompt with no room is the stream's first error,
+        // and decoding never runs past the context.
+        let init_error = init_error.or_else(|| engine.check_prompt_fits(tokens.len()).err());
+        let remaining = max_tokens.min(engine.config.max_seq_len.saturating_sub(tokens.len()));
         Self {
             engine,
             ctx,
             sampler,
             tokens,
-            remaining: max_tokens,
+            remaining,
             done: false,
             render: ReplyRenderer::default(),
             init_error,

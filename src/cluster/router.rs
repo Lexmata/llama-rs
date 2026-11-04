@@ -131,28 +131,29 @@ async fn acquire_peer(
     (peers[i].clone(), permit)
 }
 
-/// The socket addresses a seed resolves to (scheme stripped), or none when
-/// it does not resolve at startup (it is then compared by its text).
+/// The socket addresses a seed names (scheme stripped), without DNS: an IP
+/// literal is itself, and `localhost` names both loopback addresses (it may
+/// resolve to either). Any other hostname is compared by its text.
 fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr> {
-    use std::net::ToSocketAddrs;
     let host_port = seed
         .split_once("://")
         .map_or(seed, |(_, rest)| rest)
         .trim_end_matches('/');
-    host_port
-        .to_socket_addrs()
-        .map(|it| {
-            it.map(|a| match a {
-                // `localhost` may resolve to both families; compare by port
-                // and loopback-ness so `::1` and `127.0.0.1` are one worker.
-                std::net::SocketAddr::V6(v6) if v6.ip().is_loopback() => {
-                    std::net::SocketAddr::from(([127, 0, 0, 1], v6.port()))
-                }
-                other => other,
-            })
-            .collect()
-        })
-        .unwrap_or_default()
+    if let Ok(addr) = host_port.parse::<std::net::SocketAddr>() {
+        return [addr].into_iter().collect();
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if host.eq_ignore_ascii_case("localhost") => match port.parse() {
+            Ok(port) => [
+                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
+            ]
+            .into_iter()
+            .collect(),
+            Err(_) => Default::default(),
+        },
+        _ => Default::default(),
+    }
 }
 
 /// Poll `peer` until it reports no generation in flight (or stops
@@ -160,10 +161,13 @@ fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr>
 async fn wait_until_idle(peer: &dyn PeerTransport) {
     const POLL: std::time::Duration = std::time::Duration::from_millis(50);
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+    /// One unanswered `Status` call never holds the slot past this.
+    const CALL: std::time::Duration = std::time::Duration::from_secs(5);
     let deadline = tokio::time::Instant::now() + LIMIT;
     while tokio::time::Instant::now() < deadline {
-        match peer.status().await {
-            Ok(status) if status.in_flight > 0 => tokio::time::sleep(POLL).await,
+        match tokio::time::timeout(CALL, peer.status()).await {
+            Ok(Ok(status)) if status.in_flight > 0 => tokio::time::sleep(POLL).await,
+            // Idle, an error, or a stalled call: stop holding the slot.
             _ => return,
         }
     }
@@ -196,9 +200,10 @@ impl Router {
             return Err(ClusterError::Config(ConfigError::NoSeeds));
         }
         // One slot per distinct worker: a seed that names a worker already
-        // listed (the same text, or another spelling resolving to the same
-        // socket address, e.g. `localhost:9000` and `127.0.0.1:9000`) is one
-        // single-sequence replica, never two concurrent slots on it.
+        // listed (the same text, or another spelling of the same socket
+        // address, e.g. `localhost:9000` and `127.0.0.1:9000`; no DNS is
+        // done here) is one single-sequence replica, never two concurrent
+        // slots on it. `[::1]:9000` and `127.0.0.1:9000` stay distinct.
         let mut seeds: Vec<&String> = Vec::with_capacity(cfg.seeds.len());
         let mut seen: Vec<std::collections::HashSet<std::net::SocketAddr>> = Vec::new();
         for seed in &cfg.seeds {
@@ -908,9 +913,17 @@ mod tests {
         let mut cfg = seed_cfg("127.0.0.1:1");
         cfg.seeds.push("127.0.0.1:1".to_string());
         cfg.seeds.push("localhost:1".to_string());
+        cfg.seeds.push("http://127.0.0.1:1".to_string());
         let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
         assert_eq!(router.peers.len(), 1);
         assert_eq!(router.slots.len(), 1);
+        // Two families of one port are two workers when named explicitly.
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let mut cfg = seed_cfg("127.0.0.1:1");
+        cfg.seeds.push("[::1]:1".to_string());
+        let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
+        assert_eq!(router.peers.len(), 2);
     }
 
     #[test]

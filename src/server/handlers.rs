@@ -41,8 +41,8 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
 }
 
 /// [`json_grammar_sampler`] over `state`'s cached grammar vocabulary: built
-/// once per loaded tokenizer (keyed by its `Arc` and the vocab size, and
-/// cleared on a hot-swap) instead of decoding the whole vocabulary on every
+/// once per loaded tokenizer (keyed by that tokenizer and the vocab size,
+/// and cleared on a hot-swap) instead of decoding the whole vocabulary on every
 /// tools request. Single-flight: concurrent first requests share one build
 /// (an async once-cell), which runs off the async runtime; the cache lock is
 /// held only to fetch or install the cell.
@@ -51,17 +51,20 @@ async fn cached_json_grammar_sampler(
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
-    let key = (Arc::as_ptr(tokenizer) as usize, vocab_size);
     let cell = {
         let mut cache = state
             .grammar_vocab
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match cache.as_ref() {
-            Some((k, cell)) if *k == key => cell.clone(),
+            // The entry holds its tokenizer, so a freed tokenizer's address
+            // can never be reused by a later one and match a stale entry.
+            Some((tok, size, cell)) if Arc::ptr_eq(tok, tokenizer) && *size == vocab_size => {
+                cell.clone()
+            }
             _ => {
                 let cell = Arc::new(tokio::sync::OnceCell::new());
-                *cache = Some((key, cell.clone()));
+                *cache = Some((Arc::clone(tokenizer), vocab_size, cell.clone()));
                 cell
             }
         }
@@ -84,8 +87,13 @@ async fn cached_json_grammar_sampler(
 // =============================================================================
 
 /// A cached grammar vocabulary (built once, shared by concurrent first
-/// requests) and its key (tokenizer `Arc` address, vocab size).
-pub(crate) type GrammarVocabEntry = ((usize, usize), Arc<tokio::sync::OnceCell<Arc<[String]>>>);
+/// requests) and its key: the tokenizer it was built from (held, so its
+/// address stays unique while cached) and the vocab size.
+pub(crate) type GrammarVocabEntry = (
+    Arc<Tokenizer>,
+    usize,
+    Arc<tokio::sync::OnceCell<Arc<[String]>>>,
+);
 
 /// Shared application state.
 ///
@@ -923,6 +931,12 @@ pub async fn reload_model_from_path(
 
     // Swap atomically
     *state.model.write().await = gpu_model;
+    // Drop the old tokenizer's grammar vocabulary (the entry also keeps
+    // that tokenizer alive) as the new one goes in.
+    *state
+        .grammar_vocab
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *state.tokenizer.write().await = Arc::new(tokenizer);
     *state.config.write().await = model_config;
     *state.model_name.write().await = name.clone();
@@ -933,12 +947,6 @@ pub async fn reload_model_from_path(
     *state.tool_format.write().await = chat_setup.tool_format;
     *state.eog_ids.write().await = chat_setup.eog_ids;
     *state.add_bos.write().await = chat_setup.add_bos;
-    // A new tokenizer may reuse the old one's address: drop the cache
-    // rather than trust the key across a swap.
-    *state
-        .grammar_vocab
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -1333,6 +1341,13 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
     if let Some(refused) = e.downcast_ref::<RequestRefused>() {
         let error = ErrorResponse::new(refused.0.clone(), "invalid_request_error");
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    // A failed helper task (tokenization, grammar setup): its panic text
+    // stays in the log, the client gets a fixed message.
+    if e.downcast_ref::<tokio::task::JoinError>().is_some() {
+        tracing::error!("generation helper task failed: {e}");
+        let error = ErrorResponse::new("internal task failed", "server_error");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
     }
     let error = ErrorResponse::new(e.to_string(), "server_error");
     (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()

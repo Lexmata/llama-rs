@@ -540,6 +540,11 @@ fn check_question_duplicates(raw: &str, qp: &str) -> Result<(), RequestError> {
             format!("{qp}.criteria"),
         ));
     }
+    // Anywhere deeper (a structured choice option's fields, say): the
+    // rendered prompt would otherwise silently keep the last duplicate.
+    if let Some(path) = nested_duplicate(raw, qp) {
+        return Err(rerr(format!("duplicate key '{path}'"), path));
+    }
     Ok(())
 }
 
@@ -585,6 +590,14 @@ pub fn error_body(message: &str, error_type: &str, param: Option<&str>) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A duplicate key inside a structured choice option is a 400 too.
+    #[test]
+    fn rejects_duplicate_keys_nested_in_a_question() {
+        let body = r#"{"state":"s","questions":{"q":{"type":"choice","instructions":"pick","criteria":{"opt":{"what":"x","what":"y"},"other":"z"}}}}"#;
+        let e = parse_request(body.as_bytes()).expect_err("nested duplicate");
+        assert_eq!(e.param.as_deref(), Some("questions.q.criteria.opt.what"));
+    }
 
     /// A duplicate key nested anywhere in `state` is a 400, like one at the
     /// top level (the model would otherwise see an object the size limit
