@@ -3346,6 +3346,80 @@ impl Engine {
 /// Iterator that yields generated tokens as strings.
 ///
 /// Created by [`Engine::generate_streaming`].
+/// Earliest start of a full stop pattern in `text` that could involve the
+/// text appended after `prev_len` (earlier text was already checked).
+fn earliest_stop(text: &str, prev_len: usize, patterns: &[&str]) -> Option<usize> {
+    let max_len = patterns.iter().map(|p| p.len()).max()?;
+    let mut start = prev_len.saturating_sub(max_len.saturating_sub(1));
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let window = &text[start..];
+    patterns
+        .iter()
+        .filter_map(|p| window.find(p))
+        .min()
+        .map(|i| start + i)
+}
+
+/// How much of `text` can be emitted without risk: everything except the
+/// longest suffix that is a proper prefix of some stop pattern (it may yet
+/// complete into one and must then be withheld).
+fn stop_safe_end(text: &str, patterns: &[&str]) -> usize {
+    let max_len = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+    let hold = (1..max_len.min(text.len() + 1))
+        .rev()
+        .find(|&k| {
+            let start = text.len() - k;
+            text.is_char_boundary(start)
+                && patterns
+                    .iter()
+                    .any(|p| p.len() > k && p.as_bytes().starts_with(&text.as_bytes()[start..]))
+        })
+        .unwrap_or(0);
+    text.len() - hold
+}
+
+/// Streamed text with stop-pattern handling shared by [`GenerationStream`]
+/// and [`ChatStream`]: emits only text that can no longer turn out to be the
+/// start of a stop pattern, stops at the earliest pattern (in any order of
+/// the pattern list), and flushes what it held back when the stream ends.
+#[derive(Default)]
+struct StopFilter {
+    text: String,
+    emitted: usize,
+    stopped: bool,
+}
+
+impl StopFilter {
+    /// Append `piece`; returns the text now safe to emit and whether a stop
+    /// pattern ended the stream.
+    fn push(&mut self, piece: &str, patterns: &[&str]) -> (String, bool) {
+        let prev = self.text.len();
+        self.text.push_str(piece);
+        if let Some(idx) = earliest_stop(&self.text, prev, patterns) {
+            let out = self.text[self.emitted..idx.max(self.emitted)].to_string();
+            self.emitted = self.text.len();
+            self.stopped = true;
+            return (out, true);
+        }
+        let safe = stop_safe_end(&self.text, patterns).max(self.emitted);
+        let out = self.text[self.emitted..safe].to_string();
+        self.emitted = safe;
+        (out, false)
+    }
+
+    /// The held-back tail, once, when the stream ends without a stop pattern.
+    fn flush(&mut self) -> Option<String> {
+        if self.stopped || self.emitted >= self.text.len() {
+            return None;
+        }
+        let out = self.text[self.emitted..].to_string();
+        self.emitted = self.text.len();
+        Some(out)
+    }
+}
+
 pub struct GenerationStream<'a> {
     engine: &'a Engine,
     ctx: InferenceContext,
@@ -3353,7 +3427,7 @@ pub struct GenerationStream<'a> {
     tokens: Vec<u32>,
     remaining: usize,
     done: bool,
-    accumulated: String,
+    stop: StopFilter,
     /// Pending bytes for incomplete UTF-8 sequences across token boundaries
     pending_bytes: Vec<u8>,
 }
@@ -3392,7 +3466,7 @@ impl<'a> GenerationStream<'a> {
             tokens,
             remaining: max_tokens,
             done: false,
-            accumulated: String::new(),
+            stop: StopFilter::default(),
             pending_bytes: Vec::new(),
         }
     }
@@ -3402,118 +3476,106 @@ impl<'a> Iterator for GenerationStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.remaining == 0 {
-            return None;
-        }
-
-        // Check EOS from last token
-        if let Some(&last) = self.tokens.last()
-            && last == self.engine.tokenizer.special_tokens.eos_token_id
-        {
-            self.done = true;
-            return None;
-        }
-
-        // Forward pass
-        let input_tokens = if self.ctx.position == 0 {
-            &self.tokens[..]
-        } else {
-            &self.tokens[self.tokens.len() - 1..]
-        };
-
-        let logits = match forward_prefill(
-            self.engine.model.as_ref(),
-            input_tokens,
-            &mut self.ctx,
-            PREFILL_CHUNK,
-        ) {
-            Ok(l) => l,
-            Err(e) => {
+        loop {
+            if self.done || self.remaining == 0 {
                 self.done = true;
-                return Some(Err(e));
+                return self.stop.flush().map(Ok);
             }
-        };
 
-        let next_token = self.sampler.sample(&logits, &self.tokens);
+            // Check EOS from last token
+            if let Some(&last) = self.tokens.last()
+                && last == self.engine.tokenizer.special_tokens.eos_token_id
+            {
+                self.done = true;
+                return self.stop.flush().map(Ok);
+            }
 
-        if std::env::var("LLAMA_DEBUG_LOGITS").is_ok() {
-            let logit_data = logits.as_f32().unwrap();
-            let mut indexed: Vec<(usize, f32)> = logit_data.iter().copied().enumerate().collect();
-            indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let step = self.tokens.len();
-            let mut top5 = String::new();
-            use std::fmt::Write as _;
-            for (id, score) in indexed.iter().take(5) {
-                let tok_str = self
+            // Forward pass
+            let input_tokens = if self.ctx.position == 0 {
+                &self.tokens[..]
+            } else {
+                &self.tokens[self.tokens.len() - 1..]
+            };
+
+            let logits = match forward_prefill(
+                self.engine.model.as_ref(),
+                input_tokens,
+                &mut self.ctx,
+                PREFILL_CHUNK,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    self.done = true;
+                    return Some(Err(e));
+                }
+            };
+
+            let next_token = self.sampler.sample(&logits, &self.tokens);
+
+            if std::env::var("LLAMA_DEBUG_LOGITS").is_ok() {
+                let logit_data = logits.as_f32().unwrap();
+                let mut indexed: Vec<(usize, f32)> =
+                    logit_data.iter().copied().enumerate().collect();
+                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let step = self.tokens.len();
+                let mut top5 = String::new();
+                use std::fmt::Write as _;
+                for (id, score) in indexed.iter().take(5) {
+                    let tok_str = self
+                        .engine
+                        .tokenizer
+                        .get_token(*id as u32)
+                        .unwrap_or_default();
+                    let _ = write!(top5, " {}({:.2})={:?}", id, score, tok_str);
+                }
+                let chosen_str = self
                     .engine
                     .tokenizer
-                    .get_token(*id as u32)
+                    .get_token(next_token)
                     .unwrap_or_default();
-                let _ = write!(top5, " {}({:.2})={:?}", id, score, tok_str);
+                tracing::debug!("step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})");
             }
-            let chosen_str = self
+
+            // Check EOS
+            if next_token == self.engine.tokenizer.special_tokens.eos_token_id {
+                self.done = true;
+                return None;
+            }
+
+            // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
+            return match self
                 .engine
                 .tokenizer
-                .get_token(next_token)
-                .unwrap_or_default();
-            tracing::debug!("step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})");
-        }
+                .decode_token_streaming(next_token, &mut self.pending_bytes)
+            {
+                Ok(text) => {
+                    self.tokens.push(next_token);
+                    self.remaining -= 1;
 
-        // Check EOS
-        if next_token == self.engine.tokenizer.special_tokens.eos_token_id {
-            self.done = true;
-            return None;
-        }
-
-        // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
-        match self
-            .engine
-            .tokenizer
-            .decode_token_streaming(next_token, &mut self.pending_bytes)
-        {
-            Ok(text) => {
-                self.tokens.push(next_token);
-                self.remaining -= 1;
-
-                if text.is_empty() {
-                    // Pending bytes not yet forming valid UTF-8; recurse to next token
-                    return self.next();
-                }
-
-                // Check stop patterns. Prior iterations guarantee `accumulated`
-                // holds no full pattern, so any new match must end in `text`:
-                // scanning the last `max_stop_len - 1` bytes of the old
-                // accumulated text plus the new text covers every match.
-                let stop_patterns = self.engine.chat_template.stop_patterns();
-                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
-                let prev_len = self.accumulated.len();
-                self.accumulated.push_str(&text);
-                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                // The byte-offset subtraction may land inside a multi-byte
-                // UTF-8 char; back up to a char boundary before slicing.
-                while !self.accumulated.is_char_boundary(window_start) {
-                    window_start -= 1;
-                }
-                let window = &self.accumulated[window_start..];
-                for pattern in stop_patterns {
-                    if let Some(win_idx) = window.find(pattern) {
-                        let idx = window_start + win_idx;
-                        self.done = true;
-                        if idx > prev_len {
-                            let before = &self.accumulated[prev_len..idx];
-                            return Some(Ok(before.to_string()));
-                        }
-                        return None;
+                    if text.is_empty() {
+                        // Pending bytes not yet forming valid UTF-8; recurse to next token
+                        continue;
                     }
-                }
 
-                Some(Ok(text))
-            }
-            Err(e) => {
-                self.tokens.push(next_token);
-                self.remaining -= 1;
-                Some(Err(EngineError::Tokenizer(e)))
-            }
+                    let (out, stopped) = self
+                        .stop
+                        .push(&text, self.engine.chat_template.stop_patterns());
+                    if stopped {
+                        self.done = true;
+                        return (!out.is_empty()).then_some(Ok(out));
+                    }
+                    if out.is_empty() {
+                        // Held back as a possible stop-pattern prefix.
+                        continue;
+                    }
+                    Some(Ok(out))
+                }
+                Err(e) => {
+                    self.tokens.push(next_token);
+                    self.remaining -= 1;
+                    Some(Err(EngineError::Tokenizer(e)))
+                }
+            };
         }
     }
 }
@@ -3581,77 +3643,59 @@ impl ChatEngine {
     /// sequence (e.g. `{` for JSON output).
     pub fn chat_with_prefix(&mut self, message: &str, prefix: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
-
-        // The prefix is appended to the formatted prompt so it becomes part
-        // of the prefill.
-        let pending = self.begin_turn(message, prefix, max_tokens)?;
-
         let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
         let mut response_text = prefix.to_string();
 
-        if pending.is_empty() {
-            self.is_first_turn = false;
-            return Ok(response_text);
-        }
-
-        let prefill_logits = forward_prefill(
-            self.engine.model.as_ref(),
-            &pending,
-            &mut self.ctx,
-            PREFILL_CHUNK,
-        )?;
+        // The prefix is appended to the formatted prompt so it becomes part
+        // of the prefill.
+        let Some(prefill_logits) = self.begin_turn(message, prefix, max_tokens)? else {
+            return Ok(self.finish_turn(response_text));
+        };
         if max_tokens == 0 {
             // The prompt is in the context; there is no budget for a reply
             // (as `chat_streaming` yields nothing).
-            self.is_first_turn = false;
-            return Ok(response_text);
+            return Ok(self.finish_turn(response_text));
         }
-        let first_token = self
-            .sampler
-            .sample(&prefill_logits, &self.conversation_tokens);
-
-        if first_token == eos_id {
-            // Not committed to the conversation: no penalty for later turns.
-            self.sampler.forget(first_token);
-            self.is_first_turn = false;
-            return Ok(response_text);
-        }
-
-        if let Ok(text) = self.engine.tokenizer.decode(&[first_token]) {
-            response_text.push_str(&text);
-        }
-        self.conversation_tokens.push(first_token);
-
-        for _ in 1..max_tokens {
-            if self.strip_stop_pattern(&mut response_text) {
-                break;
+        let mut logits = prefill_logits;
+        for step in 0..max_tokens {
+            if step > 0 {
+                let last_token = *self
+                    .conversation_tokens
+                    .last()
+                    .unwrap_or(&self.engine.tokenizer.special_tokens.bos_token_id);
+                logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
             }
-
-            let last_token = *self
-                .conversation_tokens
-                .last()
-                .unwrap_or(&self.engine.tokenizer.special_tokens.bos_token_id);
-
-            let logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
             let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
-
             if next_token == eos_id {
+                // Not committed to the conversation: no penalty for later turns.
                 self.sampler.forget(next_token);
                 break;
             }
-
+            self.conversation_tokens.push(next_token);
+            let prev_len = response_text.len();
             if let Ok(text) = self.engine.tokenizer.decode(&[next_token]) {
                 response_text.push_str(&text);
             }
-
-            self.conversation_tokens.push(next_token);
+            // Only the newly appended text can complete a stop pattern.
+            if let Some(idx) = earliest_stop(
+                &response_text,
+                prev_len,
+                self.engine.chat_template.stop_patterns(),
+            ) {
+                response_text.truncate(idx);
+                break;
+            }
         }
-        // The turn may also end on `max_tokens` right after the token that
-        // completes a stop pattern.
-        self.strip_stop_pattern(&mut response_text);
+        Ok(self.finish_turn(response_text))
+    }
 
+    /// The one way a turn's reply leaves `chat_with_prefix`: cut at any stop
+    /// pattern (including one inside the prefix), trimmed, with the turn
+    /// marked as no longer the first.
+    fn finish_turn(&mut self, mut text: String) -> String {
+        self.strip_stop_pattern(&mut text);
         self.is_first_turn = false;
-        Ok(response_text.trim().to_string())
+        text.trim().to_string()
     }
 
     /// Send a message and stream the response token by token.
@@ -3661,19 +3705,8 @@ impl ChatEngine {
     pub fn chat_streaming(&mut self, message: &str) -> Result<ChatStream<'_>, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
 
-        let pending = self.begin_turn(message, "", max_tokens)?;
-
         // Batch-prefill all prompt tokens in a single forward pass.
-        let prefill_logits = if !pending.is_empty() {
-            Some(forward_prefill(
-                self.engine.model.as_ref(),
-                &pending,
-                &mut self.ctx,
-                PREFILL_CHUNK,
-            )?)
-        } else {
-            None
-        };
+        let prefill_logits = self.begin_turn(message, "", max_tokens)?;
 
         self.is_first_turn = false;
 
@@ -3685,7 +3718,7 @@ impl ChatEngine {
             // forwarding it again would put the context ahead of it (as
             // `chat` returns early in the same case).
             done: prefill_logits.is_none(),
-            accumulated: String::new(),
+            stop: StopFilter::default(),
             prefill_logits,
         })
     }
@@ -3718,10 +3751,11 @@ impl ChatEngine {
 
     /// Format and encode `message` (plus `prefix`, appended to the formatted
     /// prompt) for the next turn, make room in the context, append it to the
-    /// conversation, and return the tokens the turn must prefill: every
-    /// committed token the context has not consumed yet. That is the new
-    /// prompt plus, when the previous turn ended on a stop pattern or
-    /// `max_tokens`, its last committed token, which was never fed forward.
+    /// conversation, and prefill every committed token the context has not
+    /// consumed yet: the new prompt plus, when the previous turn ended on a
+    /// stop pattern or `max_tokens`, its last committed token, which was
+    /// never fed forward. Returns the prefill logits, or `None` when there
+    /// was nothing to prefill. A failed prefill un-commits the prompt.
     ///
     /// If making room resets the whole conversation, the turn is
     /// re-formatted as a first turn, so it gets the system prompt and BOS.
@@ -3730,40 +3764,66 @@ impl ChatEngine {
         message: &str,
         prefix: &str,
         max_tokens: usize,
-    ) -> Result<Vec<u32>, EngineError> {
-        let encode = |this: &Self| -> Result<Vec<u32>, EngineError> {
-            let formatted = if this.is_first_turn {
+    ) -> Result<Option<crate::tensor::Tensor>, EngineError> {
+        let encode = |this: &Self, first_turn: bool, bos: bool| -> Result<Vec<u32>, EngineError> {
+            let formatted = if first_turn {
                 this.engine
                     .chat_template
                     .format_first_turn(&this.system_prompt, message)
             } else {
                 this.engine.chat_template.format_continuation(message)
             };
-            Ok(this.engine.tokenizer.encode(
-                &format!("{formatted}{prefix}"),
-                this.is_first_turn && this.engine.add_bos,
-            )?)
+            Ok(this
+                .engine
+                .tokenizer
+                .encode(&format!("{formatted}{prefix}"), bos)?)
         };
-        let mut new_tokens = encode(self)?;
-        if self.ensure_context_space(new_tokens.len(), max_tokens) && !self.is_first_turn {
+        let first = self.is_first_turn;
+        let mut new_tokens = encode(self, first, first && self.engine.add_bos)?;
+        if self.ensure_context_space(new_tokens.len(), max_tokens) && !first {
             // Re-format as a first turn (system prompt, BOS) when that still
             // fits with the generation budget; otherwise keep the shorter
-            // continuation encoding that the reset was sized for.
-            self.is_first_turn = true;
-            let first_turn = encode(self)?;
+            // continuation, with BOS, since it now opens a fresh context.
+            let first_turn = encode(self, true, self.engine.add_bos)?;
             if first_turn.len() + max_tokens <= self.engine.config.max_seq_len {
+                self.is_first_turn = true;
                 new_tokens = first_turn;
             } else {
                 tracing::warn!(
                     "context reset: the first-turn prompt (with system prompt) does not fit \
-                     with max_tokens; continuing without it"
+                     with max_tokens; continuing without the system prompt"
                 );
-                self.is_first_turn = false;
+                new_tokens = encode(self, false, self.engine.add_bos)?;
             }
         }
+        let (committed_from, position_before, first_before) = (
+            self.conversation_tokens.len(),
+            self.ctx.position,
+            self.is_first_turn,
+        );
         self.conversation_tokens.extend(&new_tokens);
         let consumed = self.ctx.position.min(self.conversation_tokens.len());
-        Ok(self.conversation_tokens[consumed..].to_vec())
+        let pending = self.conversation_tokens[consumed..].to_vec();
+        if pending.is_empty() {
+            return Ok(None);
+        }
+        match forward_prefill(
+            self.engine.model.as_ref(),
+            &pending,
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        ) {
+            Ok(logits) => Ok(Some(logits)),
+            Err(e) => {
+                // Do not keep a prompt the model never consumed: the next
+                // turn would prefill it again (with a second first-turn
+                // header when this was the first turn).
+                self.conversation_tokens.truncate(committed_from);
+                self.ctx.rewind_to(position_before);
+                self.is_first_turn = first_before;
+                Err(e)
+            }
+        }
     }
 
     /// Ensure there's enough space in the context for new tokens +
@@ -3807,7 +3867,7 @@ pub struct ChatStream<'a> {
     chat_engine: &'a mut ChatEngine,
     remaining: usize,
     done: bool,
-    accumulated: String,
+    stop: StopFilter,
     /// Logits from the batched prefill pass; consumed on the first `next()` call.
     prefill_logits: Option<crate::tensor::Tensor>,
 }
@@ -3816,103 +3876,84 @@ impl<'a> Iterator for ChatStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.remaining == 0 {
-            return None;
-        }
+        loop {
+            if self.done || self.remaining == 0 {
+                self.done = true;
+                return self.stop.flush().map(Ok);
+            }
 
-        // A completed stop pattern sets `done` in the windowed check below,
-        // so there is no need to rescan the whole text here.
+            // On the first call, use the prefill logits (no extra forward pass).
+            // On subsequent calls, run the standard single-token decode.
+            let logits = if let Some(prefill) = self.prefill_logits.take() {
+                prefill
+            } else {
+                let last_token = *self.chat_engine.conversation_tokens.last().unwrap_or(
+                    &self
+                        .chat_engine
+                        .engine
+                        .tokenizer
+                        .special_tokens
+                        .bos_token_id,
+                );
 
-        // On the first call, use the prefill logits (no extra forward pass).
-        // On subsequent calls, run the standard single-token decode.
-        let logits = if let Some(prefill) = self.prefill_logits.take() {
-            prefill
-        } else {
-            let last_token = *self.chat_engine.conversation_tokens.last().unwrap_or(
-                &self
+                match self
+                    .chat_engine
+                    .engine
+                    .model
+                    .forward(&[last_token], &mut self.chat_engine.ctx)
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        self.done = true;
+                        return Some(Err(EngineError::Model(e)));
+                    }
+                }
+            };
+
+            let next_token = self
+                .chat_engine
+                .sampler
+                .sample(&logits, &self.chat_engine.conversation_tokens);
+
+            // Check for EOS
+            if next_token
+                == self
                     .chat_engine
                     .engine
                     .tokenizer
                     .special_tokens
-                    .bos_token_id,
-            );
-
-            match self
-                .chat_engine
-                .engine
-                .model
-                .forward(&[last_token], &mut self.chat_engine.ctx)
+                    .eos_token_id
             {
-                Ok(l) => l,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(EngineError::Model(e)));
-                }
+                // The EOS ends the turn without joining the conversation, so it
+                // must not carry a penalty into the next one.
+                self.chat_engine.sampler.forget(next_token);
+                self.done = true;
+                return self.stop.flush().map(Ok);
             }
-        };
 
-        let next_token = self
-            .chat_engine
-            .sampler
-            .sample(&logits, &self.chat_engine.conversation_tokens);
-
-        // Check for EOS
-        if next_token
-            == self
-                .chat_engine
-                .engine
-                .tokenizer
-                .special_tokens
-                .eos_token_id
-        {
-            // The EOS ends the turn without joining the conversation, so it
-            // must not carry a penalty into the next one.
-            self.chat_engine.sampler.forget(next_token);
-            self.done = true;
-            return None;
-        }
-
-        match self.chat_engine.engine.tokenizer.decode(&[next_token]) {
-            Ok(text) => {
-                // Check stop patterns in accumulated + new text. Prior
-                // iterations guarantee `accumulated` holds no full pattern,
-                // so any new match must end in `text`: scanning the last
-                // `max_stop_len - 1` bytes of the old accumulated text plus
-                // the new text covers every match.
-                let stop_patterns = self.chat_engine.engine.chat_template.stop_patterns();
-                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
-                let prev_len = self.accumulated.len();
-                self.accumulated.push_str(&text);
-                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                // The byte-offset subtraction may land inside a multi-byte
-                // UTF-8 char; back up to a char boundary before slicing.
-                while !self.accumulated.is_char_boundary(window_start) {
-                    window_start -= 1;
-                }
-                let window = &self.accumulated[window_start..];
-                for pattern in stop_patterns {
-                    if let Some(win_idx) = window.find(pattern) {
-                        let idx = window_start + win_idx;
+            return match self.chat_engine.engine.tokenizer.decode(&[next_token]) {
+                Ok(text) => {
+                    self.chat_engine.conversation_tokens.push(next_token);
+                    let (out, stopped) = self
+                        .stop
+                        .push(&text, self.chat_engine.engine.chat_template.stop_patterns());
+                    if stopped {
                         self.done = true;
-                        self.chat_engine.conversation_tokens.push(next_token);
-                        // A pattern can start in text already yielded (split
-                        // across tokens); only the part after it is new.
-                        if idx > prev_len {
-                            let before = &self.accumulated[prev_len..idx];
-                            return Some(Ok(before.to_string()));
-                        }
-                        return None;
+                        return (!out.is_empty()).then_some(Ok(out));
                     }
+                    self.remaining -= 1;
+                    if out.is_empty() {
+                        // Held back as a possible stop-pattern prefix.
+                        continue;
+                    }
+                    Some(Ok(out))
                 }
-                self.chat_engine.conversation_tokens.push(next_token);
-                self.remaining -= 1;
-                Some(Ok(text))
-            }
-            Err(e) => {
-                self.chat_engine.conversation_tokens.push(next_token);
-                self.remaining -= 1;
-                Some(Err(EngineError::Tokenizer(e)))
-            }
+                Err(e) => {
+                    self.chat_engine.conversation_tokens.push(next_token);
+                    self.remaining -= 1;
+                    Some(Err(EngineError::Tokenizer(e)))
+                }
+            };
         }
     }
 }
@@ -4466,6 +4507,42 @@ mod tests {
     /// is only called when `config.streaming` carries an enabled
     /// `StreamingConfig`; this exercises that seam end-to-end through a
     /// real (tiny) model load rather than asserting on the wiring alone.
+    /// A stop pattern split across pieces is never leaked: its leading
+    /// fragment is held back and dropped once the pattern completes; text
+    /// that turns out not to be a pattern is released; and the earliest
+    /// pattern wins regardless of the order of the pattern list.
+    #[test]
+    fn stop_filter_holds_back_split_patterns() {
+        let patterns = ["<|im_end|>", "<|im_start|>"];
+        let mut f = StopFilter::default();
+        let mut out = String::new();
+        for piece in ["Hello", " wor", "ld<|im", "_end|> ignored"] {
+            let (emit, stopped) = f.push(piece, &patterns);
+            out.push_str(&emit);
+            if stopped {
+                break;
+            }
+        }
+        assert_eq!(out, "Hello world");
+        assert_eq!(f.flush(), None);
+
+        // A held prefix that never completes is flushed at the end.
+        let mut f = StopFilter::default();
+        let (emit, stopped) = f.push("a <|im", &patterns);
+        assert_eq!((emit.as_str(), stopped), ("a ", false));
+        let (emit, _) = f.push("pressive", &patterns);
+        assert_eq!(emit, "<|impressive");
+        let (emit, _) = f.push(" <|", &patterns);
+        assert_eq!(emit, " ");
+        assert_eq!(f.flush().as_deref(), Some("<|"));
+
+        // Earliest match, not list order.
+        let late_first = ["</s>", "<|im_end|>"];
+        assert_eq!(earliest_stop("x<|im_end|>y</s>", 0, &late_first), Some(1));
+        assert_eq!(stop_safe_end("abc<", &late_first), 3);
+        assert_eq!(stop_safe_end("abc", &late_first), 3);
+    }
+
     /// A chat turn that ends on `max_tokens` leaves its last committed
     /// token unforwarded; the next turn must prefill it with the new prompt,
     /// so the context never falls more than that one token behind the
@@ -4512,13 +4589,25 @@ mod tests {
             lens.windows(2).all(|w| w[0] < w[1]),
             "turns must grow the conversation: {lens:?}"
         );
-        // An empty prompt never re-forwards a consumed token: the context
-        // stays within one token of the conversation and never ahead of it.
+        // An empty prompt never re-forwards a consumed token: positions only
+        // move forward, nothing committed is dropped, and the context ends
+        // within one token of the conversation (never ahead of it).
+        let (len_before, pos_before) = (chat.conversation_tokens.len(), chat.ctx.position);
+        let was_behind = behind(&chat);
         for piece in chat.chat_streaming("").unwrap() {
             piece.unwrap();
         }
         let b = behind(&chat);
         assert!((0..=1).contains(&b), "empty prompt: context behind by {b}");
+        assert!(chat.conversation_tokens.len() >= len_before);
+        assert!(chat.ctx.position >= pos_before);
+        if was_behind == 0 {
+            assert_eq!(
+                (chat.conversation_tokens.len(), chat.ctx.position),
+                (len_before, pos_before),
+                "nothing pending: an empty prompt must change nothing"
+            );
+        }
     }
 
     #[test]

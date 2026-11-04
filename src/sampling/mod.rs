@@ -227,33 +227,53 @@ impl Sampler {
         // top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         // eprintln!("Top 5 logits: {:?}", &top5[..5.min(top5.len())]);
 
+        // Copy logits to work with, NaN-safe for every path (a NaN can never
+        // be picked), noting +inf entries in the same pass.
+        let mut first_inf = None;
+        let mut inf_count = 0usize;
+        let mut probs: Vec<f32> = logits_data
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| {
+                if l.is_nan() {
+                    f32::NEG_INFINITY
+                } else {
+                    if l == f32::INFINITY {
+                        first_inf.get_or_insert(i);
+                        inf_count += 1;
+                    }
+                    l
+                }
+            })
+            .collect();
         // A +inf logit (fp16 overflow) outranks every finite one under any
         // temperature or penalty, and no transform can keep it finite (any
         // scale-up turns a clamped value back into +inf and the softmax into
-        // NaN). So pick among the +inf entries directly: the first for greedy,
-        // uniformly otherwise.
-        let infinite: Vec<usize> = logits_data
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| **l == f32::INFINITY)
-            .map(|(i, _)| i)
-            .collect();
-        if !infinite.is_empty() {
-            let token = if self.config.is_greedy() || infinite.len() == 1 {
-                infinite[0]
+        // NaN). So pick among the +inf entries directly: the first for
+        // greedy, uniformly otherwise.
+        if let Some(first) = first_inf {
+            let token = if self.config.is_greedy() || inf_count == 1 {
+                first
             } else {
-                infinite[self.rng.random_range(0..infinite.len())]
+                let nth = self.rng.random_range(0..inf_count);
+                probs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == f32::INFINITY)
+                    .nth(nth)
+                    .map_or(first, |(i, _)| i)
             };
+            if let Some(ref mirostat) = self.config.mirostat {
+                // Keep the controller stepping: the pick had probability
+                // 1/inf_count, so its surprise is log2(inf_count).
+                let surprise = (inf_count as f32).log2();
+                self.mirostat_mu -= mirostat.eta * (surprise - mirostat.tau);
+                self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
+            }
             self.count_token(token);
             return token as u32;
         }
-
-        // Copy logits to work with, NaN-safe for every path: a NaN can never
-        // be picked, and a row with no usable logit at all becomes uniform.
-        let mut probs: Vec<f32> = logits_data
-            .iter()
-            .map(|&l| if l.is_nan() { f32::NEG_INFINITY } else { l })
-            .collect();
+        // A row with no usable logit at all becomes uniform.
         if probs.iter().all(|&l| l == f32::NEG_INFINITY) {
             probs.fill(0.0);
         }
