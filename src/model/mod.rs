@@ -692,7 +692,8 @@ impl InferenceContext {
     /// generic KV layers at all (a device engine's or a shard cluster's), is
     /// returned unchanged. The TurboQuant cache stores keys and values with one
     /// head width, so a model whose value heads differ from its key heads
-    /// keeps the f32 cache alone.
+    /// keeps the f32 cache alone. Each reason for not applying a requested
+    /// TurboQuant cache is logged once per process, not once per context.
     pub fn with_turboquant(mut self, config: &ModelConfig, cache_type: KVCacheType) -> Self {
         let Some(tq_config) = cache_type.to_tq_config(config.key_length) else {
             return self;
@@ -716,11 +717,15 @@ impl InferenceContext {
             return self;
         }
         if config.key_length != config.value_length {
-            tracing::warn!(
-                key_length = config.key_length,
-                value_length = config.value_length,
-                "TurboQuant KV cache needs key_length == value_length; using the f32 cache"
-            );
+            static WARNED_WIDTH: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if !WARNED_WIDTH.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    key_length = config.key_length,
+                    value_length = config.value_length,
+                    "TurboQuant KV cache needs key_length == value_length; using the f32 cache"
+                );
+            }
             return self;
         }
         self.tq_cache = Some(TurboQuantKVCache::new(

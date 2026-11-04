@@ -185,19 +185,26 @@ impl SpeculativeDecoder {
     /// * `max_tokens` - Maximum tokens to generate
     /// * `eos_token` - End of sequence token ID
     ///
+    /// Each draft token is checked against the token `target_sampler` picks
+    /// at that position from the target's logits, and kept only when they
+    /// match; on a mismatch the target's pick is committed instead. Every
+    /// committed token is therefore exactly what plain decoding with
+    /// `target_sampler` would produce (greedy, top-k, top-p, penalties and
+    /// all); the draft only decides how many positions one round covers.
+    ///
     /// Both contexts must hold `input_tokens` except its last token
     /// (`position == input_tokens.len() - 1`): each round feeds the last
     /// committed token first. Generation stops after `max_tokens` new
-    /// tokens or at the first committed `eos_token`. On return both contexts
+    /// tokens or at the first committed `eos_token`. On `Ok`, both contexts
     /// again hold the output except its last token, so a later call can
-    /// continue from it.
+    /// continue from it; after an `Err` their state is unspecified.
     ///
     /// # Errors
     /// A model that does not [`Model::supports_speculative_rollback`], an
-    /// empty prompt, or contexts not positioned as above.
+    /// empty prompt, contexts not positioned as above, or a failed forward.
     ///
     /// # Returns
-    /// Vector of generated token IDs
+    /// The input tokens followed by the generated ones.
     #[allow(clippy::too_many_arguments)]
     pub fn generate(
         &mut self,
@@ -223,130 +230,43 @@ impl SpeculativeDecoder {
         let mut generated = 0;
 
         while generated < max_tokens {
-            // Invariant: at the top of a round `draft_ctx` holds every
+            // Invariant: at the top of a round both contexts hold every
             // committed token except the last, which the round feeds first.
-            // Step 1: Generate K speculative tokens with draft model
-            let mut draft_tokens = Vec::with_capacity(self.config.num_speculative);
-            let mut draft_probs = Vec::with_capacity(self.config.num_speculative);
-
-            for _ in 0..self.config.num_speculative {
-                // Every draft token is also forwarded through the target, so
-                // the bound is the smaller of the two models' contexts.
-                if output_tokens.len() + draft_tokens.len() >= context_limit {
-                    break;
-                }
-
-                let last_token = draft_tokens
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| *output_tokens.last().unwrap_or(&0));
-
-                // Get draft model logits
-                let logits = draft_model.forward(&[last_token], draft_ctx)?;
-                let probs = softmax_logits(&logits)?;
-
-                // Sample from draft model
-                let token = draft_sampler.sample(&logits, &output_tokens);
-                draft_tokens.push(token);
-                draft_probs.push(probs);
-
-                if token == eos_token {
-                    break;
-                }
-            }
-
+            let draft_tokens = self.draft_round(
+                &mut |token, ctx| draft_model.forward(&[token], ctx),
+                draft_ctx,
+                draft_sampler,
+                &output_tokens,
+                context_limit,
+                eos_token,
+            )?;
             if draft_tokens.is_empty() {
                 break;
             }
 
-            // Step 2: Verify with target model (process all tokens in parallel)
-            // Note: In a full implementation, we'd process all K+1 positions in parallel
-            // For now, we verify sequentially but still get the benefit of batched verification
-            let mut accepted = 0;
-            let mut finished = false;
+            let finished = self.verify_round(
+                target_model,
+                target_ctx,
+                target_sampler,
+                &mut output_tokens,
+                &draft_tokens,
+                max_tokens,
+                &mut generated,
+                eos_token,
+            )?;
 
-            for (i, &draft_token) in draft_tokens.iter().enumerate() {
-                let last_token = if i == 0 {
-                    *output_tokens.last().unwrap_or(&0)
-                } else {
-                    draft_tokens[i - 1]
-                };
-
-                // Get target model logits
-                let target_logits = target_model.forward(&[last_token], target_ctx)?;
-                let target_probs = softmax_logits(&target_logits)?;
-
-                // Get draft probability for this token
-                let draft_prob = get_token_prob(&draft_probs[i], draft_token);
-                let target_prob = get_token_prob(&target_probs, draft_token);
-
-                // Acceptance criterion: accept if target_prob >= draft_prob * random
-                let r: f32 = rand::random();
-                let accept = r * draft_prob <= target_prob;
-
-                if accept {
-                    output_tokens.push(draft_token);
-                    accepted += 1;
-                    generated += 1;
-                    self.stats.accepted_tokens += 1;
-                    self.stats.total_tokens += 1;
-
-                    if draft_token == eos_token {
-                        finished = true;
-                        break;
-                    }
-                    if generated >= max_tokens {
-                        break;
-                    }
-                } else {
-                    // Rejection: sample from adjusted distribution
-                    // p_adjusted(x) = max(0, p_target(x) - p_draft(x)) / Z
-                    let adjusted_token = sample_adjusted_distribution(
-                        &target_probs,
-                        &draft_probs[i],
-                        target_sampler,
-                        &output_tokens,
-                    );
-
-                    output_tokens.push(adjusted_token);
-                    generated += 1;
-                    self.stats.rejected_tokens += 1;
-                    self.stats.total_tokens += 1;
-
-                    finished = adjusted_token == eos_token;
-                    // After rejection, discard remaining speculative tokens
-                    break;
-                }
-            }
-
-            // If all speculative tokens were accepted, sample one more from target
-            if !finished && accepted == draft_tokens.len() && generated < max_tokens {
-                let last_token = *output_tokens.last().unwrap_or(&0);
-                let target_logits = target_model.forward(&[last_token], target_ctx)?;
-                let bonus_token = target_sampler.sample(&target_logits, &output_tokens);
-                output_tokens.push(bonus_token);
-                generated += 1;
-                self.stats.total_tokens += 1;
-                // This counts as an "accepted" token since we're using target model
-                self.stats.accepted_tokens += 1;
-                finished = bonus_token == eos_token;
-            }
-
-            self.stats.batches += 1;
-
-            // Restore the invariant for the next round (and for a caller
-            // continuing from the returned output): the draft context
-            // holds every committed token but the last. It consumed this
-            // round's first input and the drafts before the last one, which
-            // agree with `output_tokens` up to the first rejection, so rewind
-            // past rejected drafts, or feed whatever committed tokens it has
-            // not seen (the last accepted draft when all were accepted).
+            // Restore the invariant (also for a caller continuing from the
+            // returned output): the draft context holds every committed
+            // token but the last. It consumed this round's first input and
+            // the drafts before the last one, which agree with
+            // `output_tokens` up to the first mismatch, so rewind past the
+            // rejected drafts, or feed the committed tokens it has not seen
+            // (the last draft when all were accepted).
             let keep = output_tokens.len() - 1;
             if draft_ctx.position > keep {
                 draft_ctx.rewind_to(keep);
             } else if draft_ctx.position < keep {
-                let missing = output_tokens[draft_ctx.position..keep].to_vec();
-                draft_model.forward(&missing, draft_ctx)?;
+                draft_model.forward(&output_tokens[draft_ctx.position..keep], draft_ctx)?;
             }
             if finished {
                 break;
@@ -361,15 +281,20 @@ impl SpeculativeDecoder {
     /// Uses the same model for both draft and verify. The draft phase runs an
     /// early-exit forward via [`Model::forward_partial`] — only the first
     /// `draft_layers` transformer blocks (then the LM head) — to propose tokens
-    /// cheaply. Verification then runs the FULL model over the same positions,
-    /// so correctness is preserved regardless of how divergent the truncated
-    /// draft logits are: divergence only lowers the acceptance rate, never the
-    /// output distribution. Models whose [`Model::forward_partial`] falls back
-    /// to the full forward (the trait default) degrade gracefully to
-    /// draft == target (~100% acceptance, no speedup).
+    /// cheaply. Verification then runs the FULL model over the same positions
+    /// and commits exactly the tokens `target_sampler` picks, as in
+    /// [`Self::generate`], so the truncated draft only lowers the acceptance
+    /// rate, never changes the output. Models whose [`Model::forward_partial`]
+    /// falls back to the full forward (the trait default) degrade gracefully
+    /// to draft == target (~100% acceptance, no speedup).
     ///
-    /// This avoids needing a separate draft model, at the cost of slightly lower
-    /// acceptance rates compared to a purpose-trained draft model.
+    /// `ctx` must hold `input_tokens` except its last token, and on `Ok` it
+    /// is left holding the output except its last token (see
+    /// [`Self::generate`]).
+    ///
+    /// # Errors
+    /// A model that does not [`Model::supports_speculative_rollback`], an
+    /// empty prompt, a context not positioned as above, or a failed forward.
     #[allow(clippy::too_many_arguments)]
     pub fn generate_self_speculative(
         &mut self,
@@ -387,194 +312,123 @@ impl SpeculativeDecoder {
         let mut output_tokens = input_tokens.to_vec();
         let mut generated = 0;
 
-        let total_layers = model.config().num_layers;
-        let effective_draft_layers = draft_layers.min(total_layers);
+        let draft_layers = draft_layers.min(model.config().num_layers);
+        let context_limit = model.config().max_seq_len;
 
         while generated < max_tokens {
-            // Step 1: Draft phase — early-exit forward over the first
-            // `effective_draft_layers` transformer blocks. The draft advances
-            // `ctx` (position + KV cache for the run layers); Step 2 rolls the
-            // position back and re-runs the full model over the same positions,
-            // overwriting the draft's partial KV writes, so the truncated draft
-            // never corrupts verification.
-            let mut draft_tokens = Vec::with_capacity(self.config.num_speculative);
-            let mut draft_probs = Vec::with_capacity(self.config.num_speculative);
-
-            // Save context state for rollback after draft phase
+            // Draft with the early-exit forward, then roll the context back
+            // so the full model re-runs the same positions, overwriting the
+            // draft's partial KV writes.
             let saved_position = ctx.position;
-
-            for _ in 0..self.config.num_speculative {
-                if output_tokens.len() + draft_tokens.len() >= model.config().max_seq_len {
-                    break;
-                }
-
-                let last_token = draft_tokens
-                    .last()
-                    .copied()
-                    .unwrap_or_else(|| *output_tokens.last().unwrap_or(&0));
-
-                let logits = model.forward_partial(&[last_token], ctx, effective_draft_layers)?;
-                let probs = softmax_logits(&logits)?;
-                let token = draft_sampler.sample(&logits, &output_tokens);
-
-                draft_tokens.push(token);
-                draft_probs.push(probs);
-
-                if token == eos_token {
-                    break;
-                }
-            }
-
+            let draft_tokens = self.draft_round(
+                &mut |token, ctx| model.forward_partial(&[token], ctx, draft_layers),
+                ctx,
+                draft_sampler,
+                &output_tokens,
+                context_limit,
+                eos_token,
+            )?;
             if draft_tokens.is_empty() {
                 break;
             }
-
-            // Step 2: Rollback context and verify with full model
             ctx.rewind_to(saved_position);
 
-            let mut accepted = 0;
-            let mut finished = false;
-
-            for (i, &draft_token) in draft_tokens.iter().enumerate() {
-                let last_token = if i == 0 {
-                    *output_tokens.last().unwrap_or(&0)
-                } else {
-                    draft_tokens[i - 1]
-                };
-
-                let target_logits = model.forward(&[last_token], ctx)?;
-                let target_probs = softmax_logits(&target_logits)?;
-
-                let draft_prob = get_token_prob(&draft_probs[i], draft_token);
-                let target_prob = get_token_prob(&target_probs, draft_token);
-
-                let r: f32 = rand::random();
-                let accept = r * draft_prob <= target_prob;
-
-                if accept {
-                    output_tokens.push(draft_token);
-                    accepted += 1;
-                    generated += 1;
-                    self.stats.accepted_tokens += 1;
-                    self.stats.total_tokens += 1;
-
-                    if draft_token == eos_token {
-                        finished = true;
-                        break;
-                    }
-                    if generated >= max_tokens {
-                        break;
-                    }
-                } else {
-                    let adjusted_token = sample_adjusted_distribution(
-                        &target_probs,
-                        &draft_probs[i],
-                        target_sampler,
-                        &output_tokens,
-                    );
-
-                    output_tokens.push(adjusted_token);
-                    generated += 1;
-                    self.stats.rejected_tokens += 1;
-                    self.stats.total_tokens += 1;
-
-                    finished = adjusted_token == eos_token;
-                    break;
-                }
-            }
-
+            let finished = self.verify_round(
+                model,
+                ctx,
+                target_sampler,
+                &mut output_tokens,
+                &draft_tokens,
+                max_tokens,
+                &mut generated,
+                eos_token,
+            )?;
             if finished {
                 break;
             }
-
-            // Bonus token if all accepted
-            if accepted == draft_tokens.len() && generated < max_tokens {
-                let last_token = *output_tokens.last().unwrap_or(&0);
-                let target_logits = model.forward(&[last_token], ctx)?;
-                let bonus_token = target_sampler.sample(&target_logits, &output_tokens);
-                output_tokens.push(bonus_token);
-                generated += 1;
-                self.stats.total_tokens += 1;
-                self.stats.accepted_tokens += 1;
-
-                if bonus_token == eos_token {
-                    break;
-                }
-            }
-
-            self.stats.batches += 1;
         }
 
         Ok(output_tokens)
     }
-}
 
-/// Convert logits to probabilities using softmax
-fn softmax_logits(logits: &Tensor) -> Result<Tensor, Box<dyn std::error::Error>> {
-    let data = logits.as_f32()?;
-    let max_val = data.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-
-    let mut probs: Vec<f32> = data.iter().map(|&x| (x - max_val).exp()).collect();
-    let sum: f32 = probs.iter().sum();
-
-    for p in &mut probs {
-        *p /= sum;
-    }
-
-    Tensor::from_f32(&probs, logits.shape().to_vec())
-        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
-}
-
-/// Get probability of a specific token
-fn get_token_prob(probs: &Tensor, token: u32) -> f32 {
-    probs
-        .as_f32()
-        .map(|data| data.get(token as usize).copied().unwrap_or(0.0))
-        .unwrap_or(0.0)
-}
-
-/// Sample from adjusted distribution: max(0, p_target - p_draft) / Z
-fn sample_adjusted_distribution(
-    target_probs: &Tensor,
-    draft_probs: &Tensor,
-    sampler: &mut Sampler,
-    context: &[u32],
-) -> u32 {
-    let target_data = match target_probs.as_f32() {
-        Ok(d) => d,
-        Err(_) => return 0,
-    };
-    let draft_data = match draft_probs.as_f32() {
-        Ok(d) => d,
-        Err(_) => return 0,
-    };
-
-    // Compute adjusted distribution
-    let mut adjusted: Vec<f32> = target_data
-        .iter()
-        .zip(draft_data.iter())
-        .map(|(&t, &d)| (t - d).max(0.0))
-        .collect();
-
-    let sum: f32 = adjusted.iter().sum();
-    if sum > 0.0 {
-        for p in &mut adjusted {
-            *p /= sum;
+    /// Propose up to `num_speculative` tokens, feeding the last committed
+    /// token first and each draft after it through `forward`. Stops early at
+    /// `context_limit` or on a drafted `eos_token`.
+    fn draft_round(
+        &self,
+        forward: &mut dyn FnMut(u32, &mut InferenceContext) -> ModelResult<Tensor>,
+        ctx: &mut InferenceContext,
+        sampler: &mut Sampler,
+        output_tokens: &[u32],
+        context_limit: usize,
+        eos_token: u32,
+    ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        let mut draft_tokens = Vec::with_capacity(self.config.num_speculative);
+        for _ in 0..self.config.num_speculative {
+            if output_tokens.len() + draft_tokens.len() >= context_limit {
+                break;
+            }
+            let last_token = draft_tokens
+                .last()
+                .copied()
+                .unwrap_or_else(|| *output_tokens.last().unwrap_or(&0));
+            let logits = forward(last_token, ctx)?;
+            let token = sampler.sample(&logits, output_tokens);
+            draft_tokens.push(token);
+            if token == eos_token {
+                break;
+            }
         }
-    } else {
-        // Fallback to target distribution
-        adjusted = target_data.to_vec();
+        Ok(draft_tokens)
     }
 
-    // Convert to logits for sampler (inverse softmax approximation)
-    let logits: Vec<f32> = adjusted.iter().map(|&p| (p + 1e-10).ln()).collect();
-
-    let logits_tensor =
-        Tensor::from_f32(&logits, target_probs.shape().to_vec()).unwrap_or_else(|_| {
-            Tensor::zeros(target_probs.shape().to_vec(), crate::tensor::DType::F32)
-        });
-
-    sampler.sample(&logits_tensor, context)
+    /// Verify `draft_tokens` with `target`: at each position, commit the
+    /// token `sampler` picks from the target's logits, continuing while it
+    /// equals the draft. After a full match, one bonus position is decoded.
+    /// Returns whether a committed `eos_token` ended generation.
+    ///
+    /// `ctx` must hold `output_tokens` except its last token; it is left
+    /// holding the updated `output_tokens` except its last token.
+    #[allow(clippy::too_many_arguments)]
+    fn verify_round(
+        &mut self,
+        target: &dyn Model,
+        ctx: &mut InferenceContext,
+        sampler: &mut Sampler,
+        output_tokens: &mut Vec<u32>,
+        draft_tokens: &[u32],
+        max_tokens: usize,
+        generated: &mut usize,
+        eos_token: u32,
+    ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.stats.batches += 1;
+        // One step per draft plus the bonus position after a full match.
+        for i in 0..=draft_tokens.len() {
+            if *generated >= max_tokens {
+                return Ok(false);
+            }
+            let last_token = *output_tokens.last().unwrap_or(&0);
+            let logits = target.forward(&[last_token], ctx)?;
+            let token = sampler.sample(&logits, output_tokens);
+            output_tokens.push(token);
+            *generated += 1;
+            self.stats.total_tokens += 1;
+            let matched = draft_tokens.get(i) == Some(&token);
+            // The bonus position (i == len) is the target's own pick.
+            if matched || i == draft_tokens.len() {
+                self.stats.accepted_tokens += 1;
+            } else {
+                self.stats.rejected_tokens += 1;
+            }
+            if token == eos_token {
+                return Ok(true);
+            }
+            if !matched {
+                return Ok(false);
+            }
+        }
+        Ok(false)
+    }
 }
 
 // ============================================================================
@@ -938,6 +792,14 @@ mod tests {
                 )
                 .unwrap();
             assert_eq!(out.len(), prompt.len() + 12);
+            // The output is exactly the target's own greedy decode, whatever
+            // the draft proposed.
+            assert!(
+                out[prompt.len()..]
+                    .iter()
+                    .all(|&t| t as usize == target_favored),
+                "target favours {target_favored}: {out:?}"
+            );
             // Both contexts end holding exactly the output but its last
             // token: a rejected draft left in the draft context, or a draft
             // it never saw, would break this.
