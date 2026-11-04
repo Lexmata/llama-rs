@@ -1346,16 +1346,14 @@ impl Tokenizer {
 
     /// Decode token IDs to text
     pub fn decode(&self, tokens: &[u32]) -> TokenizerResult<String> {
-        if let Some(ref tt) = self.tiktoken {
-            return tt.decode(tokens);
-        }
         // The streaming decoder folded over the tokens, then finished: one
-        // rule for byte fallback, special tokens and text boundaries, so a
-        // batch decode is exactly the concatenation a stream would produce.
+        // rule (every tokenizer family) for byte fallback, special tokens,
+        // unused ids and text boundaries, so a batch decode is exactly the
+        // concatenation a stream would produce.
         let mut pending = Vec::new();
         let mut text = String::new();
         for &token_id in tokens {
-            text.push_str(&self.decode_token_streaming(token_id, &mut pending)?);
+            self.decode_token_streaming_into(token_id, &mut pending, &mut text)?;
         }
         text.push_str(&drain_utf8_lossy(&mut pending));
         Ok(text)
@@ -1380,20 +1378,41 @@ impl Tokenizer {
         token_id: u32,
         pending: &mut Vec<u8>,
     ) -> TokenizerResult<String> {
+        let mut out = String::new();
+        self.decode_token_streaming_into(token_id, pending, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::decode_token_streaming`] appending to `out` in place.
+    pub fn decode_token_streaming_into(
+        &self,
+        token_id: u32,
+        pending: &mut Vec<u8>,
+        out: &mut String,
+    ) -> TokenizerResult<()> {
         if let Some(ref tt) = self.tiktoken {
             if tt.id_to_special.contains_key(&token_id) {
-                return Ok(drain_utf8_lossy(pending));
+                out.push_str(&drain_utf8_lossy(pending));
+                return Ok(());
             }
-            let bytes = tt.id_to_bytes.get(token_id as usize).ok_or_else(|| {
-                TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
-            })?;
+            // Gaps in the rank table are stored as empty byte strings; like
+            // the batch rule, they are unknown ids (except id 0).
+            let bytes = tt
+                .id_to_bytes
+                .get(token_id as usize)
+                .filter(|b| !b.is_empty() || token_id == 0)
+                .ok_or_else(|| {
+                    TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
+                })?;
             pending.extend_from_slice(bytes);
-            return Ok(flush_valid_utf8(pending));
+            out.push_str(&flush_valid_utf8(pending));
+            return Ok(());
         }
         if self.is_special_token(token_id) || self.get_token_type(token_id) == TokenType::Control {
             // A special token ends any byte sequence before it: finish the
             // pending bytes here, never joined with bytes that follow it.
-            return Ok(drain_utf8_lossy(pending));
+            out.push_str(&drain_utf8_lossy(pending));
+            return Ok(());
         }
 
         let token_str = self.id_to_token.get(token_id as usize).ok_or_else(|| {
@@ -1407,7 +1426,8 @@ impl Tokenizer {
             && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
         {
             pending.push(byte);
-            return Ok(flush_valid_utf8(pending));
+            out.push_str(&flush_valid_utf8(pending));
+            return Ok(());
         }
 
         if let Some(ref u2b) = self.gpt2_unicode_to_byte {
@@ -1421,14 +1441,16 @@ impl Tokenizer {
                     pending.extend_from_slice(encoded.as_bytes());
                 }
             }
-            Ok(flush_valid_utf8(pending))
+            out.push_str(&flush_valid_utf8(pending));
         } else {
             // SentencePiece: a text piece ends any byte sequence before it, so
             // finish the pending bytes first and keep the model's order.
-            let mut result = drain_utf8_lossy(pending);
-            result.push_str(&token_str.replace('▁', " "));
-            Ok(result)
+            out.push_str(&drain_utf8_lossy(pending));
+            for ch in token_str.chars() {
+                out.push(if ch == '\u{2581}' { ' ' } else { ch });
+            }
         }
+        Ok(())
     }
 
     /// Get token string by ID
@@ -2702,6 +2724,57 @@ mod tests {
         assert_eq!(tok.grammar_piece(6), "<|im_end|>");
         // Unknown/absent ids contribute nothing rather than panicking.
         assert_eq!(tok.grammar_piece(vocab.len() as u32), "");
+    }
+
+    /// Batch and streaming decode agree, including byte fallback split by a
+    /// special token (finished as U+FFFD, never joined across it) and
+    /// whole-text pieces after pending bytes.
+    #[test]
+    fn batch_decode_is_the_streaming_decode() {
+        let vocab = [
+            "<s>",
+            "</s>",
+            "<unk>",
+            "<0xE4>",
+            "<0xB8>",
+            "<0xAD>",
+            "\u{2581}ok",
+        ];
+        let mut token_types = vec![TokenType::Normal; vocab.len()];
+        for t in &mut token_types[3..6] {
+            *t = TokenType::Byte;
+        }
+        let tok = Tokenizer {
+            token_to_id: vocab
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.to_string(), i as u32))
+                .collect(),
+            id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
+            token_types,
+            vocab_size: vocab.len(),
+            ..Tokenizer::empty_for_test()
+        };
+        let stream = |ids: &[u32]| {
+            let mut pending = Vec::new();
+            let mut out = String::new();
+            for &id in ids {
+                out.push_str(&tok.decode_token_streaming(id, &mut pending).unwrap());
+            }
+            out.push_str(&drain_utf8_lossy(&mut pending));
+            out
+        };
+        for ids in [
+            &[3u32, 4, 5][..],
+            &[3, 4, 6, 5],
+            &[3, 1, 4, 5],
+            &[6, 3, 4, 5, 6],
+        ] {
+            assert_eq!(tok.decode(ids).unwrap(), stream(ids), "{ids:?}");
+        }
+        assert_eq!(tok.decode(&[3, 4, 5]).unwrap(), "\u{4E2D}");
+        // A text piece after unfinished bytes: the bytes come out first.
+        assert_eq!(tok.decode(&[3, 4, 6, 5]).unwrap(), "\u{FFFD} ok\u{FFFD}");
     }
 
     #[test]

@@ -2434,7 +2434,7 @@ impl Engine {
         generated: &[u32],
         stats: crate::model::speculative::MtpStats,
         eos: u32,
-    ) -> Result<String, EngineError> {
+    ) -> String {
         // eprintln, not tracing: this is requested output, not a log
         // record. The acceptance rate is the point of --mtp, so it must
         // appear whatever RUST_LOG says.
@@ -2458,12 +2458,12 @@ impl Engine {
             .iter()
             .position(|&t| t == eos)
             .unwrap_or(generated.len());
-        // Also honor stop patterns, same as the plain path — otherwise a
-        // model emitting a stop pattern under --mtp leaks chat scaffolding
-        // that the plain path would have trimmed, breaking the
-        // "token-identical to the plain path by design" property.
-        // Match the plain path's trim (engine.rs returns output.trim()).
-        Ok(self.render_reply(&generated[..end]).trim().to_string())
+        // Render exactly as the plain path does (`render_reply`: streaming
+        // decode + stop filter, an undecodable token ends the reply with a
+        // warning), so stop patterns cannot leak chat scaffolding and the
+        // "token-identical to the plain path by design" property holds for
+        // the printed text too; then the plain path's trim.
+        self.render_reply(&generated[..end]).trim().to_string()
     }
 
     /// Render generated `tokens` exactly as the plain decode loop does:
@@ -2477,15 +2477,18 @@ impl Engine {
         let mut pending = Vec::new();
         let mut out = String::new();
         for &token in tokens {
-            match self.tokenizer.decode_token_streaming(token, &mut pending) {
-                Ok(text) => {
-                    if stop.push_into(&text, patterns, &mut out) {
-                        break;
-                    }
-                }
+            match render_token(
+                &self.tokenizer,
+                token,
+                &mut pending,
+                &mut stop,
+                patterns,
+                &mut out,
+            ) {
+                Ok(false) => {}
+                Ok(true) => break,
                 Err(e) => {
                     tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
-                    stop.abort();
                     break;
                 }
             }
@@ -2504,7 +2507,7 @@ impl Engine {
         generated: &[u32],
         stats: crate::model::speculative::DsparkStats,
         eos: u32,
-    ) -> Result<String, EngineError> {
+    ) -> String {
         // eprintln, not tracing: requested output, not a log record.
         eprintln!(
             "DSpark: drafted {} accepted {} ({:.0}% acceptance), \
@@ -2519,7 +2522,7 @@ impl Engine {
             .iter()
             .position(|&t| t == eos)
             .unwrap_or(generated.len());
-        Ok(self.render_reply(&generated[..end]).trim().to_string())
+        self.render_reply(&generated[..end]).trim().to_string()
     }
 
     /// Create an [`InferenceContext`] for this engine's model, honouring the
@@ -3160,7 +3163,7 @@ impl Engine {
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
-                        return self.finish_mtp(&generated, stats, eos);
+                        return Ok(self.finish_mtp(&generated, stats, eos));
                     }
                     None => tracing::warn!(
                         "--mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
@@ -3191,7 +3194,7 @@ impl Engine {
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
-                        return self.finish_dspark(&generated, stats, eos);
+                        return Ok(self.finish_dspark(&generated, stats, eos));
                     }
                     None => tracing::warn!(
                         "--dspark needs a DeepSeek-V4.1 model with attached DSpark \
@@ -3221,21 +3224,19 @@ impl Engine {
                 &mut mask_scratch,
                 DecodePolicy {
                     stop_token_ids: &[],
-                    on_token: &mut |next_token| {
-                        let text = match self
-                            .tokenizer
-                            .decode_token_streaming(next_token, &mut pending_bytes)
-                        {
-                            Ok(text) => text,
-                            Err(e) => {
-                                decode_error = Some(e);
-                                stop.abort();
-                                return false;
-                            }
-                        };
-                        let (emit, stopped) = stop.push(&text, stop_patterns);
-                        output.push_str(&emit);
-                        !stopped
+                    on_token: &mut |next_token| match render_token(
+                        &self.tokenizer,
+                        next_token,
+                        &mut pending_bytes,
+                        &mut stop,
+                        stop_patterns,
+                        &mut output,
+                    ) {
+                        Ok(stopped) => !stopped,
+                        Err(e) => {
+                            decode_error = Some(e);
+                            false
+                        }
                     },
                 },
             )?;
@@ -3358,12 +3359,8 @@ fn max_stop_len(patterns: &[&str]) -> usize {
 }
 
 /// Earliest start of a full stop pattern in `text` that could involve the
-/// text appended after `prev_len` (earlier text was already checked).
-fn earliest_stop(text: &str, prev_len: usize, patterns: &[&str]) -> Option<usize> {
-    earliest_stop_within(text, prev_len, patterns, max_stop_len(patterns))
-}
-
-/// [`earliest_stop`] with the patterns' maximum length precomputed.
+/// text appended after `prev_len` (earlier text was already checked), given
+/// the patterns' maximum length.
 fn earliest_stop_within(
     text: &str,
     prev_len: usize,
@@ -3402,6 +3399,29 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
         })
         .unwrap_or(0);
     text.len() - hold
+}
+
+/// The plain decode loop's per-token step, shared by `Engine::generate`,
+/// `render_reply` (`--mtp`/`--dspark`) and `ChatEngine::chat_with_prefix`:
+/// decode `token` byte-safely into the stop filter, appending what it
+/// releases to `out`. `Ok(true)` when a stop pattern ended the text. On an
+/// undecodable token the filter is aborted (nothing it held is released) and
+/// the error is returned for the caller to report.
+fn render_token(
+    tokenizer: &Tokenizer,
+    token: u32,
+    pending: &mut Vec<u8>,
+    stop: &mut StopFilter,
+    patterns: &[&str],
+    out: &mut String,
+) -> Result<bool, crate::tokenizer::TokenizerError> {
+    match tokenizer.decode_token_streaming(token, pending) {
+        Ok(text) => Ok(stop.push_into(&text, patterns, out)),
+        Err(e) => {
+            stop.abort();
+            Err(e)
+        }
+    }
 }
 
 /// Streamed text with stop-pattern handling shared by [`GenerationStream`]
@@ -3805,25 +3825,28 @@ impl ChatEngine {
                 self.sampler.forget(next_token);
                 break;
             }
-            let text = match self
-                .engine
-                .tokenizer
-                .decode_token_streaming(next_token, &mut pending_bytes)
-            {
-                Ok(text) => text,
+            match render_token(
+                &self.engine.tokenizer,
+                next_token,
+                &mut pending_bytes,
+                &mut stop,
+                patterns,
+                &mut response_text,
+            ) {
+                Ok(stopped) => {
+                    self.conversation_tokens.push(next_token);
+                    if stopped {
+                        break;
+                    }
+                }
                 Err(e) => {
                     // Its text (and any stop pattern spanning it) is lost:
                     // end the turn with the reply so far, without committing
                     // or counting a token nobody saw.
                     tracing::warn!("chat turn stopped at a token that cannot be decoded: {e}");
                     self.sampler.forget(next_token);
-                    stop.abort();
                     break;
                 }
-            };
-            self.conversation_tokens.push(next_token);
-            if stop.push_into(&text, patterns, &mut response_text) {
-                break;
             }
         }
         if let Some(rest) = stop.finish(&mut pending_bytes, patterns) {
@@ -3841,8 +3864,15 @@ impl ChatEngine {
     /// The reply of a turn that generated nothing: the prefix, cut at any
     /// stop pattern inside it, trimmed.
     fn prefix_only_reply(&self, prefix: &str) -> String {
-        let mut text = prefix.to_string();
-        self.strip_stop_pattern(&mut text);
+        // The same filter the generating path seeds with the prefix.
+        let patterns = self.engine.chat_template.stop_patterns();
+        let mut stop = StopFilter::default();
+        let mut text = String::new();
+        if !stop.push_into(prefix, patterns, &mut text)
+            && let Some(rest) = stop.finish(&mut Vec::new(), patterns)
+        {
+            text.push_str(&rest);
+        }
         text.trim().to_string()
     }
 
@@ -3878,18 +3908,6 @@ impl ChatEngine {
         self.ctx.reset();
         self.sampler.reset();
         self.is_first_turn = true;
-    }
-
-    /// Cut `text` at the earliest stop pattern it contains (the same rule as
-    /// every other path, via [`earliest_stop`]); `true` if it had one.
-    fn strip_stop_pattern(&self, text: &mut String) -> bool {
-        match earliest_stop(text, 0, self.engine.chat_template.stop_patterns()) {
-            Some(idx) => {
-                text.truncate(idx);
-                true
-            }
-            None => false,
-        }
     }
 
     /// Format and encode `message` (plus `prefix`, appended to the formatted
@@ -4799,6 +4817,36 @@ mod tests {
         );
     }
 
+    /// `--mtp`/`--dspark` render their tokens like the plain loop: a stop
+    /// pattern split across tokens cuts the reply, and an undecodable token
+    /// ends it with what came before. A reply that only has a prefix is cut
+    /// at a stop pattern inside the prefix, by the same filter.
+    #[test]
+    fn render_reply_and_prefix_reply_use_the_stop_filter() {
+        let (dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let mut engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("tiny MoE fixture must load");
+        let tok_path = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tok_path,
+            r#"{"model": {"type": "BPE", "vocab": {"<unk>":0,"<s>":1,"</s>":2,"Hi":3," Us":4,"er:":5,"x":6}, "merges": []}}"#,
+        )
+        .unwrap();
+        engine.tokenizer = Tokenizer::from_hf_json(&tok_path).unwrap();
+        engine.chat_template = ChatTemplate::None; // stop pattern "User:"
+        assert_eq!(engine.render_reply(&[3, 6]), "Hix");
+        assert_eq!(engine.render_reply(&[3, 4, 5, 6]).trim(), "Hi");
+        // An out-of-range id ends the reply; text before it survives.
+        assert_eq!(engine.render_reply(&[3, 6, 999, 3]), "Hix");
+
+        let chat = ChatEngine::new(engine, None);
+        assert_eq!(chat.prefix_only_reply("ab User: cd"), "ab");
+        assert_eq!(chat.prefix_only_reply(" {"), "{");
+    }
+
     /// A stop pattern split across pieces is never leaked: its leading
     /// fragment is held back and dropped once the pattern completes; text
     /// that turns out not to be a pattern is released; and the earliest
@@ -4855,7 +4903,15 @@ mod tests {
 
         // Earliest match, not list order.
         let late_first = ["</s>", "<|im_end|>"];
-        assert_eq!(earliest_stop("x<|im_end|>y</s>", 0, &late_first), Some(1));
+        assert_eq!(
+            earliest_stop_within(
+                "x<|im_end|>y</s>",
+                0,
+                &late_first,
+                max_stop_len(&late_first)
+            ),
+            Some(1)
+        );
         assert_eq!(
             stop_safe_end("abc<", &late_first, max_stop_len(&late_first)),
             3
