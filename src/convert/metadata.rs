@@ -633,8 +633,6 @@ mod tokenizer_tests {
         src.special_tokens.bos_token_id = crate::tokenizer::NO_TOKEN;
         src.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
         let kv = src.to_gguf_metadata();
-        assert!(kv.iter().any(|(k, v)| k == "tokenizer.ggml.add_bos_token"
-            && matches!(v, crate::gguf::MetadataValue::Bool(b) if *b == src.default_add_bos())));
         let (_dir, path) = write_gguf_with(kv);
         let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
         assert_eq!(restored.special_tokens.bos(), None);
@@ -671,6 +669,63 @@ mod tokenizer_tests {
         let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
         assert_eq!(restored.special_tokens.bos(), Some(1));
         assert_eq!(restored.special_tokens.eos(), Some(2));
+    }
+
+    /// A legacy `"llama"` file with neither id keys nor a token_type array
+    /// still finds `<s>`/`</s>` by content.
+    #[test]
+    fn legacy_llama_gguf_without_token_types_finds_its_markers() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        let kv: Vec<_> = src
+            .to_gguf_metadata()
+            .into_iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "tokenizer.ggml.bos_token_id"
+                        | "tokenizer.ggml.eos_token_id"
+                        | "tokenizer.ggml.token_type"
+                )
+            })
+            .map(|(k, v)| {
+                if k == "tokenizer.ggml.model" {
+                    (k, crate::gguf::MetadataValue::String("llama".to_string()))
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let (_dir, path) = write_gguf_with(kv);
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.bos(), Some(1));
+        assert_eq!(restored.special_tokens.eos(), Some(2));
+    }
+
+    /// An explicit BOS leaves `add_bos_token` unwritten (readers keep their
+    /// "prepend an explicit BOS" default); a fallback-only BOS pins `false`.
+    #[test]
+    fn export_writes_add_bos_token_only_for_a_fallback_bos() {
+        let named = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1}, "merges": []},
+            "added_tokens": [{"id": 1, "content": "<s>", "special": true}]
+        }"#;
+        let kv = Tokenizer::from_hf_json_str(named)
+            .unwrap()
+            .to_gguf_metadata();
+        assert!(!kv.iter().any(|(k, _)| k == "tokenizer.ggml.add_bos_token"));
+        let fallback = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let kv = Tokenizer::from_hf_json_str(fallback)
+            .unwrap()
+            .to_gguf_metadata();
+        assert!(kv.iter().any(|(k, v)| k == "tokenizer.ggml.add_bos_token"
+            && matches!(v, crate::gguf::MetadataValue::Bool(false))));
     }
 
     /// Merge priority is carried by ARRAY ORDER, and the internal store is a

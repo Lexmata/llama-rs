@@ -458,6 +458,10 @@ pub struct Tokenizer {
     /// end-of-turn ids a `generation_config.json` array lists); see
     /// [`Tokenizer::is_eos`].
     extra_eos_ids: Vec<u32>,
+    /// BOS/EOS ids that are ordinary vocab pieces (a fallback `<s>`/`</s>`
+    /// or a config-named piece the tokenizer never declared special): they
+    /// decode as their text, because `encode` can produce them from text.
+    plain_special_ids: Vec<u32>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -486,6 +490,7 @@ impl Tokenizer {
             tiktoken: None,
             control_token_strings: Vec::new(),
             extra_eos_ids: Vec::new(),
+            plain_special_ids: Vec::new(),
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -609,6 +614,7 @@ impl Tokenizer {
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
             extra_eos_ids: Vec::new(),
+            plain_special_ids: Vec::new(),
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -751,12 +757,17 @@ impl Tokenizer {
         token_types: &[TokenType],
     ) -> SpecialTokens {
         let legacy_llama = gguf.data.get_string("tokenizer.ggml.model") == Some("llama");
+        // Without a token_type array every token loads as Normal, so the
+        // control-type requirement cannot be checked; a legacy file then
+        // takes its markers by content alone.
+        let has_types = gguf.data.metadata.contains_key("tokenizer.ggml.token_type");
         let control_marker = |names: &[&str]| {
             if !legacy_llama {
                 return None;
             }
-            conventional_special(token_to_id, names)
-                .filter(|&id| matches!(token_types.get(id as usize), Some(TokenType::Control)))
+            conventional_special(token_to_id, names).filter(|&id| {
+                !has_types || matches!(token_types.get(id as usize), Some(TokenType::Control))
+            })
         };
         SpecialTokens {
             bos_token_id: gguf
@@ -1526,7 +1537,7 @@ impl Tokenizer {
         if let Some(ref tt) = self.tiktoken {
             return tt.decode_token_into(token_id, pending, out);
         }
-        if self.is_special_token(token_id) || self.get_token_type(token_id) == TokenType::Control {
+        if self.decodes_as_special(token_id) {
             // A special token ends any byte sequence before it: finish the
             // pending bytes here, never joined with bytes that follow it.
             drain_utf8_lossy_into(pending, out);
@@ -1611,6 +1622,14 @@ impl Tokenizer {
         self.extra_eos_ids = extra;
     }
 
+    /// Record `id` (just named BOS/EOS) as a plain special when it is an
+    /// ordinary vocab piece.
+    fn note_plain_special(&mut self, id: u32) {
+        if self.get_token_type(id) == TokenType::Normal && !self.plain_special_ids.contains(&id) {
+            self.plain_special_ids.push(id);
+        }
+    }
+
     /// Get token string by ID
     pub fn get_token(&self, id: u32) -> Option<&str> {
         self.id_to_token.get(id as usize).map(|s| s.as_str())
@@ -1638,7 +1657,7 @@ impl Tokenizer {
     /// structural character, so mask and validator cannot disagree on shape.
     #[cfg(any(feature = "server", test))]
     pub(crate) fn grammar_piece(&self, id: u32) -> String {
-        if self.is_special_token(id) || self.get_token_type(id) == TokenType::Control {
+        if self.decodes_as_special(id) {
             self.get_token(id).unwrap_or("").to_string()
         } else {
             self.decode(&[id])
@@ -1657,6 +1676,14 @@ impl Tokenizer {
             .get(id as usize)
             .copied()
             .unwrap_or(TokenType::Normal)
+    }
+
+    /// Whether decoding drops `id`'s text: a control token, or a special
+    /// token that is not one of [`Self::plain_special_ids`] (an ordinary
+    /// piece named BOS/EOS decodes as text, so text round-trips).
+    fn decodes_as_special(&self, id: u32) -> bool {
+        self.get_token_type(id) == TokenType::Control
+            || (self.is_special_token(id) && !self.plain_special_ids.contains(&id))
     }
 
     /// Check if a token is a special token
@@ -1714,6 +1741,7 @@ impl Tokenizer {
                             Some(id) => {
                                 tok.special_tokens.bos_token_id = id;
                                 tok.has_explicit_bos = true;
+                                tok.note_plain_special(id);
                             }
                             None => tracing::warn!(
                                 "tokenizer_config.json bos_token {name:?} is not in the vocabulary; \
@@ -1736,6 +1764,7 @@ impl Tokenizer {
                         {
                             Some(id) => {
                                 tok.special_tokens.eos_token_id = id;
+                                tok.note_plain_special(id);
                             }
                             None => tracing::warn!(
                                 "tokenizer_config.json eos_token {name:?} is not in the vocabulary; \
@@ -1830,6 +1859,7 @@ impl Tokenizer {
             wordpiece_prefix: "##".to_string(),
             control_token_strings: Vec::new(),
             extra_eos_ids: Vec::new(),
+            plain_special_ids: Vec::new(),
         })
     }
 
@@ -2124,6 +2154,15 @@ impl Tokenizer {
             unk_token_id,
         };
 
+        // Fallback markers decode as their text (see `plain_special_ids`).
+        let plain_special_ids: Vec<u32> = [
+            (bos_token_id, special_tokens.bos()),
+            (eos_token_id, special_tokens.eos()),
+        ]
+        .into_iter()
+        .filter_map(|(named, got)| if named.is_none() { got } else { None })
+        .collect();
+
         // Build token types
         let mut token_types = vec![TokenType::Normal; vocab_size];
         for id in named.into_iter().flatten() {
@@ -2227,6 +2266,7 @@ impl Tokenizer {
             wordpiece_prefix,
             control_token_strings,
             extra_eos_ids: Vec::new(),
+            plain_special_ids,
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -2605,13 +2645,17 @@ impl Tokenizer {
             ));
         }
 
-        // The BOS policy is written explicitly, so a reload prepends BOS
-        // exactly when this tokenizer does (an id written below would
-        // otherwise turn a fallback BOS into an "explicit" one).
-        kv.push((
-            "tokenizer.ggml.add_bos_token".to_string(),
-            MetadataValue::Bool(self.default_add_bos()),
-        ));
+        // A BOS found only by the `<s>` fallback is not prepended by
+        // default; writing its id below would make a reload treat it as
+        // explicit, so that one case pins the policy. Otherwise the key is
+        // left out and readers keep their own default (an explicit BOS id
+        // means "prepend").
+        if self.special_tokens.bos().is_some() && !self.has_explicit_bos {
+            kv.push((
+                "tokenizer.ggml.add_bos_token".to_string(),
+                MetadataValue::Bool(false),
+            ));
+        }
         // A token the model does not define is omitted, not written as an id.
         if let Some(bos) = self.special_tokens.bos() {
             kv.push((
@@ -2722,6 +2766,7 @@ mod tests {
             token_types,
             control_token_strings: vec![("<tool_call>".to_string(), 5u32)],
             extra_eos_ids: Vec::new(),
+            plain_special_ids: Vec::new(),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()
@@ -3284,8 +3329,10 @@ mod tests {
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
         assert_eq!(tok.special_tokens.bos(), Some(3));
         assert_eq!(tok.special_tokens.eos(), Some(2));
-        // A fallback marker is a plain piece, not a declared control token.
+        // A fallback marker is a plain piece, not a declared control token,
+        // and decodes as its text.
         assert_eq!(tok.token_types[2], TokenType::Normal);
+        assert_eq!(tok.decode(&[0, 2]).unwrap(), "a</s>");
     }
 
     /// In a byte-level BPE vocab a `</s>` piece is ordinary text (an HTML
@@ -3356,6 +3403,9 @@ mod tests {
         assert_eq!(tok.encode("a", true).unwrap(), vec![0]);
         assert!(tok.is_eos(4));
         assert_eq!(tok.token_types[4], TokenType::Normal);
+        // An ordinary piece named EOS still decodes as its text, so text
+        // that encodes to it round-trips.
+        assert_eq!(tok.decode(&[0, 4]).unwrap(), "a<end>");
     }
 
     /// When a pre_tokenizer is declared (DeepSeek V2: Sequence of Splits),

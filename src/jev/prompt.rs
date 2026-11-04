@@ -233,6 +233,10 @@ pub fn prompt_text(kind: Kind, state: &str, question: &str, option_lines: &[Stri
     )
 }
 
+/// Token slack allowed between the piece-wise and whole-prompt encodings
+/// (two joins, each of which can split or merge a few tokens differently).
+const JOIN_SLACK: usize = 16;
+
 /// A request's state segment, tokenized once and shared by every question
 /// of the request (it does not depend on the question).
 pub struct EncodedState {
@@ -281,9 +285,10 @@ pub fn encode_prompt(
 /// [`encode_prompt`] with the state already tokenized.
 ///
 /// A prompt that fits [`MAX_PROMPT_TOKENS`] is encoded from its whole text,
-/// so its tokens are exact for any tokenizer. Only the token *count* comes
-/// from the pieces (prefix, the request's state tokens, suffix), which
-/// avoids re-encoding a state that cannot fit. Over the cap the prompt is
+/// so its tokens are exact for any tokenizer. The piece-wise count (prefix,
+/// the request's state tokens, suffix) only decides whether the whole
+/// encoding is worth trying (within a small slack of the cap), which avoids
+/// re-encoding a state that cannot fit. Over the cap the prompt is
 /// `prefix ++ head ++ tail ++ suffix`: the pieces are cut where the
 /// pre-tokenizer splits the whole prompt anyway (see [`prompt_prefix`] and
 /// [`state_segment`]), only the prefix is encoded as a sequence start, and
@@ -312,7 +317,12 @@ pub fn encode_prompt_with(
         .encode_continuation(&prompt_suffix(&rq.question, &rq.option_lines))
         .map_err(|e| enc_err(&e))?;
     let st = &state.tokens;
-    if prefix.len() + st.len() + suffix.len() <= MAX_PROMPT_TOKENS {
+    // The pieces can differ from the whole encoding by a few tokens at the
+    // two joins, so the exact encoding is tried whenever the pieces are
+    // within that slack of the cap. The whole text is then at most about
+    // MAX_PROMPT_TOKENS tokens long, so this per-question encode is cheap
+    // next to the forward pass; a state far over the cap never gets here.
+    if prefix.len() + st.len() + suffix.len() <= MAX_PROMPT_TOKENS + JOIN_SLACK {
         let whole = tok
             .encode(
                 &prompt_text(rq.kind, &state.text, &rq.question, &rq.option_lines),

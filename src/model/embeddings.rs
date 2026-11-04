@@ -124,6 +124,12 @@ impl EmbeddingExtractor {
         self.embed_tokens(model, ctx, &tokens)
     }
 
+    /// How many of `n` input tokens are embedded (input over
+    /// `max_length` is truncated); usage reporting counts this.
+    pub fn embedded_len(&self, n: usize) -> usize {
+        n.min(self.config.max_length)
+    }
+
     /// Embed already-tokenized input (see [`Self::tokenize`]).
     pub fn embed_tokens(
         &self,
@@ -178,9 +184,12 @@ impl EmbeddingExtractor {
             TruncationStrategy::Right => tokens[..self.config.max_length].to_vec(),
             TruncationStrategy::Left => tokens[tokens.len() - self.config.max_length..].to_vec(),
             TruncationStrategy::Middle => {
-                let half = self.config.max_length / 2;
-                let mut truncated = tokens[..half].to_vec();
-                truncated.extend_from_slice(&tokens[tokens.len() - half..]);
+                // Head and tail together are exactly `max_length` (an odd
+                // length keeps one more tail token).
+                let head = self.config.max_length / 2;
+                let tail = self.config.max_length - head;
+                let mut truncated = tokens[..head].to_vec();
+                truncated.extend_from_slice(&tokens[tokens.len() - tail..]);
                 truncated
             }
         }
@@ -367,6 +376,28 @@ pub fn find_nearest(query: &[f32], embeddings: &[Vec<f32>], k: usize) -> Vec<(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Truncation keeps exactly `max_length` tokens for every strategy, the
+    /// count `embedded_len` reports as usage.
+    #[test]
+    fn truncation_keeps_exactly_max_length() {
+        for truncation in [
+            TruncationStrategy::Right,
+            TruncationStrategy::Left,
+            TruncationStrategy::Middle,
+        ] {
+            let config = EmbeddingConfig {
+                max_length: 5,
+                truncation,
+                ..Default::default()
+            };
+            let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
+            let tokens: Vec<u32> = (0..12).collect();
+            assert_eq!(ex.truncate_tokens(&tokens).len(), 5);
+            assert_eq!(ex.embedded_len(tokens.len()), 5);
+            assert_eq!(ex.embedded_len(3), 3);
+        }
+    }
 
     #[test]
     fn test_embedding_config_default() {

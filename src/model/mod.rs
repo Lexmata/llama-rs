@@ -772,6 +772,32 @@ impl InferenceContext {
                 "TurboQuant KV cache needs key_length == value_length; using the generic cache",
             );
         }
+        // The TQ cache is sized from the uniform head count/width with one
+        // slot per layer; per-layer geometry or shared KV slots would make
+        // it write layers at the wrong width or into the wrong slot.
+        let heterogeneous = config
+            .attention_layer_configs
+            .as_ref()
+            .is_some_and(|layers| {
+                layers.iter().any(|l| {
+                    l.head_dim != config.key_length || l.num_kv_heads != config.num_kv_heads
+                })
+            });
+        if heterogeneous {
+            return Some(
+                "TurboQuant KV cache needs uniform per-layer attention geometry; using the \
+                 generic cache",
+            );
+        }
+        let shared_slots = config
+            .kv_source_layer
+            .as_ref()
+            .is_some_and(|map| map.iter().enumerate().any(|(layer, &slot)| layer != slot));
+        if shared_slots {
+            return Some(
+                "TurboQuant KV cache does not support KV-sharing layers; using the generic cache",
+            );
+        }
         None
     }
 
@@ -1176,6 +1202,22 @@ mod tests {
             .with_turboquant(&wide_v, tq)
             .0;
         assert!(ctx.tq_cache.is_none(), "K/V widths differ");
+        let shared = ModelConfig {
+            kv_source_layer: Some(vec![0, 1, 1]),
+            ..config.clone()
+        };
+        let ctx = InferenceContext::new(&shared, backend())
+            .with_turboquant(&shared, tq)
+            .0;
+        assert!(ctx.tq_cache.is_none(), "KV-sharing layers");
+        let identity = ModelConfig {
+            kv_source_layer: Some(vec![0, 1, 2]),
+            ..config.clone()
+        };
+        let ctx = InferenceContext::new(&identity, backend())
+            .with_turboquant(&identity, tq)
+            .0;
+        assert!(ctx.tq_cache.is_some(), "an identity slot map is uniform");
         let ctx = InferenceContext::new(&config, backend())
             .with_turboquant(&config, KVCacheType::F32)
             .0;

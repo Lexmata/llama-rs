@@ -490,7 +490,7 @@ pub async fn embeddings(
                 return (StatusCode::BAD_REQUEST, Json(error)).into_response();
             }
         };
-        total_prompt_tokens += tokens.len();
+        total_prompt_tokens += extractor.embedded_len(tokens.len());
 
         // One sequence per text, released as soon as its embedding is out.
         let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
