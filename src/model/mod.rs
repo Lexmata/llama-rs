@@ -681,23 +681,28 @@ impl InferenceContext {
     /// This builds the generic context ([`Self::new`]), not a model's own:
     /// for a model with recurrent, MLA or other per-sequence state, use
     /// `Model::create_context` followed by [`Self::with_turboquant`]. When
-    /// the TurboQuant cache cannot be attached (K and V widths differ), the
-    /// f32 cache is kept and the reason is logged once per process.
+    /// the TurboQuant cache cannot be attached (K and V widths differ, or the
+    /// config has no layers), the f32 cache is kept and the reason is logged
+    /// once per process per reason.
     pub fn new_with_cache_type(
         config: &ModelConfig,
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
         let (ctx, skipped) = Self::new(config, backend).with_turboquant(config, cache_type);
-        static WARNED: std::sync::Once = std::sync::Once::new();
+        // Once per distinct reason, so a second model skipped for a
+        // different reason is still reported.
+        static WARNED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
         if let Some(reason) = skipped {
-            WARNED.call_once(|| {
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !warned.contains(&reason) {
+                warned.push(reason);
                 tracing::warn!(
                     key_length = config.key_length,
                     value_length = config.value_length,
                     "{reason}"
                 );
-            });
+            }
         }
         ctx
     }
