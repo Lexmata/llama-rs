@@ -1160,11 +1160,16 @@ impl Tokenizer {
             // Try to find the longest matching token starting at current position
             // Try lengths from longest to shortest for efficiency
             let last = chars.len().min(pos + max_piece);
+            // The longest candidate is built once per position, with and
+            // without the SentencePiece space marker, then shrunk one char
+            // at a time (no per-length allocation).
+            let mut substr: String = chars[pos..last].iter().collect();
+            let mut spm_str: String = chars[pos..last]
+                .iter()
+                .map(|&c| if c == ' ' { '▁' } else { c })
+                .collect();
             for end in (pos + 1..=last).rev() {
-                let substr: String = chars[pos..end].iter().collect();
-
                 // Try with SentencePiece space marker
-                let spm_str = substr.replace(' ', "▁");
                 if let Some(&id) = self.token_to_id.get(&spm_str) {
                     best_len = end - pos;
                     best_id = Some(id);
@@ -1177,6 +1182,8 @@ impl Tokenizer {
                     best_id = Some(id);
                     break; // Found longest match
                 }
+                substr.pop();
+                spm_str.pop();
             }
 
             if let Some(id) = best_id {

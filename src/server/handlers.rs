@@ -117,7 +117,7 @@ pub struct AppState {
 /// that hangs up mid-stream drops the worker's channel and returns early, and
 /// a failed forward breaks out of the loop. `Drop` covers all of them,
 /// including a panic.
-struct SequenceGuard {
+pub(super) struct SequenceGuard {
     model: Arc<dyn Model>,
     ctx: crate::model::InferenceContext,
 }
@@ -1212,7 +1212,11 @@ async fn generate_response(
         move || tokenizer.encode(&prompt, tokenizer.default_add_bos())
     })
     .await?
-    .map_err(|e| Box::new(RequestRefused(format!("tokenization failed: {e}"))))?;
+    // The same fixed text on every path; the detail stays in the log.
+    .map_err(|e| {
+        tracing::debug!("prompt tokenization failed: {e}");
+        Box::new(RequestRefused(PROMPT_NOT_TOKENIZABLE.to_string()))
+    })?;
     // A prompt with no tokens is refused (as the gateway refuses it), never
     // generated from an arbitrary seed token; one the context cannot hold
     // is refused, never prefilled with a silently skipped middle.
@@ -1292,6 +1296,8 @@ fn server_fault(what: &str, e: &dyn std::fmt::Display) -> StepEnd {
 pub(crate) enum StepEnd {
     /// The reply is over normally (end id, stop sequence, grammar done).
     Stop,
+    /// The consumer went away: nobody reads the reply.
+    Cancelled,
     /// Generation failed; `client` marks a failure the request caused.
     Fail { message: String, client: bool },
 }
@@ -1365,7 +1371,7 @@ impl<'a> ServerDecoder<'a> {
         let next = match core {
             Ok(crate::engine::CoreStep::Token(t)) => t,
             // Nobody reads the reply any more: end quietly.
-            Ok(crate::engine::CoreStep::Cancelled) => return Some(StepEnd::Stop),
+            Ok(crate::engine::CoreStep::Cancelled) => return Some(StepEnd::Cancelled),
             Ok(crate::engine::CoreStep::GrammarComplete) => return Some(StepEnd::Stop),
             Err(crate::engine::EngineError::Grammar(crate::engine::GrammarError::DeadEnd)) => {
                 return Some(StepEnd::Fail {
@@ -1397,6 +1403,12 @@ impl<'a> ServerDecoder<'a> {
             return Some(StepEnd::Stop);
         }
         None
+    }
+
+    /// The last token this decoder generated (or the last prompt token
+    /// before any).
+    pub(crate) fn last_token(&self) -> Option<u32> {
+        self.all_tokens.last().copied()
     }
 
     /// Held-back text and a character the generation ended inside (as
@@ -1446,6 +1458,8 @@ fn generate_blocking(
                 finish_reason = "stop";
                 break;
             }
+            // The client went away: nobody reads the reply.
+            Some(StepEnd::Cancelled) => break,
             Some(StepEnd::Fail {
                 message,
                 client: true,
@@ -1538,6 +1552,10 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
 /// The refusal for a request that renders to no prompt tokens: the one text
 /// every path (OpenAI, Anthropic, the cluster gateway) answers with.
 pub(crate) const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
+
+/// The refusal for a prompt that cannot be tokenized: the one text every
+/// path (OpenAI, Anthropic, the cluster gateway) answers with.
+pub(crate) const PROMPT_NOT_TOKENIZABLE: &str = "the prompt could not be tokenized";
 
 /// A server fault whose detail was already logged where it happened; its
 /// message is the fixed client-facing one.
@@ -1685,8 +1703,8 @@ async fn stream_chat_completion(
     let prompt_tokens = match encoded {
         Ok(Ok(t)) => t,
         Ok(Err(e)) => {
-            let error =
-                ErrorResponse::new(format!("tokenization failed: {e}"), "invalid_request_error");
+            tracing::debug!("prompt tokenization failed: {e}");
+            let error = ErrorResponse::new(PROMPT_NOT_TOKENIZABLE, "invalid_request_error");
             return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
         }
         Err(e) => {
@@ -1795,6 +1813,8 @@ async fn stream_chat_completion(
                     finish_reason = "stop";
                     break;
                 }
+                // The client went away: nobody reads the stream.
+                Some(StepEnd::Cancelled) => return,
                 Some(StepEnd::Fail { message, client }) => {
                     failure = Some((message, client));
                     break;

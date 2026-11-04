@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.
+- The cluster gateway ignores stop sequences on tools requests, matching the direct paths; its per-token loop reuses one text buffer and borrows the sender.
+- A prompt that cannot be tokenized gets the same fixed `400` text on every path (`PROMPT_NOT_TOKENIZABLE`).
+- `llama-rs-server` decides whether `--rag-database-url` was typed from clap's value source, not by comparing it with `RAG_DATABASE_URL`.
+- The SentencePiece matcher builds each position's candidate once and shrinks it, with no per-length allocation.
+
 - OpenAI streaming: a worker that ends without finishing (a panic) ends the stream with an `error` event, never a bare `[DONE]` that makes a cut-off reply look complete. A server fault is logged once.
 - `/v1/messages`: `temperature`/`top_p` are validated before admission; a prompt that cannot be tokenized is a `400` and a failed prompt task a fixed `500` (details logged); the empty-prompt and prompt-fit rules and texts are the shared ones (`EMPTY_PROMPT`, `check_prompt_fits`); a stop completed by the end-of-text flush reports its stop reason; tokens decode into one reused buffer.
 - `llama-rs-server --jev` no longer warns that `--rag-database-url` is ignored when the value came from `RAG_DATABASE_URL`.

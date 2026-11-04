@@ -133,6 +133,13 @@ struct Cli {
     #[arg(long, env = "RAG_DATABASE_URL")]
     rag_database_url: Option<String>,
 
+    /// Whether `--rag-database-url` was typed on the command line (not
+    /// filled from `RAG_DATABASE_URL`): clap's own record of the value's
+    /// source, set right after parsing.
+    #[cfg(feature = "rag")]
+    #[arg(skip)]
+    rag_url_from_cli: bool,
+
     /// Path to RAG config file (alternative to --rag-database-url)
     #[cfg(feature = "rag")]
     #[arg(long)]
@@ -145,7 +152,17 @@ const STARTUP: &str = llama_rs::logging::STARTUP_TARGET;
 
 fn main() {
     llama_rs::logging::install_tracing();
-    let cli = Cli::parse();
+    // Parsed through the matches so a value's source is known (a flag typed
+    // on the command line vs one filled from the environment).
+    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    #[allow(unused_mut)]
+    let mut cli =
+        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    #[cfg(feature = "rag")]
+    {
+        cli.rag_url_from_cli = matches.value_source("rag_database_url")
+            == Some(clap::parser::ValueSource::CommandLine);
+    }
     // Taken before any field is moved out of `cli` below.
     let jev_ignored = jev_ignored_flags(&cli);
 
@@ -241,11 +258,11 @@ fn main() {
     // Determine RAG database URL: flag > --rag-config file > TOML > discovered RagConfig
     #[cfg(feature = "rag")]
     let rag_database_url = {
-        if let Some(url) = &cli.rag_database_url {
+        if cli.rag_database_url.is_some() {
             // The value may also arrive via RAG_DATABASE_URL (clap's env
-            // fallback); only warn when it was really passed as an argument.
-            let from_env = std::env::var("RAG_DATABASE_URL").ok().as_deref() == Some(url.as_str());
-            if !from_env {
+            // fallback); only warn when it was really passed as an argument
+            // (clap's value source, not a guess from the value).
+            if cli.rag_url_from_cli {
                 tracing::warn!(
                     "--rag-database-url was passed on the command line; argv is \
                      world-readable on most systems. Prefer the RAG_DATABASE_URL \
@@ -408,9 +425,7 @@ fn jev_ignored_flags(cli: &Cli) -> Vec<&'static str> {
     {
         // Only a value the operator typed: one filled from the
         // RAG_DATABASE_URL environment (clap `env`) is not a flag they passed.
-        if let Some(url) = cli.rag_database_url.as_deref()
-            && std::env::var("RAG_DATABASE_URL").ok().as_deref() != Some(url)
-        {
+        if cli.rag_url_from_cli {
             ignored.push("--rag-database-url");
         }
         if cli.rag_config.is_some() {

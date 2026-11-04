@@ -32,7 +32,7 @@ pub mod batch;
 pub mod council_handlers;
 mod handlers;
 #[allow(unused_imports)]
-pub(crate) use handlers::EMPTY_PROMPT;
+pub(crate) use handlers::{EMPTY_PROMPT, PROMPT_NOT_TOKENIZABLE};
 pub mod jev;
 mod types;
 

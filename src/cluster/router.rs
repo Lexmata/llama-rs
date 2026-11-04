@@ -303,13 +303,18 @@ impl Router {
 
         // Chat-template patterns plus the caller's own stops; the same set the
         // direct server path scans.
-        let stops: Vec<String> = self
-            .template
-            .stop_patterns()
-            .iter()
-            .map(|s| s.to_string())
-            .chain(req.stop.iter().flatten().cloned())
-            .collect();
+        // A tools (JSON grammar) turn is not cut by stop sequences: its JSON
+        // is parsed whole, exactly as on the direct paths.
+        let stops: Vec<String> = if req.tools.is_some() {
+            Vec::new()
+        } else {
+            self.template
+                .stop_patterns()
+                .iter()
+                .map(|s| s.to_string())
+                .chain(req.stop.iter().flatten().cloned())
+                .collect()
+        };
 
         let start = self.rr.fetch_add(1, Ordering::Relaxed);
         let tokenizer = self.tokenizer.clone();
@@ -343,12 +348,16 @@ impl Router {
             let mut first = crate::engine::ReplyTrim::default();
             // Send one delta, returning false when the consumer has hung up.
             // Trimmed as the direct handler trims (`ReplyTrim`).
-            let send = |text: String, trim: &mut crate::engine::ReplyTrim| {
-                let text = trim.push(&text);
-                let tx = tx.clone();
-                async move { text.is_empty() || tx.send(Ok(ChatEvent::Delta(text))).await.is_ok() }
+            // One owned `String` per delta (the channel message itself);
+            // the sender is borrowed, not cloned per send.
+            let tx_ref = &tx;
+            let send = |text: &str, trim: &mut crate::engine::ReplyTrim| {
+                let text = trim.push(text);
+                async move { text.is_empty() || tx_ref.send(Ok(ChatEvent::Delta(text))).await.is_ok() }
             };
 
+            // One text buffer for the whole reply (cleared each token).
+            let mut out = String::new();
             let mut hung_up = false;
             // Whether the peer's generation is over (it sent `done`, an error
             // or closed the stream); otherwise the router stopped reading it
@@ -389,7 +398,7 @@ impl Router {
                 // the direct handlers: the token that *completes* a stop
                 // sequence is counted too, so the usage blocks agree.
                 completion_tokens += 1;
-                let mut out = String::new();
+                out.clear();
                 let stopped = match render.push(&tokenizer, chunk.token_id, &stop_refs, &mut out) {
                     Ok(stopped) => stopped,
                     Err(e) => {
@@ -399,7 +408,7 @@ impl Router {
                         break;
                     }
                 };
-                if !send(out, &mut first).await {
+                if !send(&out, &mut first).await {
                     hung_up = true;
                     break;
                 }
@@ -428,14 +437,14 @@ impl Router {
                     // (nothing comes back after an undecodable token, whose
                     // renderer was aborted).
                     if let Some(rest) = render.finish(&stop_refs) {
-                        let _ = send(rest, &mut first).await;
+                        let _ = send(&rest, &mut first).await;
                     }
                     let _ = tx.send(Err(e)).await;
                 } else {
                     // Held-back text and a character the stream ended inside
                     // (as U+FFFD); nothing after a stop sequence.
                     if let Some(rest) = render.finish(&stop_refs) {
-                        let _ = send(rest, &mut first).await;
+                        let _ = send(&rest, &mut first).await;
                     }
                     let _ = tx
                         .send(Ok(ChatEvent::Done {

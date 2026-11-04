@@ -100,7 +100,7 @@ pub(crate) mod client_errors {
                 Kind::GrammarDeadEnd => {
                     "the grammar admits no next token; generation cannot continue"
                 }
-                Kind::TokenizationFailed => "the prompt could not be tokenized",
+                Kind::TokenizationFailed => crate::server::PROMPT_NOT_TOKENIZABLE,
             }
         }
 

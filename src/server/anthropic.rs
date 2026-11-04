@@ -488,7 +488,7 @@ async fn prompt_tokens(
         // the OpenAI paths); the detail stays in the log.
         let tokens = tokenize_prompt(&tokenizer, &prompt, add_bos).map_err(|e| {
             tracing::debug!("anthropic prompt tokenization failed: {e}");
-            invalid("the prompt could not be tokenized".to_string())
+            invalid(super::handlers::PROMPT_NOT_TOKENIZABLE.to_string())
         })?;
         Ok((tokens, initial_thinking, stops))
     })
@@ -606,6 +606,15 @@ pub async fn messages(
     // model state that a hot-swap could otherwise change under us.
     let (permit, guard) = match acquire_inference_slot_owned(state.clone()).await {
         Ok(v) => v,
+        // A closed semaphore is a server shutting down (503), not a full
+        // queue: a client must not back off and retry a server going away.
+        Err(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "overloaded_error",
+                "the server is shutting down",
+            );
+        }
         Err(_) => {
             return api_error(
                 StatusCode::TOO_MANY_REQUESTS,
@@ -788,11 +797,12 @@ fn decoded_piece(mut piece: String, token_text: Option<&str>, parser: &ToolCallP
 }
 
 /// In place: a control token that decodes to nothing but is a marker the
-/// parser watches for comes back as its literal text.
+/// parser watches for comes back as its literal text, after whatever the
+/// token's decode did produce (a U+FFFD for bytes it flushed, say).
 fn reinject_marker(piece: &mut String, token_text: Option<&str>, parser: &ToolCallParser) {
-    if piece.is_empty()
-        && let Some(s) = token_text
+    if let Some(s) = token_text
         && parser.is_marker(s)
+        && !piece.ends_with(s)
     {
         piece.push_str(s);
     }
@@ -824,18 +834,24 @@ struct Worker {
 
 impl Worker {
     fn run(mut self, tx: mpsc::Sender<WorkerMsg>) {
-        let mut ctx = self.model.create_context(self.backend.clone());
-        let mut sampler = Sampler::new(self.sampler_config.clone(), self.vocab_size);
-        let mut all_tokens = std::mem::take(&mut self.prompt_tokens);
-        // The first step forwards the whole prompt (chunked; never a clamp
-        // that would skip its middle: the handler refused a prompt over the
-        // context), and a client that went away ends it at a chunk boundary.
+        // The OpenAI server's decode step, with no stop patterns (the tool
+        // parser owns this path's stops): the same forward (chunked and
+        // cancellable first step), end-id handling, byte-safe decode into a
+        // reused buffer, fixed fault messages, and a sequence guard that
+        // releases a distributed model's shard sequence on every exit.
+        let no_stops: Vec<String> = Vec::new();
+        let mut dec = super::handlers::ServerDecoder::new(
+            Arc::clone(&self.model),
+            Arc::clone(&self.backend),
+            &self.tokenizer,
+            std::mem::take(&mut self.prompt_tokens),
+            Sampler::new(self.sampler_config.clone(), self.vocab_size),
+            None,
+            &no_stops,
+            &self.eog_ids,
+        );
         let gone = || tx.is_closed();
-        let mut mask = Vec::new();
-
-        let mut pending_bytes = Vec::new();
         let mut piece = String::new();
-        let mut output_tokens = 0usize;
         let mut stop_reason = "max_tokens";
         let mut stop_sequence = None;
         let mut stopped_by_marker = false;
@@ -851,43 +867,27 @@ impl Worker {
             if gone() {
                 return;
             }
-            let next = match crate::engine::constrained_step(
-                self.model.as_ref(),
-                &mut ctx,
-                &all_tokens,
-                &mut sampler,
-                None,
-                &mut mask,
-                &gone,
-            ) {
-                Ok(crate::engine::CoreStep::Token(t)) => t,
-                Ok(_) => return, // cancelled: nobody reads the reply
-                Err(e) => {
-                    // The detail is logged; the client gets a fixed message.
-                    tracing::error!("anthropic generation step failed: {e}");
-                    send_bounded(&tx, WorkerMsg::Error("generation failed".to_string()));
+            piece.clear();
+            let before = dec.completion_tokens;
+            let end = dec.step(&mut piece, &gone);
+            if dec.completion_tokens > before
+                && let Some(next) = dec.last_token()
+            {
+                reinject_marker(&mut piece, self.tokenizer.get_token(next), &self.parser);
+            }
+            match end {
+                None => {}
+                // No stop patterns here: a stop is the model's end id.
+                Some(super::handlers::StepEnd::Stop) => {
+                    stop_reason = "end_turn";
+                    break;
+                }
+                Some(super::handlers::StepEnd::Cancelled) => return,
+                Some(super::handlers::StepEnd::Fail { message, .. }) => {
+                    send_bounded(&tx, WorkerMsg::Error(message));
                     return;
                 }
-            };
-            if self.eog_ids.contains(&next) {
-                stop_reason = "end_turn";
-                break;
             }
-            all_tokens.push(next);
-            output_tokens += 1;
-
-            // An undecodable token is an error, never silently dropped text.
-            // Decoded into one reused buffer (no per-token allocation).
-            piece.clear();
-            if let Err(e) =
-                self.tokenizer
-                    .decode_token_streaming_into(next, &mut pending_bytes, &mut piece)
-            {
-                tracing::error!("anthropic decode failed: {e}");
-                send_bounded(&tx, WorkerMsg::Error("generation failed".to_string()));
-                return;
-            }
-            reinject_marker(&mut piece, self.tokenizer.get_token(next), &self.parser);
             if dump_raw {
                 raw.push_str(&piece);
             }
@@ -905,25 +905,23 @@ impl Worker {
                 }
             }
         }
+        let output_tokens = dec.completion_tokens;
 
         // A character the generation ended inside comes out as U+FFFD,
         // never dropped (after a stop the text is already over).
-        if !stopped_by_marker {
-            let tail = self.tokenizer.finish_streaming(&mut pending_bytes);
-            if !tail.is_empty() {
-                if dump_raw {
-                    raw.push_str(&tail);
+        if !stopped_by_marker && let Some(tail) = dec.finish() {
+            if dump_raw {
+                raw.push_str(&tail);
+            }
+            for ev in self.parser.push(&tail) {
+                // The tail can complete a stop too: report it the same way
+                // as in the loop.
+                if let ParserEvent::Stop(ref s) = ev {
+                    (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
+                    break;
                 }
-                for ev in self.parser.push(&tail) {
-                    // The tail can complete a stop too: report it the same
-                    // way as in the loop.
-                    if let ParserEvent::Stop(ref s) = ev {
-                        (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
-                        break;
-                    }
-                    if !send_bounded(&tx, WorkerMsg::Event(ev)) {
-                        return;
-                    }
+                if !send_bounded(&tx, WorkerMsg::Event(ev)) {
+                    return;
                 }
             }
         }
@@ -1441,10 +1439,16 @@ mod tests {
             "",
             "non-marker control tokens stay silent"
         );
+        // A marker token that flushed pending bytes (U+FFFD) still reaches
+        // the parser, after them.
         assert_eq!(
-            decoded_piece("hi".into(), Some("<think>"), &p),
-            "hi",
-            "real text is never replaced"
+            decoded_piece("\u{FFFD}".into(), Some("<think>"), &p),
+            "\u{FFFD}<think>"
+        );
+        // A marker that decodes as its own text is never doubled.
+        assert_eq!(
+            decoded_piece("<think>".into(), Some("<think>"), &p),
+            "<think>"
         );
     }
 
