@@ -659,6 +659,16 @@ fn build_kv_cache_with_layers(
     }
 }
 
+/// The one format for "a requested TurboQuant cache was not attached"
+/// warnings; callers decide how often to emit it.
+pub(crate) fn log_turboquant_skip(config: &ModelConfig, reason: &str) {
+    tracing::warn!(
+        key_length = config.key_length,
+        value_length = config.value_length,
+        "{reason}"
+    );
+}
+
 impl InferenceContext {
     /// Create a new inference context
     pub fn new(config: &ModelConfig, backend: Arc<dyn Backend>) -> Self {
@@ -697,11 +707,7 @@ impl InferenceContext {
             let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
             if !warned.contains(&reason) {
                 warned.push(reason);
-                tracing::warn!(
-                    key_length = config.key_length,
-                    value_length = config.value_length,
-                    "{reason}"
-                );
+                log_turboquant_skip(config, reason);
             }
         }
         ctx
@@ -739,9 +745,25 @@ impl InferenceContext {
         (self, None)
     }
 
+    /// Whether the context carries model-specific attention or sequence
+    /// state beyond the generic KV cache.
+    fn has_model_state(&self) -> bool {
+        self.recurrent_state.is_some()
+            || self.mla_cache.is_some()
+            || self.mla_v4_cache.is_some()
+            || self.v41_cache.is_some()
+            || self.qwen4exp_state.is_some()
+    }
+
     /// Why a requested TurboQuant cache cannot be attached to this context,
     /// or `None` when it can.
     fn turboquant_skip_reason(&self, config: &ModelConfig) -> Option<&'static str> {
+        if self.kv_cache.num_layers == 0 && !self.has_model_state() {
+            return Some(
+                "TurboQuant KV cache requested for a context with no generic KV layers; \
+                 nothing to quantize",
+            );
+        }
         let generic_kv = self.kv_cache.num_layers > 0
             && self.recurrent_state.is_none()
             && self.mla_cache.is_none()

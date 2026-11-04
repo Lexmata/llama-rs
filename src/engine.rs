@@ -2534,11 +2534,7 @@ impl Engine {
                      value_length; other shards refuse or ignore it)"
                 );
             } else {
-                tracing::warn!(
-                    key_length = self.config.key_length,
-                    value_length = self.config.value_length,
-                    "{reason}"
-                );
+                crate::model::log_turboquant_skip(&self.config, reason);
             }
         }
         ctx

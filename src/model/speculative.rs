@@ -71,9 +71,10 @@ impl Default for SpeculativeConfig {
 
 /// Statistics from speculative decoding
 #[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub struct SpeculativeStats {
-    /// Tokens committed by speculative rounds (every token the target
-    /// sampler picked while drafting was active)
+    /// Every committed token (each one the target sampler picked), including
+    /// the `target_only_tokens`
     pub total_tokens: usize,
     /// Draft tokens that matched the target's pick and were kept
     pub accepted_tokens: usize,
@@ -81,8 +82,9 @@ pub struct SpeculativeStats {
     pub rejected_tokens: usize,
     /// Number of speculative batches run (rounds that verified drafts)
     pub batches: usize,
-    /// Tokens decoded by the target alone after drafting stopped (the draft
-    /// could not embed a committed token); not part of any batch
+    /// Of `total_tokens`, those decoded by the target alone after drafting
+    /// stopped (the draft could not embed a committed token, or its context
+    /// was full); not part of any batch
     pub target_only_tokens: usize,
 }
 
@@ -263,6 +265,11 @@ impl SpeculativeDecoder {
         let mut draft_usable = true;
 
         while generated < max_tokens {
+            // The draft's context ends drafting, not generation: the target
+            // carries on alone up to its own limit.
+            if draft_usable && output_tokens.len() >= draft_limit {
+                draft_usable = false;
+            }
             let context_limit = if draft_usable {
                 draft_limit
             } else {
@@ -274,18 +281,15 @@ impl SpeculativeDecoder {
             // Invariant: at the top of a round both contexts hold every
             // committed token except the last, which the round feeds first.
             let draft_tokens = if draft_usable {
-                let drafts = self.draft_round(
+                self.draft_round(
                     &mut |token, ctx| draft_model.forward(&[token], ctx),
                     draft_ctx,
                     &output_tokens,
                     context_limit,
                     max_tokens - generated,
                     eos_token,
-                )?;
-                if drafts.is_empty() {
-                    break;
-                }
-                drafts
+                    draft_vocab,
+                )?
             } else {
                 Vec::new()
             };
@@ -384,6 +388,7 @@ impl SpeculativeDecoder {
                 context_limit,
                 max_tokens - generated,
                 eos_token,
+                model.vocab_size(),
             )?;
             if draft_tokens.is_empty() {
                 break;
@@ -420,8 +425,10 @@ impl SpeculativeDecoder {
     /// Propose up to `num_speculative` tokens (no more than `budget`, the
     /// tokens still to generate), feeding the last committed token first and
     /// each draft after it through `forward`. A draft is the draft model's
-    /// argmax: no sampler state is touched for tokens that may be thrown
-    /// away. Stops early at `context_limit` or on a drafted `eos_token`.
+    /// argmax over its first `vocab` logits: no sampler state is touched for
+    /// tokens that may be thrown away. Stops early at `context_limit` or on a
+    /// drafted `eos_token`.
+    #[allow(clippy::too_many_arguments)]
     fn draft_round(
         &self,
         forward: &mut dyn FnMut(u32, &mut InferenceContext) -> ModelResult<Tensor>,
@@ -430,6 +437,7 @@ impl SpeculativeDecoder {
         context_limit: usize,
         budget: usize,
         eos_token: u32,
+        vocab: usize,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         let k = self.config.num_speculative.min(budget);
         // `k` may be huge (an unbounded `num_speculative`); the context
@@ -446,7 +454,9 @@ impl SpeculativeDecoder {
                 .copied()
                 .unwrap_or_else(|| *output_tokens.last().unwrap_or(&0));
             let logits = forward(last_token, ctx)?;
-            let token = argmax_logit(&logits)?;
+            // Only real vocabulary ids: an LM head padded past `vocab` could
+            // otherwise propose an id no model can embed.
+            let token = argmax_in_vocab(&logits, vocab)?;
             draft_tokens.push(token);
             if token == eos_token {
                 break;
@@ -487,11 +497,6 @@ impl SpeculativeDecoder {
             return Err("verify_round called with no tokens left to generate".into());
         }
         let plain_step = draft_tokens.is_empty();
-        if plain_step {
-            self.stats.target_only_tokens += 1;
-        } else {
-            self.stats.batches += 1;
-        }
         // The bonus position (after the last draft) is only worth running
         // when the budget still has room for it and the last draft is not
         // EOS, which would end generation on a match.
@@ -516,8 +521,9 @@ impl SpeculativeDecoder {
             let token = sampler.sample(logits, output_tokens);
             output_tokens.push(token);
             *generated += 1;
-            if !plain_step {
-                stats.total_tokens += 1;
+            stats.total_tokens += 1;
+            if plain_step {
+                stats.target_only_tokens += 1;
             }
             let matched = draft_tokens.get(i) == Some(&token);
             if matched {
@@ -536,6 +542,9 @@ impl SpeculativeDecoder {
         // same round forever.
         if step == 0 {
             return Err("forward_verify returned without producing any logits".into());
+        }
+        if !plain_step {
+            self.stats.batches += 1;
         }
         // The call advanced `ctx` over at least every committed position;
         // keep only the committed tokens before the last.
@@ -655,6 +664,17 @@ pub trait SpeculativeBackend {
 /// out of the draft head's logits. Deliberately NOT the sampler: the draft is
 /// only a proposal, and running the sampler here would consume its RNG state
 /// on a token that may be thrown away, perturbing the verified stream.
+/// [`argmax_logit`] restricted to the first `vocab` entries.
+fn argmax_in_vocab(logits: &Tensor, vocab: usize) -> ModelResult<u32> {
+    let d = logits.as_f32()?;
+    let d = &d[..vocab.min(d.len())];
+    Ok(d.iter()
+        .enumerate()
+        .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|(i, _)| i as u32)
+        .unwrap_or(0))
+}
+
 pub(crate) fn argmax_logit(logits: &Tensor) -> ModelResult<u32> {
     let d = logits.as_f32()?;
     Ok(d.iter()
@@ -976,6 +996,7 @@ mod tests {
         // One speculative round, then target-only steps.
         assert_eq!(dec.stats().batches, 1);
         assert_eq!(dec.stats().target_only_tokens, 5);
+        assert_eq!(dec.stats().total_tokens, 6);
         // The draft never saw the target-only id.
         assert!(draft.seen.lock().unwrap().iter().all(|&x| x < 3));
 
@@ -1049,6 +1070,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(out.len(), prompt.len() + 10, "{out:?}");
+
+        // Same with every token inside the draft vocabulary: reaching the
+        // draft's context ends drafting, not generation.
+        let draft = FixedLogits::new(&small, 1, 10.0, &prompt[..1]);
+        let target = FixedLogits::new(&large, 1, 10.0, &prompt[..1]);
+        let backend: std::sync::Arc<dyn crate::backend::Backend> =
+            std::sync::Arc::from(crate::backend::default_backend());
+        let mut d = InferenceContext::new_no_kv(&small, backend.clone());
+        let mut t = InferenceContext::new_no_kv(&large, backend);
+        d.position = 1;
+        t.position = 1;
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
+        let out = dec
+            .generate(
+                &draft,
+                &target,
+                &mut d,
+                &mut t,
+                &mut ts,
+                &prompt,
+                10,
+                u32::MAX,
+            )
+            .unwrap();
+        assert_eq!(out, [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]);
+        assert!(dec.stats().target_only_tokens > 0);
+    }
+
+    /// Drafts never use logits past the model's vocabulary (a padded LM
+    /// head).
+    #[test]
+    fn draft_argmax_ignores_padded_logits() {
+        let logits = Tensor::from_f32(&[0.1, 0.9, 0.2, 5.0], vec![4]).unwrap();
+        assert_eq!(argmax_in_vocab(&logits, 3).unwrap(), 1);
+        assert_eq!(argmax_in_vocab(&logits, 8).unwrap(), 3);
     }
 
     /// A committed EOS ends generation on both paths: nothing (no bonus
