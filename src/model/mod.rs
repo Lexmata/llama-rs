@@ -692,8 +692,8 @@ impl InferenceContext {
     /// for a model with recurrent, MLA or other per-sequence state, use
     /// `Model::create_context` followed by [`Self::with_turboquant`]. When
     /// the TurboQuant cache cannot be attached (K and V widths differ, or the
-    /// config has no layers), the f32 cache is kept and the reason is logged
-    /// once per process per reason.
+    /// config has no layers), the generic cache is kept and the reason is
+    /// logged once per process per reason.
     pub fn new_with_cache_type(
         config: &ModelConfig,
         backend: Arc<dyn Backend>,
@@ -758,23 +758,12 @@ impl InferenceContext {
     /// Why a requested TurboQuant cache cannot be attached to this context,
     /// or `None` when it can.
     fn turboquant_skip_reason(&self, config: &ModelConfig) -> Option<&'static str> {
-        if self.kv_cache.num_layers == 0 && !self.has_model_state() {
-            return Some(
-                "TurboQuant KV cache requested for a context with no generic KV layers; \
-                 nothing to quantize",
-            );
-        }
-        let generic_kv = self.kv_cache.num_layers > 0
-            && self.recurrent_state.is_none()
-            && self.mla_cache.is_none()
-            && self.mla_v4_cache.is_none()
-            && self.v41_cache.is_none()
-            && self.qwen4exp_state.is_none();
+        let generic_kv = self.kv_cache.num_layers > 0 && !self.has_model_state();
         if !generic_kv {
             return Some(
-                "TurboQuant KV cache requested, but this model keeps its attention state \
-                 outside the generic KV cache (recurrent, MLA/V4, device or sharded); \
-                 using its own cache instead",
+                "TurboQuant KV cache requested, but this context has no generic host KV \
+                 cache to quantize (its attention state is recurrent, MLA/V4, on a device, \
+                 on shards, or there are no layers); using its own cache instead",
             );
         }
         if config.key_length != config.value_length {

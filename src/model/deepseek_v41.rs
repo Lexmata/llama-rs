@@ -4786,7 +4786,7 @@ impl DeepSeekV41Model {
                 *l += *x;
             }
             let row_t = Tensor::from_f32(&row, vec![vocab])?;
-            output_ids.push(argmax_logit(&row_t)?);
+            output_ids.push(argmax_logit(&row_t, vocab)?);
             all_logits.push(row);
             markov_embs.push(emb);
             collapsed_all.push(collapsed);

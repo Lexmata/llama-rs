@@ -467,7 +467,7 @@ fn speculative_decoding_matches_plain_greedy_on_a_real_model() {
     let mut want = prompt.to_vec();
     let mut logits = model.forward(&prompt, &mut ctx).unwrap();
     for _ in 0..max_tokens {
-        let t = argmax_logit(&logits).unwrap();
+        let t = argmax_logit(&logits, vocab).unwrap();
         want.push(t);
         logits = model.forward(&[t], &mut ctx).unwrap();
     }
@@ -592,7 +592,7 @@ fn speculative_decoding_matches_plain_greedy_on_a_real_model() {
         let mut seq = prompt.to_vec();
         let mut logits = draft.forward(&prompt, &mut ctx).unwrap();
         for _ in 0..max_tokens {
-            let t = argmax_logit(&logits).unwrap();
+            let t = argmax_logit(&logits, vocab).unwrap();
             seq.push(t);
             logits = draft.forward(&[t], &mut ctx).unwrap();
         }

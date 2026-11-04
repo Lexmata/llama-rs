@@ -146,6 +146,11 @@ pub struct Sampler {
 }
 
 impl Sampler {
+    /// The vocabulary this sampler picks from (logits past it are ignored).
+    pub fn vocab_size(&self) -> usize {
+        self.token_counts.len()
+    }
+
     /// Create a new sampler
     pub fn new(config: SamplerConfig, vocab_size: usize) -> Self {
         let rng = match config.seed {
@@ -187,6 +192,14 @@ impl Sampler {
     /// Selected token ID
     pub fn sample(&mut self, logits: &Tensor, recent_tokens: &[u32]) -> u32 {
         let logits_data = logits.as_f32().expect("Logits must be F32");
+        // Only the sampler's vocabulary: an LM head padded past it must not
+        // yield an id the model cannot embed (or index `token_counts` past
+        // its end).
+        let limit = match self.token_counts.len() {
+            0 => logits_data.len(),
+            n => n.min(logits_data.len()),
+        };
+        let logits_data = &logits_data[..limit];
         let vocab_size = logits_data.len();
 
         // Debug: show top 5 tokens before sampling
@@ -537,6 +550,20 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Logits past the sampler's vocabulary (a padded LM head) are never
+    /// picked, whatever their value.
+    #[test]
+    fn padded_logits_past_the_vocabulary_are_ignored() {
+        let logits = Tensor::from_f32(&[0.1, 2.0, 0.3, 50.0, 60.0], vec![5]).unwrap();
+        let mut greedy = Sampler::new(SamplerConfig::greedy(), 3);
+        assert_eq!(greedy.vocab_size(), 3);
+        assert_eq!(greedy.sample(&logits, &[]), 1);
+        let mut creative = Sampler::new(SamplerConfig::creative(), 3);
+        for _ in 0..50 {
+            assert!(creative.sample(&logits, &[]) < 3);
+        }
+    }
 
     #[test]
     fn test_default_config() {
