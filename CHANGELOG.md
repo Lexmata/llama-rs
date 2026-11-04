@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- One decode-step core (`engine::constrained_step`: forward, chunked and cancellable on the first step; in-place grammar mask; sample) is shared by `Engine`'s loop, the OpenAI server's `ServerDecoder` and the Anthropic worker, so a sampling or grammar rule cannot reach one path and miss another.
+- `/v1/messages` (Anthropic) reads the same consistent snapshot as the OpenAI paths (no model/tokenizer mix across a hot-swap), its worker holds the inference slot and checks for a gone client every step, its prefill is never clamped (it forwards the whole prompt, which the handler checked fits), an undecodable token is an error, a character the reply ends inside is flushed, an empty prompt is a `400`, and the raw-output dump logs through `tracing`.
+- OpenAI server: a server-side failure (forward, prefill, decode) answers with a fixed `generation failed` (details logged); an empty prompt is a `400` like on the gateway; a tools turn ignores stop sequences on the non-streaming path too (its JSON is parsed whole), matching streaming.
+- The streaming decode no longer allocates per token (`raw_piece` borrows from the vocabulary and writes straight into the caller's buffers).
+
 - OpenAI server: one shared decode step (`ServerDecoder`) drives both the non-streaming and the streaming loop (forward, in-place grammar mask with a reused buffer, sample, end ids, render, grammar record). The streaming worker now holds the inference slot itself and checks for a gone client every step, so a tools stream (which sends nothing until the end) no longer decodes on unobserved after a disconnect.
 - Hot-swap is atomic: every model-state write lock is taken before anything is assigned, and requests read one consistent snapshot (`ServingSnapshot`), so no request ever pairs the new model with the old tokenizer or template.
 - Grammars never end (end ids, exhausted-complete) while a character is half written; the byte mask does one lookup per token.

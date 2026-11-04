@@ -955,7 +955,10 @@ pub(crate) struct ServingSnapshot {
     pub(crate) model_name: String,
     pub(crate) chat_template: ChatTemplate,
     pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) renderer: Option<Arc<crate::chat::PromptRenderer>>,
+    pub(crate) tool_format: crate::chat::ToolFormat,
     pub(crate) eog_ids: Vec<u32>,
+    pub(crate) add_bos: bool,
 }
 
 /// Take a [`ServingSnapshot`]: every read lock is held together while the
@@ -968,7 +971,10 @@ pub(crate) async fn snapshot(state: &AppState) -> ServingSnapshot {
     let model_name = state.model_name.read().await;
     let chat_template = state.chat_template.read().await;
     let backend = state.backend.read().await;
+    let renderer = state.renderer.read().await;
+    let tool_format = state.tool_format.read().await;
     let eog_ids = state.eog_ids.read().await;
+    let add_bos = state.add_bos.read().await;
     ServingSnapshot {
         model: Arc::clone(&model),
         tokenizer: Arc::clone(&tokenizer),
@@ -976,7 +982,10 @@ pub(crate) async fn snapshot(state: &AppState) -> ServingSnapshot {
         model_name: model_name.clone(),
         chat_template: chat_template.clone(),
         backend: Arc::clone(&backend),
+        renderer: renderer.clone(),
+        tool_format: *tool_format,
         eog_ids: eog_ids.clone(),
+        add_bos: *add_bos,
     }
 }
 
@@ -1204,8 +1213,12 @@ async fn generate_response(
     })
     .await?
     .map_err(|e| Box::new(RequestRefused(format!("tokenization failed: {e}"))))?;
-    // A prompt the context cannot hold is refused, never prefilled with a
-    // silently skipped middle.
+    // A prompt with no tokens is refused (as the gateway refuses it), never
+    // generated from an arbitrary seed token; one the context cannot hold
+    // is refused, never prefilled with a silently skipped middle.
+    if prompt_tokens.is_empty() {
+        return Err(Box::new(RequestRefused(EMPTY_PROMPT.to_string())));
+    }
     if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
         return Err(Box::new(RequestRefused(msg)));
     }
@@ -1220,14 +1233,19 @@ async fn generate_response(
         None
     };
 
-    // Chat-template patterns plus the caller's `stop`.
-    let stops: Vec<String> = chat_template
-        .stop_patterns()
-        .iter()
-        .map(|p| p.to_string())
-        .chain(stop_sequences.unwrap_or(&[]).iter().cloned())
-        .filter(|p| !p.is_empty())
-        .collect();
+    // Chat-template patterns plus the caller's `stop`. A tools (JSON
+    // grammar) turn is not cut by stop sequences: its JSON is parsed whole,
+    // exactly as on the streaming path.
+    let stops: Vec<String> = if use_json_grammar {
+        Vec::new()
+    } else {
+        chat_template
+            .stop_patterns()
+            .iter()
+            .map(|p| p.to_string())
+            .chain(stop_sequences.unwrap_or(&[]).iter().cloned())
+            .collect()
+    };
 
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
@@ -1257,6 +1275,16 @@ pub(super) struct CancelOnDrop(pub(super) Arc<std::sync::atomic::AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A server-side failure: the detail is logged, the client gets a fixed
+/// message (never engine internals such as device errors or addresses).
+fn server_fault(what: &str, e: &dyn std::fmt::Display) -> StepEnd {
+    tracing::error!("{what} failed: {e}");
+    StepEnd::Fail {
+        message: "generation failed".to_string(),
+        client: false,
     }
 }
 
@@ -1317,58 +1345,37 @@ impl<'a> ServerDecoder<'a> {
         }
     }
 
-    /// Prefill every prompt token except the last, so the KV cache advances.
-    pub(crate) fn prefill(&mut self) -> Result<(), String> {
-        let n = self.all_tokens.len();
-        if n > 1 {
-            self.model
-                .forward(&self.all_tokens[..n - 1], &mut self.ctx)
-                .map_err(|e| format!("prompt prefill failed: {e}"))?;
-        }
-        Ok(())
-    }
-
     /// One token: the text it releases goes to `out`; `Some` ends the reply.
-    pub(crate) fn step(&mut self, out: &mut String) -> Option<StepEnd> {
-        let last = self
-            .all_tokens
-            .last()
-            .copied()
-            .unwrap_or_else(|| self.tokenizer.special_tokens.seed_token());
-        let mut logits = match self.model.forward(&[last], &mut self.ctx) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("forward pass failed: {e}");
-                return Some(StepEnd::Fail {
-                    message: format!("forward pass failed: {e}"),
-                    client: false,
-                });
-            }
-        };
-        if let Some(gs) = self.grammar.as_ref() {
-            // In place, never a fallback to the unmasked logits (that could
-            // emit a token the grammar forbids).
-            let data = match logits.as_f32_mut() {
-                Ok(data) => data,
-                Err(e) => {
-                    return Some(StepEnd::Fail {
-                        message: format!("logits must be f32 under a grammar: {e}"),
-                        client: false,
-                    });
-                }
-            };
-            if !gs.apply_mask_into(data, &mut self.mask) {
-                if gs.exhausted_is_complete() {
-                    return Some(StepEnd::Stop);
-                }
+    /// The first step forwards the whole prompt (chunked, and abandoned at a
+    /// chunk boundary once `cancelled` is set).
+    pub(crate) fn step(
+        &mut self,
+        out: &mut String,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<StepEnd> {
+        let core = crate::engine::constrained_step(
+            self.model.as_ref(),
+            &mut self.ctx,
+            &self.all_tokens,
+            &mut self.sampler,
+            self.grammar.as_ref(),
+            &mut self.mask,
+            cancelled,
+        );
+        let next = match core {
+            Ok(crate::engine::CoreStep::Token(t)) => t,
+            // Nobody reads the reply any more: end quietly.
+            Ok(crate::engine::CoreStep::Cancelled) => return Some(StepEnd::Stop),
+            Ok(crate::engine::CoreStep::GrammarComplete) => return Some(StepEnd::Stop),
+            Err(crate::engine::EngineError::Grammar(crate::engine::GrammarError::DeadEnd)) => {
                 return Some(StepEnd::Fail {
                     message: "the grammar admits no next token; generation cannot continue"
                         .to_string(),
                     client: true,
                 });
             }
-        }
-        let next = self.sampler.sample(&logits, &self.all_tokens);
+            Err(e) => return Some(server_fault("generation step", &e)),
+        };
         // Every id that ends a turn for this model, not just `eos`: Llama 3
         // ends on `<|eot_id|>`, GLM on `<|user|>`, Gemma on `<end_of_turn>`,
         // and those decode to "" so no stop *pattern* can catch them either.
@@ -1380,12 +1387,7 @@ impl<'a> ServerDecoder<'a> {
         // An undecodable token is an error, never silently dropped text.
         let stopped = match self.render.push(self.tokenizer, next, &self.stop_refs, out) {
             Ok(stopped) => stopped,
-            Err(e) => {
-                return Some(StepEnd::Fail {
-                    message: format!("a generated token cannot be decoded: {e}"),
-                    client: false,
-                });
-            }
+            Err(e) => return Some(server_fault("decode", &e)),
         };
         // Recorded by id: a split character is checked and recorded whole.
         if let Some(gs) = self.grammar.as_mut() {
@@ -1429,16 +1431,16 @@ fn generate_blocking(
         stops,
         eog_ids,
     );
-    dec.prefill()?;
     let mut response_text = String::new();
+    let is_cancelled = || cancelled.load(std::sync::atomic::Ordering::Acquire);
     // Defaults to "length": the loop exhausted `max_tokens` without an end.
     let mut finish_reason = "length";
     for _ in 0..max_tokens {
         // The client went away: nobody will read the reply.
-        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        if is_cancelled() {
             break;
         }
-        match dec.step(&mut response_text) {
+        match dec.step(&mut response_text, &is_cancelled) {
             None => {}
             Some(StepEnd::Stop) => {
                 finish_reason = "stop";
@@ -1522,9 +1524,16 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
         let error = ErrorResponse::new("internal task failed", "server_error");
         return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
     }
-    let error = ErrorResponse::new(e.to_string(), "server_error");
+    // Any other failure is the server's: logged in full, answered with a
+    // fixed message (never device errors, addresses or paths).
+    tracing::error!("generation failed: {e}");
+    let error = ErrorResponse::new("generation failed", "server_error");
     (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
 }
+
+/// The refusal for a request that renders to no prompt tokens (the gateway
+/// gives the same answer).
+const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
 
 /// `Some(message)` when a `prompt_len`-token prompt does not fit a
 /// `max_seq_len` context with room for at least one generated token (the
@@ -1588,9 +1597,10 @@ pub(crate) fn chunk_event(
 /// `mpsc` channel. The model/tokenizer/backend are cloned out of the
 /// `RwLock`s as `Arc`s (all `Send + Sync`), so no lock guard crosses into the
 /// blocking thread and a concurrent hot-swap cannot invalidate an in-flight
-/// generation. The owned semaphore permit + queue guard travel inside the SSE
-/// stream state and are released when the stream ends (or is dropped on client
-/// disconnect, which also unblocks the worker via a failed `blocking_send`).
+/// generation. The owned semaphore permit + queue guard move into the blocking
+/// worker and are released when the generation ends; a client that
+/// disconnects drops the stream, which the worker sees at its next step (the
+/// closed channel) and stops.
 // `Response` is axum's own type and is genuinely large, but it IS the error
 // here: these helpers return an already-rendered HTTP response for the
 // failure path. Boxing it to satisfy the lint would add an allocation on
@@ -1617,6 +1627,7 @@ async fn stream_chat_completion(
         chat_template,
         backend,
         eog_ids,
+        ..
     } = snapshot(&state).await;
     let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
     let stops: Vec<String> = chat_template
@@ -1667,6 +1678,10 @@ async fn stream_chat_completion(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
         }
     };
+    if prompt_tokens.is_empty() {
+        let error = ErrorResponse::new(EMPTY_PROMPT, "invalid_request_error");
+        return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+    }
     if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
         let error = ErrorResponse::new(msg, "invalid_request_error");
         return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
@@ -1716,13 +1731,9 @@ async fn stream_chat_completion(
             &eog_ids,
         );
         let prompt_len = dec_prompt_len;
-        if let Err(message) = dec.prefill() {
-            let _ = tx.blocking_send(StreamMsg::Error {
-                message,
-                client: false,
-            });
-            return;
-        }
+        let gone = || tx.is_closed();
+        // One text buffer for the whole reply (cleared each step).
+        let mut out = String::new();
 
         // Full generated text, used to resolve tool calls post-generation.
         let mut full_text = String::new();
@@ -1736,8 +1747,8 @@ async fn stream_chat_completion(
         // whitespace dropped, trailing whitespace held until more text
         // follows (and never sent at the end).
         let mut trim = crate::engine::ReplyTrim::default();
-        let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
-            let out = trim.push(&text);
+        let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: &str| -> bool {
+            let out = trim.push(text);
             if out.is_empty() {
                 return true;
             }
@@ -1748,17 +1759,17 @@ async fn stream_chat_completion(
             // The client went away (the SSE stream dropped its receiver):
             // checked every step, since a tools turn sends nothing until the
             // end and would otherwise decode to max_tokens unobserved.
-            if tx.is_closed() {
+            if gone() {
                 return;
             }
-            let mut out = String::new();
-            let end = dec.step(&mut out);
+            out.clear();
+            let end = dec.step(&mut out, &gone);
             // Tool-call turns accumulate silently; the JSON is parsed and
             // surfaced as `tool_calls` in the final chunk (below) rather than
             // streamed as content deltas.
             if has_tools {
                 full_text.push_str(&out);
-            } else if !out.is_empty() && !emit(&tx, out) {
+            } else if !out.is_empty() && !emit(&tx, &out) {
                 return; // client disconnected
             }
             match end {
@@ -1782,7 +1793,7 @@ async fn stream_chat_completion(
         if let Some(rest) = dec.finish() {
             if has_tools {
                 full_text.push_str(&rest);
-            } else if !emit(&tx, rest) {
+            } else if !emit(&tx, &rest) {
                 return;
             }
         }
@@ -1804,7 +1815,7 @@ async fn stream_chat_completion(
                     // No tool call was produced: emit the accumulated text as a
                     // single content delta so the client still sees the reply.
                     let content = full_text.trim().to_string();
-                    if !content.is_empty() && !emit(&tx, content) {
+                    if !content.is_empty() && !emit(&tx, &content) {
                         return;
                     }
                     (None, finish_reason.to_string())
@@ -1834,12 +1845,12 @@ enum SseStage {
     Body,
     /// Emit the closing `[DONE]` sentinel.
     Sentinel,
-    /// Stream exhausted; yield `None` (dropping the permit + queue guard).
+    /// Stream exhausted; yield `None` (the worker, not the stream, holds the inference slot).
     Ended,
 }
 
-/// State threaded through the SSE `unfold`. Owns the semaphore permit and queue
-/// guard so the inference slot is held for exactly the lifetime of the stream.
+/// State threaded through the SSE `unfold`. It holds no inference slot: the
+/// generation worker owns it, for exactly as long as the work runs.
 struct SseState {
     stage: SseStage,
     rx: mpsc::Receiver<StreamMsg>,
@@ -1855,7 +1866,6 @@ struct SseState {
 /// content deltas, a terminal finish chunk (with `tool_calls`/usage), an
 /// optional usage-only chunk when `stream_options.include_usage` is set, and
 /// the closing `[DONE]` sentinel.
-#[allow(clippy::too_many_arguments)]
 fn build_sse_stream(
     id: String,
     model: String,

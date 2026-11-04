@@ -1564,7 +1564,6 @@ impl GrammarSampler {
         s
     }
 
-
     /// Whether appending `text` keeps the grammar viable.
     fn text_viable(&self, text: &str) -> bool {
         match &self.grammar {
@@ -1663,13 +1662,7 @@ impl GrammarSampler {
     /// same `Grammar::Json(allow_any)` sampler here, so a routed tools request
     /// samples under exactly the grammar the direct path uses.
     pub fn json(vocab: &GrammarVocab) -> Self {
-        Self::from_vocab(
-            Grammar::Json(JsonGrammar {
-                allow_any: true,
-                ..Default::default()
-            }),
-            vocab,
-        )
+        Self::from_vocab(Grammar::Json(JsonGrammar::any()), vocab)
     }
 
     /// Fill `mask` with the allowed-token flags (true = allowed, false =

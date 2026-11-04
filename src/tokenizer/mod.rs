@@ -281,12 +281,15 @@ impl SpecialTokens {
     }
 }
 
-/// A token's contribution to decoded text (see `Tokenizer::raw_piece`).
+/// A token's contribution to decoded text (see `Tokenizer::raw_piece`),
+/// borrowed from the vocabulary.
 enum RawPiece<'a> {
-    /// Raw bytes that join pending ones into characters.
-    Bytes(std::borrow::Cow<'a, [u8]>),
-    /// Whole text that ends any pending bytes.
-    Text(String),
+    /// A byte-fallback byte (joins pending bytes into characters).
+    Byte(u8),
+    /// A GPT-2 byte-level piece: each char is one byte (joins pending bytes).
+    ByteLevel(&'a str),
+    /// SentencePiece text (`▁` is a space); ends any pending bytes.
+    Text(&'a str),
 }
 
 /// The longest key of `token_to_id`, in chars (at least 1).
@@ -555,7 +558,9 @@ impl Tokenizer {
             id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
             token_types,
             vocab_size: vocab.len(),
-            max_piece_chars: vocab.iter().map(|t| t.chars().count()).max().unwrap_or(1),
+            max_piece_chars: longest_piece_chars(
+                &vocab.iter().map(|t| (t.to_string(), 0)).collect(),
+            ),
             ..Self::empty_for_test()
         }
     }
@@ -1784,9 +1789,10 @@ impl Tokenizer {
                 "Unknown token ID: {}",
                 token_id
             ))),
-            // Bytes join any pending ones into characters.
-            Some(RawPiece::Bytes(bytes)) => {
-                pending.extend_from_slice(&bytes);
+            // Bytes join any pending ones into characters (written straight
+            // into the caller's buffer: no per-token allocation).
+            Some(piece @ (RawPiece::Byte(_) | RawPiece::ByteLevel(_))) => {
+                self.append_raw_bytes(&piece, pending);
                 flush_valid_utf8_into(pending, out);
                 Ok(())
             }
@@ -1794,7 +1800,7 @@ impl Tokenizer {
             // finish the pending bytes first and keep the model's order.
             Some(RawPiece::Text(text)) => {
                 drain_utf8_lossy_into(pending, out);
-                out.push_str(&text);
+                out.extend(text.chars().map(|c| if c == '\u{2581}' { ' ' } else { c }));
                 Ok(())
             }
         }
@@ -1813,23 +1819,39 @@ impl Tokenizer {
             && token_str.len() == 6
             && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
         {
-            return Some(RawPiece::Bytes(std::borrow::Cow::Owned(vec![byte])));
+            return Some(RawPiece::Byte(byte));
         }
-        if let Some(ref u2b) = self.gpt2_unicode_to_byte {
-            // GPT-2: each char maps to a byte.
-            let mut bytes = Vec::with_capacity(token_str.len());
-            for ch in token_str.chars() {
-                match u2b.get(&ch) {
-                    Some(&b) => bytes.push(b),
-                    None => {
-                        let mut buf = [0u8; 4];
-                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        if self.gpt2_unicode_to_byte.is_some() {
+            return Some(RawPiece::ByteLevel(token_str));
+        }
+        Some(RawPiece::Text(token_str))
+    }
+
+    /// Append the raw bytes of a byte piece to `bytes`: the byte itself, or
+    /// each GPT-2 byte-level char mapped to its byte.
+    fn append_raw_bytes(&self, piece: &RawPiece<'_>, bytes: &mut Vec<u8>) {
+        match piece {
+            RawPiece::Byte(b) => bytes.push(*b),
+            RawPiece::ByteLevel(s) => {
+                let u2b = self.gpt2_unicode_to_byte.as_ref();
+                for ch in s.chars() {
+                    match u2b.and_then(|m| m.get(&ch)) {
+                        Some(&b) => bytes.push(b),
+                        None => {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
                     }
                 }
             }
-            return Some(RawPiece::Bytes(std::borrow::Cow::Owned(bytes)));
+            RawPiece::Text(s) => {
+                for ch in s.chars() {
+                    let c = if ch == '\u{2581}' { ' ' } else { ch };
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            }
         }
-        Some(RawPiece::Text(token_str.replace('\u{2581}', " ")))
     }
 
     /// Whether `id` ends generation: the EOS or one of the extra
@@ -1987,10 +2009,8 @@ impl Tokenizer {
                 .map(<[u8]>::to_vec);
         }
         // The decoder's own rule (`raw_piece`), never a second copy of it.
-        let bytes = match self.raw_piece(id)? {
-            RawPiece::Bytes(bytes) => bytes.into_owned(),
-            RawPiece::Text(text) => text.into_bytes(),
-        };
+        let mut bytes = Vec::new();
+        self.append_raw_bytes(&self.raw_piece(id)?, &mut bytes);
         (!bytes.is_empty()).then_some(bytes)
     }
 
@@ -3142,7 +3162,9 @@ mod tests {
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
             grammar_vocab_cache: std::sync::Mutex::new(HashMap::new()),
-            max_piece_chars: vocab.iter().map(|t| t.chars().count()).max().unwrap_or(1),
+            max_piece_chars: longest_piece_chars(
+                &vocab.iter().map(|t| (t.to_string(), 0)).collect(),
+            ),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()

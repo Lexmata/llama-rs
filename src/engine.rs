@@ -119,6 +119,62 @@ fn forward_prefill(
         .ok_or_else(|| EngineError::Other("prefill was cancelled".into()))
 }
 
+/// What one [`constrained_step`] produced.
+pub(crate) enum CoreStep {
+    /// The sampled token.
+    Token(u32),
+    /// `cancelled` was set before or during the forward.
+    Cancelled,
+    /// The grammar can take nothing more and its output is a full match.
+    GrammarComplete,
+}
+
+/// The core of one decode step, shared by [`Engine`]'s loop and the OpenAI
+/// server's (`ServerDecoder`): forward the input (the whole prompt on the
+/// first step, chunked and cancellable; the last token after), mask the
+/// logits in place with the grammar (reusing `mask`), and sample. The
+/// callers add only their own end-id, render and record rules, so a
+/// sampling or grammar rule cannot reach one loop and miss the other.
+/// A grammar that admits no token (short of a full match) is
+/// [`GrammarError::DeadEnd`].
+pub(crate) fn constrained_step(
+    model: &dyn Model,
+    ctx: &mut InferenceContext,
+    tokens: &[u32],
+    sampler: &mut Sampler,
+    grammar: Option<&crate::sampling::grammar::GrammarSampler>,
+    mask: &mut Vec<bool>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CoreStep, EngineError> {
+    if cancelled() {
+        return Ok(CoreStep::Cancelled);
+    }
+    let input = if ctx.position == 0 {
+        tokens
+    } else {
+        &tokens[tokens.len() - 1..]
+    };
+    let mut logits = match forward_prefill_cancellable(model, input, ctx, PREFILL_CHUNK, cancelled)?
+    {
+        Some(logits) => logits,
+        None => return Ok(CoreStep::Cancelled),
+    };
+    // Mask in place: `apply_mask_into` reuses `mask`, and mutating the
+    // sampled tensor avoids a per-token copy and rebuild.
+    if let Some(gs) = grammar {
+        let data = logits
+            .as_f32_mut()
+            .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
+        if !gs.apply_mask_into(data, mask) {
+            if gs.exhausted_is_complete() {
+                return Ok(CoreStep::GrammarComplete);
+            }
+            return Err(EngineError::Grammar(GrammarError::DeadEnd));
+        }
+    }
+    Ok(CoreStep::Token(sampler.sample(&logits, tokens)))
+}
+
 /// [`forward_prefill`] that checks `cancelled` before each chunk and returns
 /// `Ok(None)` once it is set, so an abandoned long prefill ends at the next
 /// chunk boundary rather than running to completion.
@@ -3097,41 +3153,19 @@ impl Engine {
             return Ok(Some(StopReason::EndOfSequence));
         }
 
-        let input_tokens = if ctx.position == 0 {
-            &tokens[..]
-        } else {
-            &tokens[tokens.len() - 1..]
-        };
-        if (policy.cancelled)() {
-            return Ok(Some(StopReason::Callback));
-        }
-        let mut logits = match forward_prefill_cancellable(
+        let next_token = match constrained_step(
             self.model.as_ref(),
-            input_tokens,
             ctx,
-            PREFILL_CHUNK,
+            tokens,
+            sampler,
+            grammar.as_deref(),
+            mask_scratch,
             policy.cancelled,
-        ) {
-            Ok(Some(logits)) => logits,
-            Ok(None) => return Ok(Some(StopReason::Callback)),
-            Err(e) => return Err(e),
+        )? {
+            CoreStep::Token(t) => t,
+            CoreStep::Cancelled => return Ok(Some(StopReason::Callback)),
+            CoreStep::GrammarComplete => return Ok(Some(StopReason::GrammarComplete)),
         };
-
-        // Mask in place: `apply_mask_into` reuses `mask_scratch`, and mutating
-        // the sampled tensor avoids the per-token `to_vec` + rebuild the
-        // grammar path used to do.
-        if let Some(gs) = grammar.as_mut() {
-            let data = logits
-                .as_f32_mut()
-                .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
-            if !gs.apply_mask_into(data, mask_scratch) {
-                if gs.exhausted_is_complete() {
-                    return Ok(Some(StopReason::GrammarComplete));
-                }
-                return Err(EngineError::Grammar(GrammarError::DeadEnd));
-            }
-        }
-        let next_token = sampler.sample(&logits, tokens);
 
         if self.tokenizer.is_eos(next_token) {
             return Ok(Some(StopReason::EndOfSequence));
