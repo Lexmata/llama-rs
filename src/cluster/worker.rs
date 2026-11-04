@@ -292,7 +292,9 @@ impl Peer for WorkerService {
         }
         // A prompt the KV cannot hold with room to generate is the client's
         // error (a 400 at the gateway), refused before any work.
-        if req.token_ids.len() >= self.context_window as usize {
+        if crate::engine::check_prompt_fits(req.token_ids.len(), self.context_window as usize)
+            .is_err()
+        {
             return Err(crate::cluster::client_errors::Kind::PromptTooLong.status());
         }
         // The previous generation may still be winding down (a client that
@@ -333,7 +335,14 @@ impl Peer for WorkerService {
                 .is_ok()
             };
 
-            let result = engine.generate_ids(&req.token_ids, sampling, &mut emit);
+            // A gateway that dropped the stream (a stop it found, a hung-up
+            // client) is noticed between steps and prefill chunks, so the
+            // slot frees promptly.
+            let closed = tx.clone();
+            let result =
+                engine.generate_ids_cancellable(&req.token_ids, sampling, &mut emit, &move || {
+                    closed.is_closed()
+                });
             // Free the single-sequence slot before the final chunk: the
             // gateway releases its permit on `done`, and a request it routes
             // here right after must find the worker idle.

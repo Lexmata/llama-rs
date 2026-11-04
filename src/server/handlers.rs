@@ -36,43 +36,45 @@ use super::types::*;
 fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSampler {
     GrammarSampler::new(
         Grammar::Json(JsonGrammar::any()),
-        grammar_vocab_for(tokenizer, vocab_size),
+        tokenizer.grammar_vocab(vocab_size),
     )
 }
 
-/// The decoded grammar vocabulary (one [`Tokenizer::grammar_piece`] per id).
-fn grammar_vocab_for(tokenizer: &Tokenizer, vocab_size: usize) -> Arc<[String]> {
-    (0..vocab_size as u32)
-        .map(|id| tokenizer.grammar_piece(id))
-        .collect::<Vec<String>>()
-        .into()
-}
-
 /// [`json_grammar_sampler`] over `state`'s cached grammar vocabulary: built
-/// once per loaded tokenizer (keyed by its `Arc` and the vocab size, so a
-/// hot-swap rebuilds it) instead of decoding the whole vocabulary on every
-/// tools request.
-fn cached_json_grammar_sampler(
+/// once per loaded tokenizer (keyed by its `Arc` and the vocab size, and
+/// cleared on a hot-swap) instead of decoding the whole vocabulary on every
+/// tools request. The build runs off the async runtime, with the cache lock
+/// held only to read or store the `Arc` (two first requests may both build;
+/// the results are identical).
+async fn cached_json_grammar_sampler(
     state: &AppState,
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
-) -> GrammarSampler {
+) -> Result<GrammarSampler, tokio::task::JoinError> {
     let key = (Arc::as_ptr(tokenizer) as usize, vocab_size);
-    let vocab = {
-        let mut cache = state
+    let lock = || {
+        state
             .grammar_vocab
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cache.as_ref() {
-            Some((k, v)) if *k == key => v.clone(),
-            _ => {
-                let v = grammar_vocab_for(tokenizer, vocab_size);
-                *cache = Some((key, v.clone()));
-                v
-            }
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    let cached = match lock().as_ref() {
+        Some((k, v)) if *k == key => Some(v.clone()),
+        _ => None,
+    };
+    let vocab = match cached {
+        Some(v) => v,
+        None => {
+            let tok = Arc::clone(tokenizer);
+            let v = tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?;
+            *lock() = Some((key, v.clone()));
+            v
         }
     };
-    GrammarSampler::new(Grammar::Json(JsonGrammar::any()), vocab)
+    Ok(GrammarSampler::new(
+        Grammar::Json(JsonGrammar::any()),
+        vocab,
+    ))
 }
 
 // =============================================================================
@@ -525,6 +527,16 @@ pub async fn embeddings(
         // The exact tokens embedded, so usage matches the work done.
         let tokens = match extractor.tokenize(&tokenizer, text) {
             Ok(t) => t,
+            // A max_length the template alone fills is the server's
+            // configuration, not the client's input.
+            Err(e @ crate::model::embeddings::EmbeddingError::MaxLengthTooSmall { .. }) => {
+                tracing::error!("embedding configuration error: {e}");
+                let error = ErrorResponse::new(
+                    "the server's embedding configuration cannot embed any input".to_string(),
+                    "server_error",
+                );
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+            }
             Err(e) => {
                 let error = ErrorResponse::new(
                     format!("Tokenization failed: {}", e),
@@ -1143,11 +1155,7 @@ async fn generate_response(
 
     // Optional grammar sampler for structured JSON output
     let mut grammar_sampler = if use_json_grammar {
-        Some(cached_json_grammar_sampler(
-            state,
-            &tokenizer,
-            config.vocab_size,
-        ))
+        Some(cached_json_grammar_sampler(state, &tokenizer, config.vocab_size).await?)
     } else {
         None
     };
@@ -1328,14 +1336,12 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
 }
 
 /// `Some(message)` when a `prompt_len`-token prompt does not fit a
-/// `max_seq_len` context with room for at least one generated token.
+/// `max_seq_len` context with room for at least one generated token (the
+/// engine's [`crate::engine::check_prompt_fits`] rule and message).
 fn prompt_overflow(prompt_len: usize, max_seq_len: usize) -> Option<String> {
-    (prompt_len >= max_seq_len).then(|| {
-        format!(
-            "the prompt is {prompt_len} tokens, which does not fit the {max_seq_len}-token \
-             context with room to generate"
-        )
-    })
+    crate::engine::check_prompt_fits(prompt_len, max_seq_len)
+        .err()
+        .map(|e| e.to_string())
 }
 
 /// The data of a mid-stream error event: the OpenAI error envelope, so a
@@ -1486,8 +1492,18 @@ async fn stream_chat_completion(
 
     // Optional JSON grammar for tool calling (mirrors `generate_response`),
     // over the state's cached grammar vocabulary.
-    let grammar: Option<GrammarSampler> =
-        has_tools.then(|| cached_json_grammar_sampler(&state, &tokenizer, vocab_size));
+    let grammar: Option<GrammarSampler> = if has_tools {
+        match cached_json_grammar_sampler(&state, &tokenizer, vocab_size).await {
+            Ok(g) => Some(g),
+            Err(e) => {
+                let error =
+                    ErrorResponse::new(format!("grammar setup failed: {e}"), "server_error");
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
+            }
+        }
+    } else {
+        None
+    };
 
     // Bounded channel applies backpressure: the worker's `blocking_send` parks
     // when the client is slow, so generation cannot outrun consumption.

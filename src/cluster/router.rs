@@ -171,9 +171,18 @@ impl Router {
         if cfg.seeds.is_empty() {
             return Err(ClusterError::Config(ConfigError::NoSeeds));
         }
-        let peers: Vec<Arc<dyn PeerTransport>> = cfg
-            .seeds
-            .iter()
+        // One slot per distinct worker: a seed listed twice is one
+        // single-sequence replica, never two concurrent slots on it.
+        let mut seeds: Vec<&String> = Vec::with_capacity(cfg.seeds.len());
+        for seed in &cfg.seeds {
+            if seeds.contains(&seed) {
+                tracing::warn!("cluster seed {seed} is listed more than once; using it once");
+            } else {
+                seeds.push(seed);
+            }
+        }
+        let peers: Vec<Arc<dyn PeerTransport>> = seeds
+            .into_iter()
             .map(|addr| GrpcTransport::connect(addr).map(|t| Arc::new(t) as Arc<dyn PeerTransport>))
             .collect::<Result<_, _>>()?;
         let slots = peers.iter().map(|_| Arc::new(Semaphore::new(1))).collect();
@@ -352,38 +361,39 @@ impl Router {
                 }
             }
 
-            // Release the peer before anything that can wait on the client.
-            // A peer this task stopped reading early is cancelled by dropping
-            // its stream, but notices only at its next token (possibly after
-            // a long prefill): its slot is held until it reports idle, so the
-            // next request routed here is not refused as busy.
+            // Dropping the stream cancels a peer this task stopped reading
+            // early (it notices at its next forward step).
             drop(stream);
+
+            // The reply is complete: finish it for the client first, so the
+            // response never waits on the peer winding down.
+            if !hung_up {
+                if let Some(e) = failure {
+                    let _ = tx.send(Err(e)).await;
+                } else {
+                    // Held-back text and a character the stream ended inside
+                    // (as U+FFFD); nothing after a stop sequence.
+                    if let Some(rest) = render.finish(&stop_refs) {
+                        let _ = send(rest, &mut first).await;
+                    }
+                    let _ = tx
+                        .send(Ok(ChatEvent::Done {
+                            finish_reason,
+                            prompt_tokens: prompt_len,
+                            completion_tokens,
+                        }))
+                        .await;
+                }
+            }
+            drop(tx);
+
+            // Only then release the peer's slot: a peer still winding down is
+            // held until it reports idle, so the next request routed here is
+            // not refused as busy.
             if !peer_finished {
                 wait_until_idle(&*peer).await;
             }
             drop(permit);
-
-            if hung_up {
-                return;
-            }
-            if let Some(e) = failure {
-                let _ = tx.send(Err(e)).await;
-                return;
-            }
-
-            // Held-back text and a character the stream ended inside (as
-            // U+FFFD); nothing after a stop sequence.
-            if let Some(rest) = render.finish(&stop_refs) {
-                let _ = send(rest, &mut first).await;
-            }
-
-            let _ = tx
-                .send(Ok(ChatEvent::Done {
-                    finish_reason,
-                    prompt_tokens: prompt_len,
-                    completion_tokens,
-                }))
-                .await;
         });
 
         Ok(ChatStream { rx })
@@ -848,6 +858,19 @@ mod tests {
             .unwrap();
         assert_eq!(free(&slots), vec![0, 0, 0], "peer 2 re-taken");
         drop((h0, got));
+    }
+
+    /// A seed listed twice is one worker: one slot, not two concurrent ones.
+    #[test]
+    fn duplicate_seeds_are_used_once() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let mut cfg = seed_cfg("127.0.0.1:1");
+        cfg.seeds.push("127.0.0.1:1".to_string());
+        let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
+        assert_eq!(router.peers.len(), 1);
+        assert_eq!(router.slots.len(), 1);
     }
 
     #[test]

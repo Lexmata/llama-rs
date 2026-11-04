@@ -441,12 +441,12 @@ struct JevRunOptions<'a> {
     use_gpu: bool,
 }
 
-/// Serve the Jev `SystemOne` endpoint. The model loads (downloading on first
-/// use) before the listener binds; each milestone is printed to stderr so a
-/// multi-minute first start is visible at the default log level.
+/// Serve the Jev `SystemOne` endpoint through the library's one startup
+/// sequence ([`llama_rs::server::jev::run_jev_server_with`]), with download
+/// progress shown.
 #[allow(clippy::field_reassign_with_default)]
 fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_rs::server::jev::{jev_load_options, load_jev_state, resolve_jev_addr, serve_jev_at};
+    use llama_rs::server::jev::run_jev_server_with;
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -458,40 +458,7 @@ fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     server_config.jev_max_queue_depth = Some(o.max_waiting);
     server_config.use_gpu = o.use_gpu;
     server_config.jev = Some(o.source.clone());
-    let mut opts = jev_load_options(&server_config);
-    opts.show_progress = true;
-
-    let local = std::path::Path::new(&o.source).is_dir();
-    tracing::info!(target: STARTUP,
-        "Jev: loading {}{} on {} (requested context {})",
-        o.source,
-        if local {
-            ""
-        } else {
-            " (downloading from Hugging Face unless cached)"
-        },
-        if o.use_gpu { "GPU" } else { "CPU" },
-        opts.max_seq_len
-    );
-    let start = std::time::Instant::now();
-    rt.block_on(async {
-        // Resolve --host before the (long) load so a typo fails at once.
-        let addr = resolve_jev_addr(&server_config).await?;
-        let state = load_jev_state(o.source, opts, o.max_waiting).await?;
-        tracing::info!(target: STARTUP,
-            "Jev: model {} loaded in {:.1}s",
-            state.model_id,
-            start.elapsed().as_secs_f64()
-        );
-        serve_jev_at(state, addr, |addr| {
-            tracing::info!(target: STARTUP,
-                "Jev: listening on http://{addr} (POST /v1/systemone, GET /health; \
-                 up to {} queued requests)",
-                o.max_waiting
-            );
-        })
-        .await
-    })
+    rt.block_on(run_jev_server_with(o.source, &server_config, true))
 }
 
 /// Resolve the RAG database URL by precedence: `--rag-database-url` flag,

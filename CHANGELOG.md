@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cluster: the gateway finishes the client's reply (tail and `Done`) before waiting for a peer it stopped reading early to go idle, and a seed listed twice is used once (one slot per distinct worker). The worker cancels at the source: `Engine::generate_ids_cancellable` (new) stops between decode steps and prefill chunks once the gateway drops the stream (new `EngineError::Cancelled`).
+- One builder for the grammar vocabulary (`Tokenizer::grammar_vocab`), used by `Engine` and the OpenAI server; the server builds its cached copy off the async runtime. One prompt-fit rule (`engine::check_prompt_fits`) for the engine, the server and the cluster worker.
+- One Jev startup sequence: `llama-rs-server --jev` runs the library's new `server::jev::run_jev_server_with` (address resolved before the load, milestones on the startup log target), as `run_jev_server` does.
+- `/v1/systemone` refuses a key duplicated anywhere inside `state` (the raw state is what the model sees), not only at the top level.
+- `/v1/embeddings` answers an embedding `max_length` the template alone fills with a `500` (server configuration), not a client `400`.
+
 - Cluster gateway: on any early stop (a stop sequence, an end id, an undecodable token, a hung-up client) the peer's slot is released only after the peer reports idle; a prompt that cannot be tokenized is a `400` (`Kind::TokenizationFailed`), and the prompt is encoded off the async runtime.
 - `Engine::generate` and `Engine::generate_ids` refuse a prompt that leaves no room to generate with the new `EngineError::PromptTooLong` instead of returning an empty result.
 - OpenAI handlers: the non-streaming path encodes off the async runtime and answers an untokenizable prompt with `400`; a streaming grammar dead end is an `invalid_request_error` event (as on the other paths); the tools JSON grammar's decoded vocabulary is cached per loaded tokenizer instead of rebuilt per request.

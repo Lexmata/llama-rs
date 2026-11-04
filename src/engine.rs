@@ -56,6 +56,10 @@ pub enum EngineError {
     #[error("Grammar error: {0}")]
     Grammar(GrammarError),
 
+    /// The caller cancelled generation (its consumer went away).
+    #[error("generation cancelled")]
+    Cancelled,
+
     /// The prompt leaves no room in the context to generate.
     #[error(
         "the prompt is {prompt} tokens, which does not fit the {context}-token context with room to generate"
@@ -64,6 +68,20 @@ pub enum EngineError {
 
     #[error("Engine error: {0}")]
     Other(String),
+}
+
+/// The one prompt-fit rule (the engine, the OpenAI server and the cluster
+/// worker all apply it): a `prompt_len`-token prompt must leave room in a
+/// `context`-token window for at least one generated token, else
+/// [`EngineError::PromptTooLong`].
+pub fn check_prompt_fits(prompt_len: usize, context: usize) -> Result<(), EngineError> {
+    if prompt_len >= context {
+        return Err(EngineError::PromptTooLong {
+            prompt: prompt_len,
+            context,
+        });
+    }
+    Ok(())
 }
 
 /// Why a request's grammar cannot be served (see [`EngineError::Grammar`]).
@@ -101,6 +119,19 @@ fn forward_prefill(
     ctx: &mut InferenceContext,
     chunk: usize,
 ) -> Result<crate::tensor::Tensor, EngineError> {
+    forward_prefill_cancellable(model, tokens, ctx, chunk, &|| false)
+}
+
+/// [`forward_prefill`] that checks `cancelled` before each chunk and stops
+/// with [`EngineError::Cancelled`], so an abandoned long prefill ends at
+/// the next chunk boundary rather than running to completion.
+fn forward_prefill_cancellable(
+    model: &dyn Model,
+    tokens: &[u32],
+    ctx: &mut InferenceContext,
+    chunk: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<crate::tensor::Tensor, EngineError> {
     let chunk = if model.architecture() == Architecture::Qwen4Exp {
         chunk.max(1)
     } else {
@@ -108,6 +139,9 @@ fn forward_prefill(
     };
     let mut logits = None;
     for part in tokens.chunks(chunk) {
+        if cancelled() {
+            return Err(EngineError::Cancelled);
+        }
         logits = Some(model.forward(part, ctx)?);
     }
     logits.ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
@@ -829,6 +863,9 @@ struct DecodePolicy<'a> {
     /// recorder, so it sees the same byte-safe text the server paths do
     /// (never a lossy one-token decode).
     grammar_bytes: &'a mut Vec<u8>,
+    /// Whether the consumer has gone away; checked before each step and
+    /// between prefill chunks, so an abandoned run stops promptly.
+    cancelled: &'a dyn Fn() -> bool,
 }
 
 // ============================================================================
@@ -3046,20 +3083,9 @@ impl Engine {
     fn grammar_vocab(&self) -> Arc<[String]> {
         self.grammar_vocab
             .get_or_init(|| {
-                // The decoded piece, as `decode_step` records it (raw stored
-                // pieces such as `Ġ`/`Ċ`/`<0x0A>` would make the mask and the
-                // validator disagree); an id past the tokenizer gets an empty
-                // piece, which no grammar admits.
-                (0..self.config.vocab_size as u32)
-                    .map(|id| {
-                        if (id as usize) < self.tokenizer.vocab_size {
-                            self.tokenizer.grammar_piece(id)
-                        } else {
-                            String::new()
-                        }
-                    })
-                    .collect::<Vec<String>>()
-                    .into()
+                // The shared builder (`Tokenizer::grammar_vocab`): decoded
+                // pieces as `decode_step` records them, padded ids empty.
+                self.tokenizer.grammar_vocab(self.config.vocab_size)
             })
             .clone()
     }
@@ -3097,7 +3123,20 @@ impl Engine {
         } else {
             &tokens[tokens.len() - 1..]
         };
-        let mut logits = forward_prefill(self.model.as_ref(), input_tokens, ctx, PREFILL_CHUNK)?;
+        if (policy.cancelled)() {
+            return Ok(Some(StopReason::Callback));
+        }
+        let mut logits = match forward_prefill_cancellable(
+            self.model.as_ref(),
+            input_tokens,
+            ctx,
+            PREFILL_CHUNK,
+            policy.cancelled,
+        ) {
+            Ok(logits) => logits,
+            Err(EngineError::Cancelled) => return Ok(Some(StopReason::Callback)),
+            Err(e) => return Err(e),
+        };
 
         // Mask in place: `apply_mask_into` reuses `mask_scratch`, and mutating
         // the sampled tensor avoids the per-token `to_vec` + rebuild the
@@ -3143,16 +3182,9 @@ impl Engine {
         Ok(None)
     }
 
-    /// [`EngineError::PromptTooLong`] when a `prompt_len`-token prompt
-    /// leaves no room in the context for a generated token.
+    /// [`check_prompt_fits`] against this engine's context.
     fn check_prompt_fits(&self, prompt_len: usize) -> Result<(), EngineError> {
-        if prompt_len >= self.config.max_seq_len {
-            return Err(EngineError::PromptTooLong {
-                prompt: prompt_len,
-                context: self.config.max_seq_len,
-            });
-        }
-        Ok(())
+        check_prompt_fits(prompt_len, self.config.max_seq_len)
     }
 
     /// Returns the generated text (not including the prompt).
@@ -3273,6 +3305,7 @@ impl Engine {
                 DecodePolicy {
                     stop_token_ids: &[],
                     grammar_bytes: &mut grammar_bytes,
+                    cancelled: &|| false,
                     on_token: &mut |next_token| match render.push(
                         &self.tokenizer,
                         next_token,
@@ -3322,7 +3355,22 @@ impl Engine {
         &self,
         tokens: &[u32],
         sampling: SamplingParams,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<StopReason, EngineError> {
+        self.generate_ids_cancellable(tokens, sampling, on_token, &|| false)
+    }
+
+    /// [`Self::generate_ids`] that also stops (with
+    /// [`StopReason::Callback`]) once `cancelled` returns true, checked
+    /// before each decode step and between prefill chunks, so a consumer
+    /// that went away ends the run promptly even mid-prefill, not only at
+    /// the next emitted token.
+    pub fn generate_ids_cancellable(
+        &self,
+        tokens: &[u32],
+        sampling: SamplingParams,
         mut on_token: impl FnMut(u32) -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<StopReason, EngineError> {
         if tokens.is_empty() {
             return Err(EngineError::Other(
@@ -3385,6 +3433,7 @@ impl Engine {
                     stop_token_ids: &sampling.stop_token_ids,
                     on_token: &mut on_token,
                     grammar_bytes: &mut grammar_bytes,
+                    cancelled,
                 },
             )? {
                 reason = stop;
@@ -6013,6 +6062,26 @@ mod tests {
             .unwrap();
         assert_eq!(got, vec![5, 5, 5]);
         assert_eq!(reason, StopReason::MaxTokens);
+    }
+
+    /// A cancelled run stops before any work: no token, `Callback`.
+    #[test]
+    fn generate_ids_cancellable_stops_when_cancelled() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let mut got = Vec::new();
+        let reason = engine
+            .generate_ids_cancellable(
+                &[1, 2, 3],
+                SamplingParams::greedy(4),
+                |id| {
+                    got.push(id);
+                    true
+                },
+                &|| true,
+            )
+            .unwrap();
+        assert_eq!(reason, StopReason::Callback);
+        assert!(got.is_empty());
     }
 
     /// The reserved JSON marker selects the structural-JSON grammar rather

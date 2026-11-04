@@ -392,17 +392,53 @@ pub async fn run_jev_server(
     source: String,
     config: &ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // A bad --host fails before the load, not after it.
+    run_jev_server_with(source, config, false).await
+}
+
+/// [`run_jev_server`] with per-file download progress optionally shown. The
+/// one Jev startup sequence (the `llama-rs-server --jev` binary uses it too):
+/// resolve `--host` before the long load so a bad address fails at once,
+/// load, then bind and serve; each milestone is logged on the
+/// [`crate::logging::STARTUP_TARGET`], which the default filter shows.
+pub async fn run_jev_server_with(
+    source: String,
+    config: &ServerConfig,
+    show_progress: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use crate::logging::STARTUP_TARGET;
     let addr = resolve_jev_addr(config).await?;
-    tracing::info!("Loading Jev model from {source}");
-    let start = Instant::now();
-    let state = load_jev_state(source, jev_load_options(config), jev_queue_depth(config)).await?;
+    let mut opts = jev_load_options(config);
+    opts.show_progress = show_progress;
+    let max_waiting = jev_queue_depth(config);
+    let local = std::path::Path::new(&source).is_dir();
     tracing::info!(
-        "Jev model ready: {} ({:.1}s)",
+        target: STARTUP_TARGET,
+        "Jev: loading {}{} on {} (requested context {})",
+        source,
+        if local {
+            ""
+        } else {
+            " (downloading from Hugging Face unless cached)"
+        },
+        if config.use_gpu { "GPU" } else { "CPU" },
+        opts.max_seq_len
+    );
+    let start = Instant::now();
+    let state = load_jev_state(source, opts, max_waiting).await?;
+    tracing::info!(
+        target: STARTUP_TARGET,
+        "Jev: model {} loaded in {:.1}s",
         state.model_id,
         start.elapsed().as_secs_f64()
     );
-    serve_jev_at(state, addr, |_| {}).await
+    serve_jev_at(state, addr, |addr| {
+        tracing::info!(
+            target: STARTUP_TARGET,
+            "Jev: listening on http://{addr} (POST /v1/systemone, GET /health; up to \
+             {max_waiting} queued requests)"
+        );
+    })
+    .await
 }
 
 #[cfg(test)]

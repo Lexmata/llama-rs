@@ -279,6 +279,32 @@ impl RawEntries {
     }
 }
 
+/// The path (`state.a.b`, `state.items[2].k`) of the first key duplicated
+/// anywhere inside the JSON value `raw`, which is rendered into the prompt
+/// verbatim: a model must never see an object the request's own validation
+/// (which keeps only the last duplicate) measured differently.
+fn nested_duplicate(raw: &str, path: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        let entries = RawEntries::parse(raw)?;
+        if let Some(key) = entries.duplicate() {
+            return Some(format!("{path}.{key}"));
+        }
+        return entries
+            .0
+            .iter()
+            .find_map(|(k, v)| nested_duplicate(v.get(), &format!("{path}.{k}")));
+    }
+    if trimmed.starts_with('[') {
+        let items: Vec<Box<RawValue>> = serde_json::from_str(raw).ok()?;
+        return items
+            .iter()
+            .enumerate()
+            .find_map(|(i, v)| nested_duplicate(v.get(), &format!("{path}[{i}]")));
+    }
+    None
+}
+
 /// Parse and validate a request body, enforcing all limits.
 ///
 /// The body is parsed once into its raw top-level members; each field is
@@ -303,6 +329,11 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
         .ok_or_else(|| rerr("state is required", "state"))?;
     let state: Value = serde_json::from_str(state_raw.get())
         .map_err(|e| rerr(format!("invalid state: {e}"), "state"))?;
+    // The raw state text is what the model sees: an object duplicated
+    // anywhere in it is ambiguous, so it is refused like the top level.
+    if let Some(path) = nested_duplicate(state_raw.get(), "state") {
+        return Err(rerr(format!("duplicate key '{path}'"), path));
+    }
     let state_empty = match &state {
         Value::String(s) => s.trim().is_empty(),
         Value::Object(m) => m.is_empty(),
@@ -474,6 +505,25 @@ pub fn error_body(message: &str, error_type: &str, param: Option<&str>) -> Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A duplicate key nested anywhere in `state` is a 400, like one at the
+    /// top level (the model would otherwise see an object the size limit
+    /// measured differently).
+    #[test]
+    fn rejects_duplicate_keys_nested_in_state() {
+        let q = r#""questions":{"q":{"type":"noul","instructions":"ok?"}}"#;
+        for (state, path) in [
+            (r#"{"a":1,"a":2}"#, "state.a"),
+            (r#"{"x":{"b":1,"b":2}}"#, "state.x.b"),
+            (r#"{"items":[{"k":1},{"k":2,"k":3}]}"#, "state.items[1].k"),
+        ] {
+            let body = format!(r#"{{"state":{state},{q}}}"#);
+            let e = parse_request(body.as_bytes()).expect_err(state);
+            assert_eq!(e.param.as_deref(), Some(path), "{state}");
+        }
+        let ok = format!(r#"{{"state":{{"a":{{"b":1}},"c":[{{"b":2}}]}},{q}}}"#);
+        parse_request(ok.as_bytes()).expect("distinct keys are fine");
+    }
 
     fn err(body: Value) -> RequestError {
         parse_request(body.to_string().as_bytes()).expect_err("expected Err")

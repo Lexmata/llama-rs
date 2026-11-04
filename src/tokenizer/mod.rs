@@ -1785,6 +1785,24 @@ impl Tokenizer {
         }
     }
 
+    /// The decoded grammar vocabulary for a model with `vocab_size` logits:
+    /// [`Self::grammar_piece`] for every tokenizer id, and an empty piece
+    /// (never admissible) for a padded id past the tokenizer. The one
+    /// builder both `Engine` and the OpenAI server use, so their grammar
+    /// masks cannot drift. CPU work proportional to the vocabulary.
+    pub(crate) fn grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
+        (0..vocab_size as u32)
+            .map(|id| {
+                if (id as usize) < self.vocab_size {
+                    self.grammar_piece(id)
+                } else {
+                    String::new()
+                }
+            })
+            .collect::<Vec<String>>()
+            .into()
+    }
+
     /// Get token ID by string
     pub fn get_token_id(&self, token: &str) -> Option<u32> {
         self.token_to_id.get(token).copied()
