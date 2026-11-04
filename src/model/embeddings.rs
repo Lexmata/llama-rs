@@ -100,6 +100,18 @@ impl EmbeddingExtractor {
         }
     }
 
+    /// The tokens an embedding of `text` is computed from: the tokenizer's
+    /// own special-token template (BERT's `[CLS] $A [SEP]`, which CLS/mean
+    /// pooling is trained on), or the bare text without a template (no BOS).
+    /// Callers that report token usage count these.
+    pub fn tokenize(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, EmbeddingError> {
+        if tokenizer.has_post_processor_template() {
+            Ok(tokenizer.encode_with_template(text)?)
+        } else {
+            Ok(tokenizer.encode(text, false)?)
+        }
+    }
+
     /// Extract embedding for a single text
     pub fn embed_text(
         &self,
@@ -108,17 +120,19 @@ impl EmbeddingExtractor {
         ctx: &mut InferenceContext,
         text: &str,
     ) -> Result<Vec<f32>, EmbeddingError> {
-        // Tokenize with the tokenizer's own special-token template (BERT's
-        // `[CLS] $A [SEP]`, which CLS/mean pooling is trained on); without a
-        // template, no BOS is added.
-        let tokens = if tokenizer.has_post_processor_template() {
-            tokenizer.encode_with_template(text)?
-        } else {
-            tokenizer.encode(text, false)?
-        };
+        let tokens = Self::tokenize(tokenizer, text)?;
+        self.embed_tokens(model, ctx, &tokens)
+    }
 
+    /// Embed already-tokenized input (see [`Self::tokenize`]).
+    pub fn embed_tokens(
+        &self,
+        model: &dyn Model,
+        ctx: &mut InferenceContext,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, EmbeddingError> {
         // Truncate if needed
-        let tokens = self.truncate_tokens(&tokens);
+        let tokens = self.truncate_tokens(tokens);
 
         // Get embeddings for all tokens
         let embeddings = self.get_token_embeddings(model, ctx, &tokens)?;

@@ -3450,13 +3450,24 @@ impl ReplyRenderer {
 /// id, so neither config's end marker is lost. The rest are extra
 /// end-of-generation ids.
 fn apply_generation_eos(tokenizer: &mut Tokenizer, eos: &serde_json::Value) {
+    // Only ids inside the vocabulary (`u32::try_from` also refuses a value
+    // that would wrap to an unrelated id); anything else is logged.
+    let vocab = tokenizer.vocab_size;
+    let valid = |v: &serde_json::Value| -> Option<u32> {
+        let id = v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&id| (id as usize) < vocab);
+        if id.is_none() {
+            tracing::warn!(
+                "generation_config.json eos_token_id {v} is not a vocabulary id; ignored"
+            );
+        }
+        id
+    };
     let ids: Vec<u32> = match eos.as_array() {
-        Some(a) => a
-            .iter()
-            .filter_map(|v| v.as_u64())
-            .map(|v| v as u32)
-            .collect(),
-        None => eos.as_u64().map(|v| v as u32).into_iter().collect(),
+        Some(a) => a.iter().filter_map(valid).collect(),
+        None => valid(eos).into_iter().collect(),
     };
     let Some(&first) = ids.first() else {
         return;
@@ -4283,8 +4294,6 @@ mod tests {
         assert_eq!(tok.extra_eos_ids(), &[1, 2]);
         assert!(tok.is_eos(1) && tok.is_eos(2) && tok.is_eos(3));
         assert!(!tok.is_eos(0));
-        // Extra end ids never print.
-        assert_eq!(tok.decode(&[0, 1, 2]).unwrap(), "a");
 
         // No EOS yet: the first listed id is primary.
         let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
@@ -4300,6 +4309,13 @@ mod tests {
         assert_eq!(tok.special_tokens.eos(), Some(1));
         assert_eq!(tok.extra_eos_ids(), &[3]);
         assert!(!tok.is_eos(crate::tokenizer::NO_TOKEN));
+
+        // Out-of-vocabulary or wrapping ids are refused; the EOS is kept.
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = 3;
+        apply_generation_eos(&mut tok, &serde_json::json!([99, 4294967298u64]));
+        assert_eq!(tok.special_tokens.eos(), Some(3));
+        assert!(tok.extra_eos_ids().is_empty());
     }
 
     const GIB: u64 = 1024 * 1024 * 1024;

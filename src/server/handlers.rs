@@ -479,7 +479,8 @@ pub async fn embeddings(
     let mut total_prompt_tokens = 0usize;
 
     for (i, text) in texts.iter().enumerate() {
-        let tokens = match tokenizer.encode(text, true) {
+        // The exact tokens embedded, so usage matches the work done.
+        let tokens = match EmbeddingExtractor::tokenize(&tokenizer, text) {
             Ok(t) => t,
             Err(e) => {
                 let error = ErrorResponse::new(
@@ -493,7 +494,7 @@ pub async fn embeddings(
 
         // One sequence per text, released as soon as its embedding is out.
         let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-        match extractor.embed_text(model.as_ref(), &tokenizer, &mut ctx, text) {
+        match extractor.embed_tokens(model.as_ref(), &mut ctx, &tokens) {
             Ok(embedding) => {
                 results.push(EmbeddingData {
                     object: "embedding".to_string(),

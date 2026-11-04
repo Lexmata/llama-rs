@@ -616,6 +616,63 @@ mod tokenizer_tests {
         assert_eq!(restored.special_tokens.eos(), None);
     }
 
+    /// A removed BOS/EOS stays removed through export even when `<s>`/`</s>`
+    /// are declared special (control-typed): only a legacy `"llama"` file
+    /// falls back to them, and export never writes that model name.
+    #[test]
+    fn removed_bos_eos_with_control_markers_survive_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": [
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ]
+        }"#;
+        let mut src = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(src.special_tokens.bos(), Some(1), "fixture names <s>");
+        src.special_tokens.bos_token_id = crate::tokenizer::NO_TOKEN;
+        src.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
+        let kv = src.to_gguf_metadata();
+        assert!(kv.iter().any(|(k, v)| k == "tokenizer.ggml.add_bos_token"
+            && matches!(v, crate::gguf::MetadataValue::Bool(b) if *b == src.default_add_bos())));
+        let (_dir, path) = write_gguf_with(kv);
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.bos(), None);
+        assert_eq!(restored.special_tokens.eos(), None);
+    }
+
+    /// A legacy LLaMA SentencePiece GGUF that omits the id keys still finds
+    /// its control-typed `<s>`/`</s>`.
+    #[test]
+    fn legacy_llama_gguf_without_id_keys_finds_its_markers() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": [
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ]
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        let kv: Vec<_> = src
+            .to_gguf_metadata()
+            .into_iter()
+            .filter(|(k, _)| {
+                k != "tokenizer.ggml.bos_token_id" && k != "tokenizer.ggml.eos_token_id"
+            })
+            .map(|(k, v)| {
+                if k == "tokenizer.ggml.model" {
+                    (k, crate::gguf::MetadataValue::String("llama".to_string()))
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let (_dir, path) = write_gguf_with(kv);
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.bos(), Some(1));
+        assert_eq!(restored.special_tokens.eos(), Some(2));
+    }
+
     /// Merge priority is carried by ARRAY ORDER, and the internal store is a
     /// HashMap keyed by pair, so the emitter has to sort. Assert the emitted
     /// sequence equals the source order directly.
