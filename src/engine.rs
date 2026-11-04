@@ -1807,10 +1807,21 @@ impl Engine {
                 && let Ok(gen_cfg) = serde_json::from_str::<serde_json::Value>(&gen_str)
                 && let Some(eos) = gen_cfg.get("eos_token_id")
             {
+                // The engine stops on a single EOS id; an array names several
+                // (e.g. end-of-text and end-of-turn). The first is used and
+                // the rest are reported so a stop pattern can cover them.
                 let id = eos
                     .as_u64()
                     .or_else(|| eos.as_array()?.first()?.as_u64())
                     .map(|v| v as u32);
+                if let Some(rest) = eos.as_array().filter(|a| a.len() > 1) {
+                    let ignored: Vec<_> = rest[1..].iter().filter_map(|v| v.as_u64()).collect();
+                    tracing::warn!(
+                        "generation_config.json names several EOS ids; stopping on the first \
+                         ({:?}) only, ignoring {ignored:?} (add a stop pattern for them)",
+                        id
+                    );
+                }
                 if let Some(id) = id {
                     tracing::info!("Generation EOS from generation_config.json: {id}");
                     tokenizer.special_tokens.eos_token_id = id;

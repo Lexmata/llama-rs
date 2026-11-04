@@ -247,9 +247,17 @@ impl Tensor {
             return Ok(&[]);
         }
         let data = self.data();
-        // SAFETY: dtype checked above pins the element layout to `T`, and
+        // A byte buffer (e.g. a view into a memory-mapped file at an odd
+        // offset) need not be aligned for `T`; refuse rather than build a
+        // misaligned slice.
+        if data.as_ptr().align_offset(std::mem::align_of::<T>()) != 0 {
+            return Err(TensorError::Misaligned {
+                align: std::mem::align_of::<T>(),
+            });
+        }
+        // SAFETY: dtype checked above pins the element layout to `T`,
         // contiguity guarantees the byte span covers exactly `numel`
-        // elements.
+        // elements, and the pointer is aligned for `T` (checked above).
         let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, self.numel()) };
         Ok(slice)
     }
@@ -284,7 +292,13 @@ impl Tensor {
             return Ok(&mut []);
         }
         let data = self.data_mut().ok_or(TensorError::NotContiguous)?;
-        // SAFETY: We verified dtype is F32 and data is contiguous
+        if data.as_ptr().align_offset(std::mem::align_of::<f32>()) != 0 {
+            return Err(TensorError::Misaligned {
+                align: std::mem::align_of::<f32>(),
+            });
+        }
+        // SAFETY: We verified dtype is F32, data is contiguous and the
+        // pointer is aligned for f32
         let f32_slice =
             unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, numel) };
         Ok(f32_slice)
@@ -375,6 +389,24 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view at an odd byte offset is not f32-aligned: the typed
+    /// accessors refuse it instead of building a misaligned slice.
+    #[test]
+    fn misaligned_view_is_refused() {
+        let storage = TensorStorage::owned(vec![0u8; 9]);
+        // SAFETY: 1 + 2*4 bytes fit the 9-byte storage.
+        let t = unsafe { Tensor::from_storage(storage, vec![2], DType::F32, 1) }.unwrap();
+        assert!(matches!(
+            t.as_f32(),
+            Err(TensorError::Misaligned { align: 4 })
+        ));
+        let mut t = t;
+        assert!(matches!(
+            t.as_f32_mut(),
+            Err(TensorError::Misaligned { align: 4 }) | Err(TensorError::NotContiguous)
+        ));
+    }
 
     #[test]
     fn test_compute_strides() {

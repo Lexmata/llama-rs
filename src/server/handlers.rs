@@ -1144,9 +1144,10 @@ async fn generate_response(
     let mut finish_reason = "length";
 
     for _ in 0..max_tokens {
-        let last_token = *all_tokens
+        let last_token = all_tokens
             .last()
-            .unwrap_or(&tokenizer.special_tokens.seed_token());
+            .copied()
+            .unwrap_or_else(|| tokenizer.special_tokens.seed_token());
 
         let logits = model.forward(&[last_token], &mut ctx)?;
 

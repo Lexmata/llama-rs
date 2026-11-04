@@ -721,17 +721,19 @@ impl Tokenizer {
         merges
     }
 
-    /// Load special tokens from GGUF
+    /// Load special tokens from GGUF. A missing id key means the model has
+    /// no such token ([`NO_TOKEN`]), which is also what GGUF export writes
+    /// for one (it omits the key), so the state round-trips.
     fn load_special_tokens(gguf: &GgufFile) -> SpecialTokens {
         SpecialTokens {
             bos_token_id: gguf
                 .data
                 .get_u32("tokenizer.ggml.bos_token_id")
-                .unwrap_or(1),
+                .unwrap_or(NO_TOKEN),
             eos_token_id: gguf
                 .data
                 .get_u32("tokenizer.ggml.eos_token_id")
-                .unwrap_or(2),
+                .unwrap_or(NO_TOKEN),
             pad_token_id: gguf.data.get_u32("tokenizer.ggml.padding_token_id"),
             unk_token_id: gguf.data.get_u32("tokenizer.ggml.unknown_token_id"),
         }
@@ -1478,6 +1480,14 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// Mark `id` as a control token (a BOS/EOS named by a config file), so
+    /// its literal text is never emitted.
+    fn mark_control(&mut self, id: u32) {
+        if let Some(t) = self.token_types.get_mut(id as usize) {
+            *t = TokenType::Control;
+        }
+    }
+
     /// Get token string by ID
     pub fn get_token(&self, id: u32) -> Option<&str> {
         self.id_to_token.get(id as usize).map(|s| s.as_str())
@@ -1566,15 +1576,36 @@ impl Tokenizer {
                         .map(str::to_string)
                         .or_else(|| v.get("content")?.as_str().map(str::to_string))
                 };
-                if let Some(bos) = config.get("bos_token").and_then(token_content)
-                    && let Some(&id) = tok.token_to_id.get(&bos)
-                {
-                    tok.special_tokens.bos_token_id = id;
+                match config.get("bos_token") {
+                    // `"bos_token": null`: the model has no BOS.
+                    Some(serde_json::Value::Null) => {
+                        tok.special_tokens.bos_token_id = NO_TOKEN;
+                        tok.has_explicit_bos = false;
+                    }
+                    Some(v) => {
+                        if let Some(id) =
+                            token_content(v).and_then(|b| tok.token_to_id.get(&b).copied())
+                        {
+                            tok.special_tokens.bos_token_id = id;
+                            tok.has_explicit_bos = true;
+                            tok.mark_control(id);
+                        }
+                    }
+                    None => {}
                 }
-                if let Some(eos) = config.get("eos_token").and_then(token_content)
-                    && let Some(&id) = tok.token_to_id.get(&eos)
-                {
-                    tok.special_tokens.eos_token_id = id;
+                match config.get("eos_token") {
+                    Some(serde_json::Value::Null) => {
+                        tok.special_tokens.eos_token_id = NO_TOKEN;
+                    }
+                    Some(v) => {
+                        if let Some(id) =
+                            token_content(v).and_then(|e| tok.token_to_id.get(&e).copied())
+                        {
+                            tok.special_tokens.eos_token_id = id;
+                            tok.mark_control(id);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -1911,9 +1942,14 @@ impl Tokenizer {
             }
         }
 
+        // A BOS/EOS the tokenizer does not name is "none" ([`NO_TOKEN`]),
+        // not ids 1/2: those are ordinary pieces in most byte-level vocabs
+        // (a Qwen id 1 is '"'), which would otherwise be prepended to every
+        // prompt and dropped from every reply. tokenizer_config.json and
+        // generation_config.json can still name them.
         let special_tokens = SpecialTokens {
-            bos_token_id: bos_token_id.unwrap_or(1),
-            eos_token_id: eos_token_id.unwrap_or(2),
+            bos_token_id: bos_token_id.unwrap_or(NO_TOKEN),
+            eos_token_id: eos_token_id.unwrap_or(NO_TOKEN),
             pad_token_id,
             unk_token_id,
         };
@@ -3047,6 +3083,46 @@ mod tests {
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
         let text = tok.decode(&[5, 6]).unwrap();
         assert_eq!(text, " hello world", "Ġ must decode to space, got {text:?}");
+    }
+
+    /// A tokenizer.json that names no BOS/EOS has none: ids 1/2 stay
+    /// ordinary pieces (not prepended, not swallowed as control text).
+    #[test]
+    fn hf_json_without_specials_has_no_bos_eos() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "c": 2}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.special_tokens.bos(), None);
+        assert_eq!(tok.special_tokens.eos(), None);
+        assert_eq!(tok.decode(&[1, 2]).unwrap(), "bc");
+        assert_eq!(tok.encode("b", true).unwrap(), vec![1]);
+    }
+
+    /// tokenizer_config.json: `"bos_token": null` removes the BOS, and a
+    /// named EOS becomes a control token (its text is never emitted).
+    #[test]
+    fn hf_config_null_bos_and_named_eos() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            r#"{
+                "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "c": 2, "<s>": 3, "<end>": 4}, "merges": []},
+                "added_tokens": [{"id": 3, "content": "<s>", "special": true}]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"bos_token": null, "eos_token": "<end>"}"#,
+        )
+        .unwrap();
+        let tok = Tokenizer::from_hf_json(dir.path().join("tokenizer.json")).unwrap();
+        assert_eq!(tok.special_tokens.bos(), None);
+        assert_eq!(tok.special_tokens.eos(), Some(4));
+        assert_eq!(tok.encode("a", true).unwrap(), vec![0]);
+        assert_eq!(tok.decode(&[0, 4]).unwrap(), "a");
     }
 
     /// When a pre_tokenizer is declared (DeepSeek V2: Sequence of Splits),
