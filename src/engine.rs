@@ -2517,9 +2517,14 @@ impl Engine {
     /// context is on the generic KV path (see
     /// [`InferenceContext::with_turboquant`]).
     pub fn create_inference_context(&self) -> InferenceContext {
-        let ctx = self.model.create_context(self.backend.clone());
-        let cache_type = self.engine_config.kv_cache_type;
-        if let Some(reason) = ctx.turboquant_skip_reason(&self.config, cache_type)
+        let (ctx, skipped) = self
+            .model
+            .create_context(self.backend.clone())
+            .with_turboquant(&self.config, self.engine_config.kv_cache_type);
+        // A shard cluster builds its TurboQuant caches on the shards, so the
+        // coordinator's own no-KV context is not a reason to warn.
+        if let Some(reason) = skipped
+            && self.cluster_max_sequences.is_none()
             && self.turboquant_warned.set(()).is_ok()
         {
             tracing::warn!(
@@ -2528,7 +2533,7 @@ impl Engine {
                 "{reason}"
             );
         }
-        ctx.with_turboquant(&self.config, cache_type)
+        ctx
     }
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`

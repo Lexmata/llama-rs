@@ -843,19 +843,23 @@ impl Model for LlamaModel {
         self.compute_logits(hiddens.last().unwrap(), backend)
     }
 
-    /// One pass over the whole stack; the LM head runs on every position's
-    /// hidden state.
-    fn forward_all_logits(
+    /// All of `tokens` through the layer stack in one call; the LM head runs
+    /// lazily, only for the positions `on_logits` examines.
+    fn forward_verify(
         &self,
         tokens: &[u32],
         ctx: &mut InferenceContext,
-    ) -> ModelResult<Vec<Tensor>> {
+        on_logits: &mut dyn FnMut(&Tensor) -> bool,
+    ) -> ModelResult<()> {
         let hiddens = self.run_layers(tokens, ctx, None)?;
         let backend = ctx.backend.as_ref();
-        hiddens
-            .iter()
-            .map(|hidden| self.compute_logits(hidden, backend))
-            .collect()
+        for hidden in &hiddens {
+            let logits = self.compute_logits(hidden, backend)?;
+            if !on_logits(&logits) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Real hidden-state embedding: run the full transformer stack, then apply

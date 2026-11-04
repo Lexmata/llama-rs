@@ -384,11 +384,11 @@ fn turboquant_falls_back_to_f32_cache_when_kv_lengths_differ() {
     }
 }
 
-/// `LlamaModel::forward_all_logits` (one pass over the stack) gives the same
-/// logits at every position as feeding the tokens one at a time, and leaves
-/// the context at the same position.
+/// `LlamaModel::forward_verify` (one pass over the stack, lazy LM head)
+/// gives the same logits at every examined position as feeding the tokens
+/// one at a time, and stops computing logits once told to.
 #[test]
-fn forward_all_logits_matches_per_token_forward() {
+fn forward_verify_matches_per_token_forward() {
     use crate::model::Model;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("kv16x8.gguf");
@@ -412,14 +412,115 @@ fn forward_all_logits_matches_per_token_forward() {
     let mut all = model.create_context(Arc::new(CpuBackend::new()));
     // Start mid-sequence so the batch also attends over cached positions.
     model.forward(&tokens[..2], &mut all).unwrap();
-    let got = model.forward_all_logits(&tokens[2..], &mut all).unwrap();
+    let mut got = Vec::new();
+    model
+        .forward_verify(&tokens[2..], &mut all, &mut |logits| {
+            got.push(logits.as_f32().unwrap().to_vec());
+            true
+        })
+        .unwrap();
     assert_eq!(got.len(), tokens.len() - 2);
     for (i, row) in got.iter().enumerate() {
-        assert_logits_close(
-            row.as_f32().unwrap(),
-            &want[i + 2],
-            &format!("position {}", i + 2),
-        );
+        assert_logits_close(row, &want[i + 2], &format!("position {}", i + 2));
     }
     assert_eq!(all.position, one.position);
+
+    // Stopping after the second row computes no more logits.
+    let mut ctx = model.create_context(Arc::new(CpuBackend::new()));
+    let mut calls = 0;
+    model
+        .forward_verify(&tokens, &mut ctx, &mut |_| {
+            calls += 1;
+            calls < 2
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+}
+
+/// Speculative decoding on a real `LlamaModel` (batched verify with
+/// rewind, both paths) emits exactly the target's plain greedy decode, for a
+/// budget that does not divide into whole rounds.
+#[test]
+fn speculative_decoding_matches_plain_greedy_on_a_real_model() {
+    use crate::model::{Model, SpeculativeConfig, SpeculativeDecoder, speculative::argmax_logit};
+    use crate::sampling::{Sampler, SamplerConfig};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kv16x16.gguf");
+    write_llama_kv_gguf(&path, 16, 16, None);
+    let model = crate::model::load_llama_model(&path).unwrap();
+    let vocab = model.config().vocab_size;
+    let backend = || -> Arc<dyn crate::backend::Backend> { Arc::new(CpuBackend::new()) };
+    let prompt = [5u32, 18, 31];
+    let max_tokens = 7;
+
+    // Plain greedy reference.
+    let mut ctx = model.create_context(backend());
+    let mut want = prompt.to_vec();
+    let mut logits = model.forward(&prompt, &mut ctx).unwrap();
+    for _ in 0..max_tokens {
+        let t = argmax_logit(&logits).unwrap();
+        want.push(t);
+        logits = model.forward(&[t], &mut ctx).unwrap();
+    }
+
+    let positioned = || {
+        let mut ctx = model.create_context(backend());
+        model
+            .forward(&prompt[..prompt.len() - 1], &mut ctx)
+            .unwrap();
+        ctx
+    };
+    for k in [1usize, 3, 4] {
+        let config = SpeculativeConfig {
+            num_speculative: k,
+            ..Default::default()
+        };
+        let mut dec = SpeculativeDecoder::new(config.clone());
+        let (mut d, mut t) = (positioned(), positioned());
+        let mut sampler = Sampler::new(SamplerConfig::greedy(), vocab);
+        let out = dec
+            .generate(
+                &model,
+                &model,
+                &mut d,
+                &mut t,
+                &mut sampler,
+                &prompt,
+                max_tokens,
+                u32::MAX,
+            )
+            .unwrap();
+        assert_eq!(out, want, "generate, k = {k}");
+        assert_eq!(d.position, out.len() - 1);
+        assert_eq!(t.position, out.len() - 1);
+
+        let mut dec = SpeculativeDecoder::new(config);
+        let mut c = positioned();
+        let mut sampler = Sampler::new(SamplerConfig::greedy(), vocab);
+        let out = dec
+            .generate_self_speculative(
+                &model,
+                &mut c,
+                &mut sampler,
+                &prompt,
+                max_tokens,
+                u32::MAX,
+                1,
+            )
+            .unwrap();
+        assert_eq!(out, want, "self-speculative, k = {k}");
+        assert_eq!(c.position, out.len() - 1);
+    }
+
+    // A configuration that drafts nothing is refused.
+    let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+        num_speculative: 0,
+        ..Default::default()
+    });
+    let mut c = positioned();
+    let mut sampler = Sampler::new(SamplerConfig::greedy(), vocab);
+    let err = dec
+        .generate_self_speculative(&model, &mut c, &mut sampler, &prompt, 4, u32::MAX, 1)
+        .unwrap_err();
+    assert!(err.to_string().contains("num_speculative"), "{err}");
 }

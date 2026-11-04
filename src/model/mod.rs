@@ -682,7 +682,9 @@ impl InferenceContext {
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
-        Self::new(config, backend).with_turboquant(config, cache_type)
+        Self::new(config, backend)
+            .with_turboquant(config, cache_type)
+            .0
     }
 
     /// Attach a TurboQuant KV cache for `cache_type` (no-op for `F32`).
@@ -692,13 +694,19 @@ impl InferenceContext {
     /// generic KV layers at all (a device engine's or a shard cluster's), is
     /// returned unchanged. The TurboQuant cache stores keys and values with one
     /// head width, so a model whose value heads differ from its key heads
-    /// keeps the f32 cache alone ([`Self::turboquant_skip_reason`] says why).
-    pub fn with_turboquant(mut self, config: &ModelConfig, cache_type: KVCacheType) -> Self {
+    /// keeps the f32 cache alone. The second value is the reason a requested
+    /// TurboQuant cache was not attached, for the caller to log; `None` when
+    /// it was attached or none was requested.
+    pub fn with_turboquant(
+        mut self,
+        config: &ModelConfig,
+        cache_type: KVCacheType,
+    ) -> (Self, Option<&'static str>) {
         let Some(tq_config) = cache_type.to_tq_config(config.key_length) else {
-            return self;
+            return (self, None);
         };
-        if self.turboquant_skip_reason(config, cache_type).is_some() {
-            return self;
+        if let Some(reason) = self.turboquant_skip_reason(config) {
+            return (self, Some(reason));
         }
         self.tq_cache = Some(TurboQuantKVCache::new(
             config.num_layers,
@@ -707,18 +715,12 @@ impl InferenceContext {
             config.key_length,
             tq_config,
         ));
-        self
+        (self, None)
     }
 
-    /// Why [`Self::with_turboquant`] would leave a requested TurboQuant
-    /// `cache_type` unapplied on this context, or `None` when it applies (or
-    /// none was requested). Callers log it; this function does not.
-    pub fn turboquant_skip_reason(
-        &self,
-        config: &ModelConfig,
-        cache_type: KVCacheType,
-    ) -> Option<&'static str> {
-        cache_type.to_tq_config(config.key_length)?;
+    /// Why a requested TurboQuant cache cannot be attached to this context,
+    /// or `None` when it can.
+    fn turboquant_skip_reason(&self, config: &ModelConfig) -> Option<&'static str> {
         let generic_kv = self.kv_cache.num_layers > 0
             && self.recurrent_state.is_none()
             && self.mla_cache.is_none()
@@ -909,23 +911,30 @@ pub trait Model: Send + Sync {
         InferenceContext::new(self.config(), backend)
     }
 
-    /// Run `tokens` from `ctx.position` and return the logits after EVERY
-    /// token, in order (`result[i]` predicts the token after `tokens[i]`).
-    /// `ctx` advances by `tokens.len()`, exactly as [`Self::forward`] would.
+    /// Run `tokens` from `ctx.position`, handing the logits after each
+    /// token to `on_logits` in order (call `i` predicts the token after
+    /// `tokens[i]`) until it returns `false`. Used by speculative
+    /// verification, which stops at the first draft the target rejects.
     ///
-    /// The default forwards one token at a time; a model whose layer stack
-    /// already keeps every position's hidden state (`LlamaModel`) overrides
-    /// it with a single pass, which is what makes batched speculative
-    /// verification cheaper than plain decoding.
-    fn forward_all_logits(
+    /// Afterwards `ctx` has advanced by at least the number of calls made and
+    /// at most `tokens.len()`; the caller rewinds it to what it keeps. The
+    /// default forwards one token per call and stops feeding tokens at the
+    /// first `false`. `LlamaModel` runs all of `tokens` through the layer
+    /// stack in one call and applies the LM head only to the positions
+    /// `on_logits` actually examines.
+    fn forward_verify(
         &self,
         tokens: &[u32],
         ctx: &mut InferenceContext,
-    ) -> ModelResult<Vec<Tensor>> {
-        tokens
-            .iter()
-            .map(|&token| self.forward(&[token], ctx))
-            .collect()
+        on_logits: &mut dyn FnMut(&Tensor) -> bool,
+    ) -> ModelResult<()> {
+        for &token in tokens {
+            let logits = self.forward(&[token], ctx)?;
+            if !on_logits(&logits) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Whether rewinding `ctx.position` and `ctx.kv_cache.seq_len` fully
@@ -1111,24 +1120,32 @@ mod tests {
             &[true, false, true],
             &tiny_deltanet_recurrent_config(),
         )
-        .with_turboquant(&config, tq);
+        .with_turboquant(&config, tq)
+        .0;
         assert!(ctx.tq_cache.is_none(), "hybrid contexts keep the f32 cache");
         assert!(
             ctx.recurrent_state.is_some(),
             "recurrent state must survive"
         );
-        let ctx = InferenceContext::new(&config, backend()).with_turboquant(&config, tq);
+        let ctx = InferenceContext::new(&config, backend())
+            .with_turboquant(&config, tq)
+            .0;
         assert!(ctx.tq_cache.is_some());
-        let ctx = InferenceContext::new_no_kv(&config, backend()).with_turboquant(&config, tq);
+        let ctx = InferenceContext::new_no_kv(&config, backend())
+            .with_turboquant(&config, tq)
+            .0;
         assert!(ctx.tq_cache.is_none(), "no generic KV, nothing to quantize");
         let wide_v = ModelConfig {
             value_length: 8,
             ..config.clone()
         };
-        let ctx = InferenceContext::new(&wide_v, backend()).with_turboquant(&wide_v, tq);
+        let ctx = InferenceContext::new(&wide_v, backend())
+            .with_turboquant(&wide_v, tq)
+            .0;
         assert!(ctx.tq_cache.is_none(), "K/V widths differ");
-        let ctx =
-            InferenceContext::new(&config, backend()).with_turboquant(&config, KVCacheType::F32);
+        let ctx = InferenceContext::new(&config, backend())
+            .with_turboquant(&config, KVCacheType::F32)
+            .0;
         assert!(ctx.tq_cache.is_none());
     }
 

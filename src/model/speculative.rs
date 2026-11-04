@@ -216,6 +216,15 @@ impl SpeculativeDecoder {
         self.require_drafts()?;
         require_rollback(draft_model, "draft model")?;
         require_rollback(target_model, "target model")?;
+        if draft_model.vocab_size() != target_model.vocab_size() {
+            return Err(format!(
+                "speculative decoding needs one vocabulary: the draft model has {} tokens, \
+                 the target {}",
+                draft_model.vocab_size(),
+                target_model.vocab_size()
+            )
+            .into());
+        }
         require_positioned(draft_ctx, input_tokens, "draft")?;
         require_positioned(target_ctx, input_tokens, "target")?;
         let context_limit = draft_model
@@ -371,7 +380,9 @@ impl SpeculativeDecoder {
         eos_token: u32,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
         let k = self.config.num_speculative.min(budget);
-        let mut draft_tokens = Vec::with_capacity(k);
+        // `k` may be huge (an unbounded `num_speculative`); the context
+        // limit below ends the round, so do not pre-allocate from it.
+        let mut draft_tokens = Vec::new();
         for _ in 0..k {
             // The target later runs one position past the last draft, so
             // stop while that position is still inside the context.
@@ -392,14 +403,15 @@ impl SpeculativeDecoder {
         Ok(draft_tokens)
     }
 
-    /// Verify `draft_tokens` with one batched `target` forward over the last
-    /// committed token and every draft
-    /// ([`Model::forward_all_logits`]), giving the target's logits at each
-    /// draft position plus the bonus position after the last draft. Tokens
-    /// are then committed in order with the same rule `mtp_generate` uses:
+    /// Verify `draft_tokens` with one batched `target` call
+    /// ([`Model::forward_verify`]) over the last committed token and the
+    /// drafts, giving the target's logits at each draft position and, when
+    /// it can still be used, the bonus position after the last draft. Tokens
+    /// are committed in order with the same rule `mtp_generate` uses:
     /// `sampler` picks from the target's logits, and the round continues only
-    /// while that pick equals the draft. The context is rewound past the
-    /// positions that were run but not committed.
+    /// while that pick equals the draft (the target computes no logits past
+    /// the first mismatch). The context is then rewound past the positions
+    /// that were run but not committed.
     ///
     /// `ctx` must hold `output_tokens` except its last token; it is left
     /// holding the updated `output_tokens` except its last token. Returns
@@ -417,43 +429,44 @@ impl SpeculativeDecoder {
         eos_token: u32,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         self.stats.batches += 1;
-        let mut inputs = Vec::with_capacity(draft_tokens.len() + 1);
+        let budget = max_tokens - *generated;
+        // The bonus position (after the last draft) is only worth running
+        // when the budget still has room for it and the last draft is not
+        // EOS, which would end generation on a match.
+        let with_bonus = draft_tokens.len() < budget && draft_tokens.last() != Some(&eos_token);
+        let fed = if with_bonus {
+            draft_tokens.len()
+        } else {
+            draft_tokens.len() - 1
+        };
+        let mut inputs = Vec::with_capacity(fed + 1);
         inputs.push(*output_tokens.last().unwrap_or(&0));
-        inputs.extend_from_slice(draft_tokens);
-        let logits = target.forward_all_logits(&inputs, ctx)?;
-        if logits.len() != inputs.len() {
-            return Err(format!(
-                "forward_all_logits returned {} rows for {} tokens",
-                logits.len(),
-                inputs.len()
-            )
-            .into());
-        }
+        inputs.extend_from_slice(&draft_tokens[..fed]);
+
         let mut finished = false;
-        for (i, row) in logits.iter().enumerate() {
-            if *generated >= max_tokens {
-                break;
-            }
-            let token = sampler.sample(row, output_tokens);
+        let mut step = 0usize;
+        let stats = &mut self.stats;
+        target.forward_verify(&inputs, ctx, &mut |logits| {
+            let i = step;
+            step += 1;
+            let token = sampler.sample(logits, output_tokens);
             output_tokens.push(token);
             *generated += 1;
-            self.stats.total_tokens += 1;
+            stats.total_tokens += 1;
             let matched = draft_tokens.get(i) == Some(&token);
             if matched {
-                self.stats.accepted_tokens += 1;
+                stats.accepted_tokens += 1;
             } else if i < draft_tokens.len() {
-                self.stats.rejected_tokens += 1;
+                stats.rejected_tokens += 1;
             }
             if token == eos_token {
                 finished = true;
-                break;
+                return false;
             }
-            if !matched {
-                break;
-            }
-        }
-        // The batch advanced `ctx` over every input; keep only the committed
-        // tokens before the last.
+            matched && *generated < max_tokens
+        })?;
+        // The call advanced `ctx` over at least every committed position;
+        // keep only the committed tokens before the last.
         ctx.rewind_to(output_tokens.len() - 1);
         Ok(finished)
     }
