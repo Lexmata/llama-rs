@@ -40,42 +40,16 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
     )
 }
 
-/// [`json_grammar_sampler`] over `state`'s cached grammar vocabulary: built
-/// once per loaded tokenizer (keyed by that tokenizer and the vocab size,
-/// and cleared on a hot-swap) instead of decoding the whole vocabulary on every
-/// tools request. Single-flight: concurrent first requests share one build
-/// (an async once-cell), which runs off the async runtime; the cache lock is
-/// held only to fetch or install the cell.
+/// [`json_grammar_sampler`] over the tokenizer's cached grammar vocabulary
+/// (built once per tokenizer, see [`Tokenizer::grammar_vocab`]). The first
+/// build runs off the async runtime; a hot-swap replaces the tokenizer and
+/// with it the cache.
 async fn cached_json_grammar_sampler(
-    state: &AppState,
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
-    let cell = {
-        let mut cache = state
-            .grammar_vocab
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match cache.as_ref() {
-            // The entry holds its tokenizer, so a freed tokenizer's address
-            // can never be reused by a later one and match a stale entry.
-            Some((tok, size, cell)) if Arc::ptr_eq(tok, tokenizer) && *size == vocab_size => {
-                cell.clone()
-            }
-            _ => {
-                let cell = Arc::new(tokio::sync::OnceCell::new());
-                *cache = Some((Arc::clone(tokenizer), vocab_size, cell.clone()));
-                cell
-            }
-        }
-    };
-    let vocab = cell
-        .get_or_try_init(|| {
-            let tok = Arc::clone(tokenizer);
-            tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size))
-        })
-        .await?
-        .clone();
+    let tok = Arc::clone(tokenizer);
+    let vocab = tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?;
     Ok(GrammarSampler::new(
         Grammar::Json(JsonGrammar::any()),
         vocab,
@@ -85,15 +59,6 @@ async fn cached_json_grammar_sampler(
 // =============================================================================
 // Application State
 // =============================================================================
-
-/// A cached grammar vocabulary (built once, shared by concurrent first
-/// requests) and its key: the tokenizer it was built from (held, so its
-/// address stays unique while cached) and the vocab size.
-pub(crate) type GrammarVocabEntry = (
-    Arc<Tokenizer>,
-    usize,
-    Arc<tokio::sync::OnceCell<Arc<[String]>>>,
-);
 
 /// Shared application state.
 ///
@@ -135,9 +100,6 @@ pub struct AppState {
     pub eog_ids: RwLock<Vec<u32>>,
     /// Whether prompts get a BOS token prepended (`tokenizer.ggml.add_bos_token`).
     pub add_bos: RwLock<bool>,
-    /// The JSON grammar's decoded vocabulary, built once per loaded
-    /// tokenizer (key: tokenizer `Arc` address and vocab size).
-    pub(crate) grammar_vocab: std::sync::Mutex<Option<GrammarVocabEntry>>,
 }
 
 /// An [`InferenceContext`] that releases its sequence when it goes away.
@@ -931,12 +893,6 @@ pub async fn reload_model_from_path(
 
     // Swap atomically
     *state.model.write().await = gpu_model;
-    // Drop the old tokenizer's grammar vocabulary (the entry also keeps
-    // that tokenizer alive) as the new one goes in.
-    *state
-        .grammar_vocab
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     *state.tokenizer.write().await = Arc::new(tokenizer);
     *state.config.write().await = model_config;
     *state.model_name.write().await = name.clone();
@@ -1186,7 +1142,7 @@ async fn generate_response(
     // Optional grammar sampler for structured JSON output, built only for a
     // prompt that passed its checks (a cold cache decodes the whole vocab).
     let mut grammar_sampler = if use_json_grammar {
-        Some(cached_json_grammar_sampler(state, &tokenizer, config.vocab_size).await?)
+        Some(cached_json_grammar_sampler(&tokenizer, config.vocab_size).await?)
     } else {
         None
     };
@@ -1512,7 +1468,7 @@ async fn stream_chat_completion(
     // Optional JSON grammar for tool calling (mirrors `generate_response`),
     // over the state's cached grammar vocabulary.
     let grammar: Option<GrammarSampler> = if has_tools {
-        match cached_json_grammar_sampler(&state, &tokenizer, vocab_size).await {
+        match cached_json_grammar_sampler(&tokenizer, vocab_size).await {
             Ok(g) => Some(g),
             Err(e) => {
                 // The panic text stays in the log; the client gets a fixed message.
@@ -3056,7 +3012,6 @@ pub(in crate::server) mod tests {
             tool_format: RwLock::new(chat_setup.tool_format),
             eog_ids: RwLock::new(chat_setup.eog_ids),
             add_bos: RwLock::new(chat_setup.add_bos),
-            grammar_vocab: std::sync::Mutex::new(None),
         });
         (state, dir)
     }

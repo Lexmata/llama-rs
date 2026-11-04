@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Every stream path flushes the text held back as a possible stop prefix before a mid-stream error: the cluster gateway, `Engine::generate_streaming` and `ChatEngine::chat_streaming` now match the direct OpenAI handler (the held text first, then the error).
+- The decoded grammar vocabulary is cached inside the `Tokenizer` (built once, shared by `Engine` and the OpenAI server), replacing the engine's and the server's separate caches and the hot-swap invalidation; `Engine::generate_ids` checks the prompt fits before building a grammar.
+- Cluster seed deduplication is order-independent: `localhost` is the IPv4 loopback, and `[::1]:P` / `127.0.0.1:P` stay distinct in any order.
+- `/v1/systemone` duplicate-key checks are one early-stopping pass per question and per state (the separate top-level and criteria passes are gone; their messages are kept).
+
 - Grammars: logits past the grammar vocabulary (a padded LM head) are never admissible, so a dead end is still reported; a step whose allowed logits are all NaN/-inf becomes uniform over the allowed ids only, never drawing a forbidden token.
 - `Engine::generate_streaming` applies the same prompt-fit rule and context cap as `generate`/`generate_ids`.
 - OpenAI handlers: a failed helper task on the non-streaming path answers with a fixed message too; the grammar-vocabulary cache holds the tokenizer it was built from (no stale match after a hot-swap) and is cleared as the new tokenizer goes in.

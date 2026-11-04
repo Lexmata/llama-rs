@@ -131,9 +131,11 @@ async fn acquire_peer(
     (peers[i].clone(), permit)
 }
 
-/// The socket addresses a seed names (scheme stripped), without DNS: an IP
-/// literal is itself, and `localhost` names both loopback addresses (it may
-/// resolve to either). Any other hostname is compared by its text.
+/// The socket address a seed names (scheme stripped), without DNS: an IP
+/// literal is itself, and `localhost` is the IPv4 loopback (a worker listens
+/// there by default). Mapping it to one address keeps deduplication
+/// order-independent: `[::1]:P` and `127.0.0.1:P` stay distinct whatever
+/// order the seeds come in. Any other hostname is compared by its text.
 fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr> {
     let host_port = seed
         .split_once("://")
@@ -144,12 +146,9 @@ fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr>
     }
     match host_port.rsplit_once(':') {
         Some((host, port)) if host.eq_ignore_ascii_case("localhost") => match port.parse() {
-            Ok(port) => [
-                std::net::SocketAddr::from(([127, 0, 0, 1], port)),
-                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port)),
-            ]
-            .into_iter()
-            .collect(),
+            Ok(port) => [std::net::SocketAddr::from(([127, 0, 0, 1], port))]
+                .into_iter()
+                .collect(),
             Err(_) => Default::default(),
         },
         _ => Default::default(),
@@ -413,6 +412,13 @@ impl Router {
             // response never waits on the peer winding down.
             if !hung_up {
                 if let Some(e) = failure {
+                    // Text held back as a possible stop prefix is real output:
+                    // flush it before the error, as the direct handler does
+                    // (nothing comes back after an undecodable token, whose
+                    // renderer was aborted).
+                    if let Some(rest) = render.finish(&stop_refs) {
+                        let _ = send(rest, &mut first).await;
+                    }
                     let _ = tx.send(Err(e)).await;
                 } else {
                     // Held-back text and a character the stream ended inside
@@ -917,13 +923,20 @@ mod tests {
         let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
         assert_eq!(router.peers.len(), 1);
         assert_eq!(router.slots.len(), 1);
-        // Two families of one port are two workers when named explicitly.
-        let tokenizer = tokenizer_of(&path);
-        let chat = chat_setup_of(&path, &tokenizer);
-        let mut cfg = seed_cfg("127.0.0.1:1");
-        cfg.seeds.push("[::1]:1".to_string());
-        let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
-        assert_eq!(router.peers.len(), 2);
+        // Two families of one port are two workers when named explicitly,
+        // in any order and with `localhost` anywhere in the list.
+        for seeds in [
+            ["localhost:1", "127.0.0.1:1", "[::1]:1"],
+            ["127.0.0.1:1", "[::1]:1", "localhost:1"],
+            ["[::1]:1", "localhost:1", "127.0.0.1:1"],
+        ] {
+            let tokenizer = tokenizer_of(&path);
+            let chat = chat_setup_of(&path, &tokenizer);
+            let mut cfg = seed_cfg(seeds[0]);
+            cfg.seeds.extend(seeds[1..].iter().map(|s| s.to_string()));
+            let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
+            assert_eq!(router.peers.len(), 2, "{seeds:?}");
+        }
     }
 
     #[test]

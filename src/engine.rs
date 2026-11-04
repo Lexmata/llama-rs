@@ -894,12 +894,6 @@ pub struct Engine {
     /// silently drop the clamp that keeps shards from evicting a sequence
     /// that is still generating.
     cluster_max_sequences: Option<usize>,
-    /// Grammar-constrained generation needs the full token vocabulary as
-    /// strings. Building it walks the tokenizer once; it never changes for a
-    /// loaded engine, so it is built lazily on the first grammar request and
-    /// shared (cheap `Arc` clone) with every `GrammarSampler` after that. A
-    /// worker owns one engine, so this is per-worker, not per-request.
-    grammar_vocab: OnceLock<Arc<[String]>>,
     /// Set once the engine has logged why a requested TurboQuant KV cache
     /// does not apply to its model, so the warning appears once per loaded
     /// engine rather than once per request (or once per process).
@@ -1330,7 +1324,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: Some(cluster.max_sequences),
-            grammar_vocab: OnceLock::new(),
             turboquant_warned: OnceLock::new(),
         })
     }
@@ -1587,7 +1580,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
             turboquant_warned: OnceLock::new(),
         })
     }
@@ -1808,7 +1800,6 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
             turboquant_warned: OnceLock::new(),
         })
     }
@@ -2022,7 +2013,6 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
             turboquant_warned: OnceLock::new(),
         })
     }
@@ -2123,7 +2113,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
             turboquant_warned: OnceLock::new(),
         })
     }
@@ -3080,13 +3069,8 @@ impl Engine {
     /// for a loaded engine, so this walks it at most once and hands out a
     /// cheap `Arc` clone thereafter.
     fn grammar_vocab(&self) -> Arc<[String]> {
-        self.grammar_vocab
-            .get_or_init(|| {
-                // The shared builder (`Tokenizer::grammar_vocab`): decoded
-                // pieces as `decode_step` records them, padded ids empty.
-                self.tokenizer.grammar_vocab(self.config.vocab_size)
-            })
-            .clone()
+        // The tokenizer's own cached builder (shared with the server).
+        self.tokenizer.grammar_vocab(self.config.vocab_size)
     }
 
     /// One iteration of the token decode loop shared by [`Engine::generate`]
@@ -3159,6 +3143,9 @@ impl Engine {
         if policy.stop_token_ids.contains(&next_token) {
             return Ok(Some(StopReason::StopToken(next_token)));
         }
+        // The grammar's own byte-safe decode. No in-tree caller both runs a
+        // grammar and renders text per token (the renderer paths pass no
+        // grammar), so this is the only decode of a constrained token.
         if let Some(gs) = grammar.as_mut()
             && let Ok(text) = self
                 .tokenizer
@@ -3376,6 +3363,9 @@ impl Engine {
                 "generate_ids requires at least one prompt token".into(),
             ));
         }
+        // A prompt with no room is refused before any setup (a grammar's
+        // first use decodes the whole vocabulary).
+        self.check_prompt_fits(tokens.len())?;
 
         let mut ctx = self.create_inference_context();
         let mut sampler = Sampler::new(sampling.sampler_config(), self.config.vocab_size);
@@ -3417,7 +3407,6 @@ impl Engine {
         // Never decode past the context: a routed request whose prompt
         // nearly fills it ends with `MaxTokens` ("length"), exactly as the
         // direct handler does, instead of a forward error.
-        self.check_prompt_fits(all_tokens.len())?;
         let budget = sampling
             .max_tokens
             .min(self.config.max_seq_len - all_tokens.len());
@@ -3891,8 +3880,15 @@ impl<'a> Iterator for GenerationStream<'a> {
             ) {
                 Ok(l) => l,
                 Err(e) => {
-                    self.render.abort();
+                    // The text held back as a possible stop prefix is real
+                    // output: yield it before the error (as the server and
+                    // gateway do), then the error on the next call.
                     self.done = true;
+                    let patterns = self.engine.chat_template.stop_patterns();
+                    if let Some(rest) = self.render.finish(patterns).filter(|r| !r.is_empty()) {
+                        self.init_error = Some(e);
+                        return Some(Ok(rest));
+                    }
                     return Some(Err(e));
                 }
             };
@@ -4140,6 +4136,7 @@ impl ChatEngine {
             done: prefill_logits.is_none(),
             render: ReplyRenderer::default(),
             prefill_logits,
+            pending_error: None,
         })
     }
 
@@ -4329,6 +4326,9 @@ pub struct ChatStream<'a> {
     render: ReplyRenderer,
     /// Logits from the batched prefill pass; consumed on the first `next()` call.
     prefill_logits: Option<crate::tensor::Tensor>,
+    /// An error to yield on the next call, after the held-back text that
+    /// preceded it.
+    pending_error: Option<EngineError>,
 }
 
 impl ChatStream<'_> {
@@ -4347,6 +4347,9 @@ impl<'a> Iterator for ChatStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(e) = self.pending_error.take() {
+            return Some(Err(e));
+        }
         loop {
             if self.done || self.remaining == 0 {
                 return self.finish();
@@ -4378,8 +4381,13 @@ impl<'a> Iterator for ChatStream<'a> {
                 {
                     Ok(l) => l,
                     Err(e) => {
-                        self.render.abort();
+                        // Held-back text first (real output), then the error.
                         self.done = true;
+                        let patterns = self.chat_engine.engine.chat_template.stop_patterns();
+                        if let Some(rest) = self.render.finish(patterns).filter(|r| !r.is_empty()) {
+                            self.pending_error = Some(EngineError::Model(e));
+                            return Some(Ok(rest));
+                        }
                         return Some(Err(EngineError::Model(e)));
                     }
                 }

@@ -279,31 +279,45 @@ impl RawEntries {
     }
 }
 
-/// The path (`state.a.b`, `state.items[2].k`) of the first key duplicated
+/// A step in a JSON path: an object key or an array index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathSeg {
+    Key(String),
+    Index(usize),
+}
+
+/// Render `root` plus `segs` as `root.a.b[2].k`.
+fn render_path(root: &str, segs: &[PathSeg]) -> String {
+    let mut out = root.to_string();
+    for seg in segs {
+        match seg {
+            PathSeg::Key(k) => {
+                out.push('.');
+                out.push_str(k);
+            }
+            PathSeg::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+    }
+    out
+}
+
+/// The path (as segments below the value) of the first key duplicated
 /// anywhere inside the JSON value `raw`, which is rendered into the prompt
 /// verbatim: a model must never see an object the request's own validation
 /// (which keeps only the last duplicate) measured differently.
 ///
-/// One streaming pass over `raw`: scalars are skipped without allocation and
-/// only the current path's segments are kept, so the cost is linear in the
-/// input whatever its nesting.
-fn nested_duplicate(raw: &str, root: &str) -> Option<String> {
+/// One streaming pass that stops at the first duplicate: scalars are
+/// skipped, only the keys of the objects on the current path are held, and
+/// nothing is built for the path until a duplicate is found.
+fn nested_duplicate(raw: &str) -> Option<Vec<PathSeg>> {
     use std::cell::RefCell;
 
-    struct Walk<'a> {
-        path: &'a RefCell<Vec<String>>,
-        found: &'a RefCell<Option<String>>,
-    }
+    /// Marker error that stops the walk at the first duplicate.
+    const FOUND: &str = "\u{0}duplicate";
 
-    impl Walk<'_> {
-        fn record(&self, last: &str) {
-            let mut found = self.found.borrow_mut();
-            if found.is_none() {
-                let mut p: String = self.path.borrow().concat();
-                p.push_str(last);
-                *found = Some(p);
-            }
-        }
+    struct Walk<'a> {
+        path: &'a RefCell<Vec<PathSeg>>,
+        found: &'a RefCell<Option<Vec<PathSeg>>>,
     }
 
     impl<'de> serde::de::DeserializeSeed<'de> for Walk<'_> {
@@ -337,13 +351,16 @@ fn nested_duplicate(raw: &str, root: &str) -> Option<String> {
             Ok(())
         }
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                let segment = format!(".{key}");
-                if !seen.insert(key) {
-                    self.record(&segment);
+                if seen.contains(&key) {
+                    let mut at = self.path.borrow().clone();
+                    at.push(PathSeg::Key(key));
+                    *self.found.borrow_mut() = Some(at);
+                    return Err(serde::de::Error::custom(FOUND));
                 }
-                self.path.borrow_mut().push(segment);
+                self.path.borrow_mut().push(PathSeg::Key(key.clone()));
+                seen.insert(key);
                 map.next_value_seed(Walk {
                     path: self.path,
                     found: self.found,
@@ -355,7 +372,7 @@ fn nested_duplicate(raw: &str, root: &str) -> Option<String> {
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
             let mut i = 0usize;
             loop {
-                self.path.borrow_mut().push(format!("[{i}]"));
+                self.path.borrow_mut().push(PathSeg::Index(i));
                 let more = seq.next_element_seed(Walk {
                     path: self.path,
                     found: self.found,
@@ -369,17 +386,18 @@ fn nested_duplicate(raw: &str, root: &str) -> Option<String> {
         }
     }
 
-    let path = RefCell::new(vec![root.to_string()]);
+    let path = RefCell::new(Vec::new());
     let found = RefCell::new(None);
     let mut de = serde_json::Deserializer::from_str(raw);
-    serde::de::DeserializeSeed::deserialize(
+    // An `Err` is either the stop marker (`found` is set) or malformed JSON
+    // (reported elsewhere); either way the walk is over.
+    let _ = serde::de::DeserializeSeed::deserialize(
         Walk {
             path: &path,
             found: &found,
         },
         &mut de,
-    )
-    .ok()?;
+    );
     found.into_inner()
 }
 
@@ -428,7 +446,8 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
     // The raw state text is what the model sees: a key duplicated anywhere
     // in it is ambiguous, so it is refused like one at the top level
     // (checked after the size limit, in one linear pass).
-    if let Some(path) = nested_duplicate(state_raw.get(), "state") {
+    if let Some(segs) = nested_duplicate(state_raw.get()) {
+        let path = render_path("state", &segs);
         return Err(rerr(format!("duplicate key '{path}'"), path));
     }
     let state_text = state_raw.get().to_string();
@@ -520,32 +539,25 @@ fn serialized_chars<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 /// Refuse a question object with a repeated field, or a `criteria` object
 /// with a repeated option name (which would otherwise collapse to one option).
 fn check_question_duplicates(raw: &str, qp: &str) -> Result<(), RequestError> {
-    let Some(fields) = RawEntries::parse(raw) else {
-        // Not an object: the typed parse reports it.
+    // One pass over the whole question finds a duplicate at any depth; the
+    // two documented cases keep their messages and params.
+    let Some(segs) = nested_duplicate(raw) else {
         return Ok(());
     };
-    if let Some(key) = fields.duplicate() {
-        return Err(rerr(
-            format!("duplicate field '{key}'"),
-            format!("{qp}.{key}"),
-        ));
-    }
-    if let Some(criteria) = fields
-        .get("criteria")
-        .and_then(|c| RawEntries::parse(c.get()))
-        && let Some(option) = criteria.duplicate()
-    {
-        return Err(rerr(
+    match segs.as_slice() {
+        [PathSeg::Key(field)] => Err(rerr(
+            format!("duplicate field '{field}'"),
+            format!("{qp}.{field}"),
+        )),
+        [PathSeg::Key(c), PathSeg::Key(option)] if c == "criteria" => Err(rerr(
             format!("duplicate criteria key '{option}'"),
             format!("{qp}.criteria"),
-        ));
+        )),
+        _ => {
+            let path = render_path(qp, &segs);
+            Err(rerr(format!("duplicate key '{path}'"), path))
+        }
     }
-    // Anywhere deeper (a structured choice option's fields, say): the
-    // rendered prompt would otherwise silently keep the last duplicate.
-    if let Some(path) = nested_duplicate(raw, qp) {
-        return Err(rerr(format!("duplicate key '{path}'"), path));
-    }
-    Ok(())
 }
 
 fn validate_question(q: &Question, qp: &str) -> Result<(), RequestError> {

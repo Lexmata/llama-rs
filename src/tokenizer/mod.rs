@@ -466,6 +466,10 @@ pub struct Tokenizer {
     /// (`tokenizer_config.json` / GGUF `add_bos_token`); see
     /// [`Tokenizer::default_add_bos`].
     add_bos_hint: Option<bool>,
+    /// The decoded grammar vocabulary, built once on first use (see
+    /// [`Tokenizer::grammar_vocab`]); it lives and dies with the tokenizer,
+    /// so a hot-swap that replaces the tokenizer replaces it too.
+    grammar_vocab_cache: std::sync::OnceLock<(usize, std::sync::Arc<[String]>)>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -496,6 +500,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
+            grammar_vocab_cache: std::sync::OnceLock::new(),
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -639,6 +644,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids,
             add_bos_hint,
+            grammar_vocab_cache: std::sync::OnceLock::new(),
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -1788,9 +1794,22 @@ impl Tokenizer {
     /// The decoded grammar vocabulary for a model with `vocab_size` logits:
     /// [`Self::grammar_piece`] for every tokenizer id, and an empty piece
     /// (never admissible) for a padded id past the tokenizer. The one
-    /// builder both `Engine` and the OpenAI server use, so their grammar
-    /// masks cannot drift. CPU work proportional to the vocabulary.
+    /// builder and cache both `Engine` and the OpenAI server use, so their
+    /// grammar masks cannot drift. The first call is CPU work proportional
+    /// to the vocabulary; later calls share the cached `Arc`.
     pub(crate) fn grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
+        // Built once per tokenizer (concurrent first callers wait for the
+        // one build); a different size than the cached one is built afresh.
+        let (size, vocab) = self
+            .grammar_vocab_cache
+            .get_or_init(|| (vocab_size, self.build_grammar_vocab(vocab_size)));
+        if *size == vocab_size {
+            return std::sync::Arc::clone(vocab);
+        }
+        self.build_grammar_vocab(vocab_size)
+    }
+
+    fn build_grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
         (0..vocab_size as u32)
             .map(|id| {
                 if (id as usize) < self.vocab_size {
@@ -2002,6 +2021,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
+            grammar_vocab_cache: std::sync::OnceLock::new(),
         })
     }
 
@@ -2410,6 +2430,7 @@ impl Tokenizer {
             extra_eos_ids: Vec::new(),
             plain_special_ids,
             add_bos_hint: None,
+            grammar_vocab_cache: std::sync::OnceLock::new(),
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -2944,6 +2965,7 @@ mod tests {
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
+            grammar_vocab_cache: std::sync::OnceLock::new(),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()
