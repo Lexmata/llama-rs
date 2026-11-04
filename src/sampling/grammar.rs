@@ -1465,6 +1465,38 @@ pub struct GrammarSampler {
     /// never be reported complete — even if a later closer happens to leave
     /// `json_state` balanced.
     json_tainted: bool,
+    /// Raw bytes of the pieces that are not complete UTF-8 on their own
+    /// (byte-fallback / byte-level fragments of one character), by token id.
+    /// Masking and recording go through bytes for these, so a character
+    /// split across tokens is checked as the whole character it forms.
+    partial: Arc<HashMap<u32, Box<[u8]>>>,
+    /// Bytes recorded but not yet a complete character.
+    pending: Vec<u8>,
+}
+
+/// A grammar vocabulary: the decoded piece of every id, plus the raw bytes
+/// of the pieces that are only part of a UTF-8 character (see
+/// [`GrammarSampler::from_vocab`]).
+#[derive(Debug, Default)]
+pub struct GrammarVocab {
+    /// Decoded text per id (`""` for ids that are never admissible).
+    pub pieces: Arc<[String]>,
+    /// Raw bytes per id whose decode is not complete UTF-8.
+    pub partial: Arc<HashMap<u32, Box<[u8]>>>,
+}
+
+/// Split `bytes` into its complete UTF-8 text and an incomplete tail;
+/// `None` when they are not a valid UTF-8 prefix.
+fn split_utf8(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some((text, &[])),
+        Err(e) if e.error_len().is_none() => {
+            let (head, tail) = bytes.split_at(e.valid_up_to());
+            // `head` is valid by construction.
+            Some((std::str::from_utf8(head).ok()?, tail))
+        }
+        Err(_) => None,
+    }
 }
 
 impl GrammarSampler {
@@ -1481,6 +1513,70 @@ impl GrammarSampler {
             end_ids: Vec::new(),
             json_state: JsonPrefixState::new(),
             json_tainted: false,
+            partial: Arc::new(HashMap::new()),
+            pending: Vec::new(),
+        }
+    }
+
+    /// A sampler over a [`GrammarVocab`]: pieces that are only part of a
+    /// UTF-8 character are masked and recorded through their bytes (see
+    /// [`Self::record_token_id`]).
+    pub fn from_vocab(grammar: Grammar, vocab: &GrammarVocab) -> Self {
+        let mut s = Self::new(grammar, Arc::clone(&vocab.pieces));
+        s.partial = Arc::clone(&vocab.partial);
+        s
+    }
+
+    /// The raw bytes token `i` contributes.
+    fn token_bytes(&self, i: usize) -> &[u8] {
+        match self.partial.get(&(i as u32)) {
+            Some(bytes) => bytes,
+            None => self.vocab[i].as_bytes(),
+        }
+    }
+
+    /// Whether appending `text` keeps the grammar viable.
+    fn text_viable(&self, text: &str) -> bool {
+        match &self.grammar {
+            Grammar::None => true,
+            Grammar::Json(_) => {
+                let mut st = self.json_state.clone();
+                text.chars().all(|c| st.feed(c))
+            }
+            Grammar::Regex(r) => r.token_viable(text),
+            Grammar::Gbnf(g) => g.token_viable(text),
+            Grammar::Choice(choices) => {
+                let would_be = format!("{}{}", self.generated, text);
+                choices
+                    .iter()
+                    .any(|c| c.starts_with(&would_be) || would_be.starts_with(c.as_str()))
+            }
+        }
+    }
+
+    /// Record generated token `id` through its bytes: a character split
+    /// across tokens is recorded once, whole, when its last byte arrives
+    /// (the same text the byte-safe streaming decode yields).
+    pub fn record_token_id(&mut self, id: u32) {
+        let i = id as usize;
+        if i >= self.vocab.len() {
+            return;
+        }
+        let bytes = self.token_bytes(i).to_vec();
+        self.pending.extend_from_slice(&bytes);
+        let pending = std::mem::take(&mut self.pending);
+        match split_utf8(&pending) {
+            Some((text, tail)) => {
+                let text = text.to_string();
+                self.pending = tail.to_vec();
+                if !text.is_empty() {
+                    self.record_token(&text);
+                }
+            }
+            None => {
+                let text = String::from_utf8_lossy(&pending).into_owned();
+                self.record_token(&text);
+            }
         }
     }
 
@@ -1526,6 +1622,34 @@ impl GrammarSampler {
         mask.clear();
         mask.resize(self.vocab.len(), true);
 
+        // A character split across tokens: check each token by the text it
+        // completes (pending bytes plus its own), its incomplete tail being
+        // a valid UTF-8 start.
+        if !matches!(self.grammar, Grammar::None)
+            && (!self.pending.is_empty() || !self.partial.is_empty())
+        {
+            for (i, allowed) in mask.iter_mut().enumerate() {
+                let own = self.token_bytes(i);
+                if own.is_empty() {
+                    *allowed = false;
+                    continue;
+                }
+                let mut bytes = self.pending.clone();
+                bytes.extend_from_slice(own);
+                *allowed = match split_utf8(&bytes) {
+                    Some((text, _tail)) => self.text_viable(text),
+                    None => false,
+                };
+            }
+            if self.is_accepting() {
+                for &id in &self.end_ids {
+                    if let Some(allowed) = mask.get_mut(id as usize) {
+                        *allowed = true;
+                    }
+                }
+            }
+            return;
+        }
         match &self.grammar {
             Grammar::None => {
                 // No filtering
@@ -1696,6 +1820,7 @@ impl GrammarSampler {
     /// Reset the sampler state
     pub fn reset(&mut self) {
         self.generated.clear();
+        self.pending.clear();
         self.json_state = JsonPrefixState::new();
         self.json_tainted = false;
         match &mut self.grammar {
@@ -2056,6 +2181,39 @@ mod tests {
         let dead = GrammarSampler::json(vec!["x".to_string()]);
         let mut logits = vec![1.0, 1.0, 1.0];
         assert!(!dead.apply_mask(&mut logits));
+    }
+
+    /// A character split across byte tokens is masked and recorded as the
+    /// whole character: a choice of "é" (0xC3 0xA9) is reachable through its
+    /// two byte pieces, and the recorder sees "é" once it completes.
+    #[test]
+    fn byte_split_characters_are_checked_whole() {
+        let vocab = GrammarVocab {
+            pieces: vec![
+                "\u{FFFD}".to_string(),
+                "\u{FFFD}".to_string(),
+                "x".to_string(),
+            ]
+            .into(),
+            partial: Arc::new(
+                [
+                    (0u32, vec![0xC3u8].into_boxed_slice()),
+                    (1, vec![0xA9u8].into_boxed_slice()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let mut gs = GrammarSampler::from_vocab(Grammar::Choice(vec!["é".to_string()]), &vocab);
+        let mask = gs.get_token_mask();
+        assert!(mask[0], "the first byte of é may start it");
+        assert!(!mask[2], "x is not a prefix of é");
+        gs.record_token_id(0);
+        let mask = gs.get_token_mask();
+        assert!(mask[1], "0xA9 completes é");
+        assert!(!mask[2], "x after a lone lead byte is not valid UTF-8");
+        gs.record_token_id(1);
+        assert!(gs.is_complete(), "the recorder saw the whole character");
     }
 
     /// An empty piece (a padded id) is never admissible under a grammar.

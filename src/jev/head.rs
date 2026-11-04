@@ -169,12 +169,16 @@ impl DecisionHead {
                 .pointer(&format!("/per_kind/{k}"))
                 .and_then(Value::as_f64)
                 .ok_or_else(|| load_err(format!("calibration.json: missing per_kind.{k}")))?;
-            if !(t.is_finite() && t > 0.0) {
+            // Checked as the f32 the head divides by: a tiny positive f64
+            // that rounds to 0 (or overflows) is refused at load, not turned
+            // into inf/NaN probabilities on every request.
+            let t32 = t as f32;
+            if !(t32.is_finite() && t32 > 0.0) {
                 return Err(load_err(format!(
                     "calibration.json: per_kind.{k} must be positive"
                 )));
             }
-            Ok(t as f32)
+            Ok(t32)
         };
         let temps = KindTemperatures {
             noul: temp("noul")?,

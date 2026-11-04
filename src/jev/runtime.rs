@@ -657,11 +657,20 @@ impl JevRuntime {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SystemOneResponse, JevError> {
         let start = Instant::now();
-        // The state does not depend on the question: tokenize it once.
+        // The state does not depend on the question: tokenize it once. Every
+        // prompt is rendered and encoded before the first forward pass, so a
+        // question that cannot be prompted (too long, say) is refused without
+        // spending the earlier questions' inference first.
         let state = encode_state(&self.tokenizer, &render_state(req))?;
+        let mut prompts = Vec::with_capacity(req.questions.len());
+        for (name, question) in &req.questions {
+            let rq = render_question(question);
+            let tokens = encode_prompt_with(&self.tokenizer, name, &rq, &state)?;
+            prompts.push((name, rq, tokens));
+        }
         let mut answers = IndexMap::with_capacity(req.questions.len());
         let mut input_tokens = 0u64;
-        for (name, question) in &req.questions {
+        for (name, rq, tokens) in prompts {
             if cancelled() {
                 tracing::info!(
                     answered = answers.len(),
@@ -670,8 +679,6 @@ impl JevRuntime {
                 );
                 return Err(JevError::Cancelled);
             }
-            let rq = render_question(question);
-            let tokens = encode_prompt_with(&self.tokenizer, name, &rq, &state)?;
             input_tokens += tokens.len() as u64;
             // Count only a pass that produced a hidden state: an error may
             // come from a check or reset before any layer ran.

@@ -282,7 +282,8 @@ impl SpecialTokens {
 }
 
 /// One cached grammar vocabulary, built once (concurrent first callers wait).
-type GrammarVocabCell = std::sync::Arc<std::sync::OnceLock<std::sync::Arc<[String]>>>;
+type GrammarVocabCell =
+    std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::sampling::grammar::GrammarVocab>>>;
 
 /// What a cached grammar vocabulary depends on besides the vocabulary: the
 /// logit count and the special-token ids (which ids decode to nothing).
@@ -1810,7 +1811,10 @@ impl Tokenizer {
     /// builder and cache both `Engine` and the OpenAI server use, so their
     /// grammar masks cannot drift. The first call is CPU work proportional
     /// to the vocabulary; later calls share the cached `Arc`.
-    pub(crate) fn grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
+    pub(crate) fn grammar_vocab(
+        &self,
+        vocab_size: usize,
+    ) -> std::sync::Arc<crate::sampling::grammar::GrammarVocab> {
         // One build per key; concurrent first callers for a key wait for
         // that one build (the map lock is held only to fetch the cell).
         let cell = self.grammar_vocab_cell(vocab_size);
@@ -1822,7 +1826,7 @@ impl Tokenizer {
     pub(crate) fn cached_grammar_vocab(
         &self,
         vocab_size: usize,
-    ) -> Option<std::sync::Arc<[String]>> {
+    ) -> Option<std::sync::Arc<crate::sampling::grammar::GrammarVocab>> {
         self.grammar_vocab_cell(vocab_size).get().cloned()
     }
 
@@ -1856,17 +1860,37 @@ impl Tokenizer {
             .clear();
     }
 
-    fn build_grammar_vocab(&self, vocab_size: usize) -> std::sync::Arc<[String]> {
-        (0..vocab_size as u32)
+    fn build_grammar_vocab(
+        &self,
+        vocab_size: usize,
+    ) -> std::sync::Arc<crate::sampling::grammar::GrammarVocab> {
+        let mut partial = HashMap::new();
+        let pieces: Vec<String> = (0..vocab_size as u32)
             .map(|id| {
-                if (id as usize) < self.vocab_size {
-                    self.grammar_piece(id)
-                } else {
-                    String::new()
+                if (id as usize) >= self.vocab_size || self.decodes_as_special(id) {
+                    return String::new();
                 }
+                // A piece that is only part of a UTF-8 character keeps its
+                // raw bytes, so the grammar can check the whole character
+                // once it completes (`GrammarSampler::record_token_id`).
+                let mut pending = Vec::new();
+                let mut text = String::new();
+                if self
+                    .decode_token_streaming_into(id, &mut pending, &mut text)
+                    .is_ok()
+                    && !pending.is_empty()
+                {
+                    let mut bytes = text.into_bytes();
+                    bytes.extend_from_slice(&pending);
+                    partial.insert(id, bytes.into_boxed_slice());
+                }
+                self.grammar_piece(id)
             })
-            .collect::<Vec<String>>()
-            .into()
+            .collect();
+        std::sync::Arc::new(crate::sampling::grammar::GrammarVocab {
+            pieces: pieces.into(),
+            partial: std::sync::Arc::new(partial),
+        })
     }
 
     /// Get token ID by string
@@ -3199,12 +3223,21 @@ mod tests {
         let mut tok = Tokenizer::empty_for_test();
         assert!(tok.cached_grammar_vocab(4).is_none(), "cold");
         let a = tok.grammar_vocab(4);
-        assert!(std::sync::Arc::ptr_eq(&a, &tok.cached_grammar_vocab(4).unwrap()));
+        assert!(std::sync::Arc::ptr_eq(
+            &a,
+            &tok.cached_grammar_vocab(4).unwrap()
+        ));
         let b = tok.grammar_vocab(6);
-        assert_eq!(b.len(), 6);
-        assert!(std::sync::Arc::ptr_eq(&b, &tok.grammar_vocab(6)), "second size cached");
+        assert_eq!(b.pieces.len(), 6);
+        assert!(
+            std::sync::Arc::ptr_eq(&b, &tok.grammar_vocab(6)),
+            "second size cached"
+        );
         tok.special_tokens.eos_token_id = 3;
-        assert!(tok.cached_grammar_vocab(4).is_none(), "specials changed: rebuilt");
+        assert!(
+            tok.cached_grammar_vocab(4).is_none(),
+            "specials changed: rebuilt"
+        );
     }
 
     /// `finish_streaming` ends a stream mid-character with U+FFFD, never

@@ -131,14 +131,19 @@ async fn acquire_peer(
     (peers[i].clone(), permit)
 }
 
+/// The `host:port` part of a seed: the scheme and any path dropped (the one
+/// parse both comparisons below use).
+fn seed_host_port(seed: &str) -> &str {
+    let rest = seed.split_once("://").map_or(seed, |(_, rest)| rest);
+    rest.split_once('/')
+        .map_or(rest, |(host_port, _)| host_port)
+}
+
 /// A seed's `host:port` for comparison: scheme and trailing slashes
 /// stripped and the host lowercased, so `http://W1:9000/` and `w1:9000` are
 /// one worker.
 fn normalized_seed(seed: &str) -> String {
-    let host_port = seed
-        .split_once("://")
-        .map_or(seed, |(_, rest)| rest)
-        .trim_end_matches('/');
+    let host_port = seed_host_port(seed);
     match host_port.rsplit_once(':') {
         Some((host, port)) => format!("{}:{port}", host.to_ascii_lowercase()),
         None => host_port.to_ascii_lowercase(),
@@ -151,10 +156,7 @@ fn normalized_seed(seed: &str) -> String {
 /// order-independent: `[::1]:P` and `127.0.0.1:P` stay distinct whatever
 /// order the seeds come in. Any other hostname is compared by its text.
 fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr> {
-    let host_port = seed
-        .split_once("://")
-        .map_or(seed, |(_, rest)| rest)
-        .trim_end_matches('/');
+    let host_port = seed_host_port(seed);
     if let Ok(addr) = host_port.parse::<std::net::SocketAddr>() {
         return [addr].into_iter().collect();
     }
@@ -339,12 +341,16 @@ impl Router {
             let mut completion_tokens = 0usize;
             let mut finish_reason = "length".to_string();
             let mut first = true;
-            // Send one delta (the reply's first text trimmed at the start),
-            // returning false when the consumer has hung up.
+            // Send one delta, returning false when the consumer has hung up.
+            // Leading whitespace is trimmed until the first non-whitespace
+            // text goes out, as the direct handler does.
             let send = |text: String, first: &mut bool| {
-                let text = if *first && !text.is_empty() {
-                    *first = false;
-                    text.trim_start().to_string()
+                let text = if *first {
+                    let trimmed = text.trim_start().to_string();
+                    if !trimmed.is_empty() {
+                        *first = false;
+                    }
+                    trimmed
                 } else {
                     text
                 };
@@ -430,7 +436,7 @@ impl Router {
                     // flush it before the error, as the direct handler does
                     // (nothing comes back after an undecodable token, whose
                     // renderer was aborted).
-                    if let Some(rest) = render.flush_before_error(&stop_refs) {
+                    if let Some(rest) = render.finish(&stop_refs) {
                         let _ = send(rest, &mut first).await;
                     }
                     let _ = tx.send(Err(e)).await;
@@ -936,6 +942,7 @@ mod tests {
         cfg.seeds.push("http://127.0.0.1:1".to_string());
         cfg.seeds.push("http://WORKER-A:1/".to_string());
         cfg.seeds.push("worker-a:1".to_string());
+        cfg.seeds.push("http://worker-a:1/v1".to_string());
         let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
         // The loopback worker once, the named worker once.
         assert_eq!(router.peers.len(), 2);

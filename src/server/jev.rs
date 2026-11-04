@@ -41,10 +41,13 @@ pub const DEFAULT_JEV_CTX: usize = 2048;
 pub use crate::config::DEFAULT_JEV_QUEUE_DEPTH;
 
 /// Largest accepted request body. The validated limits are 128 000
-/// characters each for `state` and `questions`; this leaves room for those
-/// written with `\uXXXX` escapes and whitespace while refusing anything
-/// absurd before it is buffered.
-pub const JEV_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// characters each for `state` and `questions`; the worst valid spelling is
+/// every character a non-BMP one written as an escaped surrogate pair
+/// (`\uD83D\uDE00`, 12 bytes), about 3.1 MB for both fields. 4 MiB leaves
+/// room for that plus keys and whitespace, so nothing the validation would
+/// accept is refused here, while anything absurd is refused before it is
+/// buffered.
+pub const JEV_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Shared state for the Jev router.
 pub struct JevState {
@@ -146,7 +149,7 @@ async fn systemone(
         }
     };
     // Admission first: a request about to be refused as overloaded does not
-    // pay for validating a body of up to 2 MiB.
+    // pay for validating a body of up to `JEV_MAX_BODY_BYTES`.
     let Some(admission) = state.try_admit() else {
         return error_response(
             StatusCode::SERVICE_UNAVAILABLE,

@@ -34,9 +34,9 @@ use super::types::*;
 /// `Normal`/`Byte` tokens).
 #[cfg(test)]
 fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSampler {
-    GrammarSampler::new(
+    GrammarSampler::from_vocab(
         Grammar::Json(JsonGrammar::any()),
-        tokenizer.grammar_vocab(vocab_size),
+        &tokenizer.grammar_vocab(vocab_size),
     )
 }
 
@@ -56,9 +56,9 @@ async fn cached_json_grammar_sampler(
             tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
         }
     };
-    Ok(GrammarSampler::new(
+    Ok(GrammarSampler::from_vocab(
         Grammar::Json(JsonGrammar::any()),
-        vocab,
+        &vocab,
     ))
 }
 
@@ -1115,43 +1115,95 @@ async fn generate_response(
     stop_sequences: Option<&[String]>,
     use_json_grammar: bool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let chat_template = state.chat_template.read().await;
-    let eog_ids = state.eog_ids.read().await;
-
-    let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-    let mut sampler = Sampler::new(sampler_config, config.vocab_size);
+    // Everything the generation needs, cloned out of the shared state up
+    // front: no lock guard is held across an await or into the blocking
+    // generation (a hot-swap writer never waits behind a long reply).
+    let model = state.model.read().await.clone();
+    let tokenizer = state.tokenizer.read().await.clone();
+    let backend = state.backend.read().await.clone();
+    let (vocab_size, max_seq_len) = {
+        let config = state.config.read().await;
+        (config.vocab_size, config.max_seq_len)
+    };
+    let template_stops: Vec<String> = state
+        .chat_template
+        .read()
+        .await
+        .stop_patterns()
+        .iter()
+        .map(|p| p.to_string())
+        .collect();
+    let eog_ids = state.eog_ids.read().await.clone();
 
     // The model's BOS policy, as for every other entry point, encoded off
     // the async runtime (CPU work proportional to the prompt). A prompt that
     // cannot be tokenized is the client's error (a 400), as when streaming.
     let prompt_tokens = tokio::task::spawn_blocking({
-        let tokenizer: Arc<Tokenizer> = Arc::clone(&tokenizer);
+        let tokenizer = Arc::clone(&tokenizer);
         let prompt = prompt.to_string();
         move || tokenizer.encode(&prompt, tokenizer.default_add_bos())
     })
     .await?
     .map_err(|e| Box::new(RequestRefused(format!("tokenization failed: {e}"))))?;
     let prompt_len = prompt_tokens.len();
-    let mut all_tokens = prompt_tokens.clone();
     // A prompt the context cannot hold is refused, never prefilled with a
     // silently skipped middle.
-    if let Some(msg) = prompt_overflow(prompt_len, config.max_seq_len) {
+    if let Some(msg) = prompt_overflow(prompt_len, max_seq_len) {
         return Err(Box::new(RequestRefused(msg)));
     }
     // Never decode past the context: the reply ends with "length" there.
-    let max_tokens = max_tokens.min(config.max_seq_len - prompt_len);
+    let max_tokens = max_tokens.min(max_seq_len - prompt_len);
 
     // Optional grammar sampler for structured JSON output, built only for a
     // prompt that passed its checks (a cold cache decodes the whole vocab).
-    let mut grammar_sampler = if use_json_grammar {
-        Some(cached_json_grammar_sampler(&tokenizer, config.vocab_size).await?)
+    let grammar_sampler = if use_json_grammar {
+        Some(cached_json_grammar_sampler(&tokenizer, vocab_size).await?)
     } else {
         None
     };
+
+    // Chat-template patterns plus the caller's `stop`.
+    let stops: Vec<String> = template_stops
+        .into_iter()
+        .chain(stop_sequences.unwrap_or(&[]).iter().cloned())
+        .filter(|p| !p.is_empty())
+        .collect();
+
+    // The prefill and decode loop are CPU/GPU work for the whole reply: they
+    // run on the blocking pool, as the streaming path's do, never on an
+    // async runtime worker.
+    tokio::task::spawn_blocking(move || {
+        generate_blocking(
+            model,
+            backend,
+            &tokenizer,
+            prompt_tokens,
+            max_tokens,
+            Sampler::new(sampler_config, vocab_size),
+            grammar_sampler,
+            &stops,
+            &eog_ids,
+        )
+    })
+    .await?
+}
+
+/// The generation loop of [`generate_response`], run on the blocking pool.
+#[allow(clippy::too_many_arguments)]
+fn generate_blocking(
+    model: Arc<dyn Model>,
+    backend: Arc<dyn Backend>,
+    tokenizer: &Tokenizer,
+    prompt_tokens: Vec<u32>,
+    max_tokens: usize,
+    mut sampler: Sampler,
+    mut grammar_sampler: Option<GrammarSampler>,
+    stops: &[String],
+    eog_ids: &[u32],
+) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
+    let prompt_len = prompt_tokens.len();
+    let mut ctx = SequenceGuard::new(model.clone(), backend);
+    let mut all_tokens = prompt_tokens.clone();
 
     // Prefill: run a single batched forward pass over every prompt token except
     // the last one so the KV cache advances correctly. Errors are propagated
@@ -1160,16 +1212,9 @@ async fn generate_response(
     if prompt_tokens.len() > 1 {
         model.forward(&prompt_tokens[..prompt_tokens.len() - 1], &mut ctx)?;
     }
-    // Chat-template patterns plus the caller's `stop`, rendered through the
-    // shared per-token renderer (byte-safe decode, stop hold-back, end tail).
-    let user_stops: &[String] = stop_sequences.unwrap_or(&[]);
-    let stop_refs: Vec<&str> = chat_template
-        .stop_patterns()
-        .iter()
-        .map(|p| &**p)
-        .chain(user_stops.iter().map(|s| s.as_str()))
-        .filter(|p| !p.is_empty())
-        .collect();
+    // Rendered through the shared per-token renderer (byte-safe decode, stop
+    // hold-back, end tail).
+    let stop_refs: Vec<&str> = stops.iter().map(String::as_str).collect();
     let mut render = crate::engine::ReplyRenderer::default();
 
     let mut response_text = String::new();
@@ -1219,18 +1264,10 @@ async fn generate_response(
         all_tokens.push(next_token);
         completion_tokens += 1;
         // An undecodable token is an error, never silently dropped text.
-        let mut piece = String::new();
-        let stopped = render.push_raw(
-            &tokenizer,
-            next_token,
-            &stop_refs,
-            &mut response_text,
-            Some(&mut piece),
-        )?;
-        if let Some(ref mut gs) = grammar_sampler
-            && !piece.is_empty()
-        {
-            gs.record_token(&piece);
+        let stopped = render.push(tokenizer, next_token, &stop_refs, &mut response_text)?;
+        // Recorded by id: a split character is checked and recorded whole.
+        if let Some(ref mut gs) = grammar_sampler {
+            gs.record_token_id(next_token);
         }
         if stopped {
             finish_reason = "stop";
@@ -1545,10 +1582,16 @@ async fn stream_chat_completion(
         let mut failure: Option<(String, bool)> = None;
 
         // Send a content delta, returning false if the client has gone away.
+        // Leading whitespace is trimmed until the first non-whitespace text
+        // goes out (a whitespace-only first chunk must not end the trim), so
+        // the streamed reply equals the non-streaming one, trimmed whole.
         let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
             let out = if first_emit {
-                first_emit = false;
-                text.trim_start().to_string()
+                let trimmed = text.trim_start().to_string();
+                if !trimmed.is_empty() {
+                    first_emit = false;
+                }
+                trimmed
             } else {
                 text
             };
@@ -1593,10 +1636,18 @@ async fn stream_chat_completion(
                         match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
                         {
                             Ok(masked) => sampler.sample(&masked, &all_tokens),
-                            Err(_) => sampler.sample(&logits, &all_tokens),
+                            // Never fall back to the unmasked logits: that
+                            // could emit a token the grammar forbids.
+                            Err(e) => {
+                                failure = Some((format!("masked logits: {e}"), false));
+                                break;
+                            }
                         }
                     }
-                    Err(_) => sampler.sample(&logits, &all_tokens),
+                    Err(e) => {
+                        failure = Some((format!("logits must be f32 under a grammar: {e}"), false));
+                        break;
+                    }
                 }
             } else {
                 sampler.sample(&logits, &all_tokens)
@@ -1611,14 +1662,7 @@ async fn stream_chat_completion(
             completion_tokens += 1;
 
             let mut out = String::new();
-            let mut piece = String::new();
-            let stopped = match render.push_raw(
-                &tokenizer,
-                next_token,
-                &stop_refs,
-                &mut out,
-                Some(&mut piece),
-            ) {
+            let stopped = match render.push(&tokenizer, next_token, &stop_refs, &mut out) {
                 Ok(stopped) => stopped,
                 Err(e) => {
                     // An undecodable token is an error, never dropped text.
@@ -1626,10 +1670,9 @@ async fn stream_chat_completion(
                     break;
                 }
             };
-            if let Some(ref mut gs) = grammar
-                && !piece.is_empty()
-            {
-                gs.record_token(&piece);
+            // Recorded by id: a split character is checked and recorded whole.
+            if let Some(ref mut gs) = grammar {
+                gs.record_token_id(next_token);
             }
             // Tool-call turns accumulate silently; the JSON is parsed and
             // surfaced as `tool_calls` in the final chunk (below) rather than

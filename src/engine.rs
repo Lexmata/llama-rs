@@ -858,10 +858,6 @@ impl StopReason {
 struct DecodePolicy<'a> {
     stop_token_ids: &'a [u32],
     on_token: &'a mut dyn FnMut(u32) -> bool,
-    /// Partial UTF-8 bytes carried between tokens for the grammar's
-    /// recorder, so it sees the same byte-safe text the server paths do
-    /// (never a lossy one-token decode).
-    grammar_bytes: &'a mut Vec<u8>,
     /// Whether the consumer has gone away; checked before each step and
     /// between prefill chunks, so an abandoned run stops promptly.
     cancelled: &'a dyn Fn() -> bool,
@@ -3068,7 +3064,7 @@ impl Engine {
     /// Grammar masking needs every token's text; the tokenizer is immutable
     /// for a loaded engine, so this walks it at most once and hands out a
     /// cheap `Arc` clone thereafter.
-    fn grammar_vocab(&self) -> Arc<[String]> {
+    fn grammar_vocab(&self) -> Arc<crate::sampling::grammar::GrammarVocab> {
         // The tokenizer's own cached builder (shared with the server).
         self.tokenizer.grammar_vocab(self.config.vocab_size)
     }
@@ -3143,16 +3139,11 @@ impl Engine {
         if policy.stop_token_ids.contains(&next_token) {
             return Ok(Some(StopReason::StopToken(next_token)));
         }
-        // The grammar's own byte-safe decode. No in-tree caller both runs a
-        // grammar and renders text per token (the renderer paths pass no
-        // grammar), so this is the only decode of a constrained token.
-        if let Some(gs) = grammar.as_mut()
-            && let Ok(text) = self
-                .tokenizer
-                .decode_token_streaming(next_token, policy.grammar_bytes)
-            && !text.is_empty()
-        {
-            gs.record_token(&text);
+        // The grammar records the token by id, through its bytes: a
+        // character split across tokens is recorded whole once it completes,
+        // exactly the text the mask checked.
+        if let Some(gs) = grammar.as_mut() {
+            gs.record_token_id(next_token);
         }
 
         if !(policy.on_token)(next_token) {
@@ -3278,7 +3269,6 @@ impl Engine {
         let mut decode_error = None;
         // The streams' renderer: same stop, hold-back and end-of-text rules.
         let mut render = ReplyRenderer::default();
-        let mut grammar_bytes = Vec::new();
 
         // Never decode past the context (the reply ends there); the prompt
         // was checked to fit right after encoding.
@@ -3292,7 +3282,6 @@ impl Engine {
                 &mut mask_scratch,
                 DecodePolicy {
                     stop_token_ids: &[],
-                    grammar_bytes: &mut grammar_bytes,
                     cancelled: &|| false,
                     on_token: &mut |next_token| match render.push(
                         &self.tokenizer,
@@ -3375,15 +3364,20 @@ impl Engine {
             // The reserved marker selects the same `Grammar::Json` sampler the
             // direct OpenAI handler builds for a tools request, so a routed
             // tools request samples under exactly the direct path's grammar.
-            Some(JSON_GRAMMAR_SENTINEL) => Some(crate::sampling::grammar::GrammarSampler::json(
-                self.grammar_vocab(),
-            )),
+            Some(JSON_GRAMMAR_SENTINEL) => {
+                Some(crate::sampling::grammar::GrammarSampler::from_vocab(
+                    crate::sampling::grammar::Grammar::Json(
+                        crate::sampling::grammar::JsonGrammar::any(),
+                    ),
+                    &self.grammar_vocab(),
+                ))
+            }
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
                     .map_err(|e| EngineError::Grammar(GrammarError::Invalid(e.to_string())))?;
-                Some(crate::sampling::grammar::GrammarSampler::new(
+                Some(crate::sampling::grammar::GrammarSampler::from_vocab(
                     crate::sampling::grammar::Grammar::Gbnf(gram),
-                    self.grammar_vocab(),
+                    &self.grammar_vocab(),
                 ))
             }
             None => None,
@@ -3404,7 +3398,6 @@ impl Engine {
         // top-of-loop check (its first iteration), exactly as the old inline
         // loop did -- including reporting `MaxTokens` for a zero-token budget.
         let mut mask_scratch: Vec<bool> = Vec::new();
-        let mut grammar_bytes = Vec::new();
         let mut reason = StopReason::MaxTokens;
         // Never decode past the context: a routed request whose prompt
         // nearly fills it ends with `MaxTokens` ("length"), exactly as the
@@ -3422,7 +3415,6 @@ impl Engine {
                 DecodePolicy {
                     stop_token_ids: &sampling.stop_token_ids,
                     on_token: &mut on_token,
-                    grammar_bytes: &mut grammar_bytes,
                     cancelled,
                 },
             )? {
@@ -3530,29 +3522,10 @@ impl ReplyRenderer {
         patterns: &[&str],
         out: &mut String,
     ) -> Result<bool, crate::tokenizer::TokenizerError> {
-        self.push_raw(tokenizer, token, patterns, out, None)
-    }
-
-    /// [`Self::push`] that also appends the token's own decoded text (before
-    /// any stop-pattern hold-back) to `raw`, for a grammar recorder or a
-    /// tool-call accumulator that must see every piece as it is decoded.
-    pub(crate) fn push_raw(
-        &mut self,
-        tokenizer: &Tokenizer,
-        token: u32,
-        patterns: &[&str],
-        out: &mut String,
-        raw: Option<&mut String>,
-    ) -> Result<bool, crate::tokenizer::TokenizerError> {
         // Decode straight into the filter's own buffer (no scratch copy).
         let pending = &mut self.pending;
         let result = self.stop.push_with(patterns, out, |buf| {
-            let start = buf.len();
-            tokenizer.decode_token_streaming_into(token, pending, buf)?;
-            if let Some(raw) = raw {
-                raw.push_str(&buf[start..]);
-            }
-            Ok(())
+            tokenizer.decode_token_streaming_into(token, pending, buf)
         });
         if result.is_err() {
             self.stop.abort();
@@ -3576,15 +3549,10 @@ impl ReplyRenderer {
         self.stop.abort();
     }
 
-    /// A mid-stream failure: the text held back as a possible stop prefix is
-    /// real output, so it is returned (non-empty) to be yielded before the
-    /// error. The one rule every stream path shares.
-    pub(crate) fn flush_before_error(&mut self, patterns: &[&str]) -> Option<String> {
-        self.finish(patterns).filter(|rest| !rest.is_empty())
-    }
-
     /// End of text: leftover bytes, then whatever the filter held back
-    /// (nothing after a stop pattern or an error).
+    /// (nothing after a stop pattern or an error; `None` when there is no
+    /// text). Every stream path also calls it before reporting a mid-stream
+    /// error, since held-back text is real output.
     pub(crate) fn finish(&mut self, patterns: &[&str]) -> Option<String> {
         self.stop.finish(&mut self.pending, patterns)
     }
@@ -3900,7 +3868,7 @@ impl<'a> Iterator for GenerationStream<'a> {
                     // gateway do), then the error on the next call.
                     self.done = true;
                     let patterns = self.engine.chat_template.stop_patterns();
-                    if let Some(rest) = self.render.flush_before_error(patterns) {
+                    if let Some(rest) = self.render.finish(patterns) {
                         self.pending_error = Some(e);
                         return Some(Ok(rest));
                     }
@@ -4399,7 +4367,7 @@ impl<'a> Iterator for ChatStream<'a> {
                         // Held-back text first (real output), then the error.
                         self.done = true;
                         let patterns = self.chat_engine.engine.chat_template.stop_patterns();
-                        if let Some(rest) = self.render.flush_before_error(patterns) {
+                        if let Some(rest) = self.render.finish(patterns) {
                             self.pending_error = Some(EngineError::Model(e));
                             return Some(Ok(rest));
                         }
