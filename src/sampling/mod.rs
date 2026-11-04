@@ -13,7 +13,7 @@ use crate::tensor::Tensor;
 pub use grammar::{GbnfGrammar, Grammar, GrammarSampler, JsonGrammar, RegexGrammar};
 
 /// Mirostat sampling configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct MirostatConfig {
     /// Target surprise value (tau) - higher = more random
     pub tau: f32,
@@ -263,7 +263,7 @@ impl Sampler {
                     .nth(nth)
                     .map_or(first, |(i, _)| i)
             };
-            if let Some(mirostat) = self.config.mirostat.clone() {
+            if let Some(mirostat) = self.config.mirostat {
                 // Keep the controller stepping: the pick had probability
                 // 1/inf_count, so its surprise is log2(inf_count).
                 self.step_mirostat(&mirostat, (inf_count as f32).log2());
@@ -287,8 +287,8 @@ impl Sampler {
         }
 
         // Check if Mirostat is enabled
-        if let Some(ref mirostat) = self.config.mirostat {
-            return self.sample_mirostat(&mut probs, mirostat.clone());
+        if let Some(mirostat) = self.config.mirostat {
+            return self.sample_mirostat(&mut probs, mirostat);
         }
 
         // Greedy decoding: argmax is invariant under temperature scaling and

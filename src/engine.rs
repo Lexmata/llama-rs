@@ -3193,11 +3193,9 @@ impl Engine {
                     on_token: &mut |next_token| {
                         // Decode token
                         if let Ok(text) = self.tokenizer.decode(&[next_token]) {
-                            // Stop patterns. Prior iterations guarantee `output`
-                            // holds no full pattern, so any new match must end in
-                            // `text`: scanning the last `max_stop_len - 1` bytes
-                            // of the old output plus the new text covers every
-                            // possible match.
+                            // Stop patterns. Earlier text holds no full pattern, so
+                            // only a match involving the new text can appear
+                            // (`earliest_stop` scans just that window).
                             let prev_len = output.len();
                             output.push_str(&text);
                             if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
@@ -3318,18 +3316,35 @@ impl Engine {
 /// Iterator that yields generated tokens as strings.
 ///
 /// Created by [`Engine::generate_streaming`].
+/// Length of the longest stop pattern (`0` when there is none).
+fn max_stop_len(patterns: &[&str]) -> usize {
+    patterns.iter().map(|p| p.len()).max().unwrap_or(0)
+}
+
 /// Earliest start of a full stop pattern in `text` that could involve the
 /// text appended after `prev_len` (earlier text was already checked).
 fn earliest_stop(text: &str, prev_len: usize, patterns: &[&str]) -> Option<usize> {
-    // An empty pattern would match everywhere; it is not a stop pattern.
-    let max_len = patterns.iter().map(|p| p.len()).filter(|&l| l > 0).max()?;
-    let mut start = prev_len.saturating_sub(max_len.saturating_sub(1));
+    earliest_stop_within(text, prev_len, patterns, max_stop_len(patterns))
+}
+
+/// [`earliest_stop`] with the patterns' maximum length precomputed.
+fn earliest_stop_within(
+    text: &str,
+    prev_len: usize,
+    patterns: &[&str],
+    max_len: usize,
+) -> Option<usize> {
+    if max_len == 0 {
+        return None;
+    }
+    let mut start = prev_len.saturating_sub(max_len - 1);
     while !text.is_char_boundary(start) {
         start -= 1;
     }
     let window = &text[start..];
     patterns
         .iter()
+        // An empty pattern would match everywhere; it is not a stop pattern.
         .filter(|p| !p.is_empty())
         .filter_map(|p| window.find(*p))
         .min()
@@ -3339,8 +3354,7 @@ fn earliest_stop(text: &str, prev_len: usize, patterns: &[&str]) -> Option<usize
 /// How much of `text` can be emitted without risk: everything except the
 /// longest suffix that is a proper prefix of some stop pattern (it may yet
 /// complete into one and must then be withheld).
-fn stop_safe_end(text: &str, patterns: &[&str]) -> usize {
-    let max_len = patterns.iter().map(|p| p.len()).max().unwrap_or(0);
+fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
     let hold = (1..max_len.min(text.len() + 1))
         .rev()
         .find(|&k| {
@@ -3365,31 +3379,29 @@ struct StopFilter {
     text: String,
     emitted: usize,
     stopped: bool,
+    /// Longest pattern length, computed once per stream.
+    max_len: Option<usize>,
 }
 
 impl StopFilter {
     /// Append `piece`; returns the text now safe to emit and whether a stop
     /// pattern ended the stream.
     fn push(&mut self, piece: &str, patterns: &[&str]) -> (String, bool) {
+        let max_len = *self.max_len.get_or_insert_with(|| max_stop_len(patterns));
         let prev = self.text.len();
         self.text.push_str(piece);
-        if let Some(idx) = earliest_stop(&self.text, prev, patterns) {
+        if let Some(idx) = earliest_stop_within(&self.text, prev, patterns, max_len) {
             let out = self.text[self.emitted..idx.max(self.emitted)].to_string();
             self.emitted = self.text.len();
             self.stopped = true;
             return (out, true);
         }
-        let safe = stop_safe_end(&self.text, patterns).max(self.emitted);
+        let safe = stop_safe_end(&self.text, patterns, max_len).max(self.emitted);
         let out = self.text[self.emitted..safe].to_string();
         self.emitted = safe;
         // Keep only what a future match could still start in: the
         // unemitted tail plus `max_len - 1` bytes before it.
-        let lookback = patterns
-            .iter()
-            .map(|p| p.len())
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1);
+        let lookback = max_len.saturating_sub(1);
         let mut cut = self.emitted.saturating_sub(lookback);
         while !self.text.is_char_boundary(cut) {
             cut -= 1;
@@ -3469,22 +3481,45 @@ impl<'a> GenerationStream<'a> {
     }
 }
 
+impl GenerationStream<'_> {
+    /// End of stream: decode any incomplete UTF-8 bytes still pending
+    /// (lossily, as the non-streaming path would), run them through the stop
+    /// filter, and release whatever it held back.
+    fn finish(&mut self) -> Option<Result<String, EngineError>> {
+        self.done = true;
+        let mut out = String::new();
+        if !self.pending_bytes.is_empty() {
+            let tail =
+                String::from_utf8_lossy(&std::mem::take(&mut self.pending_bytes)).into_owned();
+            let (emit, stopped) = self
+                .stop
+                .push(&tail, self.engine.chat_template.stop_patterns());
+            out.push_str(&emit);
+            if stopped {
+                return (!out.is_empty()).then_some(Ok(out));
+            }
+        }
+        if let Some(rest) = self.stop.flush() {
+            out.push_str(&rest);
+        }
+        (!out.is_empty()).then_some(Ok(out))
+    }
+}
+
 impl<'a> Iterator for GenerationStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             if self.done || self.remaining == 0 {
-                self.done = true;
-                return self.stop.flush().map(Ok);
+                return self.finish();
             }
 
             // Check EOS from last token
             if let Some(&last) = self.tokens.last()
                 && last == self.engine.tokenizer.special_tokens.eos_token_id
             {
-                self.done = true;
-                return self.stop.flush().map(Ok);
+                return self.finish();
             }
 
             // Forward pass
@@ -3536,8 +3571,7 @@ impl<'a> Iterator for GenerationStream<'a> {
 
             // Check EOS
             if next_token == self.engine.tokenizer.special_tokens.eos_token_id {
-                self.done = true;
-                return self.stop.flush().map(Ok);
+                return self.finish();
             }
 
             // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
@@ -3569,8 +3603,11 @@ impl<'a> Iterator for GenerationStream<'a> {
                     Some(Ok(out))
                 }
                 Err(e) => {
+                    // The token's text is lost, so a stop pattern spanning it
+                    // could never be seen: end the stream here.
                     self.tokens.push(next_token);
-                    self.remaining -= 1;
+                    self.stop.abort();
+                    self.done = true;
                     Some(Err(EngineError::Tokenizer(e)))
                 }
             };
@@ -3647,6 +3684,7 @@ impl ChatEngine {
         // The prefix is appended to the formatted prompt so it becomes part
         // of the prefill.
         let Some(prefill_logits) = self.begin_turn(message, prefix, max_tokens)? else {
+            self.is_first_turn = false;
             return Ok(self.finish_turn(response_text));
         };
         // The prompt (with any first-turn header) is committed and in the
@@ -3692,11 +3730,9 @@ impl ChatEngine {
     }
 
     /// The one way a turn's reply leaves `chat_with_prefix`: cut at any stop
-    /// pattern (including one inside the prefix), trimmed, with the turn
-    /// marked as no longer the first.
-    fn finish_turn(&mut self, mut text: String) -> String {
+    /// pattern (including one inside the prefix), trimmed.
+    fn finish_turn(&self, mut text: String) -> String {
         self.strip_stop_pattern(&mut text);
-        self.is_first_turn = false;
         text.trim().to_string()
     }
 
@@ -3733,16 +3769,10 @@ impl ChatEngine {
         self.is_first_turn = true;
     }
 
-    /// Cut `text` at the first stop pattern it contains; `true` if it had one.
+    /// Cut `text` at the earliest stop pattern it contains (the same rule as
+    /// every other path, via [`earliest_stop`]); `true` if it had one.
     fn strip_stop_pattern(&self, text: &mut String) -> bool {
-        let earliest = self
-            .engine
-            .chat_template
-            .stop_patterns()
-            .iter()
-            .filter_map(|p| text.find(p))
-            .min();
-        match earliest {
+        match earliest_stop(text, 0, self.engine.chat_template.stop_patterns()) {
             Some(idx) => {
                 text.truncate(idx);
                 true
@@ -3782,19 +3812,27 @@ impl ChatEngine {
         };
         let first = self.is_first_turn;
         let mut new_tokens = encode(self, first, first && self.engine.add_bos)?;
-        if self.ensure_context_space(new_tokens.len(), max_tokens) && !first {
-            // Re-format as a first turn (system prompt, BOS) when that still
-            // fits with the generation budget; otherwise keep the shorter
-            // continuation, with BOS, since it now opens a fresh context.
-            let first_turn = encode(self, true, self.engine.add_bos)?;
+        let reset = self.ensure_context_space(new_tokens.len(), max_tokens);
+        if first || reset {
+            // This turn opens a fresh context. Use the first-turn prompt
+            // (system prompt, BOS) when it fits with the generation budget;
+            // otherwise the shorter continuation, still with BOS. The check
+            // runs on every fresh context, so a retry after a failed prefill
+            // cannot bring back a prompt already found too long.
+            let first_turn = if first {
+                new_tokens.clone()
+            } else {
+                encode(self, true, self.engine.add_bos)?
+            };
             if first_turn.len() + max_tokens <= self.engine.config.max_seq_len {
                 self.is_first_turn = true;
                 new_tokens = first_turn;
             } else {
                 tracing::warn!(
-                    "context reset: the first-turn prompt (with system prompt) does not fit \
-                     with max_tokens; continuing without the system prompt"
+                    "the first-turn prompt (with system prompt) does not fit with max_tokens; \
+                     continuing without the system prompt"
                 );
+                self.is_first_turn = false;
                 new_tokens = encode(self, false, self.engine.add_bos)?;
             }
         }
@@ -3954,8 +3992,11 @@ impl<'a> Iterator for ChatStream<'a> {
                     Some(Ok(out))
                 }
                 Err(e) => {
+                    // The token's text is lost, so a stop pattern spanning it
+                    // could never be seen: end the stream here.
                     self.chat_engine.conversation_tokens.push(next_token);
-                    self.remaining -= 1;
+                    self.stop.abort();
+                    self.done = true;
                     Some(Err(EngineError::Tokenizer(e)))
                 }
             };
@@ -4512,6 +4553,45 @@ mod tests {
     /// is only called when `config.streaming` carries an enabled
     /// `StreamingConfig`; this exercises that seam end-to-end through a
     /// real (tiny) model load rather than asserting on the wiring alone.
+    /// A first turn whose system prompt cannot fit with the generation
+    /// budget falls back to the continuation form (with BOS) instead of
+    /// overrunning the context, on the first try and on every retry.
+    #[test]
+    fn first_turn_that_cannot_fit_drops_the_system_prompt() {
+        let (_dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            max_tokens: 40,
+            max_context_len: Some(64),
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny MoE fixture must load");
+        assert_eq!(engine.config.max_seq_len, 64);
+        let system = "<tok3>".repeat(40);
+        let sys_id = engine.tokenizer().encode("<tok3>", false).unwrap()[0];
+        let mut chat = ChatEngine::new(engine, Some(system));
+        for _ in 0..2 {
+            chat.chat("<tok4><tok5>").unwrap();
+            // The model may emit the token itself; the 40-token system
+            // prompt must not be there.
+            let count = chat
+                .conversation_tokens
+                .iter()
+                .filter(|&&t| t == sys_id)
+                .count();
+            assert!(
+                count < 40,
+                "the oversized system prompt was prefilled ({count})"
+            );
+            assert!(chat.conversation_tokens.len() <= 64);
+            // Start a fresh context for the retry.
+            chat.conversation_tokens.clear();
+            chat.ctx.reset();
+            chat.is_first_turn = true;
+        }
+    }
+
     /// A stop pattern split across pieces is never leaked: its leading
     /// fragment is held back and dropped once the pattern completes; text
     /// that turns out not to be a pattern is released; and the earliest
@@ -4568,8 +4648,14 @@ mod tests {
         // Earliest match, not list order.
         let late_first = ["</s>", "<|im_end|>"];
         assert_eq!(earliest_stop("x<|im_end|>y</s>", 0, &late_first), Some(1));
-        assert_eq!(stop_safe_end("abc<", &late_first), 3);
-        assert_eq!(stop_safe_end("abc", &late_first), 3);
+        assert_eq!(
+            stop_safe_end("abc<", &late_first, max_stop_len(&late_first)),
+            3
+        );
+        assert_eq!(
+            stop_safe_end("abc", &late_first, max_stop_len(&late_first)),
+            3
+        );
     }
 
     /// A chat turn that ends on `max_tokens` leaves its last committed
