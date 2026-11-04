@@ -195,12 +195,16 @@ async fn systemone(
                 (poisoned.into_inner(), true)
             }
         };
-        if is_cancelled() {
-            return Err(JevError::Cancelled);
-        }
-        let result = runtime.decide_with_cancel(&request, &is_cancelled);
+        let result = if is_cancelled() {
+            Err(JevError::Cancelled)
+        } else {
+            runtime.decide_with_cancel(&request, &is_cancelled)
+        };
         drop(runtime);
-        if recovered && result.is_ok() {
+        // Reaching here means the recovering request did not panic: any
+        // outcome (an answer, a client error, a cancellation) shows the
+        // runtime is sound again, so /health stops reporting the old panic.
+        if recovered {
             state.runtime.clear_poison();
         }
         result
@@ -256,7 +260,7 @@ async fn health(State(state): State<Arc<JevState>>) -> Response {
             Json(json!({
                 "status": "error",
                 "model": state.model_id,
-                "error": "the runtime panicked during a request; the next successful request clears this"
+                "error": "the runtime panicked during a request; the next request that completes clears this"
             })),
         )
             .into_response();
@@ -745,6 +749,27 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
         let (status, _) = call(&router, get_req("/health")).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A recovering request that ends in a client error still proves the
+    /// runtime sound: the poison clears without waiting for a success.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn poison_clears_after_a_recovering_client_error() {
+        let state = Arc::new(JevState::new(runtime_with(Box::new(PanicOnce(false))), 8));
+        let router = build_jev_router(Arc::clone(&state));
+        let (status, _) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(state.runtime.is_poisoned());
+        // Valid JSON, but too long to prompt: rejected inside the runtime
+        // (after the lock was recovered), not by request validation.
+        let long = "word ".repeat(4000);
+        let invalid = format!(
+            r#"{{"state":"s","questions":{{"q0":{{"type":"noul","instructions":"{long}"}}}}}}"#
+        );
+        let (status, body) = call(&router, post_req(invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = call(&router, get_req("/health")).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -13,6 +13,11 @@ use crate::safetensors::reader::SafeTensorsFile;
 /// Total number of verbalizer slots.
 pub const NUM_SLOTS: usize = 24;
 
+/// Number of score levels the head was trained on (the score slot range
+/// `[2, 2 + SCORE_LEVELS)`); prompts, the head readout and the answer
+/// mapping all use this one value.
+pub const SCORE_LEVELS: usize = 6;
+
 /// First slot of a kind's range (noul `[0,2)`, score `[2,8)`, choice `[8,24)`).
 pub fn slot_start(kind: Kind) -> usize {
     match kind {

@@ -16,8 +16,7 @@ pub fn confidence(p: &[f64]) -> f64 {
     (1.0 - h / (k as f64).ln()).clamp(0.0, 1.0)
 }
 
-/// Number of score levels the model was trained with.
-const MODEL_LEVELS: usize = 6;
+use super::head::SCORE_LEVELS as MODEL_LEVELS;
 
 /// Redistribute the model's 6-level distribution onto `n` caller levels.
 ///

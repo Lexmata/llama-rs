@@ -281,6 +281,16 @@ impl SpecialTokens {
     }
 }
 
+/// Conventional BOS markers, tried in order when a tokenizer names no BOS.
+const CONVENTIONAL_BOS: &[&str] = &["<s>", "<|begin_of_text|>"];
+/// Conventional EOS markers, tried in order when a tokenizer names no EOS.
+const CONVENTIONAL_EOS: &[&str] = &["</s>", "<|end_of_text|>", "<|endoftext|>"];
+
+/// The id of the first conventional marker present in the vocabulary.
+fn conventional_special(token_to_id: &HashMap<String, u32>, names: &[&str]) -> Option<u32> {
+    names.iter().find_map(|n| token_to_id.get(*n).copied())
+}
+
 impl Default for SpecialTokens {
     fn default() -> Self {
         Self {
@@ -546,7 +556,7 @@ impl Tokenizer {
         let merges = Self::load_merges(gguf, &token_to_id);
 
         // Load special tokens
-        let special_tokens = Self::load_special_tokens(gguf);
+        let special_tokens = Self::load_special_tokens(gguf, &token_to_id);
 
         let (gpt2_unicode_to_byte, gpt2_byte_to_unicode) = if uses_gpt2_bytes {
             let (u2b, b2u) = build_gpt2_mappings();
@@ -721,18 +731,21 @@ impl Tokenizer {
         merges
     }
 
-    /// Load special tokens from GGUF. A missing id key means the model has
-    /// no such token ([`NO_TOKEN`]), which is also what GGUF export writes
-    /// for one (it omits the key), so the state round-trips.
-    fn load_special_tokens(gguf: &GgufFile) -> SpecialTokens {
+    /// Load special tokens from GGUF. A missing id key falls back to the
+    /// conventional marker by content (`<s>`/`</s>` in SentencePiece
+    /// vocabs), else means the model has none ([`NO_TOKEN`]) — never a bare
+    /// id 1/2, which is an ordinary piece in byte-level vocabs.
+    fn load_special_tokens(gguf: &GgufFile, token_to_id: &HashMap<String, u32>) -> SpecialTokens {
         SpecialTokens {
             bos_token_id: gguf
                 .data
                 .get_u32("tokenizer.ggml.bos_token_id")
+                .or_else(|| conventional_special(token_to_id, CONVENTIONAL_BOS))
                 .unwrap_or(NO_TOKEN),
             eos_token_id: gguf
                 .data
                 .get_u32("tokenizer.ggml.eos_token_id")
+                .or_else(|| conventional_special(token_to_id, CONVENTIONAL_EOS))
                 .unwrap_or(NO_TOKEN),
             pad_token_id: gguf.data.get_u32("tokenizer.ggml.padding_token_id"),
             unk_token_id: gguf.data.get_u32("tokenizer.ggml.unknown_token_id"),
@@ -838,21 +851,7 @@ impl Tokenizer {
             tokens.extend(tt.encode_with_specials(text)?);
             return Ok(tokens);
         }
-
-        let segments = self.split_with_special_tokens(text);
-        let mut first_text = true;
-        for segment in segments {
-            match segment {
-                TextSegment::Text(t) => {
-                    tokens
-                        .extend(self.encode_text_segment(&t, self.add_space_prefix && first_text)?);
-                    first_text = false;
-                }
-                TextSegment::SpecialToken(id) => {
-                    tokens.push(id);
-                }
-            }
-        }
+        self.encode_segments(text, &mut tokens)?;
 
         if !add_bos
             && let Some(PostProcessor::TemplateProcessing { ref single, .. }) = self.post_processor
@@ -872,6 +871,38 @@ impl Tokenizer {
         }
 
         Ok(tokens)
+    }
+
+    /// Encode `text` exactly as written: no BOS and no post-processor
+    /// template, so pieces of one prompt can be encoded separately and
+    /// concatenated without specials landing between them.
+    pub fn encode_plain(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+        let mut tokens = Vec::new();
+        if let Some(ref tt) = self.tiktoken {
+            tokens.extend(tt.encode_with_specials(text)?);
+            return Ok(tokens);
+        }
+        self.encode_segments(text, &mut tokens)?;
+        Ok(tokens)
+    }
+
+    /// Text and control-token segments of `text`, appended to `tokens`.
+    fn encode_segments(&self, text: &str, tokens: &mut Vec<u32>) -> TokenizerResult<()> {
+        let segments = self.split_with_special_tokens(text);
+        let mut first_text = true;
+        for segment in segments {
+            match segment {
+                TextSegment::Text(t) => {
+                    tokens
+                        .extend(self.encode_text_segment(&t, self.add_space_prefix && first_text)?);
+                    first_text = false;
+                }
+                TextSegment::SpecialToken(id) => {
+                    tokens.push(id);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// SentencePiece encoding using greedy longest-match algorithm
@@ -1482,10 +1513,21 @@ impl Tokenizer {
 
     /// Mark `id` as a control token (a BOS/EOS named by a config file), so
     /// its literal text is never emitted.
+    /// The literal is also registered for encoding, so `encode` matches it
+    /// as one token exactly where `decode` drops it.
     fn mark_control(&mut self, id: u32) {
         if let Some(t) = self.token_types.get_mut(id as usize) {
             *t = TokenType::Control;
         }
+        let Some(text) = self.id_to_token.get(id as usize).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.control_token_strings.iter().any(|(_, i)| *i == id) {
+            return;
+        }
+        self.control_token_strings.push((text.clone(), id));
+        self.control_token_strings
+            .sort_by_key(|t| std::cmp::Reverse(t.0.len()));
     }
 
     /// Get token string by ID
@@ -1583,12 +1625,21 @@ impl Tokenizer {
                         tok.has_explicit_bos = false;
                     }
                     Some(v) => {
-                        if let Some(id) =
-                            token_content(v).and_then(|b| tok.token_to_id.get(&b).copied())
+                        let name = token_content(v);
+                        match name
+                            .as_deref()
+                            .and_then(|b| tok.token_to_id.get(b).copied())
                         {
-                            tok.special_tokens.bos_token_id = id;
-                            tok.has_explicit_bos = true;
-                            tok.mark_control(id);
+                            Some(id) => {
+                                tok.special_tokens.bos_token_id = id;
+                                tok.has_explicit_bos = true;
+                                tok.mark_control(id);
+                            }
+                            None => tracing::warn!(
+                                "tokenizer_config.json bos_token {name:?} is not in the vocabulary; \
+                                 keeping BOS {:?}",
+                                tok.special_tokens.bos()
+                            ),
                         }
                     }
                     None => {}
@@ -1598,11 +1649,20 @@ impl Tokenizer {
                         tok.special_tokens.eos_token_id = NO_TOKEN;
                     }
                     Some(v) => {
-                        if let Some(id) =
-                            token_content(v).and_then(|e| tok.token_to_id.get(&e).copied())
+                        let name = token_content(v);
+                        match name
+                            .as_deref()
+                            .and_then(|e| tok.token_to_id.get(e).copied())
                         {
-                            tok.special_tokens.eos_token_id = id;
-                            tok.mark_control(id);
+                            Some(id) => {
+                                tok.special_tokens.eos_token_id = id;
+                                tok.mark_control(id);
+                            }
+                            None => tracing::warn!(
+                                "tokenizer_config.json eos_token {name:?} is not in the vocabulary; \
+                                 keeping EOS {:?}",
+                                tok.special_tokens.eos()
+                            ),
                         }
                     }
                     None => {}
@@ -1942,14 +2002,19 @@ impl Tokenizer {
             }
         }
 
-        // A BOS/EOS the tokenizer does not name is "none" ([`NO_TOKEN`]),
-        // not ids 1/2: those are ordinary pieces in most byte-level vocabs
-        // (a Qwen id 1 is '"'), which would otherwise be prepended to every
-        // prompt and dropped from every reply. tokenizer_config.json and
-        // generation_config.json can still name them.
+        // A BOS/EOS the tokenizer does not name falls back to the
+        // conventional marker *by content* (SentencePiece `<s>`/`</s>`),
+        // never to bare ids 1/2: those are ordinary pieces in byte-level
+        // vocabs (a Qwen id 1 is '"'). With no such marker it is "none"
+        // ([`NO_TOKEN`]); tokenizer_config.json and generation_config.json
+        // can still name one.
         let special_tokens = SpecialTokens {
-            bos_token_id: bos_token_id.unwrap_or(NO_TOKEN),
-            eos_token_id: eos_token_id.unwrap_or(NO_TOKEN),
+            bos_token_id: bos_token_id
+                .or_else(|| conventional_special(&token_to_id, CONVENTIONAL_BOS))
+                .unwrap_or(NO_TOKEN),
+            eos_token_id: eos_token_id
+                .or_else(|| conventional_special(&token_to_id, CONVENTIONAL_EOS))
+                .unwrap_or(NO_TOKEN),
             pad_token_id,
             unk_token_id,
         };
@@ -3100,6 +3165,45 @@ mod tests {
         assert_eq!(tok.encode("b", true).unwrap(), vec![1]);
     }
 
+    /// With no BOS/EOS named anywhere, SentencePiece's `<s>`/`</s>` are
+    /// found by content (whatever their ids), so older LLaMA-style
+    /// tokenizers keep stopping at `</s>`.
+    #[test]
+    fn hf_json_falls_back_to_conventional_markers_by_content() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "</s>": 7, "<s>": 9}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.special_tokens.bos(), Some(9));
+        assert_eq!(tok.special_tokens.eos(), Some(7));
+        assert_eq!(tok.decode(&[0, 7]).unwrap(), "a");
+    }
+
+    /// `encode_plain` adds neither BOS nor the post-processor template, so
+    /// separately encoded pieces concatenate cleanly.
+    #[test]
+    fn encode_plain_skips_the_post_processor_template() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "<s>": 2, "</s>": 3}, "merges": []},
+            "added_tokens": [
+                {"id": 2, "content": "<s>", "special": true},
+                {"id": 3, "content": "</s>", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "<s>", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "</s>", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.encode("a", false).unwrap(), vec![2, 0, 3]);
+        assert_eq!(tok.encode_plain("a").unwrap(), vec![0]);
+        assert_eq!(tok.encode_plain("ab").unwrap(), vec![0, 1]);
+    }
+
     /// tokenizer_config.json: `"bos_token": null` removes the BOS, and a
     /// named EOS becomes a control token (its text is never emitted).
     #[test]
@@ -3123,6 +3227,9 @@ mod tests {
         assert_eq!(tok.special_tokens.eos(), Some(4));
         assert_eq!(tok.encode("a", true).unwrap(), vec![0]);
         assert_eq!(tok.decode(&[0, 4]).unwrap(), "a");
+        // Encoding matches the control literal as one token, the inverse of
+        // decode dropping it.
+        assert_eq!(tok.encode_plain("a<end>").unwrap(), vec![0, 4]);
     }
 
     /// When a pre_tokenizer is declared (DeepSeek V2: Sequence of Splits),

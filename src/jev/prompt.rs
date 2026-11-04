@@ -188,7 +188,9 @@ pub fn render_question(q: &Question) -> RenderedQuestion {
         } => RenderedQuestion {
             kind: Kind::Score,
             question: one_line(instructions),
-            option_lines: (0..6).map(|i| i.to_string()).collect(),
+            option_lines: (0..super::head::SCORE_LEVELS)
+                .map(|i| i.to_string())
+                .collect(),
             labels: criteria.clone(),
         },
     }
@@ -250,15 +252,15 @@ pub fn encode_prompt(
         param: Some(format!("questions.{name}")),
     };
     let full = prompt_text(rq.kind, state, &rq.question, &rq.option_lines);
-    let ids = tok.encode(&full, false).map_err(|e| enc_err(&e))?;
+    let ids = tok.encode_plain(&full).map_err(|e| enc_err(&e))?;
     if ids.len() <= MAX_PROMPT_TOKENS {
         return Ok(ids);
     }
     let prefix = tok
-        .encode(&prompt_prefix(rq.kind), false)
+        .encode_plain(&prompt_prefix(rq.kind))
         .map_err(|e| enc_err(&e))?;
     let suffix = tok
-        .encode(&prompt_suffix(&rq.question, &rq.option_lines), false)
+        .encode_plain(&prompt_suffix(&rq.question, &rq.option_lines))
         .map_err(|e| enc_err(&e))?;
     let budget = MAX_PROMPT_TOKENS.saturating_sub(prefix.len() + suffix.len());
     if budget < 2 {
@@ -270,7 +272,7 @@ pub fn encode_prompt(
         });
     }
     let st = tok
-        .encode(&state_segment(state), false)
+        .encode_plain(&state_segment(state))
         .map_err(|e| enc_err(&e))?;
     let mut out = Vec::with_capacity(MAX_PROMPT_TOKENS);
     out.extend_from_slice(&prefix);

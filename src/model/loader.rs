@@ -3409,13 +3409,25 @@ impl ModelSource for ModelLoader {
 /// token embeddings, transformer layers, output normalization, output
 /// projection, and PLIE tensors from the given source.
 pub fn build_llama_model(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
+    build_llama_model_with(source, true)
+}
+
+/// [`build_llama_model`] for a caller that only reads hidden states (an
+/// encoder or classifier): the LM head is never loaded, and the model's
+/// output projection shares the embedding's storage instead (no extra
+/// memory). Its logits are meaningless; only `hidden_states` is valid.
+pub fn build_llama_model_hidden_only(source: &dyn ModelSource) -> ModelResult<LlamaModel> {
+    build_llama_model_with(source, false)
+}
+
+fn build_llama_model_with(source: &dyn ModelSource, with_head: bool) -> ModelResult<LlamaModel> {
     let config = source.config();
     let layers = load_layers_in(source, 0..config.num_layers)?;
     let HeadAndTail {
         token_embedding,
         norm,
         output,
-    } = load_head_and_tail(source)?;
+    } = load_head_and_tail_with(source, with_head)?;
 
     // Log recurrent layer summary
     let recurrent_count = layers.iter().filter(|l| l.is_recurrent()).count();
@@ -3523,6 +3535,12 @@ pub fn load_layers_in(
 /// Three tensors, whatever the model's size -- the coordinator's entire
 /// resident footprint for a pipeline-parallel run.
 pub fn load_head_and_tail(source: &dyn ModelSource) -> ModelResult<HeadAndTail> {
+    load_head_and_tail_with(source, true)
+}
+
+/// [`load_head_and_tail`]; without `with_head` the output projection is the
+/// embedding (shared storage) and `output.weight` is never read.
+fn load_head_and_tail_with(source: &dyn ModelSource, with_head: bool) -> ModelResult<HeadAndTail> {
     let config = source.config();
     let token_embedding = source.load_tensor("token_embd.weight")?;
 
@@ -3534,13 +3552,25 @@ pub fn load_head_and_tail(source: &dyn ModelSource) -> ModelResult<HeadAndTail> 
         NormLayer::RMS(RMSNorm::new(norm_weight, config.norm_eps)?)
     };
 
-    // Output projection, possibly tied to the embedding.
+    // Output projection, possibly tied to the embedding. Read once: the
+    // untied weight is the tensor `try_load_tensor` already returned.
+    if !with_head {
+        let output = Linear::new(token_embedding.clone(), None)?;
+        return Ok(HeadAndTail {
+            token_embedding,
+            norm,
+            output,
+        });
+    }
     let output_bias = source.try_load_tensor("output.bias")?;
-    let output = if config.tie_word_embeddings || source.try_load_tensor("output.weight")?.is_none()
-    {
-        Linear::new(token_embedding.clone(), output_bias)?
+    let untied = if config.tie_word_embeddings {
+        None
     } else {
-        Linear::new(source.load_tensor("output.weight")?, output_bias)?
+        source.try_load_tensor("output.weight")?
+    };
+    let output = match untied {
+        Some(w) => Linear::new(w, output_bias)?,
+        None => Linear::new(token_embedding.clone(), output_bias)?,
     };
 
     Ok(HeadAndTail {

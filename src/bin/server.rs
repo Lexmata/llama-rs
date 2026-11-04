@@ -455,7 +455,7 @@ fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
 
     let local = std::path::Path::new(&o.source).is_dir();
     eprintln!(
-        "Jev: loading {}{} on {} (context {})",
+        "Jev: loading {}{} on {} (requested context {})",
         o.source,
         if local {
             ""

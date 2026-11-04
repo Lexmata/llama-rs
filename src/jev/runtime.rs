@@ -16,8 +16,8 @@ use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
 use crate::model::{
-    InferenceContext, LlamaModel, Model, ModelSource, build_llama_model, kv_cache_bytes,
-    recurrent_config_for, recurrent_layer_mask,
+    InferenceContext, LlamaModel, Model, ModelSource, build_llama_model_hidden_only,
+    kv_cache_bytes, recurrent_config_for, recurrent_layer_mask,
 };
 use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader};
 use crate::tokenizer::Tokenizer;
@@ -34,8 +34,7 @@ pub const JEV_EXTRA_FILES: [&str; 5] = [
     "judge_config.json",
 ];
 
-/// Number of score levels the head was trained on.
-const MODEL_SCORE_LEVELS: usize = 6;
+use super::head::SCORE_LEVELS as MODEL_SCORE_LEVELS;
 
 /// Computes the post-final-norm hidden state of the last prompt token.
 pub trait LastHidden: Send {
@@ -53,6 +52,8 @@ pub struct JevLoadOptions {
     /// Maximum sequence length the inference context is sized for. The
     /// effective length is the smaller of this and the model's own maximum,
     /// and must be at least `MAX_PROMPT_TOKENS`; loading fails below that.
+    /// The context is then sized for at most `MAX_PROMPT_TOKENS`, the
+    /// longest prompt the runtime ever builds.
     pub max_seq_len: usize,
     /// Show per-file download progress when fetching from Hugging Face.
     pub show_progress: bool,
@@ -135,8 +136,9 @@ fn build_encoder(
     if use_gpu {
         return build_gpu_encoder(merged, max_seq_len);
     }
-    let model =
-        build_llama_model(merged).map_err(|e| load_err(format!("building merged model: {e}")))?;
+    // The encoder reads only hidden states: skip the LM head.
+    let model = build_llama_model_hidden_only(merged)
+        .map_err(|e| load_err(format!("building merged model: {e}")))?;
     let backend: Arc<dyn Backend> = Arc::new(CpuBackend::new());
     let ctx = model.create_context(backend);
     Ok(Box::new(CpuEncoder {
@@ -358,6 +360,10 @@ pub fn estimate_cpu_footprint(dir: &Path) -> Result<u64, JevError> {
             ))
         })?;
         for name in file.tensor_names() {
+            // The encoder never loads the LM head.
+            if name.ends_with("lm_head.weight") {
+                continue;
+            }
             let Some(info) = file.tensor_info(name) else {
                 continue;
             };
@@ -370,19 +376,11 @@ pub fn estimate_cpu_footprint(dir: &Path) -> Result<u64, JevError> {
     Ok(weights + weights / 10 + 512 * 1024 * 1024)
 }
 
-/// Host RAM available for a new allocation, when the platform reports it.
-///
-/// Linux only (`/proc/meminfo` `MemAvailable`); elsewhere the check is
-/// skipped.
+/// Host RAM available for a new allocation, when the platform reports it
+/// (`None` where [`crate::sys_mem::memory_info`] has no query; the check is
+/// then skipped with a warning).
 fn available_host_ram() -> Option<u64> {
-    #[cfg(target_os = "linux")]
-    {
-        crate::sys_mem::memory_info().map(|(_total, available)| available)
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    crate::sys_mem::memory_info().map(|(_total, available)| available)
 }
 
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -547,7 +545,10 @@ impl JevRuntime {
         // weight is read.
         let mut loader =
             SafeTensorsLoader::load(dir).map_err(|e| load_err(format!("base model: {e}")))?;
-        let max_seq_len = effective_max_seq_len(opts.max_seq_len, loader.config().max_seq_len)?;
+        // Prompts never exceed MAX_PROMPT_TOKENS, so a larger context would
+        // only size KV/state that is never read.
+        let max_seq_len = effective_max_seq_len(opts.max_seq_len, loader.config().max_seq_len)?
+            .min(MAX_PROMPT_TOKENS);
         loader.config_mut().max_seq_len = max_seq_len;
         if !opts.use_gpu {
             let required = estimate_cpu_footprint(dir)?
@@ -776,7 +777,7 @@ mod tests {
         let mut loader = SafeTensorsLoader::load(&fixture()).unwrap();
         loader.config_mut().max_seq_len = 2048;
         let estimate = cpu_context_bytes(&loader).unwrap();
-        let model = build_llama_model(&loader).unwrap();
+        let model = crate::model::build_llama_model(&loader).unwrap();
         let ctx = model.create_context(Arc::new(CpuBackend::new()));
         let kv: u64 = ctx
             .kv_cache
@@ -808,13 +809,20 @@ mod tests {
         let dir = fixture();
         let file = SafeTensorsFile::open(dir.join("model.safetensors")).unwrap();
         let mut want = 0u64;
+        let mut saw_head = false;
         for name in file.tensor_names() {
+            // The hidden-only encoder never loads the LM head.
+            if name.ends_with("lm_head.weight") {
+                saw_head = true;
+                continue;
+            }
             let info = file.tensor_info(name).unwrap();
             let numel: u64 = info.shape.iter().map(|&d| d as u64).product();
             let half = matches!(info.dtype, SafeTensorsDtype::BF16 | SafeTensorsDtype::F16);
             want += numel * if info.shape.len() == 2 && half { 2 } else { 4 };
         }
         assert!(want > 0);
+        assert!(saw_head, "fixture has an untied LM head to exclude");
         let got = estimate_cpu_footprint(&dir).unwrap();
         assert_eq!(got, want + want / 10 + 512 * 1024 * 1024);
     }
