@@ -288,8 +288,7 @@ pub type TokenizerResult<T> = Result<T, TokenizerError>;
 /// would), and only a genuinely incomplete trailing sequence (the start of a
 /// 2-4 byte character, at most 3 bytes) is left in `buf` for the next call,
 /// so invalid bytes never hold back the valid text after them.
-fn flush_valid_utf8(buf: &mut Vec<u8>) -> String {
-    let mut out = String::new();
+fn flush_valid_utf8_into(buf: &mut Vec<u8>, out: &mut String) {
     let mut keep = 0;
     let mut chunks = buf.utf8_chunks().peekable();
     while let Some(chunk) = chunks.next() {
@@ -308,15 +307,31 @@ fn flush_valid_utf8(buf: &mut Vec<u8>) -> String {
     }
     let drained = buf.len() - keep;
     buf.drain(..drained);
+}
+
+/// [`flush_valid_utf8_into`] returning the text.
+#[cfg(test)]
+fn flush_valid_utf8(buf: &mut Vec<u8>) -> String {
+    let mut out = String::new();
+    flush_valid_utf8_into(buf, &mut out);
     out
 }
 
 /// Drain all of `buf` at a text boundary (a special token, or a whole-text
 /// SentencePiece piece): complete characters as is, and any unfinished or
 /// invalid bytes as U+FFFD, so they are not emitted after later text.
+fn drain_utf8_lossy_into(buf: &mut Vec<u8>, out: &mut String) {
+    if !buf.is_empty() {
+        out.push_str(&String::from_utf8_lossy(buf));
+        buf.clear();
+    }
+}
+
+/// [`drain_utf8_lossy_into`] returning the text.
+#[cfg(test)]
 fn drain_utf8_lossy(buf: &mut Vec<u8>) -> String {
-    let out = String::from_utf8_lossy(buf).into_owned();
-    buf.clear();
+    let mut out = String::new();
+    drain_utf8_lossy_into(buf, &mut out);
     out
 }
 
@@ -1355,7 +1370,7 @@ impl Tokenizer {
         for &token_id in tokens {
             self.decode_token_streaming_into(token_id, &mut pending, &mut text)?;
         }
-        text.push_str(&drain_utf8_lossy(&mut pending));
+        drain_utf8_lossy_into(&mut pending, &mut text);
         Ok(text)
     }
 
@@ -1392,26 +1407,20 @@ impl Tokenizer {
     ) -> TokenizerResult<()> {
         if let Some(ref tt) = self.tiktoken {
             if tt.id_to_special.contains_key(&token_id) {
-                out.push_str(&drain_utf8_lossy(pending));
+                drain_utf8_lossy_into(pending, out);
                 return Ok(());
             }
-            // Gaps in the rank table are stored as empty byte strings; like
-            // the batch rule, they are unknown ids (except id 0).
-            let bytes = tt
-                .id_to_bytes
-                .get(token_id as usize)
-                .filter(|b| !b.is_empty() || token_id == 0)
-                .ok_or_else(|| {
-                    TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
-                })?;
+            let bytes = tt.bytes_of(token_id).ok_or_else(|| {
+                TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
+            })?;
             pending.extend_from_slice(bytes);
-            out.push_str(&flush_valid_utf8(pending));
+            flush_valid_utf8_into(pending, out);
             return Ok(());
         }
         if self.is_special_token(token_id) || self.get_token_type(token_id) == TokenType::Control {
             // A special token ends any byte sequence before it: finish the
             // pending bytes here, never joined with bytes that follow it.
-            out.push_str(&drain_utf8_lossy(pending));
+            drain_utf8_lossy_into(pending, out);
             return Ok(());
         }
 
@@ -1426,7 +1435,7 @@ impl Tokenizer {
             && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
         {
             pending.push(byte);
-            out.push_str(&flush_valid_utf8(pending));
+            flush_valid_utf8_into(pending, out);
             return Ok(());
         }
 
@@ -1441,11 +1450,11 @@ impl Tokenizer {
                     pending.extend_from_slice(encoded.as_bytes());
                 }
             }
-            out.push_str(&flush_valid_utf8(pending));
+            flush_valid_utf8_into(pending, out);
         } else {
             // SentencePiece: a text piece ends any byte sequence before it, so
             // finish the pending bytes first and keep the model's order.
-            out.push_str(&drain_utf8_lossy(pending));
+            drain_utf8_lossy_into(pending, out);
             for ch in token_str.chars() {
                 out.push(if ch == '\u{2581}' { ' ' } else { ch });
             }
@@ -2863,6 +2872,48 @@ mod tests {
     }
 
     /// TikToken loading: tiktoken.model + tokenizer_config.json specials.
+    /// tiktoken decodes by the shared rule: a gap id is unknown on both the
+    /// batch and streaming paths, and bytes split by a special token are
+    /// finished at it, identically in batch and streaming.
+    #[test]
+    fn tiktoken_batch_and_streaming_decode_agree() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // h=0, i=1, (gap at 2), 0xE4=3, 0xB8 0xAD=4, "hi"=5.
+        std::fs::write(
+            dir.path().join("tiktoken.model"),
+            "aA== 0\naQ== 1\n5A== 3\nuK0= 4\naGk= 5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder": {"100": {"content": "[EOS]", "special": true}},
+                "eos_token": "[EOS]"}"#,
+        )
+        .unwrap();
+        let tok = Tokenizer::from_tiktoken(dir.path().join("tiktoken.model")).unwrap();
+        let stream = |ids: &[u32]| -> TokenizerResult<String> {
+            let mut pending = Vec::new();
+            let mut out = String::new();
+            for &id in ids {
+                tok.decode_token_streaming_into(id, &mut pending, &mut out)?;
+            }
+            drain_utf8_lossy_into(&mut pending, &mut out);
+            Ok(out)
+        };
+        for ids in [&[3u32, 4][..], &[3, 100, 4], &[5, 3, 100, 4, 5]] {
+            assert_eq!(tok.decode(ids).unwrap(), stream(ids).unwrap(), "{ids:?}");
+        }
+        assert_eq!(tok.decode(&[3, 4]).unwrap(), "\u{4E2D}");
+        assert_ne!(
+            tok.decode(&[3, 100, 4]).unwrap(),
+            "\u{4E2D}",
+            "joined across a special"
+        );
+        // The gap id is unknown on both paths.
+        assert!(tok.decode(&[5, 2]).is_err());
+        assert!(tok.decode_token_streaming(2, &mut Vec::new()).is_err());
+    }
+
     #[test]
     fn test_from_tiktoken_model() {
         let dir = tempfile::TempDir::new().unwrap();

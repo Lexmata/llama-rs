@@ -2473,18 +2473,10 @@ impl Engine {
     /// what plain decoding would.
     fn render_reply(&self, tokens: &[u32]) -> String {
         let patterns = self.chat_template.stop_patterns();
-        let mut stop = StopFilter::default();
-        let mut pending = Vec::new();
+        let mut render = ReplyRenderer::default();
         let mut out = String::new();
         for &token in tokens {
-            match render_token(
-                &self.tokenizer,
-                token,
-                &mut pending,
-                &mut stop,
-                patterns,
-                &mut out,
-            ) {
+            match render.push(&self.tokenizer, token, patterns, &mut out) {
                 Ok(false) => {}
                 Ok(true) => break,
                 Err(e) => {
@@ -2493,7 +2485,7 @@ impl Engine {
                 }
             }
         }
-        if let Some(rest) = stop.finish(&mut pending, patterns) {
+        if let Some(rest) = render.finish(patterns) {
             out.push_str(&rest);
         }
         out
@@ -3211,9 +3203,8 @@ impl Engine {
         // a stop pattern spanning it could not be detected); the text the
         // filter had released before it is returned, as a stream yields it.
         let mut decode_error = None;
-        let mut pending_bytes = Vec::new();
-        // The streams' filter: same stop, hold-back and end-of-text rules.
-        let mut stop = StopFilter::default();
+        // The streams' renderer: same stop, hold-back and end-of-text rules.
+        let mut render = ReplyRenderer::default();
 
         for _ in 0..max_tokens {
             let step = self.decode_step(
@@ -3224,11 +3215,9 @@ impl Engine {
                 &mut mask_scratch,
                 DecodePolicy {
                     stop_token_ids: &[],
-                    on_token: &mut |next_token| match render_token(
+                    on_token: &mut |next_token| match render.push(
                         &self.tokenizer,
                         next_token,
-                        &mut pending_bytes,
-                        &mut stop,
                         stop_patterns,
                         &mut output,
                     ) {
@@ -3249,7 +3238,7 @@ impl Engine {
             // what was generated and say why it stopped.
             tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
         }
-        if let Some(rest) = stop.finish(&mut pending_bytes, stop_patterns) {
+        if let Some(rest) = render.finish(stop_patterns) {
             output.push_str(&rest);
         }
 
@@ -3401,27 +3390,64 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
     text.len() - hold
 }
 
-/// The plain decode loop's per-token step, shared by `Engine::generate`,
-/// `render_reply` (`--mtp`/`--dspark`) and `ChatEngine::chat_with_prefix`:
-/// decode `token` byte-safely into the stop filter, appending what it
-/// releases to `out`. `Ok(true)` when a stop pattern ended the text. On an
-/// undecodable token the filter is aborted (nothing it held is released) and
-/// the error is returned for the caller to report.
-fn render_token(
-    tokenizer: &Tokenizer,
-    token: u32,
-    pending: &mut Vec<u8>,
-    stop: &mut StopFilter,
-    patterns: &[&str],
-    out: &mut String,
-) -> Result<bool, crate::tokenizer::TokenizerError> {
-    match tokenizer.decode_token_streaming(token, pending) {
-        Ok(text) => Ok(stop.push_into(&text, patterns, out)),
-        Err(e) => {
-            stop.abort();
-            Err(e)
+/// The one per-token render step, shared by `Engine::generate`,
+/// `render_reply` (`--mtp`/`--dspark`), `ChatEngine::chat_with_prefix` and
+/// both streams: byte-safe streaming decode (with partial UTF-8 kept across
+/// tokens) into a [`StopFilter`], through a reused scratch buffer.
+#[derive(Default)]
+struct ReplyRenderer {
+    stop: StopFilter,
+    pending: Vec<u8>,
+    scratch: String,
+}
+
+impl ReplyRenderer {
+    /// Decode `token` and append what the filter releases to `out`.
+    /// `Ok(true)` when a stop pattern ended the text. On an undecodable token
+    /// the filter is aborted (nothing it held is released) and the error
+    /// returned for the caller to report.
+    fn push(
+        &mut self,
+        tokenizer: &Tokenizer,
+        token: u32,
+        patterns: &[&str],
+        out: &mut String,
+    ) -> Result<bool, crate::tokenizer::TokenizerError> {
+        self.scratch.clear();
+        match tokenizer.decode_token_streaming_into(token, &mut self.pending, &mut self.scratch) {
+            Ok(()) => Ok(self.stop.push_into(&self.scratch, patterns, out)),
+            Err(e) => {
+                self.stop.abort();
+                Err(e)
+            }
         }
     }
+
+    /// Feed literal text (a reply prefix) through the filter.
+    fn push_text(&mut self, text: &str, patterns: &[&str], out: &mut String) -> bool {
+        self.stop.push_into(text, patterns, out)
+    }
+
+    /// The stream failed: nothing held back is released.
+    fn abort(&mut self) {
+        self.stop.abort();
+    }
+
+    /// End of text: leftover bytes, then whatever the filter held back
+    /// (nothing after a stop pattern or an error).
+    fn finish(&mut self, patterns: &[&str]) -> Option<String> {
+        self.stop.finish(&mut self.pending, patterns)
+    }
+}
+
+/// A renderer whose text starts with `prefix` (the start of a chat reply):
+/// the prefix goes through the stop filter like generated text, so a stop
+/// pattern beginning in it and ending in generated text is caught. Returns
+/// whether a stop pattern inside the prefix already ended the reply.
+fn seed_with_prefix(prefix: &str, patterns: &[&str], out: &mut String) -> (ReplyRenderer, bool) {
+    let mut render = ReplyRenderer::default();
+    let stopped = render.push_text(prefix, patterns, out);
+    (render, stopped)
 }
 
 /// Streamed text with stop-pattern handling shared by [`GenerationStream`]
@@ -3531,9 +3557,8 @@ pub struct GenerationStream<'a> {
     tokens: Vec<u32>,
     remaining: usize,
     done: bool,
-    stop: StopFilter,
-    /// Pending bytes for incomplete UTF-8 sequences across token boundaries
-    pending_bytes: Vec<u8>,
+    /// Decode, partial-UTF-8 and stop-pattern state (see [`ReplyRenderer`]).
+    render: ReplyRenderer,
     /// A prompt-encoding failure, yielded as the first item.
     init_error: Option<EngineError>,
 }
@@ -3574,8 +3599,7 @@ impl<'a> GenerationStream<'a> {
             tokens,
             remaining: max_tokens,
             done: false,
-            stop: StopFilter::default(),
-            pending_bytes: Vec::new(),
+            render: ReplyRenderer::default(),
             init_error,
         }
     }
@@ -3587,11 +3611,8 @@ impl GenerationStream<'_> {
     /// filter, and release whatever it held back.
     fn finish(&mut self) -> Option<Result<String, EngineError>> {
         self.done = true;
-        self.stop
-            .finish(
-                &mut self.pending_bytes,
-                self.engine.chat_template.stop_patterns(),
-            )
+        self.render
+            .finish(self.engine.chat_template.stop_patterns())
             .map(Ok)
     }
 }
@@ -3601,7 +3622,7 @@ impl<'a> Iterator for GenerationStream<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(e) = self.init_error.take() {
-            self.stop.abort();
+            self.render.abort();
             self.done = true;
             return Some(Err(e));
         }
@@ -3632,7 +3653,7 @@ impl<'a> Iterator for GenerationStream<'a> {
             ) {
                 Ok(l) => l,
                 Err(e) => {
-                    self.stop.abort();
+                    self.render.abort();
                     self.done = true;
                     return Some(Err(e));
                 }
@@ -3670,38 +3691,31 @@ impl<'a> Iterator for GenerationStream<'a> {
             }
 
             // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
-            return match self
-                .engine
-                .tokenizer
-                .decode_token_streaming(next_token, &mut self.pending_bytes)
-            {
-                Ok(text) => {
+            let mut out = String::new();
+            return match self.render.push(
+                &self.engine.tokenizer,
+                next_token,
+                self.engine.chat_template.stop_patterns(),
+                &mut out,
+            ) {
+                Ok(stopped) => {
                     self.tokens.push(next_token);
                     self.remaining -= 1;
-
-                    if text.is_empty() {
-                        // Pending bytes not yet forming valid UTF-8; recurse to next token
-                        continue;
-                    }
-
-                    let (out, stopped) = self
-                        .stop
-                        .push(&text, self.engine.chat_template.stop_patterns());
                     if stopped {
                         self.done = true;
                         return (!out.is_empty()).then_some(Ok(out));
                     }
                     if out.is_empty() {
-                        // Held back as a possible stop-pattern prefix.
+                        // Pending bytes, or held back as a possible
+                        // stop-pattern prefix.
                         continue;
                     }
                     Some(Ok(out))
                 }
                 Err(e) => {
                     // The token's text is lost, so a stop pattern spanning it
-                    // could never be seen: end the stream here.
-                    self.tokens.push(next_token);
-                    self.stop.abort();
+                    // could never be seen: end the stream here, without
+                    // adding the token to the history (as every other path).
                     self.done = true;
                     Some(Err(EngineError::Tokenizer(e)))
                 }
@@ -3797,18 +3811,11 @@ impl ChatEngine {
             return Ok(self.prefix_only_reply(prefix));
         }
         let mut logits = prefill_logits;
-        let mut pending_bytes = Vec::new();
-        // The same filter the streams use, so stop patterns, held-back
+        // The same renderer the streams use, so stop patterns, held-back
         // prefixes, leftover bytes and decode errors end every path alike.
-        let mut stop = StopFilter::default();
         let patterns = self.engine.chat_template.stop_patterns();
-        // The prefix is the start of the reply: it goes through the filter
-        // too, so a stop pattern that begins in it and ends in generated text
-        // is caught (and one wholly inside it ends the turn at once).
-        if stop.push_into(prefix, patterns, &mut response_text) {
-            if let Some(rest) = stop.finish(&mut pending_bytes, patterns) {
-                response_text.push_str(&rest);
-            }
+        let (mut render, prefix_stopped) = seed_with_prefix(prefix, patterns, &mut response_text);
+        if prefix_stopped {
             return Ok(self.finish_turn(response_text));
         }
         for step in 0..max_tokens {
@@ -3825,11 +3832,9 @@ impl ChatEngine {
                 self.sampler.forget(next_token);
                 break;
             }
-            match render_token(
+            match render.push(
                 &self.engine.tokenizer,
                 next_token,
-                &mut pending_bytes,
-                &mut stop,
                 patterns,
                 &mut response_text,
             ) {
@@ -3849,7 +3854,7 @@ impl ChatEngine {
                 }
             }
         }
-        if let Some(rest) = stop.finish(&mut pending_bytes, patterns) {
+        if let Some(rest) = render.finish(patterns) {
             response_text.push_str(&rest);
         }
         Ok(self.finish_turn(response_text))
@@ -3864,13 +3869,11 @@ impl ChatEngine {
     /// The reply of a turn that generated nothing: the prefix, cut at any
     /// stop pattern inside it, trimmed.
     fn prefix_only_reply(&self, prefix: &str) -> String {
-        // The same filter the generating path seeds with the prefix.
+        // The same seeding the generating path uses.
         let patterns = self.engine.chat_template.stop_patterns();
-        let mut stop = StopFilter::default();
         let mut text = String::new();
-        if !stop.push_into(prefix, patterns, &mut text)
-            && let Some(rest) = stop.finish(&mut Vec::new(), patterns)
-        {
+        let (mut render, stopped) = seed_with_prefix(prefix, patterns, &mut text);
+        if !stopped && let Some(rest) = render.finish(patterns) {
             text.push_str(&rest);
         }
         text.trim().to_string()
@@ -3896,8 +3899,7 @@ impl ChatEngine {
             // forwarding it again would put the context ahead of it (as
             // `chat` returns early in the same case).
             done: prefill_logits.is_none(),
-            stop: StopFilter::default(),
-            pending_bytes: Vec::new(),
+            render: ReplyRenderer::default(),
             prefill_logits,
         })
     }
@@ -4084,9 +4086,8 @@ pub struct ChatStream<'a> {
     chat_engine: &'a mut ChatEngine,
     remaining: usize,
     done: bool,
-    stop: StopFilter,
-    /// Pending bytes for incomplete UTF-8 sequences across token boundaries
-    pending_bytes: Vec<u8>,
+    /// Decode, partial-UTF-8 and stop-pattern state (see [`ReplyRenderer`]).
+    render: ReplyRenderer,
     /// Logits from the batched prefill pass; consumed on the first `next()` call.
     prefill_logits: Option<crate::tensor::Tensor>,
 }
@@ -4097,11 +4098,8 @@ impl ChatStream<'_> {
     /// a stop pattern or an error.
     fn finish(&mut self) -> Option<Result<String, EngineError>> {
         self.done = true;
-        self.stop
-            .finish(
-                &mut self.pending_bytes,
-                self.chat_engine.engine.chat_template.stop_patterns(),
-            )
+        self.render
+            .finish(self.chat_engine.engine.chat_template.stop_patterns())
             .map(Ok)
     }
 }
@@ -4137,7 +4135,7 @@ impl<'a> Iterator for ChatStream<'a> {
                 {
                     Ok(l) => l,
                     Err(e) => {
-                        self.stop.abort();
+                        self.render.abort();
                         self.done = true;
                         return Some(Err(EngineError::Model(e)));
                     }
@@ -4164,17 +4162,15 @@ impl<'a> Iterator for ChatStream<'a> {
                 return self.finish();
             }
 
-            return match self
-                .chat_engine
-                .engine
-                .tokenizer
-                .decode_token_streaming(next_token, &mut self.pending_bytes)
-            {
-                Ok(text) => {
+            let mut out = String::new();
+            return match self.render.push(
+                &self.chat_engine.engine.tokenizer,
+                next_token,
+                self.chat_engine.engine.chat_template.stop_patterns(),
+                &mut out,
+            ) {
+                Ok(stopped) => {
                     self.chat_engine.conversation_tokens.push(next_token);
-                    let (out, stopped) = self
-                        .stop
-                        .push(&text, self.chat_engine.engine.chat_template.stop_patterns());
                     if stopped {
                         self.done = true;
                         return (!out.is_empty()).then_some(Ok(out));
@@ -4191,7 +4187,6 @@ impl<'a> Iterator for ChatStream<'a> {
                     // could never be seen: end the stream here, without
                     // committing (or counting) a token nobody saw.
                     self.chat_engine.sampler.forget(next_token);
-                    self.stop.abort();
                     self.done = true;
                     Some(Err(EngineError::Tokenizer(e)))
                 }

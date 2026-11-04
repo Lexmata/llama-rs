@@ -206,20 +206,29 @@ impl TikTokenVocab {
             .collect()
     }
 
-    /// Decode ids to text. Special tokens are skipped; unknown ids error.
-    pub fn decode(&self, ids: &[u32]) -> TokenizerResult<String> {
+    /// The bytes of token `id`, or `None` for an unknown id. Gaps in the
+    /// rank table are stored as empty byte strings, and a real token is never
+    /// empty, so an empty entry is always an unknown id (id 0 included). The
+    /// one lookup rule for every decode path.
+    pub fn bytes_of(&self, id: u32) -> Option<&[u8]> {
+        self.id_to_bytes
+            .get(id as usize)
+            .filter(|b| !b.is_empty())
+            .map(Vec::as_slice)
+    }
+
+    /// Plain concatenation of the tokens' bytes, specials skipped (tests
+    /// only; production decoding goes through `Tokenizer::decode`).
+    #[cfg(test)]
+    fn decode(&self, ids: &[u32]) -> TokenizerResult<String> {
         let mut bytes = Vec::new();
         for &id in ids {
             if self.id_to_special.contains_key(&id) {
                 continue;
             }
-            let tok = self
-                .id_to_bytes
-                .get(id as usize)
-                .filter(|b| !b.is_empty() || id == 0)
-                .ok_or_else(|| {
-                    TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {id}"))
-                })?;
+            let tok = self.bytes_of(id).ok_or_else(|| {
+                TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {id}"))
+            })?;
             bytes.extend_from_slice(tok);
         }
         Ok(String::from_utf8_lossy(&bytes).into_owned())
