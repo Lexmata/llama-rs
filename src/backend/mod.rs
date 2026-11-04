@@ -726,12 +726,11 @@ mod tests {
         );
         // Rollback-based speculation must refuse a device engine.
         let mut ctx = w.create_context(std::sync::Arc::from(crate::backend::default_backend()));
-        let mut ds = crate::sampling::Sampler::new(crate::sampling::SamplerConfig::greedy(), 4);
         let mut ts = crate::sampling::Sampler::new(crate::sampling::SamplerConfig::greedy(), 4);
         let mut dec =
             crate::model::SpeculativeDecoder::new(crate::model::SpeculativeConfig::default());
         let err = dec
-            .generate_self_speculative(&w, &mut ctx, &mut ds, &mut ts, &[1], 4, 0, 1)
+            .generate_self_speculative(&w, &mut ctx, &mut ts, &[1], 4, 0, 1)
             .unwrap_err();
         assert!(err.to_string().contains("cannot use the model"), "{err}");
         let ctx = w.create_context(std::sync::Arc::from(crate::backend::default_backend()));

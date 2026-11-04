@@ -51,13 +51,11 @@ pub enum SpeculativeMode {
 /// Speculative decoding configuration
 #[derive(Debug, Clone)]
 pub struct SpeculativeConfig {
-    /// Number of tokens to speculate (K)
-    /// More tokens means more potential speedup but higher rejection rate
+    /// Number of tokens to speculate (K), at least 1.
+    /// More tokens means more potential speedup but higher rejection rate.
+    /// Sampling is decided entirely by the target sampler passed to the
+    /// decoder; drafts are the draft model's argmax.
     pub num_speculative: usize,
-    /// Temperature for draft model sampling
-    pub draft_temperature: f32,
-    /// Temperature for target model sampling  
-    pub target_temperature: f32,
     /// Speculative decoding mode
     pub mode: SpeculativeMode,
 }
@@ -66,8 +64,6 @@ impl Default for SpeculativeConfig {
     fn default() -> Self {
         Self {
             num_speculative: 4,
-            draft_temperature: 0.8,
-            target_temperature: 0.8,
             mode: SpeculativeMode::default(),
         }
     }
@@ -76,21 +72,22 @@ impl Default for SpeculativeConfig {
 /// Statistics from speculative decoding
 #[derive(Debug, Clone, Default)]
 pub struct SpeculativeStats {
-    /// Total tokens generated (accepted + rejected resampled)
+    /// Total tokens committed (every token the target sampler picked)
     pub total_tokens: usize,
-    /// Tokens accepted from draft model
+    /// Draft tokens that matched the target's pick and were kept
     pub accepted_tokens: usize,
-    /// Tokens rejected and resampled
+    /// Draft tokens that did not match and were replaced by the target's pick
     pub rejected_tokens: usize,
     /// Number of speculative batches run
     pub batches: usize,
 }
 
 impl SpeculativeStats {
-    /// Get acceptance rate
+    /// Fraction of verified draft tokens that were kept.
     pub fn acceptance_rate(&self) -> f32 {
-        if self.total_tokens > 0 {
-            self.accepted_tokens as f32 / self.total_tokens as f32
+        let drafted = self.accepted_tokens + self.rejected_tokens;
+        if drafted > 0 {
+            self.accepted_tokens as f32 / drafted as f32
         } else {
             0.0
         }
@@ -179,8 +176,7 @@ impl SpeculativeDecoder {
     /// * `target_model` - Larger, more accurate target model
     /// * `draft_ctx` - Inference context for draft model
     /// * `target_ctx` - Inference context for target model
-    /// * `draft_sampler` - Sampler for draft model
-    /// * `target_sampler` - Sampler for target model
+    /// * `target_sampler` - Sampler that decides every committed token
     /// * `input_tokens` - Initial input tokens
     /// * `max_tokens` - Maximum tokens to generate
     /// * `eos_token` - End of sequence token ID
@@ -212,12 +208,12 @@ impl SpeculativeDecoder {
         target_model: &dyn Model,
         draft_ctx: &mut InferenceContext,
         target_ctx: &mut InferenceContext,
-        draft_sampler: &mut Sampler,
         target_sampler: &mut Sampler,
         input_tokens: &[u32],
         max_tokens: usize,
         eos_token: u32,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        self.require_drafts()?;
         require_rollback(draft_model, "draft model")?;
         require_rollback(target_model, "target model")?;
         require_positioned(draft_ctx, input_tokens, "draft")?;
@@ -235,9 +231,9 @@ impl SpeculativeDecoder {
             let draft_tokens = self.draft_round(
                 &mut |token, ctx| draft_model.forward(&[token], ctx),
                 draft_ctx,
-                draft_sampler,
                 &output_tokens,
                 context_limit,
+                max_tokens - generated,
                 eos_token,
             )?;
             if draft_tokens.is_empty() {
@@ -300,13 +296,13 @@ impl SpeculativeDecoder {
         &mut self,
         model: &dyn Model,
         ctx: &mut InferenceContext,
-        draft_sampler: &mut Sampler,
         target_sampler: &mut Sampler,
         input_tokens: &[u32],
         max_tokens: usize,
         eos_token: u32,
         draft_layers: usize,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+        self.require_drafts()?;
         require_rollback(model, "model")?;
         require_positioned(ctx, input_tokens, "model")?;
         let mut output_tokens = input_tokens.to_vec();
@@ -323,9 +319,9 @@ impl SpeculativeDecoder {
             let draft_tokens = self.draft_round(
                 &mut |token, ctx| model.forward_partial(&[token], ctx, draft_layers),
                 ctx,
-                draft_sampler,
                 &output_tokens,
                 context_limit,
+                max_tokens - generated,
                 eos_token,
             )?;
             if draft_tokens.is_empty() {
@@ -351,20 +347,34 @@ impl SpeculativeDecoder {
         Ok(output_tokens)
     }
 
-    /// Propose up to `num_speculative` tokens, feeding the last committed
-    /// token first and each draft after it through `forward`. Stops early at
-    /// `context_limit` or on a drafted `eos_token`.
+    /// Refuse a configuration that drafts nothing (the loop would stop at
+    /// once and return no tokens).
+    fn require_drafts(&self) -> Result<(), Box<dyn std::error::Error>> {
+        if self.config.num_speculative == 0 {
+            return Err("speculative decoding needs num_speculative >= 1".into());
+        }
+        Ok(())
+    }
+
+    /// Propose up to `num_speculative` tokens (no more than `budget`, the
+    /// tokens still to generate), feeding the last committed token first and
+    /// each draft after it through `forward`. A draft is the draft model's
+    /// argmax: no sampler state is touched for tokens that may be thrown
+    /// away. Stops early at `context_limit` or on a drafted `eos_token`.
     fn draft_round(
         &self,
         forward: &mut dyn FnMut(u32, &mut InferenceContext) -> ModelResult<Tensor>,
         ctx: &mut InferenceContext,
-        sampler: &mut Sampler,
         output_tokens: &[u32],
         context_limit: usize,
+        budget: usize,
         eos_token: u32,
     ) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
-        let mut draft_tokens = Vec::with_capacity(self.config.num_speculative);
-        for _ in 0..self.config.num_speculative {
+        let k = self.config.num_speculative.min(budget);
+        let mut draft_tokens = Vec::with_capacity(k);
+        for _ in 0..k {
+            // The target later runs one position past the last draft, so
+            // stop while that position is still inside the context.
             if output_tokens.len() + draft_tokens.len() >= context_limit {
                 break;
             }
@@ -373,7 +383,7 @@ impl SpeculativeDecoder {
                 .copied()
                 .unwrap_or_else(|| *output_tokens.last().unwrap_or(&0));
             let logits = forward(last_token, ctx)?;
-            let token = sampler.sample(&logits, output_tokens);
+            let token = argmax_logit(&logits)?;
             draft_tokens.push(token);
             if token == eos_token {
                 break;
@@ -382,13 +392,18 @@ impl SpeculativeDecoder {
         Ok(draft_tokens)
     }
 
-    /// Verify `draft_tokens` with `target`: at each position, commit the
-    /// token `sampler` picks from the target's logits, continuing while it
-    /// equals the draft. After a full match, one bonus position is decoded.
-    /// Returns whether a committed `eos_token` ended generation.
+    /// Verify `draft_tokens` with one batched `target` forward over the last
+    /// committed token and every draft
+    /// ([`Model::forward_all_logits`]), giving the target's logits at each
+    /// draft position plus the bonus position after the last draft. Tokens
+    /// are then committed in order with the same rule `mtp_generate` uses:
+    /// `sampler` picks from the target's logits, and the round continues only
+    /// while that pick equals the draft. The context is rewound past the
+    /// positions that were run but not committed.
     ///
     /// `ctx` must hold `output_tokens` except its last token; it is left
-    /// holding the updated `output_tokens` except its last token.
+    /// holding the updated `output_tokens` except its last token. Returns
+    /// whether a committed `eos_token` ended generation.
     #[allow(clippy::too_many_arguments)]
     fn verify_round(
         &mut self,
@@ -402,49 +417,63 @@ impl SpeculativeDecoder {
         eos_token: u32,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         self.stats.batches += 1;
-        // One step per draft plus the bonus position after a full match.
-        for i in 0..=draft_tokens.len() {
+        let mut inputs = Vec::with_capacity(draft_tokens.len() + 1);
+        inputs.push(*output_tokens.last().unwrap_or(&0));
+        inputs.extend_from_slice(draft_tokens);
+        let logits = target.forward_all_logits(&inputs, ctx)?;
+        if logits.len() != inputs.len() {
+            return Err(format!(
+                "forward_all_logits returned {} rows for {} tokens",
+                logits.len(),
+                inputs.len()
+            )
+            .into());
+        }
+        let mut finished = false;
+        for (i, row) in logits.iter().enumerate() {
             if *generated >= max_tokens {
-                return Ok(false);
+                break;
             }
-            let last_token = *output_tokens.last().unwrap_or(&0);
-            let logits = target.forward(&[last_token], ctx)?;
-            let token = sampler.sample(&logits, output_tokens);
+            let token = sampler.sample(row, output_tokens);
             output_tokens.push(token);
             *generated += 1;
             self.stats.total_tokens += 1;
             let matched = draft_tokens.get(i) == Some(&token);
-            // The bonus position (i == len) is the target's own pick.
-            if matched || i == draft_tokens.len() {
+            if matched {
                 self.stats.accepted_tokens += 1;
-            } else {
+            } else if i < draft_tokens.len() {
                 self.stats.rejected_tokens += 1;
             }
             if token == eos_token {
-                return Ok(true);
+                finished = true;
+                break;
             }
             if !matched {
-                return Ok(false);
+                break;
             }
         }
-        Ok(false)
+        // The batch advanced `ctx` over every input; keep only the committed
+        // tokens before the last.
+        ctx.rewind_to(output_tokens.len() - 1);
+        Ok(finished)
     }
 }
 
 // ============================================================================
 // MTP (multi-token prediction) draft/verify policy — backend-agnostic.
 //
-// The acceptance rule lives here exactly once. A draft is accepted only when
-// it equals the token the MAIN model itself sampled, so every emitted token
-// comes from the main model's distribution — this holds under sampling, not
-// only greedy decoding. Two implementations of that rule would be two things
-// to keep in agreement, with tests on only one.
+// The acceptance rule is the one `SpeculativeDecoder::verify_round` also
+// applies: a draft is accepted only when it equals the token the MAIN model
+// itself sampled, so every emitted token comes from the main model's sampler
+// -- this holds under sampling, not only greedy decoding. Both paths are
+// tested for that exactness (`mtp_generate`'s tests below and
+// `draft_context_tracks_the_committed_sequence`).
 //
 // This is deliberately separate from `SpeculativeDecoder` above: that drives
 // a whole second *model* as the drafter, whereas MTP's drafter is a single
 // extra block bolted onto the main model, sharing its embedding table and
-// (on the CPU path) its final hidden state. The two share the verify idea and
-// nothing else mechanical.
+// (on the CPU path) its final hidden state. The two share the verify rule
+// and nothing else mechanical.
 // ============================================================================
 
 /// Counters from an MTP-speculative generation run.
@@ -775,7 +804,6 @@ mod tests {
             // Both contexts start holding the prompt but its last token.
             draft_ctx.position = prefix.len();
             target_ctx.position = prefix.len();
-            let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
             let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
             let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
             let out = dec
@@ -784,7 +812,6 @@ mod tests {
                     &target,
                     &mut draft_ctx,
                     &mut target_ctx,
-                    &mut ds,
                     &mut ts,
                     &prompt,
                     12,
@@ -837,19 +864,16 @@ mod tests {
             ctx.position = prompt.len() - 1;
             ctx
         };
-        let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
         let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
         let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
         let (mut a, mut b) = (fresh(), fresh());
         let out = dec
-            .generate(
-                &model, &model, &mut a, &mut b, &mut ds, &mut ts, &prompt, 16, eos,
-            )
+            .generate(&model, &model, &mut a, &mut b, &mut ts, &prompt, 16, eos)
             .unwrap();
         assert_eq!(out, [3, 0, eos]);
         let mut c = fresh();
         let out = dec
-            .generate_self_speculative(&model, &mut c, &mut ds, &mut ts, &prompt, 16, eos, 1)
+            .generate_self_speculative(&model, &mut c, &mut ts, &prompt, 16, eos, 1)
             .unwrap();
         assert_eq!(out, [3, 0, eos]);
     }
@@ -868,15 +892,14 @@ mod tests {
             std::sync::Arc::from(crate::backend::default_backend());
         let mut ctx = InferenceContext::new_no_kv(&config, backend);
         ctx.position = 3; // the whole 3-token prompt prefilled
-        let mut ds = Sampler::new(SamplerConfig::greedy(), 4);
         let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
         let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
         let err = dec
-            .generate_self_speculative(&model, &mut ctx, &mut ds, &mut ts, &[1, 2, 3], 4, 0, 1)
+            .generate_self_speculative(&model, &mut ctx, &mut ts, &[1, 2, 3], 4, 0, 1)
             .unwrap_err();
         assert!(err.to_string().contains("position 2"), "{err}");
         let err = dec
-            .generate_self_speculative(&model, &mut ctx, &mut ds, &mut ts, &[], 4, 0, 1)
+            .generate_self_speculative(&model, &mut ctx, &mut ts, &[], 4, 0, 1)
             .unwrap_err();
         assert!(
             err.to_string().contains("at least one input token"),
@@ -895,25 +918,14 @@ mod tests {
             std::sync::Arc::from(crate::backend::default_backend());
         let mut ctx = InferenceContext::new_no_kv(model.config(), backend.clone());
         let mut ctx2 = InferenceContext::new_no_kv(model.config(), backend);
-        let mut s1 = Sampler::new(SamplerConfig::greedy(), 4);
         let mut s2 = Sampler::new(SamplerConfig::greedy(), 4);
         let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
         let err = dec
-            .generate_self_speculative(&model, &mut ctx, &mut s1, &mut s2, &[1], 4, 0, 1)
+            .generate_self_speculative(&model, &mut ctx, &mut s2, &[1], 4, 0, 1)
             .unwrap_err();
         assert!(err.to_string().contains("cannot use the model"), "{err}");
         let err = dec
-            .generate(
-                &model,
-                &model,
-                &mut ctx,
-                &mut ctx2,
-                &mut s1,
-                &mut s2,
-                &[1],
-                4,
-                0,
-            )
+            .generate(&model, &model, &mut ctx, &mut ctx2, &mut s2, &[1], 4, 0)
             .unwrap_err();
         assert!(err.to_string().contains("draft"), "{err}");
     }
@@ -998,7 +1010,6 @@ mod tests {
     fn test_speculative_config_default() {
         let config = SpeculativeConfig::default();
         assert_eq!(config.num_speculative, 4);
-        assert!((config.draft_temperature - 0.8).abs() < 0.01);
         assert!(matches!(config.mode, SpeculativeMode::DraftModel));
     }
 
@@ -1006,8 +1017,6 @@ mod tests {
     fn test_self_speculative_config() {
         let config = SpeculativeConfig {
             num_speculative: 3,
-            draft_temperature: 0.6,
-            target_temperature: 0.8,
             mode: SpeculativeMode::SelfSpeculative { draft_layers: 8 },
         };
         match config.mode {
@@ -1033,8 +1042,6 @@ mod tests {
     fn test_speculative_decoder_creation() {
         let config = SpeculativeConfig {
             num_speculative: 6,
-            draft_temperature: 0.5,
-            target_temperature: 0.7,
             mode: SpeculativeMode::DraftModel,
         };
         let decoder = SpeculativeDecoder::new(config);

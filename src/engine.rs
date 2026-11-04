@@ -838,6 +838,10 @@ pub struct Engine {
     /// shared (cheap `Arc` clone) with every `GrammarSampler` after that. A
     /// worker owns one engine, so this is per-worker, not per-request.
     grammar_vocab: OnceLock<Arc<[String]>>,
+    /// Set once the engine has logged why a requested TurboQuant KV cache
+    /// does not apply to its model, so the warning appears once per loaded
+    /// engine rather than once per request (or once per process).
+    turboquant_warned: OnceLock<()>,
 }
 
 /// A dismantled [`Engine`]: see [`Engine::into_parts`].
@@ -1265,6 +1269,7 @@ impl Engine {
             expert_store: None,
             cluster_max_sequences: Some(cluster.max_sequences),
             grammar_vocab: OnceLock::new(),
+            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -1525,6 +1530,7 @@ impl Engine {
             expert_store: None,
             cluster_max_sequences: None,
             grammar_vocab: OnceLock::new(),
+            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -1745,6 +1751,7 @@ impl Engine {
             expert_store,
             cluster_max_sequences: None,
             grammar_vocab: OnceLock::new(),
+            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -1957,6 +1964,7 @@ impl Engine {
             expert_store,
             cluster_max_sequences: None,
             grammar_vocab: OnceLock::new(),
+            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -2055,6 +2063,7 @@ impl Engine {
             expert_store: None,
             cluster_max_sequences: None,
             grammar_vocab: OnceLock::new(),
+            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -2508,9 +2517,18 @@ impl Engine {
     /// context is on the generic KV path (see
     /// [`InferenceContext::with_turboquant`]).
     pub fn create_inference_context(&self) -> InferenceContext {
-        self.model
-            .create_context(self.backend.clone())
-            .with_turboquant(&self.config, self.engine_config.kv_cache_type)
+        let ctx = self.model.create_context(self.backend.clone());
+        let cache_type = self.engine_config.kv_cache_type;
+        if let Some(reason) = ctx.turboquant_skip_reason(&self.config, cache_type)
+            && self.turboquant_warned.set(()).is_ok()
+        {
+            tracing::warn!(
+                key_length = self.config.key_length,
+                value_length = self.config.value_length,
+                "{reason}"
+            );
+        }
+        ctx.with_turboquant(&self.config, cache_type)
     }
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`

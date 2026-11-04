@@ -383,3 +383,43 @@ fn turboquant_falls_back_to_f32_cache_when_kv_lengths_differ() {
         assert_eq!(ctx.kv_cache.v_cache[0].shape()[2], vl, "kl={kl} vl={vl}");
     }
 }
+
+/// `LlamaModel::forward_all_logits` (one pass over the stack) gives the same
+/// logits at every position as feeding the tokens one at a time, and leaves
+/// the context at the same position.
+#[test]
+fn forward_all_logits_matches_per_token_forward() {
+    use crate::model::Model;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("kv16x8.gguf");
+    write_llama_kv_gguf(&path, 16, 8, None);
+    let model = crate::model::load_llama_model(&path).unwrap();
+    let tokens: Vec<u32> = (0..6u32).map(|i| (i * 13 + 5) % 64).collect();
+
+    let mut one = model.create_context(Arc::new(CpuBackend::new()));
+    let want: Vec<Vec<f32>> = tokens
+        .iter()
+        .map(|&t| {
+            model
+                .forward(&[t], &mut one)
+                .unwrap()
+                .as_f32()
+                .unwrap()
+                .to_vec()
+        })
+        .collect();
+
+    let mut all = model.create_context(Arc::new(CpuBackend::new()));
+    // Start mid-sequence so the batch also attends over cached positions.
+    model.forward(&tokens[..2], &mut all).unwrap();
+    let got = model.forward_all_logits(&tokens[2..], &mut all).unwrap();
+    assert_eq!(got.len(), tokens.len() - 2);
+    for (i, row) in got.iter().enumerate() {
+        assert_logits_close(
+            row.as_f32().unwrap(),
+            &want[i + 2],
+            &format!("position {}", i + 2),
+        );
+    }
+    assert_eq!(all.position, one.position);
+}

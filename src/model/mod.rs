@@ -692,40 +692,12 @@ impl InferenceContext {
     /// generic KV layers at all (a device engine's or a shard cluster's), is
     /// returned unchanged. The TurboQuant cache stores keys and values with one
     /// head width, so a model whose value heads differ from its key heads
-    /// keeps the f32 cache alone. Each reason for not applying a requested
-    /// TurboQuant cache is logged once per process, not once per context.
+    /// keeps the f32 cache alone ([`Self::turboquant_skip_reason`] says why).
     pub fn with_turboquant(mut self, config: &ModelConfig, cache_type: KVCacheType) -> Self {
         let Some(tq_config) = cache_type.to_tq_config(config.key_length) else {
             return self;
         };
-        let generic_kv = self.kv_cache.num_layers > 0
-            && self.recurrent_state.is_none()
-            && self.mla_cache.is_none()
-            && self.mla_v4_cache.is_none()
-            && self.v41_cache.is_none()
-            && self.qwen4exp_state.is_none();
-        if !generic_kv {
-            static WARNED: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    "TurboQuant KV cache requested, but this model keeps its attention state \
-                     outside the generic KV cache (recurrent, MLA/V4, device or sharded); \
-                     using its own cache instead"
-                );
-            }
-            return self;
-        }
-        if config.key_length != config.value_length {
-            static WARNED_WIDTH: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if !WARNED_WIDTH.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                tracing::warn!(
-                    key_length = config.key_length,
-                    value_length = config.value_length,
-                    "TurboQuant KV cache needs key_length == value_length; using the f32 cache"
-                );
-            }
+        if self.turboquant_skip_reason(config, cache_type).is_some() {
             return self;
         }
         self.tq_cache = Some(TurboQuantKVCache::new(
@@ -736,6 +708,36 @@ impl InferenceContext {
             tq_config,
         ));
         self
+    }
+
+    /// Why [`Self::with_turboquant`] would leave a requested TurboQuant
+    /// `cache_type` unapplied on this context, or `None` when it applies (or
+    /// none was requested). Callers log it; this function does not.
+    pub fn turboquant_skip_reason(
+        &self,
+        config: &ModelConfig,
+        cache_type: KVCacheType,
+    ) -> Option<&'static str> {
+        cache_type.to_tq_config(config.key_length)?;
+        let generic_kv = self.kv_cache.num_layers > 0
+            && self.recurrent_state.is_none()
+            && self.mla_cache.is_none()
+            && self.mla_v4_cache.is_none()
+            && self.v41_cache.is_none()
+            && self.qwen4exp_state.is_none();
+        if !generic_kv {
+            return Some(
+                "TurboQuant KV cache requested, but this model keeps its attention state \
+                 outside the generic KV cache (recurrent, MLA/V4, device or sharded); \
+                 using its own cache instead",
+            );
+        }
+        if config.key_length != config.value_length {
+            return Some(
+                "TurboQuant KV cache needs key_length == value_length; using the f32 cache",
+            );
+        }
+        None
     }
 
     /// Create an inference context with **no** generic KV cache and no
@@ -905,6 +907,25 @@ pub trait Model: Send + Sync {
     /// Create an InferenceContext with the right state for this model.
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         InferenceContext::new(self.config(), backend)
+    }
+
+    /// Run `tokens` from `ctx.position` and return the logits after EVERY
+    /// token, in order (`result[i]` predicts the token after `tokens[i]`).
+    /// `ctx` advances by `tokens.len()`, exactly as [`Self::forward`] would.
+    ///
+    /// The default forwards one token at a time; a model whose layer stack
+    /// already keeps every position's hidden state (`LlamaModel`) overrides
+    /// it with a single pass, which is what makes batched speculative
+    /// verification cheaper than plain decoding.
+    fn forward_all_logits(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+    ) -> ModelResult<Vec<Tensor>> {
+        tokens
+            .iter()
+            .map(|&token| self.forward(&[token], ctx))
+            .collect()
     }
 
     /// Whether rewinding `ctx.position` and `ctx.kv_cache.seq_len` fully

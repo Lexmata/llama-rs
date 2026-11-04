@@ -843,6 +843,21 @@ impl Model for LlamaModel {
         self.compute_logits(hiddens.last().unwrap(), backend)
     }
 
+    /// One pass over the whole stack; the LM head runs on every position's
+    /// hidden state.
+    fn forward_all_logits(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+    ) -> ModelResult<Vec<Tensor>> {
+        let hiddens = self.run_layers(tokens, ctx, None)?;
+        let backend = ctx.backend.as_ref();
+        hiddens
+            .iter()
+            .map(|hidden| self.compute_logits(hidden, backend))
+            .collect()
+    }
+
     /// Real hidden-state embedding: run the full transformer stack, then apply
     /// the final norm to the last token's hidden state (the pre-LM-head
     /// vector). Length is `hidden_size`, not `vocab_size`.
