@@ -1817,6 +1817,12 @@ impl Engine {
                 }
             }
         }
+        if tokenizer.special_tokens.eos().is_none() {
+            tracing::warn!(
+                "the tokenizer and generation_config.json name no EOS token; generation \
+                 only stops at max_tokens or a stop pattern"
+            );
+        }
 
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
 
@@ -3393,7 +3399,7 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
 /// The one per-token render step, shared by `Engine::generate`,
 /// `render_reply` (`--mtp`/`--dspark`), `ChatEngine::chat_with_prefix` and
 /// both streams: byte-safe streaming decode (with partial UTF-8 kept across
-/// tokens) into a [`StopFilter`], through a reused scratch buffer.
+/// tokens) straight into the [`StopFilter`]'s buffer.
 #[derive(Default)]
 struct ReplyRenderer {
     stop: StopFilter,
@@ -3459,6 +3465,8 @@ struct StopFilter {
     stopped: bool,
     /// Longest pattern length, computed once per stream.
     max_len: Option<usize>,
+    /// Ended by an error ([`Self::abort`]) rather than a stop pattern.
+    aborted: bool,
 }
 
 impl StopFilter {
@@ -3480,6 +3488,7 @@ impl StopFilter {
         out: &mut String,
         write: impl FnOnce(&mut String) -> Result<(), E>,
     ) -> Result<bool, E> {
+        debug_assert!(!self.aborted, "StopFilter pushed after an error");
         if self.stopped {
             return Ok(true);
         }
@@ -3495,7 +3504,9 @@ impl StopFilter {
     /// per-piece allocation on the non-stream paths); returns whether a stop
     /// pattern ended the text.
     fn push_into(&mut self, piece: &str, patterns: &[&str], out: &mut String) -> bool {
-        // After a stop pattern or an error nothing more is released.
+        // After a stop pattern or an error nothing more is released (and no
+        // path pushes after an error).
+        debug_assert!(!self.aborted, "StopFilter pushed after an error");
         if self.stopped {
             return true;
         }
@@ -3554,8 +3565,17 @@ impl StopFilter {
     }
 
     /// The stream failed: nothing held back is released after the error.
+    /// The filter then reports the text as ended, like after a stop pattern;
+    /// [`Self::aborted`] tells the two apart.
     fn abort(&mut self) {
         self.stopped = true;
+        self.aborted = true;
+    }
+
+    /// Whether the text ended on an error rather than a stop pattern.
+    #[cfg(test)]
+    fn aborted(&self) -> bool {
+        self.aborted
     }
 
     /// The held-back tail, once, when the stream ends without a stop pattern.
@@ -3843,10 +3863,11 @@ impl ChatEngine {
         }
         for step in 0..max_tokens {
             if step > 0 {
-                let last_token = *self
+                let last_token = self
                     .conversation_tokens
                     .last()
-                    .unwrap_or(&self.engine.tokenizer.special_tokens.bos_token_id);
+                    .copied()
+                    .unwrap_or_else(|| self.engine.tokenizer.special_tokens.seed_token());
                 logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
             }
             let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
@@ -3994,8 +4015,8 @@ impl ChatEngine {
                     Some(c) => c,
                     None => encode(self, false)?,
                 };
-                if add_bos {
-                    bare.insert(0, self.engine.tokenizer.special_tokens.bos_token_id);
+                if add_bos && let Some(bos) = self.engine.tokenizer.special_tokens.bos() {
+                    bare.insert(0, bos);
                 }
                 if bare.len() + max_tokens > limit {
                     return Err(EngineError::Other(format!(
@@ -4141,14 +4162,18 @@ impl<'a> Iterator for ChatStream<'a> {
             let logits = if let Some(prefill) = self.prefill_logits.take() {
                 prefill
             } else {
-                let last_token = *self.chat_engine.conversation_tokens.last().unwrap_or(
-                    &self
-                        .chat_engine
-                        .engine
-                        .tokenizer
-                        .special_tokens
-                        .bos_token_id,
-                );
+                let last_token = self
+                    .chat_engine
+                    .conversation_tokens
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.chat_engine
+                            .engine
+                            .tokenizer
+                            .special_tokens
+                            .seed_token()
+                    });
 
                 match self
                     .chat_engine
@@ -4918,7 +4943,7 @@ mod tests {
         let _ = f.push("x <|", &patterns);
         f.abort();
         assert_eq!(f.flush(), None);
-        assert_eq!(f.push("more", &patterns), (String::new(), true));
+        assert!(f.aborted(), "an error is not a stop pattern");
 
         // Earliest match, not list order.
         let late_first = ["</s>", "<|im_end|>"];

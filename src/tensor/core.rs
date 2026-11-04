@@ -241,6 +241,11 @@ impl Tensor {
             return Err(TensorError::NotContiguous);
         }
 
+        // An empty tensor's byte buffer has a dangling pointer aligned only
+        // for `u8`; building a `&[T]` from it would be undefined behaviour.
+        if self.numel() == 0 {
+            return Ok(&[]);
+        }
         let data = self.data();
         // SAFETY: dtype checked above pins the element layout to `T`, and
         // contiguity guarantees the byte span covers exactly `numel`
@@ -274,6 +279,10 @@ impl Tensor {
         }
 
         let numel = self.numel();
+        // See `cast_contiguous`: no slice from an empty buffer's pointer.
+        if numel == 0 {
+            return Ok(&mut []);
+        }
         let data = self.data_mut().ok_or(TensorError::NotContiguous)?;
         // SAFETY: We verified dtype is F32 and data is contiguous
         let f32_slice =

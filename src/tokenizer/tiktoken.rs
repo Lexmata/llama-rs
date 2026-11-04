@@ -217,23 +217,36 @@ impl TikTokenVocab {
             .map(Vec::as_slice)
     }
 
-    /// Decode `ids` by the tokenizer's shared rule (the same text
-    /// `Tokenizer::decode` produces): bytes are joined into characters, a
-    /// special token ends any byte sequence before it (unfinished bytes there
-    /// become U+FFFD) and contributes no text, and a gap id is an error.
+    /// Decode one token by the tokenizer's shared rule into `out`, keeping
+    /// an unfinished character's bytes in `pending`: a special token ends any
+    /// byte sequence before it (unfinished bytes become U+FFFD) and adds no
+    /// text, and a gap id is an error. The single tiktoken decode step, used
+    /// by [`Self::decode`] and `Tokenizer::decode_token_streaming_into`.
+    pub fn decode_token_into(
+        &self,
+        id: u32,
+        pending: &mut Vec<u8>,
+        out: &mut String,
+    ) -> TokenizerResult<()> {
+        if self.id_to_special.contains_key(&id) {
+            super::drain_utf8_lossy_into(pending, out);
+            return Ok(());
+        }
+        let tok = self
+            .bytes_of(id)
+            .ok_or_else(|| TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {id}")))?;
+        pending.extend_from_slice(tok);
+        super::flush_valid_utf8_into(pending, out);
+        Ok(())
+    }
+
+    /// Decode `ids` by the shared rule (the same text `Tokenizer::decode`
+    /// produces): [`Self::decode_token_into`] over the ids, then finished.
     pub fn decode(&self, ids: &[u32]) -> TokenizerResult<String> {
         let mut pending = Vec::new();
         let mut text = String::new();
         for &id in ids {
-            if self.id_to_special.contains_key(&id) {
-                super::drain_utf8_lossy_into(&mut pending, &mut text);
-                continue;
-            }
-            let tok = self.bytes_of(id).ok_or_else(|| {
-                TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {id}"))
-            })?;
-            pending.extend_from_slice(tok);
-            super::flush_valid_utf8_into(&mut pending, &mut text);
+            self.decode_token_into(id, &mut pending, &mut text)?;
         }
         super::drain_utf8_lossy_into(&mut pending, &mut text);
         Ok(text)
@@ -351,6 +364,24 @@ mod tests {
         // "held": he(8) merges, then he+l -> hel(9); "d" has no continuation.
         let ids = v.encode_ordinary("held").unwrap();
         assert_eq!(ids, vec![9, 7]);
+    }
+
+    /// `decode` follows the shared rule: bytes split by a special token are
+    /// finished at it, and a gap id is unknown.
+    #[test]
+    fn test_decode_shared_rule() {
+        let content = format!(
+            "{} 0\n{} 1\n{} 3\n",
+            b64(&[0xE4]),
+            b64(&[0xB8, 0xAD]),
+            b64(b"x")
+        );
+        let mut v = TikTokenVocab::parse(&content).unwrap();
+        v.add_special("<|s|>", 100);
+        assert_eq!(v.decode(&[0, 1]).unwrap(), "\u{4E2D}");
+        assert_eq!(v.decode(&[0, 100, 1]).unwrap(), "\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(v.decode(&[3, 100, 3]).unwrap(), "xx");
+        assert!(v.decode(&[3, 2]).is_err(), "rank 2 is a gap");
     }
 
     /// Special tokens match as literals and never get BPE'd.

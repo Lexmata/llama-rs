@@ -1146,7 +1146,7 @@ async fn generate_response(
     for _ in 0..max_tokens {
         let last_token = *all_tokens
             .last()
-            .unwrap_or(&tokenizer.special_tokens.bos_token_id);
+            .unwrap_or(&tokenizer.special_tokens.seed_token());
 
         let logits = model.forward(&[last_token], &mut ctx)?;
 
@@ -1427,7 +1427,8 @@ async fn stream_chat_completion(
         }
 
         let stop_refs: Vec<&str> = stops.iter().map(|s| s.as_str()).collect();
-        let bos = tokenizer.special_tokens.bos_token_id;
+        // A real id to seed an empty sequence with (never the "no BOS" mark).
+        let bos = tokenizer.special_tokens.seed_token();
 
         let mut pending_bytes: Vec<u8> = Vec::new();
         // Text generated but not yet flushed: it may be the start of a stop seq.

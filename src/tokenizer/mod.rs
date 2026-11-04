@@ -244,6 +244,12 @@ pub enum PostProcessor {
     },
 }
 
+/// Stored in a [`SpecialTokens`] id field when the model defines no such
+/// token (for example a tiktoken config without `bos_token`). Never a real
+/// token id; read the fields through [`SpecialTokens::bos`] /
+/// [`SpecialTokens::eos`] rather than comparing against it.
+pub const NO_TOKEN: u32 = u32::MAX;
+
 /// Special token IDs
 #[derive(Debug, Clone)]
 pub struct SpecialTokens {
@@ -255,6 +261,24 @@ pub struct SpecialTokens {
     pub pad_token_id: Option<u32>,
     /// Unknown token (optional)
     pub unk_token_id: Option<u32>,
+}
+
+impl SpecialTokens {
+    /// The BOS id, or `None` when the model defines none.
+    pub fn bos(&self) -> Option<u32> {
+        (self.bos_token_id != NO_TOKEN).then_some(self.bos_token_id)
+    }
+
+    /// The EOS id, or `None` when the model defines none.
+    pub fn eos(&self) -> Option<u32> {
+        (self.eos_token_id != NO_TOKEN).then_some(self.eos_token_id)
+    }
+
+    /// A real token id to seed an empty sequence with: BOS when defined,
+    /// else 0. Never [`NO_TOKEN`], so it is always safe to forward.
+    pub fn seed_token(&self) -> u32 {
+        self.bos().unwrap_or(0)
+    }
 }
 
 impl Default for SpecialTokens {
@@ -803,8 +827,9 @@ impl Tokenizer {
     pub fn encode(&self, text: &str, add_bos: bool) -> TokenizerResult<Vec<u32>> {
         let mut tokens = Vec::new();
 
-        if add_bos {
-            tokens.push(self.special_tokens.bos_token_id);
+        // Only a BOS the model defines; never the "no BOS" marker.
+        if add_bos && let Some(bos) = self.special_tokens.bos() {
+            tokens.push(bos);
         }
 
         if let Some(ref tt) = self.tiktoken {
@@ -1406,16 +1431,7 @@ impl Tokenizer {
         out: &mut String,
     ) -> TokenizerResult<()> {
         if let Some(ref tt) = self.tiktoken {
-            if tt.id_to_special.contains_key(&token_id) {
-                drain_utf8_lossy_into(pending, out);
-                return Ok(());
-            }
-            let bytes = tt.bytes_of(token_id).ok_or_else(|| {
-                TokenizerError::InvalidToken(format!("Unknown tiktoken ID: {token_id}"))
-            })?;
-            pending.extend_from_slice(bytes);
-            flush_valid_utf8_into(pending, out);
-            return Ok(());
+            return tt.decode_token_into(token_id, pending, out);
         }
         if self.is_special_token(token_id) || self.get_token_type(token_id) == TokenType::Control {
             // A special token ends any byte sequence before it: finish the
@@ -1611,16 +1627,14 @@ impl Tokenizer {
             }
         }
 
-        // Without a configured BOS/EOS, use an id no token has rather than 0:
-        // rank 0 is a real byte token, and treating it as BOS/EOS would make
-        // it special on some paths (EOS checks, grammar) and text on others.
-        if eos_token_id.is_none() {
-            tracing::warn!("tiktoken tokenizer_config.json names no eos_token; no EOS id");
-        }
+        // Without a configured BOS/EOS, record "none" ([`NO_TOKEN`]) rather
+        // than 0: rank 0 is a real byte token, and treating it as BOS/EOS
+        // would make it special on some paths (EOS checks, grammar) and text
+        // on others. (The engine may still set EOS from generation_config.)
         let has_bos = bos_token_id.is_some();
         let special_tokens = SpecialTokens {
-            bos_token_id: bos_token_id.unwrap_or(u32::MAX),
-            eos_token_id: eos_token_id.unwrap_or(u32::MAX),
+            bos_token_id: bos_token_id.unwrap_or(NO_TOKEN),
+            eos_token_id: eos_token_id.unwrap_or(NO_TOKEN),
             pad_token_id: None,
             unk_token_id: None,
         };
@@ -2397,14 +2411,19 @@ impl Tokenizer {
             ));
         }
 
-        kv.push((
-            "tokenizer.ggml.bos_token_id".to_string(),
-            MetadataValue::Uint32(self.special_tokens.bos_token_id),
-        ));
-        kv.push((
-            "tokenizer.ggml.eos_token_id".to_string(),
-            MetadataValue::Uint32(self.special_tokens.eos_token_id),
-        ));
+        // A token the model does not define is omitted, not written as an id.
+        if let Some(bos) = self.special_tokens.bos() {
+            kv.push((
+                "tokenizer.ggml.bos_token_id".to_string(),
+                MetadataValue::Uint32(bos),
+            ));
+        }
+        if let Some(eos) = self.special_tokens.eos() {
+            kv.push((
+                "tokenizer.ggml.eos_token_id".to_string(),
+                MetadataValue::Uint32(eos),
+            ));
+        }
         if let Some(pad) = self.special_tokens.pad_token_id {
             kv.push((
                 "tokenizer.ggml.padding_token_id".to_string(),
@@ -2919,9 +2938,17 @@ mod tests {
             tok.decode(&[5, 3, 100, 4, 5]).unwrap(),
             "hi\u{FFFD}\u{FFFD}\u{FFFD}hi"
         );
-        // Rank 0 ("h") is ordinary text: no BOS/EOS defaults to it.
+        // Rank 0 ("h") is ordinary text: no BOS/EOS defaults to it, and with
+        // no BOS configured none is ever added or seeded.
         assert!(!tok.is_special_token(0));
         assert_eq!(tok.decode(&[0, 1]).unwrap(), "hi");
+        assert_eq!(tok.special_tokens.bos(), None);
+        assert_eq!(tok.special_tokens.eos(), Some(100));
+        assert_eq!(
+            tok.encode("h", true).unwrap(),
+            tok.encode("h", false).unwrap()
+        );
+        assert_eq!(tok.special_tokens.seed_token(), 0);
         // The gap id is unknown on both paths.
         assert!(tok.decode(&[5, 2]).is_err());
         assert!(tok.decode_token_streaming(2, &mut Vec::new()).is_err());

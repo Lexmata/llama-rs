@@ -457,7 +457,10 @@ fn tokenize_prompt(
     prompt: &str,
     add_bos: bool,
 ) -> Result<Vec<u32>, crate::tokenizer::TokenizerError> {
-    let bos = tokenizer.get_token(tokenizer.special_tokens.bos_token_id);
+    let bos = tokenizer
+        .special_tokens
+        .bos()
+        .and_then(|id| tokenizer.get_token(id));
     let already = bos.is_some_and(|b| !b.is_empty() && prompt.starts_with(b));
     tokenizer.encode(prompt, add_bos && !already)
 }
@@ -814,7 +817,8 @@ impl Worker {
             }
         }
 
-        let bos = self.tokenizer.special_tokens.bos_token_id;
+        // A real id to seed an empty sequence with (never the "no BOS" mark).
+        let bos = self.tokenizer.special_tokens.seed_token();
         let mut pending_bytes = Vec::new();
         let mut output_tokens = 0usize;
         let mut since_send = 0usize;
