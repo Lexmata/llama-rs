@@ -584,6 +584,46 @@ fn speculative_decoding_matches_plain_greedy_on_a_real_model() {
     assert_eq!(d.position, out.len() - 1);
     assert_eq!(t.position, out.len() - 1);
 
+    // The disagreeing draft proposes EOS = a token it emits but the target
+    // never does: the target rejects it and generation runs to the budget,
+    // equal to the target's greedy decode.
+    let draft_greedy = {
+        let mut ctx = draft.create_context(backend());
+        let mut seq = prompt.to_vec();
+        let mut logits = draft.forward(&prompt, &mut ctx).unwrap();
+        for _ in 0..max_tokens {
+            let t = argmax_logit(&logits).unwrap();
+            seq.push(t);
+            logits = draft.forward(&[t], &mut ctx).unwrap();
+        }
+        seq
+    };
+    let draft_only_eos = draft_greedy[prompt.len()..]
+        .iter()
+        .copied()
+        .find(|t| !want[prompt.len()..].contains(t))
+        .expect("the fixture draft emits some token the target never does");
+    let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
+        num_speculative: 4,
+        ..Default::default()
+    });
+    let (mut d, mut t) = (draft_positioned(), positioned());
+    let mut sampler = Sampler::new(SamplerConfig::greedy(), vocab);
+    let out = dec
+        .generate(
+            &draft,
+            &model,
+            &mut d,
+            &mut t,
+            &mut sampler,
+            &prompt,
+            max_tokens,
+            draft_only_eos,
+        )
+        .unwrap();
+    assert_eq!(out, want, "a rejected drafted EOS must not end generation");
+    assert_eq!(t.position, out.len() - 1);
+
     // A configuration that drafts nothing is refused.
     let mut dec = SpeculativeDecoder::new(SpeculativeConfig {
         num_speculative: 0,

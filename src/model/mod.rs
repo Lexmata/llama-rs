@@ -676,19 +676,28 @@ impl InferenceContext {
         }
     }
 
-    /// Create inference context with a specific KV cache type.
+    /// Create a plain generic-KV context with a specific KV cache type.
+    ///
+    /// This builds the generic context ([`Self::new`]), not a model's own:
+    /// for a model with recurrent, MLA or other per-sequence state, use
+    /// `Model::create_context` followed by [`Self::with_turboquant`]. When
+    /// the TurboQuant cache cannot be attached (K and V widths differ), the
+    /// f32 cache is kept and the reason is logged once per process.
     pub fn new_with_cache_type(
         config: &ModelConfig,
         backend: Arc<dyn Backend>,
         cache_type: KVCacheType,
     ) -> Self {
         let (ctx, skipped) = Self::new(config, backend).with_turboquant(config, cache_type);
+        static WARNED: std::sync::Once = std::sync::Once::new();
         if let Some(reason) = skipped {
-            tracing::warn!(
-                key_length = config.key_length,
-                value_length = config.value_length,
-                "{reason}"
-            );
+            WARNED.call_once(|| {
+                tracing::warn!(
+                    key_length = config.key_length,
+                    value_length = config.value_length,
+                    "{reason}"
+                );
+            });
         }
         ctx
     }

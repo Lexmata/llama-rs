@@ -195,6 +195,12 @@ impl SpeculativeDecoder {
     /// again hold the output except its last token, so a later call can
     /// continue from it; after an `Err` their state is unspecified.
     ///
+    /// The draft vocabulary may be smaller than the target's (same-tokenizer
+    /// pairs pad their tables differently). If the prompt or a committed
+    /// token is an id the draft cannot embed, drafting stops and the rest is
+    /// decoded by the target alone; the draft context is then left where it
+    /// stopped.
+    ///
     /// # Errors
     /// A model that does not [`Model::supports_speculative_rollback`], an
     /// empty prompt, contexts not positioned as above, or a failed forward.
@@ -237,21 +243,35 @@ impl SpeculativeDecoder {
             .min(target_model.config().max_seq_len);
         let mut output_tokens = input_tokens.to_vec();
         let mut generated = 0;
+        // A token the draft cannot embed (a target-only id, in the prompt or
+        // committed by the target) ends drafting: the rest is decoded by the
+        // target alone, which is still exact.
+        let draft_vocab = draft_model.vocab_size();
+        let mut draft_usable = input_tokens.iter().all(|&t| (t as usize) < draft_vocab);
 
         while generated < max_tokens {
-            // Invariant: at the top of a round both contexts hold every
-            // committed token except the last, which the round feeds first.
-            let draft_tokens = self.draft_round(
-                &mut |token, ctx| draft_model.forward(&[token], ctx),
-                draft_ctx,
-                &output_tokens,
-                context_limit,
-                max_tokens - generated,
-                eos_token,
-            )?;
-            if draft_tokens.is_empty() {
+            if output_tokens.len() >= context_limit {
                 break;
             }
+            // Invariant: at the top of a round both contexts hold every
+            // committed token except the last, which the round feeds first.
+            let draft_tokens = if draft_usable {
+                let drafts = self.draft_round(
+                    &mut |token, ctx| draft_model.forward(&[token], ctx),
+                    draft_ctx,
+                    &output_tokens,
+                    context_limit,
+                    max_tokens - generated,
+                    eos_token,
+                )?;
+                if drafts.is_empty() {
+                    break;
+                }
+                drafts
+            } else {
+                Vec::new()
+            };
+            let committed_from = output_tokens.len();
 
             let finished = self.verify_round(
                 target_model,
@@ -263,6 +283,20 @@ impl SpeculativeDecoder {
                 &mut generated,
                 eos_token,
             )?;
+
+            if draft_usable
+                && output_tokens[committed_from..]
+                    .iter()
+                    .any(|&t| (t as usize) >= draft_vocab)
+            {
+                draft_usable = false;
+            }
+            if !draft_usable {
+                if finished {
+                    break;
+                }
+                continue;
+            }
 
             // Restore the invariant (also for a caller continuing from the
             // returned output): the draft context holds every committed
@@ -419,7 +453,9 @@ impl SpeculativeDecoder {
     ///
     /// `ctx` must hold `output_tokens` except its last token; it is left
     /// holding the updated `output_tokens` except its last token. Returns
-    /// whether a committed `eos_token` ended generation.
+    /// whether a committed `eos_token` ended generation. An empty
+    /// `draft_tokens` is a plain single target step; it always commits a
+    /// token or fails, so a round can never make no progress.
     #[allow(clippy::too_many_arguments)]
     fn verify_round(
         &mut self,
@@ -433,13 +469,15 @@ impl SpeculativeDecoder {
         eos_token: u32,
     ) -> Result<bool, Box<dyn std::error::Error>> {
         let budget = max_tokens.saturating_sub(*generated);
-        if draft_tokens.is_empty() || budget == 0 {
-            return Ok(false);
+        if budget == 0 {
+            return Err("verify_round called with no tokens left to generate".into());
         }
         self.stats.batches += 1;
         // The bonus position (after the last draft) is only worth running
         // when the budget still has room for it and the last draft is not
         // EOS, which would end generation on a match.
+        // With no drafts this is a plain target step: one row, the target's
+        // own pick.
         let with_bonus = draft_tokens.len() < budget && draft_tokens.last() != Some(&eos_token);
         let fed = if with_bonus {
             draft_tokens.len()
@@ -869,6 +907,68 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A draft vocabulary smaller than the target's is accepted; once the
+    /// target commits an id the draft cannot embed, the rest is decoded by
+    /// the target alone (still exact). A larger draft vocabulary is refused.
+    #[test]
+    fn draft_vocabulary_may_be_smaller_but_not_larger() {
+        let backend: std::sync::Arc<dyn crate::backend::Backend> =
+            std::sync::Arc::from(crate::backend::default_backend());
+        let small = ModelConfig {
+            max_seq_len: 64,
+            vocab_size: 3,
+            ..Default::default()
+        };
+        let large = ModelConfig {
+            max_seq_len: 64,
+            vocab_size: 4,
+            ..Default::default()
+        };
+        let prompt = [0u32, 1];
+        let positioned = |config: &ModelConfig| {
+            let mut ctx = InferenceContext::new_no_kv(config, backend.clone());
+            ctx.position = prompt.len() - 1;
+            ctx
+        };
+        // The target always picks 3, which the 3-token draft cannot embed.
+        let draft = FixedLogits::new(&small, 1, 10.0, &prompt[..1]);
+        let target = FixedLogits::new(&large, 3, 10.0, &prompt[..1]);
+        let mut ts = Sampler::new(SamplerConfig::greedy(), 4);
+        let mut dec = SpeculativeDecoder::new(SpeculativeConfig::default());
+        let (mut d, mut t) = (positioned(&small), positioned(&large));
+        let out = dec
+            .generate(
+                &draft,
+                &target,
+                &mut d,
+                &mut t,
+                &mut ts,
+                &prompt,
+                6,
+                u32::MAX,
+            )
+            .unwrap();
+        assert_eq!(out, [0, 1, 3, 3, 3, 3, 3, 3]);
+        assert_eq!(t.position, out.len() - 1);
+        // The draft never saw the target-only id.
+        assert!(draft.seen.lock().unwrap().iter().all(|&x| x < 3));
+
+        let (mut d, mut t) = (positioned(&large), positioned(&small));
+        let err = dec
+            .generate(
+                &target,
+                &draft,
+                &mut d,
+                &mut t,
+                &mut ts,
+                &prompt,
+                6,
+                u32::MAX,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("draft token id"), "{err}");
     }
 
     /// A committed EOS ends generation on both paths: nothing (no bonus

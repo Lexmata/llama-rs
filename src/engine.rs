@@ -2521,17 +2521,19 @@ impl Engine {
             .model
             .create_context(self.backend.clone())
             .with_turboquant(&self.config, self.engine_config.kv_cache_type);
-        if skipped.is_some() && self.turboquant_warned.set(()).is_ok() {
+        if let Some(reason) = skipped
+            && self.turboquant_warned.set(()).is_ok()
+        {
             if self.cluster_max_sequences.is_some() {
                 // The coordinator holds no KV; `kv_cache_type` travels to the
-                // shards, which apply it only on their generic dense-KV layers.
+                // shards, and each shard decides for itself.
                 tracing::warn!(
                     "TurboQuant KV cache requested for a shard cluster: the coordinator \
-                     holds no KV, and each shard applies TurboQuant only where its layers \
-                     use the generic dense KV cache (not on Qwen4Exp, MLA or recurrent \
-                     shards)"
+                     holds no KV, so whether it applies is up to each shard (a CPU shard \
+                     uses it only on generic dense-KV layers with key_length == \
+                     value_length; other shards refuse or ignore it)"
                 );
-            } else if let Some(reason) = skipped {
+            } else {
                 tracing::warn!(
                     key_length = self.config.key_length,
                     value_length = self.config.value_length,
