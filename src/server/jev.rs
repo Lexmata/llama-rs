@@ -232,12 +232,14 @@ async fn systemone(
             "request cancelled",
             None,
         ),
+        // The detail (a device error, a path) stays in the server log; the
+        // client gets a fixed message, never engine internals.
         Ok(Err(e)) => {
             tracing::error!("systemone inference failed: {e}");
             error_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
-                &e.to_string(),
+                "inference failed",
                 None,
             )
         }
@@ -704,8 +706,8 @@ mod tests {
         assert!(
             v["error"]["message"]
                 .as_str()
-                .is_some_and(|m| m.contains("backbone exploded")),
-            "{v}"
+                .is_some_and(|m| m == "inference failed"),
+            "internals must not reach the client: {v}"
         );
         assert!(v["error"]["code"].is_null());
     }

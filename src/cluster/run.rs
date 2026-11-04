@@ -579,11 +579,14 @@ async fn collect(mut stream: ChatStream) -> Result<Completion, ClusterError> {
 
 /// Map a routed failure onto an HTTP status.
 ///
-/// An `InvalidArgument` — decided by the router (an empty prompt) or by the
-/// peer (a prompt over its context, a grammar that does not parse or admits
-/// no token) — is the client's fault, so it is a 400. Its body is one of the
-/// locally defined [`client_errors`](crate::cluster::client_errors)
-/// messages, matched from the status text, never the text itself. Every
+/// An `InvalidArgument` — decided by the router (an empty or untokenizable
+/// prompt) or by the peer (a prompt over its context, a grammar that does
+/// not parse or admits no token) — is the client's fault, so it is a 400.
+/// Its body is the locally defined
+/// [`client_errors`](crate::cluster::client_errors) message for the stable
+/// code the status carries in its details (`Kind::status` builds it; a
+/// status without a known code gets the generic message), never the
+/// status text. Every
 /// other failure is downstream (an unreachable seed, a peer status, a
 /// transport error) and is a bad gateway; its body carries a stable code,
 /// never the peer's raw status text, which could carry another request's

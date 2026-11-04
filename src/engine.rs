@@ -56,6 +56,12 @@ pub enum EngineError {
     #[error("Grammar error: {0}")]
     Grammar(GrammarError),
 
+    /// The prompt leaves no room in the context to generate.
+    #[error(
+        "the prompt is {prompt} tokens, which does not fit the {context}-token context with room to generate"
+    )]
+    PromptTooLong { prompt: usize, context: usize },
+
     #[error("Engine error: {0}")]
     Other(String),
 }
@@ -3137,6 +3143,18 @@ impl Engine {
         Ok(None)
     }
 
+    /// [`EngineError::PromptTooLong`] when a `prompt_len`-token prompt
+    /// leaves no room in the context for a generated token.
+    fn check_prompt_fits(&self, prompt_len: usize) -> Result<(), EngineError> {
+        if prompt_len >= self.config.max_seq_len {
+            return Err(EngineError::PromptTooLong {
+                prompt: prompt_len,
+                context: self.config.max_seq_len,
+            });
+        }
+        Ok(())
+    }
+
     /// Returns the generated text (not including the prompt).
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, EngineError> {
         let mut ctx = self.create_inference_context();
@@ -3241,8 +3259,10 @@ impl Engine {
         let mut render = ReplyRenderer::default();
         let mut grammar_bytes = Vec::new();
 
-        // Never decode past the context: the reply ends at its limit.
-        let max_tokens = max_tokens.min(self.config.max_seq_len.saturating_sub(tokens.len()));
+        // A prompt with no room to generate is an error, not an empty reply;
+        // otherwise never decode past the context (the reply ends there).
+        self.check_prompt_fits(tokens.len())?;
+        let max_tokens = max_tokens.min(self.config.max_seq_len - tokens.len());
         for _ in 0..max_tokens {
             let step = self.decode_step(
                 &mut ctx,
@@ -3350,9 +3370,10 @@ impl Engine {
         // Never decode past the context: a routed request whose prompt
         // nearly fills it ends with `MaxTokens` ("length"), exactly as the
         // direct handler does, instead of a forward error.
+        self.check_prompt_fits(all_tokens.len())?;
         let budget = sampling
             .max_tokens
-            .min(self.config.max_seq_len.saturating_sub(all_tokens.len()));
+            .min(self.config.max_seq_len - all_tokens.len());
         for _ in 0..budget {
             if let Some(stop) = self.decode_step(
                 &mut ctx,

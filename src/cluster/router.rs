@@ -197,10 +197,19 @@ impl Router {
     /// started is delivered as an `Err` item from [`ChatStream::next`].
     pub async fn chat(&self, req: OpenAiChatRequest) -> Result<ChatStream, ClusterError> {
         let prompt = self.render_prompt(&req);
-        // The model's BOS policy, the same call the direct OpenAI path makes.
-        let prompt_tokens = self
-            .tokenizer
-            .encode(&prompt, self.tokenizer.default_add_bos())?;
+        // The model's BOS policy, the same call the direct OpenAI path makes,
+        // run off the async runtime (it is CPU work proportional to the
+        // prompt). A prompt that cannot be tokenized is the client's error.
+        let tokenizer = self.tokenizer.clone();
+        let prompt_tokens = tokio::task::spawn_blocking(move || {
+            tokenizer.encode(&prompt, tokenizer.default_add_bos())
+        })
+        .await
+        .map_err(|e| ClusterError::Status(tonic::Status::internal(format!("encode task: {e}"))))?
+        .map_err(|e| {
+            tracing::debug!("gateway prompt tokenization failed: {e}");
+            ClusterError::Status(crate::cluster::client_errors::Kind::TokenizationFailed.status())
+        })?;
         if prompt_tokens.is_empty() {
             return Err(ClusterError::Status(
                 crate::cluster::client_errors::Kind::EmptyPrompt.status(),
@@ -284,15 +293,30 @@ impl Router {
             };
 
             let mut hung_up = false;
-            while let Some(item) = stream.next().await {
+            // Whether the peer's generation is over (it sent `done`, an error
+            // or closed the stream); otherwise the router stopped reading it
+            // early (a stop sequence, an end id, an undecodable token, a hung
+            // up client) and the peer may still be decoding.
+            let mut peer_finished = false;
+            let mut failure: Option<ClusterError> = None;
+            loop {
+                let item = match stream.next().await {
+                    Some(item) => item,
+                    None => {
+                        peer_finished = true;
+                        break;
+                    }
+                };
                 let chunk = match item {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
+                        peer_finished = true;
+                        failure = Some(e);
+                        break;
                     }
                 };
                 if chunk.done {
+                    peer_finished = true;
                     if !chunk.stop_reason.is_empty() {
                         finish_reason = chunk.stop_reason;
                     }
@@ -314,8 +338,8 @@ impl Router {
                     Err(e) => {
                         // Dropping the token silently would corrupt the text
                         // stream without a trace; surface it instead.
-                        let _ = tx.send(Err(ClusterError::Tokenizer(e))).await;
-                        return;
+                        failure = Some(ClusterError::Tokenizer(e));
+                        break;
                     }
                 };
                 if !send(out, &mut first).await {
@@ -328,17 +352,24 @@ impl Router {
                 }
             }
 
-            if hung_up {
-                // Dropping the stream cancels the peer's generation, but the
-                // peer notices only at its next token (possibly after a long
-                // prefill). Hold this peer's slot until it reports idle, so
-                // the next request routed here is not refused as busy.
-                drop(stream);
+            // Release the peer before anything that can wait on the client.
+            // A peer this task stopped reading early is cancelled by dropping
+            // its stream, but notices only at its next token (possibly after
+            // a long prefill): its slot is held until it reports idle, so the
+            // next request routed here is not refused as busy.
+            drop(stream);
+            if !peer_finished {
                 wait_until_idle(&*peer).await;
-                drop(permit);
-                return;
             }
             drop(permit);
+
+            if hung_up {
+                return;
+            }
+            if let Some(e) = failure {
+                let _ = tx.send(Err(e)).await;
+                return;
+            }
 
             // Held-back text and a character the stream ended inside (as
             // U+FFFD); nothing after a stop sequence.

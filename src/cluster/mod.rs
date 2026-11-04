@@ -62,13 +62,16 @@ pub(crate) mod client_errors {
         GrammarInvalid,
         /// The grammar admits no next token.
         GrammarDeadEnd,
+        /// The prompt could not be tokenized.
+        TokenizationFailed,
     }
 
-    const KINDS: [Kind; 4] = [
+    const KINDS: [Kind; 5] = [
         Kind::EmptyPrompt,
         Kind::PromptTooLong,
         Kind::GrammarInvalid,
         Kind::GrammarDeadEnd,
+        Kind::TokenizationFailed,
     ];
 
     /// Any other `InvalidArgument` (one without a known code).
@@ -82,6 +85,7 @@ pub(crate) mod client_errors {
                 Kind::PromptTooLong => "prompt_too_long",
                 Kind::GrammarInvalid => "grammar_invalid",
                 Kind::GrammarDeadEnd => "grammar_dead_end",
+                Kind::TokenizationFailed => "tokenization_failed",
             }
         }
 
@@ -96,6 +100,7 @@ pub(crate) mod client_errors {
                 Kind::GrammarDeadEnd => {
                     "the grammar admits no next token; generation cannot continue"
                 }
+                Kind::TokenizationFailed => "the prompt could not be tokenized",
             }
         }
 
@@ -138,6 +143,7 @@ mod tests {
             Kind::PromptTooLong,
             Kind::GrammarInvalid,
             Kind::GrammarDeadEnd,
+            Kind::TokenizationFailed,
         ] {
             let status = kind.status();
             assert_eq!(status.code(), tonic::Code::InvalidArgument);

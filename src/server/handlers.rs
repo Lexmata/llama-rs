@@ -32,16 +32,56 @@ use super::types::*;
 /// The mask must be built from the same text `GrammarSampler::record_token`
 /// sees, so each piece goes through `Tokenizer::grammar_piece` (decoded for
 /// `Normal`/`Byte` tokens).
+#[cfg(test)]
 fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSampler {
-    let vocab: Vec<String> = (0..vocab_size as u32)
+    GrammarSampler::new(
+        Grammar::Json(JsonGrammar::any()),
+        grammar_vocab_for(tokenizer, vocab_size),
+    )
+}
+
+/// The decoded grammar vocabulary (one [`Tokenizer::grammar_piece`] per id).
+fn grammar_vocab_for(tokenizer: &Tokenizer, vocab_size: usize) -> Arc<[String]> {
+    (0..vocab_size as u32)
         .map(|id| tokenizer.grammar_piece(id))
-        .collect();
+        .collect::<Vec<String>>()
+        .into()
+}
+
+/// [`json_grammar_sampler`] over `state`'s cached grammar vocabulary: built
+/// once per loaded tokenizer (keyed by its `Arc` and the vocab size, so a
+/// hot-swap rebuilds it) instead of decoding the whole vocabulary on every
+/// tools request.
+fn cached_json_grammar_sampler(
+    state: &AppState,
+    tokenizer: &Arc<Tokenizer>,
+    vocab_size: usize,
+) -> GrammarSampler {
+    let key = (Arc::as_ptr(tokenizer) as usize, vocab_size);
+    let vocab = {
+        let mut cache = state
+            .grammar_vocab
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match cache.as_ref() {
+            Some((k, v)) if *k == key => v.clone(),
+            _ => {
+                let v = grammar_vocab_for(tokenizer, vocab_size);
+                *cache = Some((key, v.clone()));
+                v
+            }
+        }
+    };
     GrammarSampler::new(Grammar::Json(JsonGrammar::any()), vocab)
 }
 
 // =============================================================================
 // Application State
 // =============================================================================
+
+/// A cached grammar vocabulary and its key (tokenizer `Arc` address, vocab
+/// size).
+pub(crate) type GrammarVocabEntry = ((usize, usize), Arc<[String]>);
 
 /// Shared application state.
 ///
@@ -83,6 +123,9 @@ pub struct AppState {
     pub eog_ids: RwLock<Vec<u32>>,
     /// Whether prompts get a BOS token prepended (`tokenizer.ggml.add_bos_token`).
     pub add_bos: RwLock<bool>,
+    /// The JSON grammar's decoded vocabulary, built once per loaded
+    /// tokenizer (key: tokenizer `Arc` address and vocab size).
+    pub(crate) grammar_vocab: std::sync::Mutex<Option<GrammarVocabEntry>>,
 }
 
 /// An [`InferenceContext`] that releases its sequence when it goes away.
@@ -876,6 +919,12 @@ pub async fn reload_model_from_path(
     *state.tool_format.write().await = chat_setup.tool_format;
     *state.eog_ids.write().await = chat_setup.eog_ids;
     *state.add_bos.write().await = chat_setup.add_bos;
+    // A new tokenizer may reuse the old one's address: drop the cache
+    // rather than trust the key across a swap.
+    *state
+        .grammar_vocab
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -1094,13 +1143,25 @@ async fn generate_response(
 
     // Optional grammar sampler for structured JSON output
     let mut grammar_sampler = if use_json_grammar {
-        Some(json_grammar_sampler(&tokenizer, config.vocab_size))
+        Some(cached_json_grammar_sampler(
+            state,
+            &tokenizer,
+            config.vocab_size,
+        ))
     } else {
         None
     };
 
-    // The model's BOS policy, as for every other entry point.
-    let prompt_tokens = tokenizer.encode(prompt, tokenizer.default_add_bos())?;
+    // The model's BOS policy, as for every other entry point, encoded off
+    // the async runtime (CPU work proportional to the prompt). A prompt that
+    // cannot be tokenized is the client's error (a 400), as when streaming.
+    let prompt_tokens = tokio::task::spawn_blocking({
+        let tokenizer: Arc<Tokenizer> = Arc::clone(&tokenizer);
+        let prompt = prompt.to_string();
+        move || tokenizer.encode(&prompt, tokenizer.default_add_bos())
+    })
+    .await?
+    .map_err(|e| Box::new(RequestRefused(format!("tokenization failed: {e}"))))?;
     let prompt_len = prompt_tokens.len();
     let mut all_tokens = prompt_tokens.clone();
     // A prompt the context cannot hold is refused, never prefilled with a
@@ -1235,8 +1296,10 @@ enum StreamMsg {
     /// Terminal metadata: finish reason, any post-hoc tool calls, and usage.
     Final(StreamFinal),
     /// Generation failed mid-stream: sent as an OpenAI-style `error` event,
-    /// then the `[DONE]` sentinel.
-    Error(String),
+    /// then the `[DONE]` sentinel. `client` marks a failure the request
+    /// caused (a grammar dead end): `invalid_request_error`, as the
+    /// non-streaming path and the gateway report it, not `server_error`.
+    Error { message: String, client: bool },
 }
 
 /// A request the server cannot serve as asked (a prompt over the context,
@@ -1277,9 +1340,9 @@ fn prompt_overflow(prompt_len: usize, max_seq_len: usize) -> Option<String> {
 
 /// The data of a mid-stream error event: the OpenAI error envelope, so a
 /// client can tell a failed generation from a normal `finish_reason`.
-fn stream_error_body(message: &str) -> String {
+fn stream_error_body(message: &str, error_type: &str) -> String {
     serde_json::json!({
-        "error": {"message": message, "type": "server_error", "code": null}
+        "error": {"message": message, "type": error_type, "code": null}
     })
     .to_string()
 }
@@ -1421,6 +1484,11 @@ async fn stream_chat_completion(
     // Never decode past the context: the reply ends with "length" there.
     let max_tokens = max_tokens.min(max_seq_len - prompt_tokens.len());
 
+    // Optional JSON grammar for tool calling (mirrors `generate_response`),
+    // over the state's cached grammar vocabulary.
+    let grammar: Option<GrammarSampler> =
+        has_tools.then(|| cached_json_grammar_sampler(&state, &tokenizer, vocab_size));
+
     // Bounded channel applies backpressure: the worker's `blocking_send` parks
     // when the client is slow, so generation cannot outrun consumption.
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
@@ -1433,12 +1501,7 @@ async fn stream_chat_completion(
         let mut ctx = SequenceGuard::new(model.clone(), backend);
         let mut sampler = Sampler::new(sampler_config, vocab_size);
 
-        // Optional JSON grammar for tool calling (mirrors `generate_response`).
-        let mut grammar: Option<GrammarSampler> = if has_tools {
-            Some(json_grammar_sampler(&tokenizer, vocab_size))
-        } else {
-            None
-        };
+        let mut grammar = grammar;
 
         let prompt_len = prompt_tokens.len();
         let mut all_tokens = prompt_tokens.clone();
@@ -1450,8 +1513,10 @@ async fn stream_chat_completion(
                 && model
                     .forward(&prompt_tokens[..prefill_len], &mut ctx)
                     .map_err(|e| {
-                        let _ = tx
-                            .blocking_send(StreamMsg::Error(format!("prompt prefill failed: {e}")));
+                        let _ = tx.blocking_send(StreamMsg::Error {
+                            message: format!("prompt prefill failed: {e}"),
+                            client: false,
+                        });
                     })
                     .is_err()
             {
@@ -1479,7 +1544,7 @@ async fn stream_chat_completion(
         let mut first_emit = true;
         // Set when generation fails mid-stream: the client gets the text
         // produced so far, then an error event instead of a normal finish.
-        let mut failure: Option<String> = None;
+        let mut failure: Option<(String, bool)> = None;
 
         // Send a content delta, returning false if the client has gone away.
         let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
@@ -1501,7 +1566,7 @@ async fn stream_chat_completion(
                 Ok(l) => l,
                 Err(e) => {
                     tracing::error!("streaming forward pass failed: {}", e);
-                    failure = Some(format!("forward pass failed: {e}"));
+                    failure = Some((format!("forward pass failed: {e}"), false));
                     break;
                 }
             };
@@ -1519,10 +1584,12 @@ async fn stream_chat_completion(
                             // A dead end, not a completion: tell the client
                             // with an error event instead of a normal stop.
                             tracing::error!("the grammar admits no next token; ending the stream");
-                            failure = Some(
+                            // The request's grammar dead-ended: a client error.
+                            failure = Some((
                                 "the grammar admits no next token; generation cannot continue"
                                     .to_string(),
-                            );
+                                true,
+                            ));
                             break;
                         }
                         match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
@@ -1557,7 +1624,7 @@ async fn stream_chat_completion(
                 Ok(stopped) => stopped,
                 Err(e) => {
                     // An undecodable token is an error, never dropped text.
-                    failure = Some(format!("a generated token cannot be decoded: {e}"));
+                    failure = Some((format!("a generated token cannot be decoded: {e}"), false));
                     break;
                 }
             };
@@ -1599,7 +1666,10 @@ async fn stream_chat_completion(
         if let Some(message) = failure {
             // The text produced so far is real output; a tool-call body is
             // incomplete by definition, so it is not resolved.
-            let _ = tx.blocking_send(StreamMsg::Error(message));
+            let _ = tx.blocking_send(StreamMsg::Error {
+                message: message.0,
+                client: message.1,
+            });
             return;
         }
 
@@ -1735,9 +1805,15 @@ fn build_sse_stream(
                         );
                         Some((Ok(ev), st))
                     }
-                    Some(StreamMsg::Error(message)) => {
+                    Some(StreamMsg::Error { message, client }) => {
                         st.stage = SseStage::Sentinel;
-                        Some((Ok(Event::default().data(stream_error_body(&message))), st))
+                        let error_type = if client {
+                            "invalid_request_error"
+                        } else {
+                            "server_error"
+                        };
+                        let body = stream_error_body(&message, error_type);
+                        Some((Ok(Event::default().data(body)), st))
                     }
                     Some(StreamMsg::Final(f)) => {
                         let usage = Usage {
@@ -2357,10 +2433,13 @@ pub(in crate::server) mod tests {
 
     #[test]
     fn stream_error_body_is_an_openai_error_envelope() {
-        let v: serde_json::Value =
-            serde_json::from_str(&stream_error_body("grammar dead end")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&stream_error_body(
+            "grammar dead end",
+            "invalid_request_error",
+        ))
+        .unwrap();
         assert_eq!(v["error"]["message"], "grammar dead end");
-        assert_eq!(v["error"]["type"], "server_error");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
         assert!(v.get("choices").is_none(), "not a completion chunk");
     }
 
@@ -2941,6 +3020,7 @@ pub(in crate::server) mod tests {
             tool_format: RwLock::new(chat_setup.tool_format),
             eog_ids: RwLock::new(chat_setup.eog_ids),
             add_bos: RwLock::new(chat_setup.add_bos),
+            grammar_vocab: std::sync::Mutex::new(None),
         });
         (state, dir)
     }

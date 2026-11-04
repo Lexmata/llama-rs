@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Cluster gateway: on any early stop (a stop sequence, an end id, an undecodable token, a hung-up client) the peer's slot is released only after the peer reports idle; a prompt that cannot be tokenized is a `400` (`Kind::TokenizationFailed`), and the prompt is encoded off the async runtime.
+- `Engine::generate` and `Engine::generate_ids` refuse a prompt that leaves no room to generate with the new `EngineError::PromptTooLong` instead of returning an empty result.
+- OpenAI handlers: the non-streaming path encodes off the async runtime and answers an untokenizable prompt with `400`; a streaming grammar dead end is an `invalid_request_error` event (as on the other paths); the tools JSON grammar's decoded vocabulary is cached per loaded tokenizer instead of rebuilt per request.
+- `/v1/systemone` answers an inference failure with a fixed `inference failed` message (the detail is logged), never engine internals.
+
 - One renderer for every reply: the OpenAI handlers (non-streaming and streaming) and the cluster gateway now decode through the engine's `ReplyRenderer` (byte-safe decode, stop-sequence hold-back, end-of-text tail), replacing three hand-written loops and `server::stop_boundary`. An undecodable token is an error on every path (it was silently dropped on the non-streaming one), and the non-streaming path now counts the token that completes a stop sequence, like the others.
 - `Engine::generate_ids` (the replica worker) and `Engine::generate` cap decoding at the remaining context; the grammar recorder in `Engine` uses the byte-safe streaming decode, as the server does.
 - Cluster: the gateway awaits the peer's acceptance before committing a streaming `200` (a refusal before any work is a `4xx`/`502`), and after a client hangs up holds that peer's slot until the peer reports idle, so the next request is not refused as busy. Client errors are typed (`EngineError::Grammar(GrammarError::{Invalid, DeadEnd})`, new `GrammarError`) and travel as a stable code in the gRPC status details (`cluster::client_errors::Kind`); the gateway maps the code to its local message, never matching or relaying peer text.

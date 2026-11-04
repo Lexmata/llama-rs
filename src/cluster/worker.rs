@@ -349,6 +349,11 @@ impl Peer for WorkerService {
                 // A grammar the request supplied that cannot be served is
                 // the client's problem (a 400 at the gateway), not a peer
                 // outage to retry or eject the peer for.
+                Err(crate::engine::EngineError::PromptTooLong { .. }) => {
+                    let _ = tx.blocking_send(Err(
+                        crate::cluster::client_errors::Kind::PromptTooLong.status(),
+                    ));
+                }
                 Err(crate::engine::EngineError::Grammar(kind)) => {
                     use crate::cluster::client_errors::Kind;
                     let kind = match kind {
