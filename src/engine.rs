@@ -3185,6 +3185,7 @@ impl Engine {
         // it is returned, as a stream would have yielded it.
         let mut decode_error = None;
         let mut pending_bytes = Vec::new();
+        let mut stopped_on_pattern = false;
 
         for _ in 0..max_tokens {
             let step = self.decode_step(
@@ -3214,6 +3215,7 @@ impl Engine {
                         if let Some(idx) = earliest_stop(&output, prev_len, stop_patterns) {
                             // Keep only the text before the stop pattern.
                             output.truncate(idx);
+                            stopped_on_pattern = true;
                             return false;
                         }
                         true
@@ -3228,7 +3230,7 @@ impl Engine {
             // As a stream would have yielded the text before the error, keep
             // what was generated and say why it stopped.
             tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
-        } else if !pending_bytes.is_empty() {
+        } else if !stopped_on_pattern && !pending_bytes.is_empty() {
             // Partial UTF-8 at the end, decoded lossily, then stop-checked.
             let prev_len = output.len();
             output.push_str(&String::from_utf8_lossy(&pending_bytes));
@@ -3438,6 +3440,29 @@ impl StopFilter {
         (out, false)
     }
 
+    /// End of a stream: leftover partial UTF-8 `pending` bytes (decoded
+    /// lossily) go through the filter, then whatever it held back is
+    /// released; nothing after a stop pattern or an error.
+    fn finish(&mut self, pending: &mut Vec<u8>, patterns: &[&str]) -> Option<String> {
+        if self.stopped {
+            pending.clear();
+            return None;
+        }
+        let mut out = String::new();
+        if !pending.is_empty() {
+            let tail = String::from_utf8_lossy(&std::mem::take(pending)).into_owned();
+            let (emit, stopped) = self.push(&tail, patterns);
+            out.push_str(&emit);
+            if stopped {
+                return (!out.is_empty()).then_some(out);
+            }
+        }
+        if let Some(rest) = self.flush() {
+            out.push_str(&rest);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
     /// The stream failed: nothing held back is released after the error.
     fn abort(&mut self) {
         self.stopped = true;
@@ -3520,28 +3545,12 @@ impl GenerationStream<'_> {
     /// filter, and release whatever it held back.
     fn finish(&mut self) -> Option<Result<String, EngineError>> {
         self.done = true;
-        if self.stop.stopped {
-            // Ended by a stop pattern or an error: the partial bytes belong
-            // after it and are dropped with the rest.
-            self.pending_bytes.clear();
-            return None;
-        }
-        let mut out = String::new();
-        if !self.pending_bytes.is_empty() {
-            let tail =
-                String::from_utf8_lossy(&std::mem::take(&mut self.pending_bytes)).into_owned();
-            let (emit, stopped) = self
-                .stop
-                .push(&tail, self.engine.chat_template.stop_patterns());
-            out.push_str(&emit);
-            if stopped {
-                return (!out.is_empty()).then_some(Ok(out));
-            }
-        }
-        if let Some(rest) = self.stop.flush() {
-            out.push_str(&rest);
-        }
-        (!out.is_empty()).then_some(Ok(out))
+        self.stop
+            .finish(
+                &mut self.pending_bytes,
+                self.engine.chat_template.stop_patterns(),
+            )
+            .map(Ok)
     }
 }
 
@@ -3746,6 +3755,9 @@ impl ChatEngine {
         }
         let mut logits = prefill_logits;
         let mut pending_bytes = Vec::new();
+        // Leftover partial bytes are added only when the turn ran out of
+        // budget or hit EOS, not after a stop pattern or a decode error.
+        let mut cut = false;
         for step in 0..max_tokens {
             if step > 0 {
                 let last_token = *self
@@ -3772,6 +3784,7 @@ impl ChatEngine {
                     // or counting a token nobody saw.
                     tracing::warn!("chat turn stopped at a token that cannot be decoded: {e}");
                     self.sampler.forget(next_token);
+                    cut = true;
                     break;
                 }
             };
@@ -3785,10 +3798,11 @@ impl ChatEngine {
                 self.engine.chat_template.stop_patterns(),
             ) {
                 response_text.truncate(idx);
+                cut = true;
                 break;
             }
         }
-        if !pending_bytes.is_empty() {
+        if !cut && !pending_bytes.is_empty() {
             // Partial UTF-8 at the end of the turn, decoded lossily.
             response_text.push_str(&String::from_utf8_lossy(&pending_bytes));
         }
@@ -3897,12 +3911,10 @@ impl ChatEngine {
         let reset = overflow.is_some_and(|excess| excess >= self.conversation_tokens.len());
         let (new_tokens, as_first_turn) = if first || reset {
             // A fresh context: the first-turn prompt (system prompt, BOS)
-            // when it fits with the budget and the usual slack; otherwise the
-            // bare message, still with BOS; refused when not even that fits.
+            // when it fits with the budget; otherwise the bare message, still
+            // with BOS; refused when not even that fits.
             let first_turn = encode(self, true)?;
-            if first_turn.len() + max_tokens + CONTEXT_SLACK <= limit
-                || first_turn.len() + max_tokens <= limit && self.system_prompt.is_empty()
-            {
+            if first_turn.len() + max_tokens <= limit {
                 (first_turn, true)
             } else {
                 let mut bare = match continuation {
@@ -3929,34 +3941,31 @@ impl ChatEngine {
             (continuation.unwrap_or_default(), false)
         };
 
-        // Apply.
+        // Apply. When the history is trimmed or reset, keep a copy of it so a
+        // failed prefill can give it back.
         let first_before = self.is_first_turn;
-        let dropped_history = if reset {
+        let prior_history = overflow.map(|_| self.conversation_tokens.clone());
+        if reset {
             tracing::warn!("Context full, resetting conversation");
-            let dropped = std::mem::take(&mut self.conversation_tokens);
+            self.conversation_tokens.clear();
             self.ctx.reset();
             // The penalties described the dropped history.
             self.sampler.reset();
-            Some(dropped)
-        } else {
-            if let Some(excess) = overflow {
-                self.trim_history(excess);
-            }
-            None
-        };
+        } else if let Some(excess) = overflow {
+            self.trim_history(excess);
+        }
         if first || reset {
             self.is_first_turn = as_first_turn;
         }
         let (committed_from, position_before) = (self.conversation_tokens.len(), self.ctx.position);
         self.conversation_tokens.extend(&new_tokens);
         let consumed = self.ctx.position.min(self.conversation_tokens.len());
-        let pending = self.conversation_tokens[consumed..].to_vec();
-        if pending.is_empty() {
+        if consumed == self.conversation_tokens.len() {
             return Ok(None);
         }
         match forward_prefill(
             self.engine.model.as_ref(),
-            &pending,
+            &self.conversation_tokens[consumed..],
             &mut self.ctx,
             PREFILL_CHUNK,
         ) {
@@ -3966,17 +3975,25 @@ impl ChatEngine {
                 // turn would prefill it again (with a second first-turn
                 // header when this was the first turn).
                 self.is_first_turn = first_before;
-                match dropped_history {
-                    // The reset already emptied the context; give the
-                    // conversation back so the caller's history survives
-                    // (the next turn re-prefills what still fits).
+                match prior_history {
+                    // The history was trimmed or reset first, which cannot be
+                    // undone in the context: give the conversation back and
+                    // start the context afresh, so the next turn re-prefills
+                    // what still fits.
                     Some(history) => {
                         self.conversation_tokens = history;
                         self.ctx.reset();
                     }
                     None => {
                         self.conversation_tokens.truncate(committed_from);
-                        self.ctx.rewind_to(position_before);
+                        if self.engine.model.supports_speculative_rollback() {
+                            self.ctx.rewind_to(position_before);
+                        } else {
+                            // Recurrent (or other non-KV) state cannot be
+                            // rewound past the partial prefill: rebuild the
+                            // context from the kept conversation next turn.
+                            self.ctx.reset();
+                        }
                     }
                 }
                 Err(e)
@@ -4002,7 +4019,7 @@ impl ChatEngine {
     /// undo for the dropped prefix. A full reset clears them.
     fn trim_history(&mut self, excess: usize) {
         tracing::info!("Trimming {} tokens from context", excess);
-        self.conversation_tokens = self.conversation_tokens[excess..].to_vec();
+        self.conversation_tokens.drain(..excess);
         self.ctx.kv_cache.shift_left(excess);
         self.ctx.position = self.ctx.position.saturating_sub(excess);
     }
@@ -4032,26 +4049,12 @@ impl ChatStream<'_> {
     /// a stop pattern or an error.
     fn finish(&mut self) -> Option<Result<String, EngineError>> {
         self.done = true;
-        if self.stop.stopped {
-            self.pending_bytes.clear();
-            return None;
-        }
-        let mut out = String::new();
-        if !self.pending_bytes.is_empty() {
-            let tail =
-                String::from_utf8_lossy(&std::mem::take(&mut self.pending_bytes)).into_owned();
-            let (emit, stopped) = self
-                .stop
-                .push(&tail, self.chat_engine.engine.chat_template.stop_patterns());
-            out.push_str(&emit);
-            if stopped {
-                return (!out.is_empty()).then_some(Ok(out));
-            }
-        }
-        if let Some(rest) = self.stop.flush() {
-            out.push_str(&rest);
-        }
-        (!out.is_empty()).then_some(Ok(out))
+        self.stop
+            .finish(
+                &mut self.pending_bytes,
+                self.chat_engine.engine.chat_template.stop_patterns(),
+            )
+            .map(Ok)
     }
 }
 

@@ -283,38 +283,40 @@ pub enum TokenizerError {
 
 pub type TokenizerResult<T> = Result<T, TokenizerError>;
 
-/// Extract the longest valid UTF-8 prefix from `buf`, draining those bytes.
-/// Bytes that form incomplete trailing sequences are left in `buf` for the
-/// next call. At most 3 trailing bytes can remain (start of a 2–4 byte seq).
+/// Drain every complete character from `buf`: valid UTF-8 is returned as
+/// is, each invalid byte sequence becomes one U+FFFD (as lossy decoding
+/// would), and only a genuinely incomplete trailing sequence (the start of a
+/// 2-4 byte character, at most 3 bytes) is left in `buf` for the next call.
+/// `Utf8Error::error_len` tells the two apart, so invalid bytes never hold
+/// back the valid text after them.
 fn flush_valid_utf8(buf: &mut Vec<u8>) -> String {
-    if buf.is_empty() {
-        return String::new();
-    }
-
-    // Find the longest prefix that is valid UTF-8.
-    // An incomplete trailing multi-byte sequence has at most 3 leading bytes.
-    let valid_up_to = match std::str::from_utf8(buf) {
-        Ok(_) => {
-            let s = String::from_utf8(std::mem::take(buf)).unwrap();
-            return s;
+    let mut out = String::new();
+    let mut start = 0;
+    while start < buf.len() {
+        match std::str::from_utf8(&buf[start..]) {
+            Ok(rest) => {
+                out.push_str(rest);
+                start = buf.len();
+            }
+            Err(e) => {
+                let valid = e.valid_up_to();
+                // Valid by construction: `valid_up_to` bytes are UTF-8.
+                out.push_str(std::str::from_utf8(&buf[start..start + valid]).unwrap_or_default());
+                start += valid;
+                match e.error_len() {
+                    // Invalid (not just unfinished): one replacement char.
+                    Some(len) => {
+                        out.push('\u{FFFD}');
+                        start += len;
+                    }
+                    // An incomplete character at the end: wait for more bytes.
+                    None => break,
+                }
+            }
         }
-        Err(e) => e.valid_up_to(),
-    };
-
-    if valid_up_to == 0 {
-        // Check if the entire buffer is a partial multi-byte start (≤3 bytes)
-        // that could become valid with more bytes
-        if buf.len() <= 3 && buf[0] >= 0x80 {
-            return String::new();
-        }
-        // Otherwise, the first byte is truly invalid — emit replacement and skip it
-        buf.remove(0);
-        return String::from("\u{FFFD}");
     }
-
-    let text = String::from_utf8(buf[..valid_up_to].to_vec()).unwrap();
-    *buf = buf[valid_up_to..].to_vec();
-    text
+    buf.drain(..start);
+    out
 }
 
 /// Build both directions of the GPT-2 byte ↔ unicode mapping.
@@ -2486,6 +2488,29 @@ impl TokenizerType {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flush_valid_utf8_separates_invalid_from_incomplete() {
+        // A stray continuation byte is invalid: replaced, and the text after
+        // it is not held back.
+        let mut buf = vec![0x80, b'U', b's'];
+        assert_eq!(flush_valid_utf8(&mut buf), "\u{FFFD}Us");
+        assert!(buf.is_empty());
+        // An unfinished 3-byte character waits for its last byte.
+        let mut buf = "ab".as_bytes().to_vec();
+        buf.extend_from_slice(&[0xE4, 0xB8]);
+        assert_eq!(flush_valid_utf8(&mut buf), "ab");
+        assert_eq!(buf, [0xE4, 0xB8]);
+        buf.push(0xAD);
+        assert_eq!(flush_valid_utf8(&mut buf), "\u{4E2D}");
+        assert!(buf.is_empty());
+        // Invalid bytes in the middle of longer text: one replacement each
+        // run, everything valid emitted.
+        let mut buf = b"x".to_vec();
+        buf.extend_from_slice(&[0xFF, 0xFE]);
+        buf.extend_from_slice(b"User:");
+        assert_eq!(flush_valid_utf8(&mut buf), "x\u{FFFD}\u{FFFD}User:");
+    }
 
     /// The SentencePiece dummy prefix belongs to the start of the prompt, not
     /// to each fragment an added token splits it into. Prepending it per
