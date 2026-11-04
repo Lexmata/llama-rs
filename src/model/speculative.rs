@@ -246,7 +246,9 @@ impl SpeculativeDecoder {
         }
         // The draft context must already hold the prompt (see
         // `require_positioned`), so a prompt the draft cannot embed is the
-        // caller's error, refused here rather than half-handled.
+        // caller's error, refused here rather than half-handled. The bound is
+        // `vocab_size()`, the same one the model's own embedding lookup
+        // enforces (`LlamaModel::embed_rows` refuses ids past it).
         let draft_vocab = draft_model.vocab_size();
         if let Some(&bad) = input_tokens.iter().find(|&&t| (t as usize) >= draft_vocab) {
             return Err(format!(
@@ -327,8 +329,10 @@ impl SpeculativeDecoder {
             // `output_tokens` up to the first mismatch, so rewind past the
             // rejected drafts, or feed the committed tokens it has not seen
             // (the last draft when all were accepted).
-            if draft_usable && output_tokens.len() - 1 <= draft_limit {
+            if draft_usable {
                 let keep = output_tokens.len() - 1;
+                // Drafting kept `len + drafts < draft_limit`, so `keep` fits.
+                debug_assert!(keep <= draft_limit);
                 if draft_ctx.position > keep {
                     draft_ctx.rewind_to(keep);
                 } else if draft_ctx.position < keep {
@@ -543,10 +547,11 @@ impl SpeculativeDecoder {
             matched && *generated < max_tokens
         });
         if let Err(e) = verified {
-            // Undo this round's commits so the output, the budget and the
-            // stats agree with each other after the error.
+            // Undo this round's commits and positions, so the context is back
+            // where the round started (holding the output but its last token).
             output_tokens.truncate(len_before);
             *generated = generated_before;
+            ctx.rewind_to(len_before - 1);
             return Err(e.into());
         }
         // Every verify must commit at least the first position; a model that

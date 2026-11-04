@@ -188,6 +188,11 @@ impl Sampler {
     pub fn sample(&mut self, logits: &Tensor, recent_tokens: &[u32]) -> u32 {
         let logits_data = logits.as_f32().expect("Logits must be F32");
         let vocab_size = logits_data.len();
+        // Nothing to choose from (a degenerate head): token 0, uncounted,
+        // rather than an underflowing index.
+        if vocab_size == 0 {
+            return 0;
+        }
 
         // Debug: show top 5 tokens before sampling
         // let mut top5: Vec<(usize, f32)> = logits_data.iter().cloned().enumerate().collect();
@@ -216,12 +221,16 @@ impl Sampler {
         // softmax (both monotonic), so pick straight from the penalized logits
         // and skip those transforms entirely.
         if self.config.temperature == 0.0 || self.config.top_k == 1 {
-            return probs
+            let token = probs
                 .iter()
                 .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
+                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+                .map(|(i, _)| i)
                 .unwrap_or(0);
+            // Count it like every other path, so frequency/presence
+            // penalties build up under greedy decoding too.
+            self.count_token(token);
+            return token as u32;
         }
 
         // Apply temperature
@@ -550,6 +559,25 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Greedy decoding counts its picks, so a frequency penalty moves it off
+    /// a token it keeps choosing; an empty logits row yields token 0.
+    #[test]
+    fn greedy_counts_tokens_for_penalties_and_tolerates_empty_logits() {
+        let logits = Tensor::from_f32(&[1.0, 0.9, 0.0], vec![3]).unwrap();
+        let mut greedy = Sampler::new(
+            SamplerConfig {
+                frequency_penalty: 0.5,
+                ..SamplerConfig::greedy()
+            },
+            3,
+        );
+        assert_eq!(greedy.sample(&logits, &[]), 0);
+        // Token 0 is now penalised by 0.5, below token 1.
+        assert_eq!(greedy.sample(&logits, &[]), 1);
+        let empty = Tensor::from_f32(&[], vec![0]).unwrap();
+        assert_eq!(greedy.sample(&empty, &[]), 0);
+    }
 
     /// Logits wider than the sampler's `vocab_size` (padded head, stale
     /// metadata) stay sampleable and never index the counts out of bounds,
