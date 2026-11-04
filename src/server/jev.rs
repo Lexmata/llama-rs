@@ -195,16 +195,19 @@ async fn systemone(
                 (poisoned.into_inner(), true)
             }
         };
+        let passes_before = runtime.forward_passes();
         let result = if is_cancelled() {
             Err(JevError::Cancelled)
         } else {
             runtime.decide_with_cancel(&request, &is_cancelled)
         };
+        // The panic is behind us only once the encoder has run again and
+        // returned, whatever the request's outcome (a later question's
+        // client error or a cancellation still counts); a request rejected
+        // before any forward pass proves nothing, so the poison stays.
+        let encoder_ran = runtime.forward_passes() > passes_before;
         drop(runtime);
-        // Reaching here means the recovering request did not panic: any
-        // outcome (an answer, a client error, a cancellation) shows the
-        // runtime is sound again, so /health stops reporting the old panic.
-        if recovered {
+        if recovered && encoder_ran {
             state.runtime.clear_poison();
         }
         result
@@ -260,7 +263,7 @@ async fn health(State(state): State<Arc<JevState>>) -> Response {
             Json(json!({
                 "status": "error",
                 "model": state.model_id,
-                "error": "the runtime panicked during a request; the next request that completes clears this"
+                "error": "the runtime panicked during a request; the next request whose forward pass completes clears this"
             })),
         )
             .into_response();
@@ -751,10 +754,10 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
-    /// A recovering request that ends in a client error still proves the
-    /// runtime sound: the poison clears without waiting for a success.
+    /// A recovering request rejected before any forward pass proves
+    /// nothing about the encoder: the poison stays until one runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn poison_clears_after_a_recovering_client_error() {
+    async fn poison_stays_until_a_forward_pass_completes() {
         let state = Arc::new(JevState::new(runtime_with(Box::new(PanicOnce(false))), 8));
         let router = build_jev_router(Arc::clone(&state));
         let (status, _) = call(&router, post_req(noul_body(1))).await;
@@ -768,6 +771,11 @@ mod tests {
         );
         let (status, body) = call(&router, post_req(invalid)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let (status, body) = call(&router, get_req("/health")).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        // A request that runs the encoder clears it.
+        let (status, body) = call(&router, post_req(noul_body(1))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
         let (status, body) = call(&router, get_req("/health")).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }

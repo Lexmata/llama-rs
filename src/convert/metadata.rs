@@ -596,6 +596,26 @@ mod tokenizer_tests {
         );
     }
 
+    /// A tokenizer with no BOS/EOS whose vocab holds plain `<s>`/`</s>`
+    /// pieces must not gain them on reload: export omits the id keys and
+    /// the pieces stay `Normal`, so the GGUF fallback (control-typed
+    /// markers only) does not pick them.
+    #[test]
+    fn missing_bos_eos_survive_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let mut src = Tokenizer::from_hf_json_str(json).unwrap();
+        src.special_tokens.bos_token_id = crate::tokenizer::NO_TOKEN;
+        src.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
+        let (_dir, path) = write_gguf_with(src.to_gguf_metadata());
+        let gguf = GgufFile::open(&path).unwrap();
+        let restored = Tokenizer::from_gguf(&gguf).unwrap();
+        assert_eq!(restored.special_tokens.bos(), None);
+        assert_eq!(restored.special_tokens.eos(), None);
+    }
+
     /// Merge priority is carried by ARRAY ORDER, and the internal store is a
     /// HashMap keyed by pair, so the emitter has to sort. Assert the emitted
     /// sequence equals the source order directly.

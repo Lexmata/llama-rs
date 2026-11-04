@@ -14,12 +14,13 @@ use super::prompt::{Kind, MAX_PROMPT_TOKENS, encode_prompt, render_question, ren
 use super::protocol::{SystemOneRequest, SystemOneResponse, Usage};
 use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
+use crate::model::Architecture;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
 use crate::model::{
     InferenceContext, LlamaModel, Model, ModelSource, build_llama_model_hidden_only,
     kv_cache_bytes, recurrent_config_for, recurrent_layer_mask,
 };
-use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader};
+use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader, hf_to_internal};
 use crate::tokenizer::Tokenizer;
 
 /// Hugging Face repository used when no source is given.
@@ -192,6 +193,8 @@ pub struct JevRuntime {
     tokenizer: Tokenizer,
     head: DecisionHead,
     model_id: String,
+    /// Forward passes that returned (`Ok` or `Err`) without panicking.
+    forward_passes: u64,
 }
 
 fn load_err(msg: impl Into<String>) -> JevError {
@@ -350,7 +353,12 @@ pub fn cpu_prefill_bytes(config: &crate::model::ModelConfig) -> u64 {
 /// element) and widens everything else to f32 (4 bytes). On top of the
 /// weights the estimate adds 10 % plus 512 MiB for the merge, context,
 /// tokenizer and scratch buffers.
-pub fn estimate_cpu_footprint(dir: &Path) -> Result<u64, JevError> {
+///
+/// Only tensors the hidden-only encoder loads are counted: names that map
+/// to a backbone tensor for `architecture` ([`hf_to_internal`]), minus the
+/// LM head. MTP draft stages, vision towers and other unmapped tensors in
+/// the files are skipped, as the loader skips them.
+pub fn estimate_cpu_footprint(dir: &Path, architecture: Architecture) -> Result<u64, JevError> {
     let mut weights: u64 = 0;
     for path in weight_files(dir)? {
         let file = SafeTensorsFile::open(&path).map_err(|e| {
@@ -360,9 +368,10 @@ pub fn estimate_cpu_footprint(dir: &Path) -> Result<u64, JevError> {
             ))
         })?;
         for name in file.tensor_names() {
-            // The encoder never loads the LM head.
-            if name.ends_with("lm_head.weight") {
-                continue;
+            match hf_to_internal(name, architecture) {
+                // The encoder never loads the LM head.
+                Some(internal) if internal != "output.weight" => {}
+                _ => continue,
             }
             let Some(info) = file.tensor_info(name) else {
                 continue;
@@ -551,7 +560,7 @@ impl JevRuntime {
             .min(MAX_PROMPT_TOKENS);
         loader.config_mut().max_seq_len = max_seq_len;
         if !opts.use_gpu {
-            let required = estimate_cpu_footprint(dir)?
+            let required = estimate_cpu_footprint(dir, loader.architecture())?
                 + cpu_context_bytes(&loader)?
                 + cpu_prefill_bytes(loader.config());
             check_host_ram(required, available_host_ram())?;
@@ -593,6 +602,7 @@ impl JevRuntime {
             tokenizer,
             head,
             model_id,
+            forward_passes: 0,
         })
     }
 
@@ -615,7 +625,15 @@ impl JevRuntime {
             tokenizer,
             head,
             model_id: model_id.into(),
+            forward_passes: 0,
         })
+    }
+
+    /// Encoder forward passes that have returned without panicking. A
+    /// caller recovering from a panic compares this before and after a
+    /// request to learn whether the encoder has run cleanly since.
+    pub fn forward_passes(&self) -> u64 {
+        self.forward_passes
     }
 
     /// Model id reported in responses.
@@ -652,7 +670,9 @@ impl JevRuntime {
             let rq = render_question(question);
             let tokens = encode_prompt(&self.tokenizer, name, &rq, &state)?;
             input_tokens += tokens.len() as u64;
-            let hidden = self.encoder.last_hidden(&tokens)?;
+            let hidden = self.encoder.last_hidden(&tokens);
+            self.forward_passes += 1;
+            let hidden = hidden?;
             let n_options = match rq.kind {
                 Kind::Noul => 2,
                 Kind::Score => MODEL_SCORE_LEVELS,
@@ -809,12 +829,17 @@ mod tests {
         let dir = fixture();
         let file = SafeTensorsFile::open(dir.join("model.safetensors")).unwrap();
         let mut want = 0u64;
+        let arch = SafeTensorsLoader::load(&dir).unwrap().architecture();
         let mut saw_head = false;
         for name in file.tensor_names() {
             // The hidden-only encoder never loads the LM head.
-            if name.ends_with("lm_head.weight") {
-                saw_head = true;
-                continue;
+            match hf_to_internal(name, arch).as_deref() {
+                Some("output.weight") => {
+                    saw_head = true;
+                    continue;
+                }
+                None => continue,
+                Some(_) => {}
             }
             let info = file.tensor_info(name).unwrap();
             let numel: u64 = info.shape.iter().map(|&d| d as u64).product();
@@ -823,7 +848,7 @@ mod tests {
         }
         assert!(want > 0);
         assert!(saw_head, "fixture has an untied LM head to exclude");
-        let got = estimate_cpu_footprint(&dir).unwrap();
+        let got = estimate_cpu_footprint(&dir, arch).unwrap();
         assert_eq!(got, want + want / 10 + 512 * 1024 * 1024);
     }
 

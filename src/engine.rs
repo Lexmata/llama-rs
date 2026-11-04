@@ -1807,25 +1807,7 @@ impl Engine {
                 && let Ok(gen_cfg) = serde_json::from_str::<serde_json::Value>(&gen_str)
                 && let Some(eos) = gen_cfg.get("eos_token_id")
             {
-                // The engine stops on a single EOS id; an array names several
-                // (e.g. end-of-text and end-of-turn). The first is used and
-                // the rest are reported so a stop pattern can cover them.
-                let id = eos
-                    .as_u64()
-                    .or_else(|| eos.as_array()?.first()?.as_u64())
-                    .map(|v| v as u32);
-                if let Some(rest) = eos.as_array().filter(|a| a.len() > 1) {
-                    let ignored: Vec<_> = rest[1..].iter().filter_map(|v| v.as_u64()).collect();
-                    tracing::warn!(
-                        "generation_config.json names several EOS ids; stopping on the first \
-                         ({:?}) only, ignoring {ignored:?} (add a stop pattern for them)",
-                        id
-                    );
-                }
-                if let Some(id) = id {
-                    tracing::info!("Generation EOS from generation_config.json: {id}");
-                    tokenizer.special_tokens.eos_token_id = id;
-                }
+                apply_generation_eos(&mut tokenizer, eos);
             }
         }
         if tokenizer.special_tokens.eos().is_none() {
@@ -2446,12 +2428,7 @@ impl Engine {
     /// Report an MTP run's counters and decode its tokens, shared by every
     /// backend so `--mtp --gpu` and `--mtp` on CPU cannot drift in what they
     /// print or how they trim.
-    fn finish_mtp(
-        &self,
-        generated: &[u32],
-        stats: crate::model::speculative::MtpStats,
-        eos: u32,
-    ) -> String {
+    fn finish_mtp(&self, generated: &[u32], stats: crate::model::speculative::MtpStats) -> String {
         // eprintln, not tracing: this is requested output, not a log
         // record. The acceptance rate is the point of --mtp, so it must
         // appear whatever RUST_LOG says.
@@ -2471,9 +2448,11 @@ impl Engine {
             stats.draft_time.as_secs_f64() * 1000.0,
             stats.verify_time.as_secs_f64() * 1000.0,
         );
+        // The draft loop stops only on the primary EOS; an extra
+        // end-of-generation id ends the reply here.
         let end = generated
             .iter()
-            .position(|&t| t == eos)
+            .position(|&t| self.tokenizer.is_eos(t))
             .unwrap_or(generated.len());
         // Render exactly as the plain path does (`render_reply`: streaming
         // decode + stop filter, an undecodable token ends the reply with a
@@ -2515,7 +2494,6 @@ impl Engine {
         &self,
         generated: &[u32],
         stats: crate::model::speculative::DsparkStats,
-        eos: u32,
     ) -> String {
         // eprintln, not tracing: requested output, not a log record.
         eprintln!(
@@ -2527,9 +2505,11 @@ impl Engine {
             stats.draft_time.as_secs_f64() * 1000.0,
             stats.verify_time.as_secs_f64() * 1000.0,
         );
+        // The draft loop stops only on the primary EOS; an extra
+        // end-of-generation id ends the reply here.
         let end = generated
             .iter()
-            .position(|&t| t == eos)
+            .position(|&t| self.tokenizer.is_eos(t))
             .unwrap_or(generated.len());
         self.render_reply(&generated[..end]).trim().to_string()
     }
@@ -3070,11 +3050,10 @@ impl Engine {
         mask_scratch: &mut Vec<bool>,
         policy: DecodePolicy<'_>,
     ) -> Result<Option<StopReason>, EngineError> {
-        let eos = self.tokenizer.special_tokens.eos_token_id;
         // A prompt (or a previous step's token) that is already EOS has
         // nothing to generate.
         if let Some(&last) = tokens.last()
-            && last == eos
+            && self.tokenizer.is_eos(last)
         {
             return Ok(Some(StopReason::EndOfSequence));
         }
@@ -3097,7 +3076,7 @@ impl Engine {
         }
         let next_token = sampler.sample(&logits, tokens);
 
-        if next_token == eos {
+        if self.tokenizer.is_eos(next_token) {
             return Ok(Some(StopReason::EndOfSequence));
         }
         if policy.stop_token_ids.contains(&next_token) {
@@ -3172,7 +3151,7 @@ impl Engine {
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
-                        return Ok(self.finish_mtp(&generated, stats, eos));
+                        return Ok(self.finish_mtp(&generated, stats));
                     }
                     None => tracing::warn!(
                         "--mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
@@ -3203,7 +3182,7 @@ impl Engine {
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
-                        return Ok(self.finish_dspark(&generated, stats, eos));
+                        return Ok(self.finish_dspark(&generated, stats));
                     }
                     None => tracing::warn!(
                         "--dspark needs a DeepSeek-V4.1 model with attached DSpark \
@@ -3463,6 +3442,36 @@ impl ReplyRenderer {
     }
 }
 
+/// Apply generation_config.json's `eos_token_id` (an id or an array) to
+/// `tokenizer`: every listed id ends generation. The tokenizer's own EOS
+/// stays primary when the list contains it (tokenizer_config.json named the
+/// end-of-turn marker the chat template emits); otherwise the first listed
+/// id becomes the EOS. The rest are extra end-of-generation ids.
+fn apply_generation_eos(tokenizer: &mut Tokenizer, eos: &serde_json::Value) {
+    let ids: Vec<u32> = match eos.as_array() {
+        Some(a) => a
+            .iter()
+            .filter_map(|v| v.as_u64())
+            .map(|v| v as u32)
+            .collect(),
+        None => eos.as_u64().map(|v| v as u32).into_iter().collect(),
+    };
+    let Some(&first) = ids.first() else {
+        return;
+    };
+    let current = tokenizer.special_tokens.eos();
+    let primary = match current {
+        Some(c) if ids.contains(&c) => c,
+        _ => first,
+    };
+    tokenizer.special_tokens.eos_token_id = primary;
+    tokenizer.set_extra_eos_ids(ids.iter().copied().filter(|&i| i != primary));
+    tracing::info!(
+        "Generation EOS from generation_config.json: {primary} (also stopping on {:?})",
+        tokenizer.extra_eos_ids()
+    );
+}
+
 /// Streamed text with stop-pattern handling shared by [`GenerationStream`]
 /// and [`ChatStream`]: emits only text that can no longer turn out to be the
 /// start of a stop pattern, stops at the earliest pattern (in any order of
@@ -3686,7 +3695,7 @@ impl<'a> Iterator for GenerationStream<'a> {
 
             // Check EOS from last token
             if let Some(&last) = self.tokens.last()
-                && last == self.engine.tokenizer.special_tokens.eos_token_id
+                && self.engine.tokenizer.is_eos(last)
             {
                 return self.finish();
             }
@@ -3739,7 +3748,7 @@ impl<'a> Iterator for GenerationStream<'a> {
             }
 
             // Check EOS
-            if next_token == self.engine.tokenizer.special_tokens.eos_token_id {
+            if self.engine.tokenizer.is_eos(next_token) {
                 return self.finish();
             }
 
@@ -3845,7 +3854,6 @@ impl ChatEngine {
     /// sequence (e.g. `{` for JSON output).
     pub fn chat_with_prefix(&mut self, message: &str, prefix: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
-        let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
         let mut response_text = String::new();
 
         // The prefix is appended to the formatted prompt so it becomes part
@@ -3882,7 +3890,7 @@ impl ChatEngine {
                 logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
             }
             let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
-            if next_token == eos_id {
+            if self.engine.tokenizer.is_eos(next_token) {
                 // Not committed to the conversation: no penalty for later turns.
                 self.sampler.forget(next_token);
                 break;
@@ -4207,14 +4215,7 @@ impl<'a> Iterator for ChatStream<'a> {
                 .sample(&logits, &self.chat_engine.conversation_tokens);
 
             // Check for EOS
-            if next_token
-                == self
-                    .chat_engine
-                    .engine
-                    .tokenizer
-                    .special_tokens
-                    .eos_token_id
-            {
+            if self.chat_engine.engine.tokenizer.is_eos(next_token) {
                 // The EOS ends the turn without joining the conversation, so it
                 // must not carry a penalty into the next one.
                 self.chat_engine.sampler.forget(next_token);
@@ -4258,6 +4259,32 @@ impl<'a> Iterator for ChatStream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// generation_config.json's EOS array: the tokenizer's own EOS stays
+    /// primary when listed, and every listed id ends generation.
+    #[test]
+    fn generation_eos_array_keeps_the_named_eos_and_stops_on_all() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<|end_of_text|>": 1, "<|eom|>": 2, "<|eot_id|>": 3}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = 3;
+        apply_generation_eos(&mut tok, &serde_json::json!([1, 2, 3]));
+        assert_eq!(tok.special_tokens.eos(), Some(3));
+        assert_eq!(tok.extra_eos_ids(), &[1, 2]);
+        assert!(tok.is_eos(1) && tok.is_eos(2) && tok.is_eos(3));
+        assert!(!tok.is_eos(0));
+        // Extra end ids never print.
+        assert_eq!(tok.decode(&[0, 1, 2]).unwrap(), "a");
+
+        // No EOS yet (or one not listed): the first listed id is primary.
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        apply_generation_eos(&mut tok, &serde_json::json!(2));
+        assert_eq!(tok.special_tokens.eos(), Some(2));
+        assert!(tok.extra_eos_ids().is_empty());
+        assert!(!tok.is_eos(crate::tokenizer::NO_TOKEN));
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const MILLION_CTX: usize = 1_048_576;

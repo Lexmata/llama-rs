@@ -144,6 +144,10 @@ pub struct GpuOnlyOptions {
 enum HostEmbedding {
     /// f32 rows, any input scale already applied.
     F32(Vec<f32>),
+    /// An f32 tensor (`[vocab * hidden]`, dequantized at load), any input
+    /// scale already applied; kept as the tensor so the load never holds a
+    /// second full f32 copy of the table.
+    F32Tensor(Tensor),
     /// Raw BF16 table (`[vocab, hidden]` row-major), converted one row at a
     /// time, then multiplied by `scale` when set.
     Bf16 { table: Tensor, scale: Option<f32> },
@@ -162,6 +166,15 @@ impl HostEmbedding {
         };
         match self {
             Self::F32(table) => {
+                let row = table
+                    .get(start..start + hidden_size)
+                    .ok_or_else(|| oob(table.len()))?;
+                out.copy_from_slice(row);
+            }
+            Self::F32Tensor(table) => {
+                let table = table
+                    .as_f32()
+                    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
                 let row = table
                     .get(start..start + hidden_size)
                     .ok_or_else(|| oob(table.len()))?;
@@ -1312,18 +1325,20 @@ impl GpuOnlyInference {
             }
         } else {
             let numel = token_embedding.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            crate::backend::cpu::ops::dequantize(&token_embedding, &mut dequant)?;
-            let mut table = dequant
-                .as_f32()
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?
-                .to_vec();
+            let mut table = Tensor::zeros(vec![numel], DType::F32);
+            crate::backend::cpu::ops::dequantize(&token_embedding, &mut table)?;
+            // The source table is no longer needed: release it before the
+            // engine is built so peak host RAM holds one f32 copy.
+            drop(token_embedding);
             if let Some(s) = scale {
-                for v in &mut table {
+                let data = table
+                    .as_f32_mut()
+                    .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+                for v in data {
                     *v *= s;
                 }
             }
-            HostEmbedding::F32(table)
+            HostEmbedding::F32Tensor(table)
         };
 
         let deltanet_config = if layer_meta.iter().any(|m| m.is_deltanet) {

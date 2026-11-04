@@ -241,6 +241,8 @@ pub fn prompt_text(kind: Kind, state: &str, question: &str, option_lines: &[Stri
 /// encoded on its own. The pieces are cut where the pre-tokenizer splits the
 /// whole prompt anyway (see [`prompt_prefix`] and [`state_segment`]), so for
 /// a state that fits, the concatenation equals the whole-prompt encoding.
+/// Only the prefix is encoded as a sequence start; the state and suffix are
+/// continuations, so a SentencePiece dummy-space prefix appears once.
 pub fn encode_prompt(
     tok: &Tokenizer,
     name: &str,
@@ -260,7 +262,7 @@ pub fn encode_prompt(
         .encode_plain(&prompt_prefix(rq.kind))
         .map_err(|e| enc_err(&e))?;
     let suffix = tok
-        .encode_plain(&prompt_suffix(&rq.question, &rq.option_lines))
+        .encode_continuation(&prompt_suffix(&rq.question, &rq.option_lines))
         .map_err(|e| enc_err(&e))?;
     let budget = MAX_PROMPT_TOKENS.saturating_sub(prefix.len() + suffix.len());
     if budget < 2 {
@@ -272,7 +274,7 @@ pub fn encode_prompt(
         });
     }
     let st = tok
-        .encode_plain(&state_segment(state))
+        .encode_continuation(&state_segment(state))
         .map_err(|e| enc_err(&e))?;
     let mut out = Vec::with_capacity(MAX_PROMPT_TOKENS);
     out.extend_from_slice(&prefix);

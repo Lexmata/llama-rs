@@ -454,6 +454,10 @@ pub struct Tokenizer {
     tiktoken: Option<tiktoken::TikTokenVocab>,
     /// Control token strings sorted by length (longest first) for greedy matching
     control_token_strings: Vec<(String, u32)>,
+    /// End-of-generation ids beyond [`SpecialTokens::eos`] (e.g. the
+    /// end-of-turn ids a `generation_config.json` array lists); see
+    /// [`Tokenizer::is_eos`].
+    extra_eos_ids: Vec<u32>,
     /// Whether the GGUF explicitly defined a BOS token ID
     pub has_explicit_bos: bool,
     /// Whether to add a space prefix before BPE encoding (default: true for SentencePiece)
@@ -481,6 +485,7 @@ impl Tokenizer {
             wordpiece_prefix: "##".to_string(),
             tiktoken: None,
             control_token_strings: Vec::new(),
+            extra_eos_ids: Vec::new(),
             has_explicit_bos: false,
             add_space_prefix: false,
             byte_level_pre: None,
@@ -556,7 +561,7 @@ impl Tokenizer {
         let merges = Self::load_merges(gguf, &token_to_id);
 
         // Load special tokens
-        let special_tokens = Self::load_special_tokens(gguf, &token_to_id);
+        let special_tokens = Self::load_special_tokens(gguf, &token_to_id, &token_types);
 
         let (gpt2_unicode_to_byte, gpt2_byte_to_unicode) = if uses_gpt2_bytes {
             let (u2b, b2u) = build_gpt2_mappings();
@@ -603,6 +608,7 @@ impl Tokenizer {
             tiktoken: None,
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
+            extra_eos_ids: Vec::new(),
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -731,21 +737,32 @@ impl Tokenizer {
         merges
     }
 
-    /// Load special tokens from GGUF. A missing id key falls back to the
-    /// conventional marker by content (`<s>`/`</s>` in SentencePiece
-    /// vocabs), else means the model has none ([`NO_TOKEN`]) — never a bare
-    /// id 1/2, which is an ordinary piece in byte-level vocabs.
-    fn load_special_tokens(gguf: &GgufFile, token_to_id: &HashMap<String, u32>) -> SpecialTokens {
+    /// Load special tokens from GGUF. A missing id key falls back to a
+    /// conventional marker (`<s>`/`</s>` in SentencePiece vocabs) that the
+    /// file types as a control token, else means the model has none
+    /// ([`NO_TOKEN`]) — never a bare id 1/2, which is an ordinary piece in
+    /// byte-level vocabs. Requiring the control type keeps a GGUF written
+    /// for a model without BOS/EOS (whose plain `<s>` piece is `Normal`)
+    /// from gaining one on reload.
+    fn load_special_tokens(
+        gguf: &GgufFile,
+        token_to_id: &HashMap<String, u32>,
+        token_types: &[TokenType],
+    ) -> SpecialTokens {
+        let control_marker = |names: &[&str]| {
+            conventional_special(token_to_id, names)
+                .filter(|&id| matches!(token_types.get(id as usize), Some(TokenType::Control)))
+        };
         SpecialTokens {
             bos_token_id: gguf
                 .data
                 .get_u32("tokenizer.ggml.bos_token_id")
-                .or_else(|| conventional_special(token_to_id, CONVENTIONAL_BOS))
+                .or_else(|| control_marker(CONVENTIONAL_BOS))
                 .unwrap_or(NO_TOKEN),
             eos_token_id: gguf
                 .data
                 .get_u32("tokenizer.ggml.eos_token_id")
-                .or_else(|| conventional_special(token_to_id, CONVENTIONAL_EOS))
+                .or_else(|| control_marker(CONVENTIONAL_EOS))
                 .unwrap_or(NO_TOKEN),
             pad_token_id: gguf.data.get_u32("tokenizer.ggml.padding_token_id"),
             unk_token_id: gguf.data.get_u32("tokenizer.ggml.unknown_token_id"),
@@ -838,12 +855,28 @@ impl Tokenizer {
         }
     }
 
-    /// Encode text to token IDs
+    /// Encode text to token IDs.
+    ///
+    /// `add_bos` is HuggingFace's `add_special_tokens`: with it, a
+    /// `TemplateProcessing` post-processor wraps the text (its template
+    /// carries the BOS, so none is added separately), and without a
+    /// template the model's BOS, if it has one, is prepended. Without it,
+    /// the text is encoded with no specials at all.
     pub fn encode(&self, text: &str, add_bos: bool) -> TokenizerResult<Vec<u32>> {
+        let template = match self.post_processor {
+            Some(PostProcessor::TemplateProcessing { ref single, .. })
+                if add_bos && self.tiktoken.is_none() =>
+            {
+                Some(single)
+            }
+            _ => None,
+        };
         let mut tokens = Vec::new();
-
         // Only a BOS the model defines; never the "no BOS" marker.
-        if add_bos && let Some(bos) = self.special_tokens.bos() {
+        if add_bos
+            && template.is_none()
+            && let Some(bos) = self.special_tokens.bos()
+        {
             tokens.push(bos);
         }
 
@@ -851,12 +884,10 @@ impl Tokenizer {
             tokens.extend(tt.encode_with_specials(text)?);
             return Ok(tokens);
         }
-        self.encode_segments(text, &mut tokens)?;
+        self.encode_segments(text, self.add_space_prefix, &mut tokens)?;
 
-        if !add_bos
-            && let Some(PostProcessor::TemplateProcessing { ref single, .. }) = self.post_processor
-        {
-            let mut processed = Vec::new();
+        if let Some(single) = template {
+            let mut processed = Vec::with_capacity(tokens.len() + single.len());
             for elem in single {
                 match elem {
                     TemplateElement::SpecialToken { token_id, .. } => {
@@ -873,28 +904,42 @@ impl Tokenizer {
         Ok(tokens)
     }
 
-    /// Encode `text` exactly as written: no BOS and no post-processor
-    /// template, so pieces of one prompt can be encoded separately and
-    /// concatenated without specials landing between them.
+    /// Encode `text` as the start of a sequence with no specials: no BOS
+    /// and no post-processor template (`encode(text, false)`).
     pub fn encode_plain(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+        self.encode(text, false)
+    }
+
+    /// Encode `text` as a continuation of earlier text: like
+    /// [`Self::encode_plain`], but without the SentencePiece dummy-space
+    /// prefix, which belongs only at the very start of a sequence. Pieces
+    /// of one prompt encoded as `encode_plain(first)` followed by
+    /// `encode_continuation(rest)` therefore get the prefix exactly once.
+    pub fn encode_continuation(&self, text: &str) -> TokenizerResult<Vec<u32>> {
         let mut tokens = Vec::new();
         if let Some(ref tt) = self.tiktoken {
             tokens.extend(tt.encode_with_specials(text)?);
             return Ok(tokens);
         }
-        self.encode_segments(text, &mut tokens)?;
+        self.encode_segments(text, false, &mut tokens)?;
         Ok(tokens)
     }
 
     /// Text and control-token segments of `text`, appended to `tokens`.
-    fn encode_segments(&self, text: &str, tokens: &mut Vec<u32>) -> TokenizerResult<()> {
+    /// `space_prefix` applies the SentencePiece dummy space to the first
+    /// text segment only.
+    fn encode_segments(
+        &self,
+        text: &str,
+        space_prefix: bool,
+        tokens: &mut Vec<u32>,
+    ) -> TokenizerResult<()> {
         let segments = self.split_with_special_tokens(text);
         let mut first_text = true;
         for segment in segments {
             match segment {
                 TextSegment::Text(t) => {
-                    tokens
-                        .extend(self.encode_text_segment(&t, self.add_space_prefix && first_text)?);
+                    tokens.extend(self.encode_text_segment(&t, space_prefix && first_text)?);
                     first_text = false;
                 }
                 TextSegment::SpecialToken(id) => {
@@ -1511,6 +1556,39 @@ impl Tokenizer {
         Ok(())
     }
 
+    /// Whether `id` ends generation: the EOS or one of the extra
+    /// end-of-generation ids. Never true for [`NO_TOKEN`].
+    pub fn is_eos(&self, id: u32) -> bool {
+        id != NO_TOKEN
+            && (id == self.special_tokens.eos_token_id || self.extra_eos_ids.contains(&id))
+    }
+
+    /// End-of-generation ids beyond the EOS.
+    pub fn extra_eos_ids(&self) -> &[u32] {
+        &self.extra_eos_ids
+    }
+
+    /// Set the end-of-generation ids beyond the EOS (the EOS itself and
+    /// [`NO_TOKEN`] are dropped, duplicates removed); each is marked as a
+    /// control token so its text is never emitted.
+    pub fn set_extra_eos_ids(&mut self, ids: impl IntoIterator<Item = u32>) {
+        let eos = self.special_tokens.eos_token_id;
+        let mut extra: Vec<u32> = Vec::new();
+        for id in ids {
+            if id != NO_TOKEN
+                && id != eos
+                && (id as usize) < self.id_to_token.len()
+                && !extra.contains(&id)
+            {
+                extra.push(id);
+            }
+        }
+        for &id in &extra {
+            self.mark_control(id);
+        }
+        self.extra_eos_ids = extra;
+    }
+
     /// Mark `id` as a control token (a BOS/EOS named by a config file), so
     /// its literal text is never emitted.
     /// The literal is also registered for encoding, so `encode` matches it
@@ -1750,6 +1828,7 @@ impl Tokenizer {
             tiktoken: Some(vocab),
             wordpiece_prefix: "##".to_string(),
             control_token_strings: Vec::new(),
+            extra_eos_ids: Vec::new(),
         })
     }
 
@@ -2007,7 +2086,11 @@ impl Tokenizer {
         // never to bare ids 1/2: those are ordinary pieces in byte-level
         // vocabs (a Qwen id 1 is '"'). With no such marker it is "none"
         // ([`NO_TOKEN`]); tokenizer_config.json and generation_config.json
-        // can still name one.
+        // can still name one. Only a *named* BOS/EOS becomes a control
+        // token below: a fallback marker is a plain vocab piece the
+        // tokenizer never declared special, so a config that later drops
+        // or replaces it leaves no stale control token behind.
+        let named = [bos_token_id, eos_token_id];
         let special_tokens = SpecialTokens {
             bos_token_id: bos_token_id
                 .or_else(|| conventional_special(&token_to_id, CONVENTIONAL_BOS))
@@ -2021,7 +2104,7 @@ impl Tokenizer {
 
         // Build token types
         let mut token_types = vec![TokenType::Normal; vocab_size];
-        for &id in [special_tokens.bos_token_id, special_tokens.eos_token_id].iter() {
+        for id in named.into_iter().flatten() {
             if (id as usize) < token_types.len() {
                 token_types[id as usize] = TokenType::Control;
             }
@@ -2134,6 +2217,7 @@ impl Tokenizer {
             tiktoken: None,
             wordpiece_prefix,
             control_token_strings,
+            extra_eos_ids: Vec::new(),
             has_explicit_bos: bos_token_id.is_some(),
             add_space_prefix: true, // JSON tokenizers typically use pre-tokenizer to handle this
             byte_level_pre: Self::byte_level_family(&root),
@@ -2621,6 +2705,7 @@ mod tests {
             id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
             token_types,
             control_token_strings: vec![("<tool_call>".to_string(), 5u32)],
+            extra_eos_ids: Vec::new(),
             add_space_prefix: true,
             vocab_size: vocab.len(),
             ..Tokenizer::empty_for_test()
@@ -3171,13 +3256,14 @@ mod tests {
     #[test]
     fn hf_json_falls_back_to_conventional_markers_by_content() {
         let json = r#"{
-            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "</s>": 7, "<s>": 9}, "merges": []},
+            "model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "</s>": 2, "<s>": 3}, "merges": []},
             "added_tokens": []
         }"#;
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
-        assert_eq!(tok.special_tokens.bos(), Some(9));
-        assert_eq!(tok.special_tokens.eos(), Some(7));
-        assert_eq!(tok.decode(&[0, 7]).unwrap(), "a");
+        assert_eq!(tok.special_tokens.bos(), Some(3));
+        assert_eq!(tok.special_tokens.eos(), Some(2));
+        // A fallback marker is a plain piece, not a declared control token.
+        assert_eq!(tok.token_types[2], TokenType::Normal);
     }
 
     /// `encode_plain` adds neither BOS nor the post-processor template, so
@@ -3199,7 +3285,9 @@ mod tests {
             }
         }"#;
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
-        assert_eq!(tok.encode("a", false).unwrap(), vec![2, 0, 3]);
+        // add_special_tokens: the template supplies BOS/EOS, never doubled.
+        assert_eq!(tok.encode("a", true).unwrap(), vec![2, 0, 3]);
+        assert_eq!(tok.encode("a", false).unwrap(), vec![0]);
         assert_eq!(tok.encode_plain("a").unwrap(), vec![0]);
         assert_eq!(tok.encode_plain("ab").unwrap(), vec![0, 1]);
     }

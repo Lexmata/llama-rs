@@ -18,12 +18,24 @@ pub const NUM_SLOTS: usize = 24;
 /// mapping all use this one value.
 pub const SCORE_LEVELS: usize = 6;
 
-/// First slot of a kind's range (noul `[0,2)`, score `[2,8)`, choice `[8,24)`).
+/// Slots of the noul range `[0, NOUL_SLOTS)` (no / yes).
+const NOUL_SLOTS: usize = 2;
+/// First score slot.
+const SCORE_START: usize = NOUL_SLOTS;
+/// First choice slot, right after the score range.
+const CHOICE_START: usize = SCORE_START + SCORE_LEVELS;
+const _: () = assert!(
+    NUM_SLOTS - CHOICE_START == super::protocol::MAX_CHOICE_OPTIONS,
+    "the choice slot range must hold exactly MAX_CHOICE_OPTIONS options"
+);
+
+/// First slot of a kind's range (noul `[0,2)`, score `[2,8)`, choice `[8,24)`
+/// with the trained 6 score levels; all derived from [`SCORE_LEVELS`]).
 pub fn slot_start(kind: Kind) -> usize {
     match kind {
         Kind::Noul => 0,
-        Kind::Choice => 8,
-        Kind::Score => 2,
+        Kind::Choice => CHOICE_START,
+        Kind::Score => SCORE_START,
     }
 }
 
@@ -119,11 +131,13 @@ impl DecisionHead {
             .get("slots")
             .ok_or_else(|| load_err("judge_config.json: missing slots"))?;
         if slots.get("num_slots").and_then(Value::as_u64) != Some(NUM_SLOTS as u64) {
-            return Err(load_err("judge_config.json: slots.num_slots must be 24"));
+            return Err(load_err(format!(
+                "judge_config.json: slots.num_slots must be {NUM_SLOTS}"
+            )));
         }
-        check_range(slots, "noul", [0, 2])?;
-        check_range(slots, "score", [2, 8])?;
-        check_range(slots, "choice", [8, 24])?;
+        check_range(slots, "noul", [0, NOUL_SLOTS as u64])?;
+        check_range(slots, "score", [SCORE_START as u64, CHOICE_START as u64])?;
+        check_range(slots, "choice", [CHOICE_START as u64, NUM_SLOTS as u64])?;
         if slots.get("template_version").and_then(Value::as_str) != Some("bare-v1") {
             return Err(load_err(
                 "judge_config.json: slots.template_version must be \"bare-v1\"",
