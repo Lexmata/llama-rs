@@ -1028,10 +1028,10 @@ pub trait Model: Send + Sync {
         prompt: &[u32],
         ctx: &mut InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<ModelResult<(Vec<u32>, speculative::MtpStats)>> {
-        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
+        let _ = (prompt, ctx, max_tokens, eos_tokens, sampler);
         None
     }
 
@@ -1053,10 +1053,10 @@ pub trait Model: Send + Sync {
         prompt: &[u32],
         ctx: &mut InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<ModelResult<(Vec<u32>, speculative::DsparkStats)>> {
-        let _ = (prompt, ctx, max_tokens, eos_token, sampler);
+        let _ = (prompt, ctx, max_tokens, eos_tokens, sampler);
         None
     }
 

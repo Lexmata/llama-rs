@@ -108,8 +108,14 @@ impl EmbeddingExtractor {
         ctx: &mut InferenceContext,
         text: &str,
     ) -> Result<Vec<f32>, EmbeddingError> {
-        // Tokenize (without BOS token for embeddings)
-        let tokens = tokenizer.encode(text, false)?;
+        // Tokenize with the tokenizer's own special-token template (BERT's
+        // `[CLS] $A [SEP]`, which CLS/mean pooling is trained on); without a
+        // template, no BOS is added.
+        let tokens = if tokenizer.has_post_processor_template() {
+            tokenizer.encode_with_template(text)?
+        } else {
+            tokenizer.encode(text, false)?
+        };
 
         // Truncate if needed
         let tokens = self.truncate_tokens(&tokens);

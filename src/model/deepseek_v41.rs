@@ -336,7 +336,7 @@ impl Model for DeepSeekV41Model {
         prompt: &[u32],
         ctx: &mut InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<ModelResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
         if !self.has_dspark() {
@@ -350,7 +350,7 @@ impl Model for DeepSeekV41Model {
             cache,
             backend.as_ref(),
             max_tokens,
-            eos_token,
+            eos_tokens,
             sampler,
         ))
     }
@@ -4979,7 +4979,7 @@ impl DeepSeekV41Model {
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut Sampler,
     ) -> ModelResult<(Vec<u32>, DsparkStats)> {
         let draft = self.dspark_attached.as_ref().ok_or_else(|| {
@@ -5022,7 +5022,7 @@ impl DeepSeekV41Model {
         let mut stats = DsparkStats::default();
 
         while generated.len() < max_tokens {
-            if next == eos_token {
+            if eos_tokens.contains(&next) {
                 generated.push(next);
                 break;
             }
@@ -5127,7 +5127,7 @@ impl DeepSeekV41Model {
             if generated.len() < max_tokens {
                 generated.push(bonus);
             }
-            if bonus == eos_token {
+            if eos_tokens.contains(&bonus) {
                 break;
             }
             if generated.len() >= max_tokens {
@@ -7623,14 +7623,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                6,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 6, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain, "DSpark must not change greedy output");
         assert!(stats.drafted > 0, "drafting happened");
@@ -7659,14 +7652,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                6,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 6, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain, "rejections must not change greedy output");
         assert!(stats.drafted > 0, "drafting happened");
@@ -7693,14 +7679,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                6,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 6, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain);
         assert_eq!(stats.drafted, 0);
@@ -7718,7 +7697,7 @@ mod tests {
         let backend = CpuBackend::new();
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
-        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, u32::MAX, &mut sampler) {
+        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, &[], &mut sampler) {
             Err(ModelError::ConfigError(msg)) => assert!(msg.contains("DSpark"), "got: {msg}"),
             other => panic!("expected ConfigError, got: {other:?}"),
         }
@@ -7738,7 +7717,7 @@ mod tests {
             .forward_with_cache(&[1], &mut cache, &backend)
             .unwrap();
         let mut sampler = greedy_sampler();
-        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, u32::MAX, &mut sampler) {
+        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, &[], &mut sampler) {
             Err(ModelError::ConfigError(msg)) => assert!(msg.contains("fresh"), "got: {msg}"),
             other => panic!("expected ConfigError, got: {other:?}"),
         }
@@ -7762,14 +7741,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, _stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                5,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 5, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain);
     }

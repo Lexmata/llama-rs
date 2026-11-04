@@ -142,12 +142,10 @@ pub struct GpuOnlyOptions {
 
 /// Host-side token embedding table.
 enum HostEmbedding {
-    /// f32 rows, any input scale already applied.
-    F32(Vec<f32>),
-    /// An f32 tensor (`[vocab * hidden]`, dequantized at load), any input
-    /// scale already applied; kept as the tensor so the load never holds a
-    /// second full f32 copy of the table.
-    F32Tensor(Tensor),
+    /// An f32 tensor (`[vocab * hidden]`), any input scale already
+    /// applied; kept as the tensor so a load never holds a second full f32
+    /// copy of the table.
+    F32(Tensor),
     /// Raw BF16 table (`[vocab, hidden]` row-major), converted one row at a
     /// time, then multiplied by `scale` when set.
     Bf16 { table: Tensor, scale: Option<f32> },
@@ -166,12 +164,6 @@ impl HostEmbedding {
         };
         match self {
             Self::F32(table) => {
-                let row = table
-                    .get(start..start + hidden_size)
-                    .ok_or_else(|| oob(table.len()))?;
-                out.copy_from_slice(row);
-            }
-            Self::F32Tensor(table) => {
                 let table = table
                     .as_f32()
                     .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
@@ -1163,20 +1155,17 @@ impl GpuOnlyInference {
         drop(output);
         drop(norm);
 
-        // CPU embeddings table for token lookup
-        let cpu_embeddings = if token_embedding.dtype() == DType::F32 {
-            token_embedding
-                .as_f32()
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?
-                .to_vec()
+        // CPU embeddings table for token lookup, as an f32 tensor. An F32
+        // source is shared, not copied (the Gemma scale below goes through
+        // `as_f32_mut`, which copies on write); anything else is
+        // dequantized once.
+        let mut cpu_embeddings = if token_embedding.dtype() == DType::F32 {
+            token_embedding.clone()
         } else {
             let numel = token_embedding.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            crate::backend::cpu::ops::dequantize(&token_embedding, &mut dequant)?;
-            dequant
-                .as_f32()
-                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?
-                .to_vec()
+            let mut table = Tensor::zeros(vec![numel], DType::F32);
+            crate::backend::cpu::ops::dequantize(&token_embedding, &mut table)?;
+            table
         };
 
         // Gemma scales input embeddings by sqrt(hidden_size). The CPU path applies
@@ -1184,15 +1173,15 @@ impl GpuOnlyInference {
         // straight into the residual stream, so bake the scale in here. (RMSNorm is
         // scale-invariant, which is why only the residual — not the normed/attention
         // path — was affected when this was missing.)
-        let cpu_embeddings = if _architecture.is_gemma() {
+        if _architecture.is_gemma() {
             let scale = (model_config.hidden_size as f32).sqrt();
-            cpu_embeddings
-                .iter()
-                .map(|v| v * scale)
-                .collect::<Vec<f32>>()
-        } else {
-            cpu_embeddings
-        };
+            let data = cpu_embeddings
+                .as_f32_mut()
+                .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+            for v in data {
+                *v *= scale;
+            }
+        }
 
         let layer_meta: Vec<LayerMeta> = layers.iter().map(LayerMeta::of).collect();
         Self::assemble(
@@ -1338,7 +1327,7 @@ impl GpuOnlyInference {
                     *v *= s;
                 }
             }
-            HostEmbedding::F32Tensor(table)
+            HostEmbedding::F32(table)
         };
 
         let deltanet_config = if layer_meta.iter().any(|m| m.is_deltanet) {

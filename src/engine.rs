@@ -2448,8 +2448,7 @@ impl Engine {
             stats.draft_time.as_secs_f64() * 1000.0,
             stats.verify_time.as_secs_f64() * 1000.0,
         );
-        // The draft loop stops only on the primary EOS; an extra
-        // end-of-generation id ends the reply here.
+        // The reply ends at the first end-of-generation id the run emitted.
         let end = generated
             .iter()
             .position(|&t| self.tokenizer.is_eos(t))
@@ -2505,8 +2504,7 @@ impl Engine {
             stats.draft_time.as_secs_f64() * 1000.0,
             stats.verify_time.as_secs_f64() * 1000.0,
         );
-        // The draft loop stops only on the primary EOS; an extra
-        // end-of-generation id ends the reply here.
+        // The reply ends at the first end-of-generation id the run emitted.
         let end = generated
             .iter()
             .position(|&t| self.tokenizer.is_eos(t))
@@ -3136,7 +3134,8 @@ impl Engine {
                      running plain decode"
                 );
             } else {
-                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // Every end-of-generation id stops the draft loop itself.
+                let eos = self.tokenizer.eos_ids();
                 // One hook for both backends (`Model::mtp_generate`): the CPU
                 // DeepSeek model drives `CpuMtpDriver`, the fused CUDA path
                 // drives `DeepSeekGpuInference` through
@@ -3147,7 +3146,7 @@ impl Engine {
                 // error.
                 match self
                     .model
-                    .mtp_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                    .mtp_generate(&tokens, &mut ctx, max_tokens, &eos, &mut sampler)
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
@@ -3175,10 +3174,11 @@ impl Engine {
                      running plain decode"
                 );
             } else {
-                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // Every end-of-generation id stops the draft loop itself.
+                let eos = self.tokenizer.eos_ids();
                 match self
                     .model
-                    .dspark_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                    .dspark_generate(&tokens, &mut ctx, max_tokens, &eos, &mut sampler)
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
@@ -3446,7 +3446,9 @@ impl ReplyRenderer {
 /// `tokenizer`: every listed id ends generation. The tokenizer's own EOS
 /// stays primary when the list contains it (tokenizer_config.json named the
 /// end-of-turn marker the chat template emits); otherwise the first listed
-/// id becomes the EOS. The rest are extra end-of-generation ids.
+/// id becomes the EOS and the tokenizer's own EOS is kept as an extra stop
+/// id, so neither config's end marker is lost. The rest are extra
+/// end-of-generation ids.
 fn apply_generation_eos(tokenizer: &mut Tokenizer, eos: &serde_json::Value) {
     let ids: Vec<u32> = match eos.as_array() {
         Some(a) => a
@@ -3465,7 +3467,13 @@ fn apply_generation_eos(tokenizer: &mut Tokenizer, eos: &serde_json::Value) {
         _ => first,
     };
     tokenizer.special_tokens.eos_token_id = primary;
-    tokenizer.set_extra_eos_ids(ids.iter().copied().filter(|&i| i != primary));
+    let extra: Vec<u32> = ids
+        .iter()
+        .copied()
+        .chain(current)
+        .filter(|&i| i != primary)
+        .collect();
+    tokenizer.set_extra_eos_ids(extra);
     tracing::info!(
         "Generation EOS from generation_config.json: {primary} (also stopping on {:?})",
         tokenizer.extra_eos_ids()
@@ -4278,11 +4286,19 @@ mod tests {
         // Extra end ids never print.
         assert_eq!(tok.decode(&[0, 1, 2]).unwrap(), "a");
 
-        // No EOS yet (or one not listed): the first listed id is primary.
+        // No EOS yet: the first listed id is primary.
         let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
         apply_generation_eos(&mut tok, &serde_json::json!(2));
         assert_eq!(tok.special_tokens.eos(), Some(2));
         assert!(tok.extra_eos_ids().is_empty());
+
+        // An EOS the list omits stays a stop id behind the listed primary.
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = 3;
+        apply_generation_eos(&mut tok, &serde_json::json!(1));
+        assert_eq!(tok.special_tokens.eos(), Some(1));
+        assert_eq!(tok.extra_eos_ids(), &[3]);
         assert!(!tok.is_eos(crate::tokenizer::NO_TOKEN));
     }
 

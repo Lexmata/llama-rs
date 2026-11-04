@@ -233,37 +233,76 @@ pub fn prompt_text(kind: Kind, state: &str, question: &str, option_lines: &[Stri
     )
 }
 
+/// A request's state segment, tokenized once and shared by every question
+/// of the request (it does not depend on the question).
+pub struct EncodedState {
+    tokens: Vec<u32>,
+}
+
+/// Tokenize the state segment of a request (see [`state_segment`]) as a
+/// continuation, for [`encode_prompt_with`].
+pub fn encode_state(tok: &Tokenizer, state: &str) -> Result<EncodedState, RequestError> {
+    let tokens = tok
+        .encode_continuation(&state_segment(state))
+        .map_err(|e| RequestError {
+            message: format!("tokenization failed: {e}"),
+            param: Some("state".to_string()),
+        })?;
+    Ok(EncodedState { tokens })
+}
+
 /// Tokenize a prompt (no BOS). Over [`MAX_PROMPT_TOKENS`], only the state is
 /// truncated, keeping the first 60% and last 40% of its token budget.
 /// `name` is the caller's question name, used for error reporting.
 ///
-/// The truncated prompt is `prefix ++ head ++ tail ++ suffix`, each piece
-/// encoded on its own. The pieces are cut where the pre-tokenizer splits the
-/// whole prompt anyway (see [`prompt_prefix`] and [`state_segment`]), so for
-/// a state that fits, the concatenation equals the whole-prompt encoding.
-/// Only the prefix is encoded as a sequence start; the state and suffix are
-/// continuations, so a SentencePiece dummy-space prefix appears once.
+/// Convenience over [`encode_prompt_with`] for a single question; a request
+/// with several questions encodes its state once with [`encode_state`].
 pub fn encode_prompt(
     tok: &Tokenizer,
     name: &str,
     rq: &RenderedQuestion,
     state: &str,
 ) -> Result<Vec<u32>, RequestError> {
+    let st = encode_state(tok, state).map_err(|e| RequestError {
+        param: Some(format!("questions.{name}")),
+        ..e
+    })?;
+    encode_prompt_with(tok, name, rq, &st)
+}
+
+/// [`encode_prompt`] with the state already tokenized.
+///
+/// The prompt is `prefix ++ state ++ suffix`, each piece encoded on its own
+/// (only the prefix as a sequence start; the state and suffix are
+/// continuations, so a SentencePiece dummy-space prefix appears once). The
+/// pieces are cut where the pre-tokenizer splits the whole prompt anyway
+/// (see [`prompt_prefix`] and [`state_segment`]), so the concatenation
+/// equals the whole-prompt encoding (pinned by the prompt tests). Over
+/// [`MAX_PROMPT_TOKENS`] the state's middle is dropped.
+pub fn encode_prompt_with(
+    tok: &Tokenizer,
+    name: &str,
+    rq: &RenderedQuestion,
+    state: &EncodedState,
+) -> Result<Vec<u32>, RequestError> {
     let enc_err = |e: &dyn std::fmt::Display| RequestError {
         message: format!("tokenization failed: {e}"),
         param: Some(format!("questions.{name}")),
     };
-    let full = prompt_text(rq.kind, state, &rq.question, &rq.option_lines);
-    let ids = tok.encode_plain(&full).map_err(|e| enc_err(&e))?;
-    if ids.len() <= MAX_PROMPT_TOKENS {
-        return Ok(ids);
-    }
     let prefix = tok
         .encode_plain(&prompt_prefix(rq.kind))
         .map_err(|e| enc_err(&e))?;
     let suffix = tok
         .encode_continuation(&prompt_suffix(&rq.question, &rq.option_lines))
         .map_err(|e| enc_err(&e))?;
+    let st = &state.tokens;
+    if prefix.len() + st.len() + suffix.len() <= MAX_PROMPT_TOKENS {
+        let mut out = Vec::with_capacity(prefix.len() + st.len() + suffix.len());
+        out.extend_from_slice(&prefix);
+        out.extend_from_slice(st);
+        out.extend_from_slice(&suffix);
+        return Ok(out);
+    }
     let budget = MAX_PROMPT_TOKENS.saturating_sub(prefix.len() + suffix.len());
     if budget < 2 {
         return Err(RequestError {
@@ -273,12 +312,9 @@ pub fn encode_prompt(
             param: Some(format!("questions.{name}")),
         });
     }
-    let st = tok
-        .encode_continuation(&state_segment(state))
-        .map_err(|e| enc_err(&e))?;
     let mut out = Vec::with_capacity(MAX_PROMPT_TOKENS);
     out.extend_from_slice(&prefix);
-    out.extend_from_slice(&truncate_middle(&st, budget));
+    out.extend_from_slice(&truncate_middle(st, budget));
     out.extend_from_slice(&suffix);
     Ok(out)
 }
@@ -538,12 +574,9 @@ mod tests {
                     false,
                 )
                 .expect("whole");
-            let mut split = tok.encode(&prompt_prefix(r.kind), false).expect("prefix");
-            split.extend(tok.encode(&state_segment(state), false).expect("state"));
-            split.extend(
-                tok.encode(&prompt_suffix(&r.question, &r.option_lines), false)
-                    .expect("suffix"),
-            );
+            // The production path: pieces encoded separately, the state
+            // once per request.
+            let split = encode_prompt(tok, "q", &r, state).expect("split");
             assert_eq!(split, whole, "state {state:?}");
         }
     }

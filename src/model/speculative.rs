@@ -703,7 +703,7 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
     driver: &mut B,
     prompt: &[u32],
     max_tokens: usize,
-    eos_token: u32,
+    eos_tokens: &[u32],
     sampler: &mut Sampler,
 ) -> ModelResult<(Vec<u32>, MtpStats)> {
     if prompt.is_empty() {
@@ -721,7 +721,7 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
     let mut stats = MtpStats::default();
 
     while generated.len() < max_tokens {
-        if next == eos_token {
+        if eos_tokens.contains(&next) {
             generated.push(next);
             break;
         }
@@ -795,7 +795,7 @@ pub fn mtp_generate<B: SpeculativeBackend + ?Sized>(
             if generated.len() < max_tokens {
                 generated.push(draft);
             }
-            if draft == eos_token {
+            if eos_tokens.contains(&draft) {
                 break;
             }
             hidden = h2;
@@ -1274,7 +1274,7 @@ mod tests {
         let prompt = [0u32, 0u32];
         let mut sampler = Sampler::new(SamplerConfig::greedy(), 4);
 
-        let result = mtp_generate(&mut driver, &prompt, 50, u32::MAX, &mut sampler);
+        let result = mtp_generate(&mut driver, &prompt, 50, &[], &mut sampler);
 
         let (tokens, _stats) = result
             .expect("context exhaustion must return Ok with tokens generated so far, not Err");

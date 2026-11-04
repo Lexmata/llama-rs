@@ -855,7 +855,7 @@ fn run_tiny_glm_mtp(share: bool, top_k: usize) -> (Vec<u32>, llama_rs::model::de
             &mut cache,
             backend.as_ref(),
             MTP_DSA_MAX_TOKENS,
-            u32::MAX,
+            &[],
             &mut sampler,
         )
         .expect("MTP speculative decode must succeed")

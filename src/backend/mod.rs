@@ -374,10 +374,10 @@ pub trait GpuInference: Send {
         &mut self,
         prompt: &[u32],
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<BackendResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
-        let _ = (prompt, max_tokens, eos_token, sampler);
+        let _ = (prompt, max_tokens, eos_tokens, sampler);
         None
     }
 
@@ -557,7 +557,7 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         prompt: &[u32],
         _ctx: &mut crate::model::InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<crate::model::ModelResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
         let mut gpu = match self.gpu.lock() {
@@ -583,7 +583,7 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         // "run plain decode" *after* having discarded the engine's state, which
         // is precisely what the probe-before-mutate contract promises cannot
         // happen — so surface it instead (same posture as `hidden_states`).
-        let Some(drafted) = gpu.dspark_generate(prompt, max_tokens, eos_token, sampler) else {
+        let Some(drafted) = gpu.dspark_generate(prompt, max_tokens, eos_tokens, sampler) else {
             return Some(Err(crate::model::ModelError::ConfigError(
                 "GPU engine advertised DSpark support then declined to draft".into(),
             )));
@@ -651,7 +651,7 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
         prompt: &[u32],
         _ctx: &mut crate::model::InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<crate::model::ModelResult<(Vec<u32>, crate::model::speculative::MtpStats)>> {
         let mut gpu = match self.gpu.lock() {
@@ -670,7 +670,7 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
             .as_speculative()
             .expect("as_speculative answered Some a moment ago; reset() cannot revoke a head");
         Some(crate::model::speculative::mtp_generate(
-            driver, prompt, max_tokens, eos_token, sampler,
+            driver, prompt, max_tokens, eos_tokens, sampler,
         ))
     }
 }
@@ -781,7 +781,7 @@ mod tests {
         let mut sampler =
             crate::sampling::Sampler::new(crate::sampling::SamplerConfig::default(), 8);
         assert!(
-            w.dspark_generate(&[1, 2], &mut ctx, 4, 0, &mut sampler)
+            w.dspark_generate(&[1, 2], &mut ctx, 4, &[0], &mut sampler)
                 .is_none(),
             "None means 'run plain decode', which is what an engine without \
              draft weights must produce"

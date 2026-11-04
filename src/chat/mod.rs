@@ -84,8 +84,7 @@ pub fn strip_trailing_end_of_turn(prompt: &str) -> &str {
 pub fn end_of_generation_ids(gguf: &GgufFile, tokenizer: &Tokenizer) -> Vec<u32> {
     // Only real ids: a model without an EOS contributes nothing (never the
     // `NO_TOKEN` sentinel).
-    let mut ids: Vec<u32> = tokenizer.special_tokens.eos().into_iter().collect();
-    ids.extend_from_slice(tokenizer.extra_eos_ids());
+    let mut ids = tokenizer.eos_ids();
     for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
         if let Some(id) = gguf.data.get_u32(key) {
             ids.push(id);

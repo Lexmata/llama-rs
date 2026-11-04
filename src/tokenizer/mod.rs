@@ -855,28 +855,16 @@ impl Tokenizer {
         }
     }
 
-    /// Encode text to token IDs.
-    ///
-    /// `add_bos` is HuggingFace's `add_special_tokens`: with it, a
-    /// `TemplateProcessing` post-processor wraps the text (its template
-    /// carries the BOS, so none is added separately), and without a
-    /// template the model's BOS, if it has one, is prepended. Without it,
-    /// the text is encoded with no specials at all.
+    /// Encode text to token IDs: the model's BOS (if it has one) when
+    /// `add_bos`, then the text. No post-processor template is applied —
+    /// a template may append specials (`<s> $A </s>`), and a generation
+    /// prompt that ended in EOS would stop before its first token. Callers
+    /// that want HuggingFace's full `add_special_tokens` wrapping (an
+    /// embedding model's `[CLS] $A [SEP]`) use [`Self::encode_with_template`].
     pub fn encode(&self, text: &str, add_bos: bool) -> TokenizerResult<Vec<u32>> {
-        let template = match self.post_processor {
-            Some(PostProcessor::TemplateProcessing { ref single, .. })
-                if add_bos && self.tiktoken.is_none() =>
-            {
-                Some(single)
-            }
-            _ => None,
-        };
         let mut tokens = Vec::new();
         // Only a BOS the model defines; never the "no BOS" marker.
-        if add_bos
-            && template.is_none()
-            && let Some(bos) = self.special_tokens.bos()
-        {
+        if add_bos && let Some(bos) = self.special_tokens.bos() {
             tokens.push(bos);
         }
 
@@ -885,23 +873,45 @@ impl Tokenizer {
             return Ok(tokens);
         }
         self.encode_segments(text, self.add_space_prefix, &mut tokens)?;
+        Ok(tokens)
+    }
 
-        if let Some(single) = template {
-            let mut processed = Vec::with_capacity(tokens.len() + single.len());
-            for elem in single {
-                match elem {
-                    TemplateElement::SpecialToken { token_id, .. } => {
-                        processed.push(*token_id);
-                    }
-                    TemplateElement::Sequence { .. } => {
-                        processed.extend(&tokens);
-                    }
+    /// Whether a `TemplateProcessing` post-processor is configured (see
+    /// [`Self::encode_with_template`]).
+    pub fn has_post_processor_template(&self) -> bool {
+        self.tiktoken.is_none()
+            && matches!(
+                self.post_processor,
+                Some(PostProcessor::TemplateProcessing { .. })
+            )
+    }
+
+    /// Encode `text` as HuggingFace does with `add_special_tokens=True`: a
+    /// `TemplateProcessing` post-processor's single-sequence template wraps
+    /// the text (e.g. `[CLS] $A [SEP]` for BERT-style embedding models).
+    /// Without a template this is `encode(text, true)`.
+    pub fn encode_with_template(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+        let single = match self.post_processor {
+            Some(PostProcessor::TemplateProcessing { ref single, .. })
+                if self.tiktoken.is_none() =>
+            {
+                single
+            }
+            _ => return self.encode(text, true),
+        };
+        let body = self.encode(text, false)?;
+        let mut processed = Vec::with_capacity(body.len() + single.len());
+        for elem in single {
+            match elem {
+                TemplateElement::SpecialToken { token_id, .. } => {
+                    processed.push(*token_id);
+                }
+                TemplateElement::Sequence { .. } => {
+                    processed.extend(&body);
                 }
             }
-            return Ok(processed);
         }
-
-        Ok(tokens)
+        Ok(processed)
     }
 
     /// Encode `text` as the start of a sequence with no specials: no BOS
@@ -1563,6 +1573,14 @@ impl Tokenizer {
             && (id == self.special_tokens.eos_token_id || self.extra_eos_ids.contains(&id))
     }
 
+    /// Every end-of-generation id: the EOS (when the model has one) then
+    /// the extra ids — the set [`Self::is_eos`] tests against.
+    pub fn eos_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self.special_tokens.eos().into_iter().collect();
+        ids.extend_from_slice(&self.extra_eos_ids);
+        ids
+    }
+
     /// End-of-generation ids beyond the EOS.
     pub fn extra_eos_ids(&self) -> &[u32] {
         &self.extra_eos_ids
@@ -1577,7 +1595,7 @@ impl Tokenizer {
         for id in ids {
             if id != NO_TOKEN
                 && id != eos
-                && (id as usize) < self.id_to_token.len()
+                && (id as usize) < self.vocab_size
                 && !extra.contains(&id)
             {
                 extra.push(id);
@@ -2081,6 +2099,19 @@ impl Tokenizer {
             }
         }
 
+        // Detect GPT-2 byte-level BPE. The marker can live in the
+        // pre_tokenizer (GPT-2, LLaMA-3 style) OR only in the decoder
+        // (DeepSeek V2: pre_tokenizer is a Sequence of Splits, and the
+        // byte-level mapping is declared as {"decoder": {"type": "ByteLevel"}}).
+        let type_is_byte_level =
+            |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()) == Some("ByteLevel");
+        let uses_byte_level = root.get("pre_tokenizer").is_some_and(|v| {
+            type_is_byte_level(v)
+                || v.get("pretokenizers")
+                    .and_then(|arr| arr.as_array())
+                    .is_some_and(|a| a.iter().any(type_is_byte_level))
+        }) || root.get("decoder").is_some_and(type_is_byte_level);
+
         // A BOS/EOS the tokenizer does not name falls back to the
         // conventional marker *by content* (SentencePiece `<s>`/`</s>`),
         // never to bare ids 1/2: those are ordinary pieces in byte-level
@@ -2090,13 +2121,21 @@ impl Tokenizer {
         // token below: a fallback marker is a plain vocab piece the
         // tokenizer never declared special, so a config that later drops
         // or replaces it leaves no stale control token behind.
+        // The fallback is for SentencePiece-style vocabs, where `<s>`/`</s>`
+        // are the reserved markers; in a byte-level BPE vocab such a piece
+        // is ordinary text (an HTML `</s>` close tag) and is never taken.
         let named = [bos_token_id, eos_token_id];
+        let fallback = |names: &[&str]| {
+            (!uses_byte_level)
+                .then(|| conventional_special(&token_to_id, names))
+                .flatten()
+        };
         let special_tokens = SpecialTokens {
             bos_token_id: bos_token_id
-                .or_else(|| conventional_special(&token_to_id, CONVENTIONAL_BOS))
+                .or_else(|| fallback(CONVENTIONAL_BOS))
                 .unwrap_or(NO_TOKEN),
             eos_token_id: eos_token_id
-                .or_else(|| conventional_special(&token_to_id, CONVENTIONAL_EOS))
+                .or_else(|| fallback(CONVENTIONAL_EOS))
                 .unwrap_or(NO_TOKEN),
             pad_token_id,
             unk_token_id,
@@ -2140,19 +2179,6 @@ impl Tokenizer {
                 token_types[id as usize] = TokenType::Byte;
             }
         }
-
-        // Detect GPT-2 byte-level BPE. The marker can live in the
-        // pre_tokenizer (GPT-2, LLaMA-3 style) OR only in the decoder
-        // (DeepSeek V2: pre_tokenizer is a Sequence of Splits, and the
-        // byte-level mapping is declared as {"decoder": {"type": "ByteLevel"}}).
-        let type_is_byte_level =
-            |v: &serde_json::Value| v.get("type").and_then(|t| t.as_str()) == Some("ByteLevel");
-        let uses_byte_level = root.get("pre_tokenizer").is_some_and(|v| {
-            type_is_byte_level(v)
-                || v.get("pretokenizers")
-                    .and_then(|arr| arr.as_array())
-                    .is_some_and(|a| a.iter().any(type_is_byte_level))
-        }) || root.get("decoder").is_some_and(type_is_byte_level);
 
         let (gpt2_unicode_to_byte, gpt2_byte_to_unicode) =
             if tokenizer_type == TokenizerType::BPE && uses_byte_level {
@@ -3111,6 +3137,12 @@ mod tests {
             drain_utf8_lossy_into(&mut pending, &mut out);
             Ok(out)
         };
+        // Extra end-of-generation ids are bounded by the vocab size, not the
+        // (empty for tiktoken) id-to-string table.
+        let mut with_extra = Tokenizer::from_tiktoken(dir.path().join("tiktoken.model")).unwrap();
+        with_extra.set_extra_eos_ids([5]);
+        assert_eq!(with_extra.extra_eos_ids(), &[5]);
+        assert!(with_extra.is_eos(5));
         for ids in [&[3u32, 4][..], &[3, 100, 4], &[5, 3, 100, 4, 5]] {
             assert_eq!(tok.decode(ids).unwrap(), stream(ids).unwrap(), "{ids:?}");
         }
@@ -3266,6 +3298,20 @@ mod tests {
         assert_eq!(tok.token_types[2], TokenType::Normal);
     }
 
+    /// In a byte-level BPE vocab a `</s>` piece is ordinary text (an HTML
+    /// close tag): it is never taken as a fallback EOS.
+    #[test]
+    fn byte_level_vocab_takes_no_conventional_fallback() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "</s>": 1, "<s>": 2}, "merges": []},
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "added_tokens": []
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.special_tokens.bos(), None);
+        assert_eq!(tok.special_tokens.eos(), None);
+    }
+
     /// `encode_plain` adds neither BOS nor the post-processor template, so
     /// separately encoded pieces concatenate cleanly.
     #[test]
@@ -3285,9 +3331,12 @@ mod tests {
             }
         }"#;
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
-        // add_special_tokens: the template supplies BOS/EOS, never doubled.
-        assert_eq!(tok.encode("a", true).unwrap(), vec![2, 0, 3]);
+        // `encode` never applies the template (a trailing EOS would end a
+        // generation prompt); `encode_with_template` is HF's
+        // add_special_tokens wrapping.
+        assert_eq!(tok.encode("a", true).unwrap(), vec![2, 0]);
         assert_eq!(tok.encode("a", false).unwrap(), vec![0]);
+        assert_eq!(tok.encode_with_template("a").unwrap(), vec![2, 0, 3]);
         assert_eq!(tok.encode_plain("a").unwrap(), vec![0]);
         assert_eq!(tok.encode_plain("ab").unwrap(), vec![0, 1]);
     }

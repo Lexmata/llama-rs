@@ -10,7 +10,9 @@ use indexmap::IndexMap;
 use super::JevError;
 use super::answer::build_answer;
 use super::head::DecisionHead;
-use super::prompt::{Kind, MAX_PROMPT_TOKENS, encode_prompt, render_question, render_state};
+use super::prompt::{
+    Kind, MAX_PROMPT_TOKENS, encode_prompt_with, encode_state, render_question, render_state,
+};
 use super::protocol::{SystemOneRequest, SystemOneResponse, Usage};
 use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
@@ -193,7 +195,7 @@ pub struct JevRuntime {
     tokenizer: Tokenizer,
     head: DecisionHead,
     model_id: String,
-    /// Forward passes that returned (`Ok` or `Err`) without panicking.
+    /// Forward passes that produced a hidden state.
     forward_passes: u64,
 }
 
@@ -629,7 +631,7 @@ impl JevRuntime {
         })
     }
 
-    /// Encoder forward passes that have returned without panicking. A
+    /// Encoder forward passes that have produced a hidden state. A
     /// caller recovering from a panic compares this before and after a
     /// request to learn whether the encoder has run cleanly since.
     pub fn forward_passes(&self) -> u64 {
@@ -655,7 +657,8 @@ impl JevRuntime {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<SystemOneResponse, JevError> {
         let start = Instant::now();
-        let state = render_state(req);
+        // The state does not depend on the question: tokenize it once.
+        let state = encode_state(&self.tokenizer, &render_state(req))?;
         let mut answers = IndexMap::with_capacity(req.questions.len());
         let mut input_tokens = 0u64;
         for (name, question) in &req.questions {
@@ -668,11 +671,12 @@ impl JevRuntime {
                 return Err(JevError::Cancelled);
             }
             let rq = render_question(question);
-            let tokens = encode_prompt(&self.tokenizer, name, &rq, &state)?;
+            let tokens = encode_prompt_with(&self.tokenizer, name, &rq, &state)?;
             input_tokens += tokens.len() as u64;
-            let hidden = self.encoder.last_hidden(&tokens);
+            // Count only a pass that produced a hidden state: an error may
+            // come from a check or reset before any layer ran.
+            let hidden = self.encoder.last_hidden(&tokens)?;
             self.forward_passes += 1;
-            let hidden = hidden?;
             let n_options = match rq.kind {
                 Kind::Noul => 2,
                 Kind::Score => MODEL_SCORE_LEVELS,

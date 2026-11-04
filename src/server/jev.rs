@@ -780,6 +780,19 @@ mod tests {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// An encoder call that errors (a check or reset before any layer ran)
+    /// is not a completed forward pass.
+    #[test]
+    fn a_failing_encoder_call_is_not_a_forward_pass() {
+        let mut rt = runtime_with(Box::new(Failing));
+        let req = crate::jev::protocol::parse_request(noul_body(1).as_bytes()).expect("request");
+        assert!(rt.decide_with_cancel(&req, &|| false).is_err());
+        assert_eq!(rt.forward_passes(), 0);
+        let mut rt = runtime_with(Box::new(Fixed));
+        rt.decide_with_cancel(&req, &|| false).expect("answer");
+        assert_eq!(rt.forward_passes(), 1);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn full_queue_is_503_overloaded() {
         let (encoder, h) = gate();
