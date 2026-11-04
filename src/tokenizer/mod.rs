@@ -1349,107 +1349,15 @@ impl Tokenizer {
         if let Some(ref tt) = self.tiktoken {
             return tt.decode(tokens);
         }
-        if let Some(ref u2b) = self.gpt2_unicode_to_byte {
-            return self.decode_gpt2(tokens, u2b);
-        }
-        self.decode_sentencepiece(tokens)
-    }
-
-    /// Decode for GPT-2 byte-level BPE tokenizers (Qwen, StarCoder, DeepSeek, etc.)
-    ///
-    /// Each character in a GPT-2 token string represents one byte via the byte_to_unicode
-    /// mapping. Decoding reverses the mapping to recover the raw byte sequence, then
-    /// interprets those bytes as UTF-8.
-    fn decode_gpt2(
-        &self,
-        tokens: &[u32],
-        unicode_to_byte: &HashMap<char, u8>,
-    ) -> TokenizerResult<String> {
-        let mut raw_bytes: Vec<u8> = Vec::new();
-
-        for &token_id in tokens {
-            if self.is_special_token(token_id) {
-                continue;
-            }
-
-            let token_str = self.id_to_token.get(token_id as usize).ok_or_else(|| {
-                TokenizerError::InvalidToken(format!("Unknown token ID: {}", token_id))
-            })?;
-
-            // Skip control tokens that render as literal text (e.g. <|im_end|>)
-            if self.get_token_type(token_id) == TokenType::Control {
-                continue;
-            }
-
-            // Handle <0x??> byte fallback tokens
-            if token_str.starts_with("<0x")
-                && token_str.ends_with('>')
-                && token_str.len() == 6
-                && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
-            {
-                raw_bytes.push(byte);
-                continue;
-            }
-
-            // Map each character through the GPT-2 unicode→byte table
-            for ch in token_str.chars() {
-                if let Some(&b) = unicode_to_byte.get(&ch) {
-                    raw_bytes.push(b);
-                } else {
-                    // Character not in the GPT-2 table — encode its UTF-8 bytes directly
-                    let mut buf = [0u8; 4];
-                    let encoded = ch.encode_utf8(&mut buf);
-                    raw_bytes.extend_from_slice(encoded.as_bytes());
-                }
-            }
-        }
-
-        Ok(String::from_utf8_lossy(&raw_bytes).into_owned())
-    }
-
-    /// Decode for SentencePiece-style tokenizers (LLaMA, etc.)
-    fn decode_sentencepiece(&self, tokens: &[u32]) -> TokenizerResult<String> {
+        // The streaming decoder folded over the tokens, then finished: one
+        // rule for byte fallback, special tokens and text boundaries, so a
+        // batch decode is exactly the concatenation a stream would produce.
+        let mut pending = Vec::new();
         let mut text = String::new();
-        let mut byte_buffer: Vec<u8> = Vec::new();
-
         for &token_id in tokens {
-            if self.is_special_token(token_id) {
-                continue;
-            }
-
-            if self.get_token_type(token_id) == TokenType::Control {
-                continue;
-            }
-
-            let token_str = self.id_to_token.get(token_id as usize).ok_or_else(|| {
-                TokenizerError::InvalidToken(format!("Unknown token ID: {}", token_id))
-            })?;
-
-            // Handle byte tokens — collect into buffer for proper UTF-8 decoding
-            if token_str.starts_with("<0x")
-                && token_str.ends_with('>')
-                && token_str.len() == 6
-                && let Ok(byte) = u8::from_str_radix(&token_str[3..5], 16)
-            {
-                byte_buffer.push(byte);
-                continue;
-            }
-
-            // Flush byte buffer before adding text
-            if !byte_buffer.is_empty() {
-                text.push_str(&String::from_utf8_lossy(&byte_buffer));
-                byte_buffer.clear();
-            }
-
-            // SentencePiece uses ▁ for leading spaces
-            text.push_str(&token_str.replace('▁', " "));
+            text.push_str(&self.decode_token_streaming(token_id, &mut pending)?);
         }
-
-        // Flush remaining bytes
-        if !byte_buffer.is_empty() {
-            text.push_str(&String::from_utf8_lossy(&byte_buffer));
-        }
-
+        text.push_str(&drain_utf8_lossy(&mut pending));
         Ok(text)
     }
 
@@ -1462,7 +1370,11 @@ impl Tokenizer {
     ///
     /// For GPT-2 byte-level tokenizers, multi-byte UTF-8 characters (like emoji)
     /// may be split across multiple tokens. This method accumulates raw bytes in
-    /// `pending` and only returns text once complete UTF-8 code points are formed.
+    /// `pending` and returns text once complete UTF-8 code points are formed.
+    /// A special/control token or a whole-text SentencePiece piece ends any
+    /// byte sequence before it, so unfinished bytes there come out as U+FFFD
+    /// (never after later text); invalid bytes become U+FFFD immediately.
+    /// Finish a stream by decoding what is left in `pending` lossily.
     pub fn decode_token_streaming(
         &self,
         token_id: u32,

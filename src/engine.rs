@@ -2462,11 +2462,38 @@ impl Engine {
         // model emitting a stop pattern under --mtp leaks chat scaffolding
         // that the plain path would have trimmed, breaking the
         // "token-identical to the plain path by design" property.
-        let decoded = self.tokenizer.decode(&generated[..end])?;
-        let trimmed = &decoded[..earliest_stop(&decoded, 0, self.chat_template.stop_patterns())
-            .unwrap_or(decoded.len())];
         // Match the plain path's trim (engine.rs returns output.trim()).
-        Ok(trimmed.trim().to_string())
+        Ok(self.render_reply(&generated[..end]).trim().to_string())
+    }
+
+    /// Render generated `tokens` exactly as the plain decode loop does:
+    /// streaming byte-safe decoding through a [`StopFilter`], ending at a
+    /// stop pattern or at an undecodable token (warned), with leftover bytes
+    /// finished at the end. The `--mtp`/`--dspark` paths use it so they print
+    /// what plain decoding would.
+    fn render_reply(&self, tokens: &[u32]) -> String {
+        let patterns = self.chat_template.stop_patterns();
+        let mut stop = StopFilter::default();
+        let mut pending = Vec::new();
+        let mut out = String::new();
+        for &token in tokens {
+            match self.tokenizer.decode_token_streaming(token, &mut pending) {
+                Ok(text) => {
+                    if stop.push_into(&text, patterns, &mut out) {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
+                    stop.abort();
+                    break;
+                }
+            }
+        }
+        if let Some(rest) = stop.finish(&mut pending, patterns) {
+            out.push_str(&rest);
+        }
+        out
     }
 
     /// Report a DSpark run's counters and decode its tokens. Same shared-
@@ -2492,10 +2519,7 @@ impl Engine {
             .iter()
             .position(|&t| t == eos)
             .unwrap_or(generated.len());
-        let decoded = self.tokenizer.decode(&generated[..end])?;
-        let trimmed = &decoded[..earliest_stop(&decoded, 0, self.chat_template.stop_patterns())
-            .unwrap_or(decoded.len())];
-        Ok(trimmed.trim().to_string())
+        Ok(self.render_reply(&generated[..end]).trim().to_string())
     }
 
     /// Create an [`InferenceContext`] for this engine's model, honouring the
@@ -3399,21 +3423,30 @@ impl StopFilter {
     /// Append `piece`; returns the text now safe to emit and whether a stop
     /// pattern ended the stream.
     fn push(&mut self, piece: &str, patterns: &[&str]) -> (String, bool) {
+        let mut out = String::new();
+        let stopped = self.push_into(piece, patterns, &mut out);
+        (out, stopped)
+    }
+
+    /// [`Self::push`] appending the releasable text to `out` in place (no
+    /// per-piece allocation on the non-stream paths); returns whether a stop
+    /// pattern ended the text.
+    fn push_into(&mut self, piece: &str, patterns: &[&str], out: &mut String) -> bool {
         // After a stop pattern or an error nothing more is released.
         if self.stopped {
-            return (String::new(), true);
+            return true;
         }
         let max_len = *self.max_len.get_or_insert_with(|| max_stop_len(patterns));
         let prev = self.text.len();
         self.text.push_str(piece);
         if let Some(idx) = earliest_stop_within(&self.text, prev, patterns, max_len) {
-            let out = self.text[self.emitted..idx.max(self.emitted)].to_string();
+            out.push_str(&self.text[self.emitted..idx.max(self.emitted)]);
             self.emitted = self.text.len();
             self.stopped = true;
-            return (out, true);
+            return true;
         }
         let safe = stop_safe_end(&self.text, patterns, max_len).max(self.emitted);
-        let out = self.text[self.emitted..safe].to_string();
+        out.push_str(&self.text[self.emitted..safe]);
         self.emitted = safe;
         // Keep only what a future match could still start in: the
         // unemitted tail plus `max_len - 1` bytes before it.
@@ -3426,7 +3459,7 @@ impl StopFilter {
             self.text.drain(..cut);
             self.emitted -= cut;
         }
-        (out, false)
+        false
     }
 
     /// End of a stream: leftover partial UTF-8 `pending` bytes (decoded
@@ -3726,13 +3759,13 @@ impl ChatEngine {
     pub fn chat_with_prefix(&mut self, message: &str, prefix: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
         let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
-        let mut response_text = prefix.to_string();
+        let mut response_text = String::new();
 
         // The prefix is appended to the formatted prompt so it becomes part
         // of the prefill.
         let Some(prefill_logits) = self.begin_turn(message, prefix, max_tokens)? else {
             self.is_first_turn = false;
-            return Ok(self.finish_turn(response_text));
+            return Ok(self.prefix_only_reply(prefix));
         };
         // The prompt (with any first-turn header) is committed and in the
         // context: even if a decode step fails below, the next turn must not
@@ -3741,7 +3774,7 @@ impl ChatEngine {
         if max_tokens == 0 {
             // The prompt is in the context; there is no budget for a reply
             // (as `chat_streaming` yields nothing).
-            return Ok(self.finish_turn(response_text));
+            return Ok(self.prefix_only_reply(prefix));
         }
         let mut logits = prefill_logits;
         let mut pending_bytes = Vec::new();
@@ -3749,6 +3782,15 @@ impl ChatEngine {
         // prefixes, leftover bytes and decode errors end every path alike.
         let mut stop = StopFilter::default();
         let patterns = self.engine.chat_template.stop_patterns();
+        // The prefix is the start of the reply: it goes through the filter
+        // too, so a stop pattern that begins in it and ends in generated text
+        // is caught (and one wholly inside it ends the turn at once).
+        if stop.push_into(prefix, patterns, &mut response_text) {
+            if let Some(rest) = stop.finish(&mut pending_bytes, patterns) {
+                response_text.push_str(&rest);
+            }
+            return Ok(self.finish_turn(response_text));
+        }
         for step in 0..max_tokens {
             if step > 0 {
                 let last_token = *self
@@ -3780,9 +3822,7 @@ impl ChatEngine {
                 }
             };
             self.conversation_tokens.push(next_token);
-            let (emit, stopped) = stop.push(&text, patterns);
-            response_text.push_str(&emit);
-            if stopped {
+            if stop.push_into(&text, patterns, &mut response_text) {
                 break;
             }
         }
@@ -3792,9 +3832,16 @@ impl ChatEngine {
         Ok(self.finish_turn(response_text))
     }
 
-    /// The one way a turn's reply leaves `chat_with_prefix`: cut at any stop
-    /// pattern (including one inside the prefix), trimmed.
-    fn finish_turn(&self, mut text: String) -> String {
+    /// How a generated reply leaves `chat_with_prefix`: the stop filter has
+    /// already cut it, so it is only trimmed.
+    fn finish_turn(&self, text: String) -> String {
+        text.trim().to_string()
+    }
+
+    /// The reply of a turn that generated nothing: the prefix, cut at any
+    /// stop pattern inside it, trimmed.
+    fn prefix_only_reply(&self, prefix: &str) -> String {
+        let mut text = prefix.to_string();
         self.strip_stop_pattern(&mut text);
         text.trim().to_string()
     }
