@@ -1528,22 +1528,32 @@ impl GrammarSampler {
     }
 
     /// Apply mask to logits (set blocked tokens to -inf)
-    pub fn apply_mask(&self, logits: &mut [f32]) {
+    /// Returns whether any token is still allowed (see
+    /// [`Self::apply_mask_into`]).
+    pub fn apply_mask(&self, logits: &mut [f32]) -> bool {
         let mut mask = Vec::new();
-        self.apply_mask_into(logits, &mut mask);
+        self.apply_mask_into(logits, &mut mask)
     }
 
     /// Apply the mask to `logits`, reusing `mask` as scratch so the hot decode
     /// loop does not allocate a fresh mask per token. Blocked tokens are set
     /// to -inf.
-    pub fn apply_mask_into(&self, logits: &mut [f32], mask: &mut Vec<bool>) {
+    ///
+    /// Returns whether any token in `logits` is still allowed. A grammar
+    /// state that blocks every token must stop generation: sampling a
+    /// fully masked row would pick a token the grammar forbids.
+    pub fn apply_mask_into(&self, logits: &mut [f32], mask: &mut Vec<bool>) -> bool {
         self.get_token_mask_into(mask);
 
-        for (i, &allowed) in mask.iter().enumerate() {
-            if !allowed && i < logits.len() {
-                logits[i] = f32::NEG_INFINITY;
+        let mut any_allowed = false;
+        for (i, logit) in logits.iter_mut().enumerate() {
+            if mask.get(i).copied().unwrap_or(true) {
+                any_allowed = true;
+            } else {
+                *logit = f32::NEG_INFINITY;
             }
         }
+        any_allowed
     }
 
     /// Record a generated token
@@ -1850,6 +1860,20 @@ mod tests {
         let mask = sampler.get_token_mask();
         assert!(mask[0], "`{{` must be allowed at the start");
         assert!(!mask[1], "a letter cannot start a JSON document");
+    }
+
+    /// A state that blocks every token reports it (`false`), so callers stop
+    /// instead of sampling a forbidden token from a fully masked row.
+    #[test]
+    fn apply_mask_reports_when_no_token_is_allowed() {
+        let sampler = GrammarSampler::json(vec!["x".to_string(), "y".to_string()]);
+        let mut logits = vec![1.0, 2.0];
+        assert!(!sampler.apply_mask(&mut logits));
+        assert!(logits.iter().all(|&l| l == f32::NEG_INFINITY));
+        let sampler = GrammarSampler::json(vec!["{".to_string(), "x".to_string()]);
+        let mut logits = vec![1.0, 2.0];
+        assert!(sampler.apply_mask(&mut logits));
+        assert_eq!(logits[1], f32::NEG_INFINITY);
     }
 
     #[test]

@@ -271,7 +271,10 @@ impl Sampler {
             self.count_token(token);
             return token as u32;
         }
-        // A row with no usable logit at all becomes uniform.
+        // A row with no usable logit at all (a degenerate model output, e.g.
+        // all NaN) becomes uniform. A grammar-masked row never gets here
+        // fully blocked: the grammar callers stop on an empty mask
+        // (`GrammarSampler::apply_mask_into` returns false).
         if probs.iter().all(|&l| l == f32::NEG_INFINITY) {
             probs.fill(0.0);
         }

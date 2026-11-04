@@ -567,6 +567,19 @@ impl Tokenizer {
 
         // Load special tokens
         let special_tokens = Self::load_special_tokens(gguf, &token_to_id, &token_types);
+        // A BOS/EOS the file types as an ordinary piece decodes as its text
+        // (see `plain_special_ids`). Without a token_type array the types
+        // are unknown, and the markers keep decoding as specials.
+        let plain_special_ids: Vec<u32> =
+            if gguf.data.metadata.contains_key("tokenizer.ggml.token_type") {
+                [special_tokens.bos(), special_tokens.eos()]
+                    .into_iter()
+                    .flatten()
+                    .filter(|&id| token_types.get(id as usize) == Some(&TokenType::Normal))
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
         let (gpt2_unicode_to_byte, gpt2_byte_to_unicode) = if uses_gpt2_bytes {
             let (u2b, b2u) = build_gpt2_mappings();
@@ -614,7 +627,7 @@ impl Tokenizer {
             wordpiece_prefix: "##".to_string(),
             control_token_strings,
             extra_eos_ids: Vec::new(),
-            plain_special_ids: Vec::new(),
+            plain_special_ids,
             has_explicit_bos,
             add_space_prefix,
             byte_level_pre: gguf
@@ -632,11 +645,20 @@ impl Tokenizer {
     }
 
     /// The BOS policy when the GGUF carries no explicit
-    /// `tokenizer.ggml.add_bos_token` key. A SentencePiece/WordPiece/tiktoken
-    /// model prepends BOS when it defines one; a byte-level BPE model does
-    /// not. The explicit key always wins over this fallback.
+    /// `tokenizer.ggml.add_bos_token` key. A post-processor template that
+    /// starts with the BOS (Llama-3's `<|begin_of_text|> $A`) prepends it;
+    /// otherwise a SentencePiece/WordPiece/tiktoken model prepends BOS when
+    /// it defines one and a byte-level BPE model does not. The explicit key
+    /// always wins over this fallback.
     pub fn default_add_bos(&self) -> bool {
-        self.has_explicit_bos && !self.is_byte_level_bpe()
+        let template_prepends_bos = match (&self.post_processor, self.special_tokens.bos()) {
+            (Some(PostProcessor::TemplateProcessing { single, .. }), Some(bos)) => matches!(
+                single.first(),
+                Some(TemplateElement::SpecialToken { token_id, .. }) if *token_id == bos
+            ),
+            _ => false,
+        };
+        template_prepends_bos || (self.has_explicit_bos && !self.is_byte_level_bpe())
     }
 
     /// Load tokens from GGUF
@@ -902,15 +924,41 @@ impl Tokenizer {
     /// the text (e.g. `[CLS] $A [SEP]` for BERT-style embedding models).
     /// Without a template this is `encode(text, true)`.
     pub fn encode_with_template(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+        if !self.has_post_processor_template() {
+            return self.encode(text, true);
+        }
+        let body = self.encode(text, false)?;
+        Ok(self.wrap_with_template(&body))
+    }
+
+    /// Special tokens the post-processor template adds around one sequence
+    /// (0 without a template).
+    pub fn template_overhead(&self) -> usize {
+        match self.post_processor {
+            Some(PostProcessor::TemplateProcessing { ref single, .. })
+                if self.tiktoken.is_none() =>
+            {
+                single
+                    .iter()
+                    .filter(|e| matches!(e, TemplateElement::SpecialToken { .. }))
+                    .count()
+            }
+            _ => 0,
+        }
+    }
+
+    /// Wrap already-encoded `body` in the post-processor template (`body`
+    /// unchanged without one), so a caller can truncate the body first and
+    /// keep the template's specials, as HuggingFace does.
+    pub fn wrap_with_template(&self, body: &[u32]) -> Vec<u32> {
         let single = match self.post_processor {
             Some(PostProcessor::TemplateProcessing { ref single, .. })
                 if self.tiktoken.is_none() =>
             {
                 single
             }
-            _ => return self.encode(text, true),
+            _ => return body.to_vec(),
         };
-        let body = self.encode(text, false)?;
         let mut processed = Vec::with_capacity(body.len() + single.len());
         for elem in single {
             match elem {
@@ -918,11 +966,11 @@ impl Tokenizer {
                     processed.push(*token_id);
                 }
                 TemplateElement::Sequence { .. } => {
-                    processed.extend(&body);
+                    processed.extend(body);
                 }
             }
         }
-        Ok(processed)
+        processed
     }
 
     /// Encode `text` as a continuation of earlier text: like
@@ -1624,7 +1672,7 @@ impl Tokenizer {
 
     /// Record `id` (just named BOS/EOS) as a plain special when it is an
     /// ordinary vocab piece.
-    fn note_plain_special(&mut self, id: u32) {
+    pub(crate) fn note_plain_special(&mut self, id: u32) {
         if self.get_token_type(id) == TokenType::Normal && !self.plain_special_ids.contains(&id) {
             self.plain_special_ids.push(id);
         }
@@ -2645,17 +2693,13 @@ impl Tokenizer {
             ));
         }
 
-        // A BOS found only by the `<s>` fallback is not prepended by
-        // default; writing its id below would make a reload treat it as
-        // explicit, so that one case pins the policy. Otherwise the key is
-        // left out and readers keep their own default (an explicit BOS id
-        // means "prepend").
-        if self.special_tokens.bos().is_some() && !self.has_explicit_bos {
-            kv.push((
-                "tokenizer.ggml.add_bos_token".to_string(),
-                MetadataValue::Bool(false),
-            ));
-        }
+        // The BOS policy is written explicitly (`default_add_bos`, which
+        // honours a template that prepends BOS), so every reader of the
+        // converted file prepends exactly when this tokenizer does.
+        kv.push((
+            "tokenizer.ggml.add_bos_token".to_string(),
+            MetadataValue::Bool(self.default_add_bos()),
+        ));
         // A token the model does not define is omitted, not written as an id.
         if let Some(bos) = self.special_tokens.bos() {
             kv.push((

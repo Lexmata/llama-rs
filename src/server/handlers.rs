@@ -480,7 +480,7 @@ pub async fn embeddings(
 
     for (i, text) in texts.iter().enumerate() {
         // The exact tokens embedded, so usage matches the work done.
-        let tokens = match EmbeddingExtractor::tokenize(&tokenizer, text) {
+        let tokens = match extractor.tokenize(&tokenizer, text) {
             Ok(t) => t,
             Err(e) => {
                 let error = ErrorResponse::new(
@@ -490,7 +490,7 @@ pub async fn embeddings(
                 return (StatusCode::BAD_REQUEST, Json(error)).into_response();
             }
         };
-        total_prompt_tokens += extractor.embedded_len(tokens.len());
+        total_prompt_tokens += tokens.len();
 
         // One sequence per text, released as soon as its embedding is out.
         let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
@@ -501,6 +501,14 @@ pub async fn embeddings(
                     embedding,
                     index: i,
                 });
+            }
+            // An input with no tokens is the client's mistake, not ours.
+            Err(crate::model::embeddings::EmbeddingError::EmptyInput) => {
+                let error = ErrorResponse::new(
+                    format!("input[{i}] tokenizes to no tokens; embeddings need non-empty input"),
+                    "invalid_request_error",
+                );
+                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
             }
             Err(e) => {
                 let error = ErrorResponse::new(format!("Embedding failed: {}", e), "server_error");
@@ -1155,7 +1163,9 @@ async fn generate_response(
         // Apply grammar constraint if active, otherwise sample directly.
         let next_token = if let Some(ref gs) = grammar_sampler {
             let mut logit_data = logits.as_f32()?.to_vec();
-            gs.apply_mask(&mut logit_data);
+            if !gs.apply_mask(&mut logit_data) {
+                return Err("the grammar admits no next token; generation cannot continue".into());
+            }
             let masked_logits =
                 crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
                     .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
@@ -1471,7 +1481,11 @@ async fn stream_chat_completion(
                 match logits.as_f32() {
                     Ok(ld) => {
                         let mut logit_data = ld.to_vec();
-                        gs.apply_mask(&mut logit_data);
+                        if !gs.apply_mask(&mut logit_data) {
+                            tracing::error!("the grammar admits no next token; ending the stream");
+                            finish_reason = "stop";
+                            break;
+                        }
                         match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
                         {
                             Ok(masked) => sampler.sample(&masked, &all_tokens),

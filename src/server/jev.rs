@@ -306,6 +306,22 @@ pub async fn load_jev_state(
     Ok(Arc::new(JevState::new(runtime, max_waiting)))
 }
 
+/// Resolve `config.host:config.port` to a socket address. Hostnames
+/// (`localhost`) and bare IPv6 literals (`::1`) are accepted. Callers
+/// resolve before the (minutes-long) model load, so a bad `--host` fails
+/// at once; the socket itself is bound only after the load, so no client
+/// connects to a half-ready server.
+pub async fn resolve_jev_addr(
+    config: &ServerConfig,
+) -> Result<SocketAddr, Box<dyn std::error::Error>> {
+    let host = config.host.trim_start_matches('[').trim_end_matches(']');
+    tokio::net::lookup_host((host, config.port))
+        .await
+        .map_err(|e| format!("cannot resolve --host {}:{}: {e}", config.host, config.port))?
+        .next()
+        .ok_or_else(|| format!("--host {} resolves to no address", config.host).into())
+}
+
 /// Bind `config.host:config.port` and serve `state` until the process ends.
 /// `on_listening` runs once the socket is bound.
 pub async fn serve_jev(
@@ -313,12 +329,22 @@ pub async fn serve_jev(
     config: &ServerConfig,
     on_listening: impl FnOnce(SocketAddr),
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let addr = resolve_jev_addr(config).await?;
+    serve_jev_at(state, addr, on_listening).await
+}
+
+/// Bind `addr` (from [`resolve_jev_addr`]) and serve `state` until the
+/// process ends. `on_listening` runs once the socket is bound.
+pub async fn serve_jev_at(
+    state: Arc<JevState>,
+    addr: SocketAddr,
+    on_listening: impl FnOnce(SocketAddr),
+) -> Result<(), Box<dyn std::error::Error>> {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
         .allow_headers(Any);
     let app = build_jev_router(state).layer(cors);
-    let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     tracing::info!("Jev server listening on http://{bound} (POST /v1/systemone)");
@@ -346,6 +372,8 @@ pub async fn run_jev_server(
     source: String,
     config: &ServerConfig,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // A bad --host fails before the load, not after it.
+    let addr = resolve_jev_addr(config).await?;
     tracing::info!("Loading Jev model from {source}");
     let start = Instant::now();
     let state = load_jev_state(source, jev_load_options(config), jev_queue_depth(config)).await?;
@@ -354,7 +382,7 @@ pub async fn run_jev_server(
         state.model_id,
         start.elapsed().as_secs_f64()
     );
-    serve_jev(state, config, |_| {}).await
+    serve_jev_at(state, addr, |_| {}).await
 }
 
 #[cfg(test)]
@@ -791,6 +819,33 @@ mod tests {
         let mut rt = runtime_with(Box::new(Fixed));
         rt.decide_with_cancel(&req, &|| false).expect("answer");
         assert_eq!(rt.forward_passes(), 1);
+    }
+
+    /// Hostnames and bare IPv6 literals resolve; garbage fails (callers do
+    /// this before the model load).
+    #[tokio::test]
+    async fn jev_host_resolves_hostnames_and_ipv6() {
+        let cfg = |host: &str| ServerConfig {
+            host: host.to_string(),
+            port: 8080,
+            ..ServerConfig::default()
+        };
+        assert!(
+            resolve_jev_addr(&cfg("localhost"))
+                .await
+                .unwrap()
+                .ip()
+                .is_loopback()
+        );
+        assert_eq!(
+            resolve_jev_addr(&cfg("::1")).await.unwrap(),
+            "[::1]:8080".parse::<SocketAddr>().unwrap()
+        );
+        assert_eq!(
+            resolve_jev_addr(&cfg("[::1]")).await.unwrap(),
+            "[::1]:8080".parse::<SocketAddr>().unwrap()
+        );
+        assert!(resolve_jev_addr(&cfg("not a host!")).await.is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

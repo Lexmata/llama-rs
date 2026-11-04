@@ -100,16 +100,22 @@ impl EmbeddingExtractor {
         }
     }
 
-    /// The tokens an embedding of `text` is computed from: the tokenizer's
-    /// own special-token template (BERT's `[CLS] $A [SEP]`, which CLS/mean
-    /// pooling is trained on), or the bare text without a template (no BOS).
-    /// Callers that report token usage count these.
-    pub fn tokenize(tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, EmbeddingError> {
-        if tokenizer.has_post_processor_template() {
-            Ok(tokenizer.encode_with_template(text)?)
-        } else {
-            Ok(tokenizer.encode(text, false)?)
+    /// The exact tokens an embedding of `text` is computed from: the bare
+    /// text (no BOS), truncated to `max_length`, then wrapped in the
+    /// tokenizer's special-token template if it has one (BERT's
+    /// `[CLS] $A [SEP]`, which CLS/mean pooling is trained on). The body is
+    /// truncated *before* wrapping, as HuggingFace does, so the template's
+    /// specials always survive. Callers that report token usage count these.
+    pub fn tokenize(&self, tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, EmbeddingError> {
+        let body = tokenizer.encode(text, false)?;
+        if !tokenizer.has_post_processor_template() {
+            return Ok(self.truncate_to(&body, self.config.max_length));
         }
+        let budget = self
+            .config
+            .max_length
+            .saturating_sub(tokenizer.template_overhead());
+        Ok(tokenizer.wrap_with_template(&self.truncate_to(&body, budget)))
     }
 
     /// Extract embedding for a single text
@@ -120,17 +126,12 @@ impl EmbeddingExtractor {
         ctx: &mut InferenceContext,
         text: &str,
     ) -> Result<Vec<f32>, EmbeddingError> {
-        let tokens = Self::tokenize(tokenizer, text)?;
+        let tokens = self.tokenize(tokenizer, text)?;
         self.embed_tokens(model, ctx, &tokens)
     }
 
-    /// How many of `n` input tokens are embedded (input over
-    /// `max_length` is truncated); usage reporting counts this.
-    pub fn embedded_len(&self, n: usize) -> usize {
-        n.min(self.config.max_length)
-    }
-
-    /// Embed already-tokenized input (see [`Self::tokenize`]).
+    /// Embed already-tokenized input (see [`Self::tokenize`]; input over
+    /// `max_length` is truncated here too).
     pub fn embed_tokens(
         &self,
         model: &dyn Model,
@@ -176,18 +177,23 @@ impl EmbeddingExtractor {
 
     /// Truncate tokens based on configuration
     fn truncate_tokens(&self, tokens: &[u32]) -> Vec<u32> {
-        if tokens.len() <= self.config.max_length {
+        self.truncate_to(tokens, self.config.max_length)
+    }
+
+    /// Truncate `tokens` to `max` with the configured strategy.
+    fn truncate_to(&self, tokens: &[u32], max: usize) -> Vec<u32> {
+        if tokens.len() <= max {
             return tokens.to_vec();
         }
 
         match self.config.truncation {
-            TruncationStrategy::Right => tokens[..self.config.max_length].to_vec(),
-            TruncationStrategy::Left => tokens[tokens.len() - self.config.max_length..].to_vec(),
+            TruncationStrategy::Right => tokens[..max].to_vec(),
+            TruncationStrategy::Left => tokens[tokens.len() - max..].to_vec(),
             TruncationStrategy::Middle => {
-                // Head and tail together are exactly `max_length` (an odd
-                // length keeps one more tail token).
-                let head = self.config.max_length / 2;
-                let tail = self.config.max_length - head;
+                // Head and tail together are exactly `max` (an odd length
+                // keeps one more tail token).
+                let head = max / 2;
+                let tail = max - head;
                 let mut truncated = tokens[..head].to_vec();
                 truncated.extend_from_slice(&tokens[tokens.len() - tail..]);
                 truncated
@@ -377,8 +383,47 @@ pub fn find_nearest(query: &[f32], embeddings: &[Vec<f32>], k: usize) -> Vec<(us
 mod tests {
     use super::*;
 
-    /// Truncation keeps exactly `max_length` tokens for every strategy, the
-    /// count `embedded_len` reports as usage.
+    /// A long input is truncated *before* the template wraps it, so `[CLS]`
+    /// and `[SEP]` survive for every strategy.
+    #[test]
+    fn template_specials_survive_truncation() {
+        let json = r#"{
+            "model": {"type": "WordLevel", "vocab": {"[CLS]": 0, "[SEP]": 1, "a": 2, "[UNK]": 3}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [
+                {"id": 0, "content": "[CLS]", "special": true},
+                {"id": 1, "content": "[SEP]", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.template_overhead(), 2);
+        let text = vec!["a"; 20].join(" ");
+        for truncation in [
+            TruncationStrategy::Right,
+            TruncationStrategy::Left,
+            TruncationStrategy::Middle,
+        ] {
+            let config = EmbeddingConfig {
+                max_length: 6,
+                truncation,
+                ..Default::default()
+            };
+            let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
+            let ids = ex.tokenize(&tok, &text).unwrap();
+            assert_eq!(ids.len(), 6);
+            assert_eq!(ids.first(), Some(&0), "[CLS] kept");
+            assert_eq!(ids.last(), Some(&1), "[SEP] kept");
+        }
+    }
+
+    /// Truncation keeps exactly `max_length` tokens for every strategy.
     #[test]
     fn truncation_keeps_exactly_max_length() {
         for truncation in [
@@ -394,8 +439,7 @@ mod tests {
             let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
             let tokens: Vec<u32> = (0..12).collect();
             assert_eq!(ex.truncate_tokens(&tokens).len(), 5);
-            assert_eq!(ex.embedded_len(tokens.len()), 5);
-            assert_eq!(ex.embedded_len(3), 3);
+            assert_eq!(ex.truncate_tokens(&tokens[..3]).len(), 3);
         }
     }
 

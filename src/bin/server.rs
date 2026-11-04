@@ -438,7 +438,7 @@ struct JevRunOptions<'a> {
 /// multi-minute first start is visible at the default log level.
 #[allow(clippy::field_reassign_with_default)]
 fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
-    use llama_rs::server::jev::{jev_load_options, load_jev_state, serve_jev};
+    use llama_rs::server::jev::{jev_load_options, load_jev_state, resolve_jev_addr, serve_jev_at};
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -467,13 +467,15 @@ fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     );
     let start = std::time::Instant::now();
     rt.block_on(async {
+        // Resolve --host before the (long) load so a typo fails at once.
+        let addr = resolve_jev_addr(&server_config).await?;
         let state = load_jev_state(o.source, opts, o.max_waiting).await?;
         eprintln!(
             "Jev: model {} loaded in {:.1}s",
             state.model_id,
             start.elapsed().as_secs_f64()
         );
-        serve_jev(state, &server_config, |addr| {
+        serve_jev_at(state, addr, |addr| {
             eprintln!(
                 "Jev: listening on http://{addr} (POST /v1/systemone, GET /health; \
                  up to {} queued requests)",

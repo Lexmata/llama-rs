@@ -3070,7 +3070,11 @@ impl Engine {
             let data = logits
                 .as_f32_mut()
                 .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
-            gs.apply_mask_into(data, mask_scratch);
+            if !gs.apply_mask_into(data, mask_scratch) {
+                return Err(EngineError::Other(
+                    "the grammar admits no next token; generation cannot continue".into(),
+                ));
+            }
         }
         let next_token = sampler.sample(&logits, tokens);
 
@@ -3478,6 +3482,8 @@ fn apply_generation_eos(tokenizer: &mut Tokenizer, eos: &serde_json::Value) {
         _ => first,
     };
     tokenizer.special_tokens.eos_token_id = primary;
+    // An ordinary piece made EOS keeps decoding as its text.
+    tokenizer.note_plain_special(primary);
     let extra: Vec<u32> = ids
         .iter()
         .copied()
@@ -5914,22 +5920,16 @@ mod tests {
     /// The reserved JSON marker selects the structural-JSON grammar rather
     /// than failing to parse as GBNF. The fixture's vocabulary is all
     /// `<tokN>` strings, none of which can begin a JSON document, so under the
-    /// grammar every token is masked and the run cannot equal the unconstrained
-    /// greedy run. This is the grammar the direct OpenAI tools path and the
-    /// cluster gateway both use.
+    /// grammar every token is masked: the run must stop with the
+    /// grammar-exhausted error (never sample a forbidden token), which only
+    /// the JSON grammar reaches — a GBNF parse of the marker would fail
+    /// before generating. This is the grammar the direct OpenAI tools path
+    /// and the cluster gateway both use.
     #[test]
     fn generate_ids_honors_the_json_grammar_sentinel() {
         let (_dir, engine) = tiny_qwen4exp_engine();
-        let mut plain = Vec::new();
-        engine
-            .generate_ids(&[1, 2, 3], SamplingParams::greedy(4), |id| {
-                plain.push(id);
-                true
-            })
-            .unwrap();
-
         let mut constrained = Vec::new();
-        let reason = engine
+        let err = engine
             .generate_ids(
                 &[1, 2, 3],
                 SamplingParams {
@@ -5941,18 +5941,12 @@ mod tests {
                     true
                 },
             )
-            .expect("the JSON marker must be recognized, not parsed as GBNF");
-        assert_ne!(
-            constrained, plain,
-            "the JSON grammar must change the sampled ids"
-        );
+            .expect_err("no fixture token can start JSON");
         assert!(
-            matches!(
-                reason,
-                StopReason::GrammarComplete | StopReason::MaxTokens | StopReason::EndOfSequence
-            ),
-            "the JSON path must not report an unrelated stop reason: {reason:?}"
+            err.to_string().contains("grammar admits no next token"),
+            "the JSON marker must be recognized, not parsed as GBNF: {err}"
         );
+        assert!(constrained.is_empty(), "no forbidden token may be emitted");
     }
 
     /// `stop_token_ids` ends generation without emitting the stop id, the
