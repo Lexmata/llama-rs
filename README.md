@@ -468,6 +468,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **KnowledgeBase**: High-level API for document ingestion, chunking, and retrieve-and-generate
 - **Configuration**: TOML files with environment variable overrides
 
+### Server knowledge bases
+
+`llama-rs-server --rag-config rag.toml` serves the knowledge bases the file declares, each isolated in its own table of the same database (`<embeddings.table_name>_<id>`), so documents ingested into one are never returned by another:
+
+```toml
+knowledge_bases = ["hr", "public"]   # before any [section]
+
+[database]
+connection_string = "postgres://user:pass@localhost:5432/mydb"
+```
+
+Ids are lowercase letters, digits and `_`, declared once each; a bad list stops the server at startup. With none declared there is one knowledge base, `default`. Missing tables are created at startup (a database that is down then is logged, and an ingest creates its table later). Every `/v1/rag` route that takes a knowledge-base id answers `404` for an undeclared one; clients cannot create knowledge bases, and adding or removing one is a config edit and a restart. A `DELETE` clears that knowledge base's documents and leaves it declared.
+
 ### CLI
 
 ```bash

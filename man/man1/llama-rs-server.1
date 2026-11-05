@@ -219,7 +219,12 @@ List available models.
 .B GET /health
 Health check endpoint.
 .PP
-When RAG is enabled, additional endpoints are available under \fB/v1/rag/\fR:
+When RAG is enabled, additional endpoints are available under \fB/v1/rag/\fR.
+The server serves the knowledge bases the \fB--rag-config\fR file declares
+(\fBknowledge_bases = ["hr", "public"]\fR; none declared means one,
+\fBdefault\fR), each in its own table \fItable_name\fR_\fIid\fR of the same
+database, created at startup if missing. An undeclared knowledge-base id is
+answered with 404; a DELETE clears that knowledge base's documents.
 .TP
 .B POST /v1/rag/retrieve
 Retrieve relevant documents for a query.

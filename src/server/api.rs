@@ -54,6 +54,12 @@ pub struct ServerConfig {
     pub jev_max_queue_depth: Option<usize>,
     #[cfg(feature = "rag")]
     pub rag_database_url: Option<String>,
+    /// The RAG settings from a `--rag-config` (or discovered) file: its
+    /// declared knowledge bases and table settings. The connection string
+    /// is always `rag_database_url`'s; `None` means the defaults (one
+    /// knowledge base, [`crate::rag::DEFAULT_KNOWLEDGE_BASE`]).
+    #[cfg(feature = "rag")]
+    pub rag_config: Option<crate::rag::RagConfig>,
 }
 
 impl Default for ServerConfig {
@@ -75,6 +81,8 @@ impl Default for ServerConfig {
             jev_max_queue_depth: None,
             #[cfg(feature = "rag")]
             rag_database_url: None,
+            #[cfg(feature = "rag")]
+            rag_config: None,
         }
     }
 }
@@ -507,8 +515,18 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 
         tracing::info!("RAG enabled with database connection");
 
-        let rag_config = RagConfig::new(db_url);
+        // The file's settings (declared knowledge bases, table settings) with
+        // the resolved connection string.
+        let mut rag_config = config
+            .rag_config
+            .clone()
+            .unwrap_or_else(|| RagConfig::new(""));
+        rag_config.database.connection_string = db_url.clone();
         let rag_state = Arc::new(RagState::new(rag_config));
+        // Each declared knowledge base's own table, created if missing. A
+        // store that is down now is not fatal: the RAG routes answer 500
+        // until it is reachable (and the tables exist).
+        rag_state.ensure_tables().await;
 
         let rag_routes = Router::new()
             .route("/knowledgebases", post(handlers::list_knowledge_bases))

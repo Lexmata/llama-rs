@@ -260,7 +260,7 @@ fn main() {
 
     // Determine RAG database URL: flag > --rag-config file > TOML > discovered RagConfig
     #[cfg(feature = "rag")]
-    let rag_database_url = {
+    let (rag_database_url, rag_config) = {
         if cli.rag_database_url.is_some() {
             // The value may also arrive via RAG_DATABASE_URL (clap's env
             // fallback); only warn when it was really passed as an argument
@@ -276,9 +276,9 @@ fn main() {
 
         // An explicit --rag-config that fails to load is fatal — silently
         // degrading to a lower-precedence source would hide a broken setup.
-        let rag_config_url = match &cli.rag_config {
+        let rag_file = match &cli.rag_config {
             Some(config_path) => match llama_rs::rag::RagConfig::load(Some(config_path)) {
-                Ok(config) => Some(config.connection_string().to_string()),
+                Ok(config) => Some(config),
                 Err(e) => {
                     tracing::error!("Error loading RAG config from {config_path}: {e}");
                     std::process::exit(1);
@@ -286,6 +286,9 @@ fn main() {
             },
             None => None,
         };
+        let rag_config_url = rag_file
+            .as_ref()
+            .map(|config| config.connection_string().to_string());
 
         // Only probe for a discovered RagConfig when no higher-precedence
         // source exists, so a broken CWD file can't warn on unrelated runs.
@@ -294,9 +297,7 @@ fn main() {
             && cfg.server.rag_database_url.is_none()
         {
             match llama_rs::rag::RagConfig::load(None::<&str>) {
-                Ok(config) if !config.connection_string().is_empty() => {
-                    Some(config.connection_string().to_string())
-                }
+                Ok(config) if !config.connection_string().is_empty() => Some(config),
                 Ok(_) => None,
                 Err(e) => {
                     tracing::warn!("ignoring discovered RAG config: {e}");
@@ -306,13 +307,20 @@ fn main() {
         } else {
             None
         };
+        let discovered_url = discovered
+            .as_ref()
+            .map(|config| config.connection_string().to_string());
 
-        resolve_rag_url(
+        let url = resolve_rag_url(
             cli.rag_database_url,
             rag_config_url,
             cfg.server.rag_database_url.clone(),
-            discovered,
-        )
+            discovered_url,
+        );
+        // The settings (declared knowledge bases, tables) come from the
+        // explicit file, else a discovered one; the URL from the precedence
+        // chain above.
+        (url, rag_file.or(discovered))
     };
 
     let cluster = resolve_distributed_cluster(cli.dist.distributed.clone(), &cfg);
@@ -396,6 +404,8 @@ fn main() {
         cfg: &cfg,
         #[cfg(feature = "rag")]
         rag_database_url,
+        #[cfg(feature = "rag")]
+        rag_config,
     }) {
         tracing::error!("{e}");
         let mut src = e.source();
@@ -520,6 +530,9 @@ struct RunOptions<'a> {
     cfg: &'a Config,
     #[cfg(feature = "rag")]
     rag_database_url: Option<String>,
+    /// The RAG file's settings (knowledge bases, tables), if one was read.
+    #[cfg(feature = "rag")]
+    rag_config: Option<llama_rs::rag::RagConfig>,
 }
 
 // `ServerConfig` is `#[non_exhaustive]` and lives in another crate, so
@@ -540,6 +553,8 @@ fn run(opts: RunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
         cfg,
         #[cfg(feature = "rag")]
         rag_database_url,
+        #[cfg(feature = "rag")]
+        rag_config,
     } = opts;
 
     let distributed = match cluster {
@@ -591,6 +606,7 @@ fn run(opts: RunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "rag")]
     {
         server_config.rag_database_url = rag_database_url;
+        server_config.rag_config = rag_config;
     }
 
     rt.block_on(async { llama_rs::server::run_server(server_config).await })

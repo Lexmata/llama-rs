@@ -9,12 +9,19 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// The knowledge base a server serves when its config declares none.
+pub const DEFAULT_KNOWLEDGE_BASE: &str = "default";
+
 /// Configuration for RAG/pgvector connection
 ///
 /// # Example TOML Configuration
 ///
 /// ```toml
 /// # rag.toml
+/// # The server's knowledge bases, each in its own table
+/// # (`<embeddings.table_name>_<id>`); omitted, a single one named `default`.
+/// knowledge_bases = ["hr", "public"]
+///
 /// [database]
 /// connection_string = "postgres://user:pass@localhost:5432/mydb"
 /// pool_size = 10
@@ -32,6 +39,14 @@ use std::path::Path;
 #[serde(default)]
 #[derive(Default)]
 pub struct RagConfig {
+    /// The server's knowledge bases, declared by id ahead of time: each is
+    /// isolated in its own table, `<embeddings.table_name>_<id>`, in the
+    /// same database with the same settings. Empty means one knowledge base,
+    /// [`DEFAULT_KNOWLEDGE_BASE`]. Ids are lowercase letters, digits and
+    /// `_` (see [`Self::validate_knowledge_bases`]).
+    #[serde(default)]
+    pub knowledge_bases: Vec<String>,
+
     /// Database configuration
     #[serde(default)]
     pub database: DatabaseConfig,
@@ -356,8 +371,64 @@ impl RagConfig {
             super::RagError::ConfigError(format!("Failed to read config file: {}", e))
         })?;
 
-        toml::from_str(&content)
-            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))
+        let config: Self = toml::from_str(&content)
+            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
+        config.validate_knowledge_bases()?;
+        Ok(config)
+    }
+
+    /// The declared knowledge-base ids, in order, or the single
+    /// [`DEFAULT_KNOWLEDGE_BASE`] when none are declared.
+    pub fn knowledge_base_ids(&self) -> Vec<String> {
+        if self.knowledge_bases.is_empty() {
+            vec![DEFAULT_KNOWLEDGE_BASE.to_string()]
+        } else {
+            self.knowledge_bases.clone()
+        }
+    }
+
+    /// The store configuration of knowledge base `id`: these settings with
+    /// its own table, `<embeddings.table_name>_<id>`, so no two knowledge
+    /// bases ever share one.
+    pub fn for_knowledge_base(&self, id: &str) -> Self {
+        let mut config = self.clone();
+        config.embeddings.table_name = format!("{}_{id}", self.embeddings.table_name);
+        config
+    }
+
+    /// Refuse knowledge-base ids that cannot name a table safely: each must
+    /// be non-empty lowercase ASCII letters, digits and `_` (it is spliced
+    /// into SQL as part of an identifier), unique, and short enough that
+    /// `<table_name>_<id>` (with its index-name suffixes) fits Postgres's
+    /// 63-byte identifier limit.
+    pub fn validate_knowledge_bases(&self) -> Result<(), super::RagError> {
+        let mut seen = std::collections::HashSet::new();
+        for id in &self.knowledge_bases {
+            if id.is_empty()
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(super::RagError::ConfigError(format!(
+                    "knowledge base id {id:?} must be lowercase letters, digits and _"
+                )));
+            }
+            if !seen.insert(id.as_str()) {
+                return Err(super::RagError::ConfigError(format!(
+                    "knowledge base id {id:?} is declared twice"
+                )));
+            }
+            // `<table>_<id>` plus the longest index suffix
+            // (`_content_tsv_idx`, 16 bytes).
+            let longest = self.embeddings.table_name.len() + 1 + id.len() + 16;
+            if longest > 63 {
+                return Err(super::RagError::ConfigError(format!(
+                    "knowledge base id {id:?} makes a table or index name longer than \
+                     Postgres's 63 bytes; shorten it or embeddings.table_name"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Load configuration from environment variables
@@ -729,6 +800,53 @@ text_search_language = "english"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Declared knowledge-base ids map to their own tables, and only ids
+    /// that can safely name one are accepted.
+    #[test]
+    fn knowledge_bases_get_their_own_tables_and_valid_ids() {
+        let mut config = RagConfig::default();
+        assert_eq!(
+            config.knowledge_base_ids(),
+            vec![DEFAULT_KNOWLEDGE_BASE.to_string()]
+        );
+        config.knowledge_bases = vec!["hr".into(), "public_2".into()];
+        assert!(config.validate_knowledge_bases().is_ok());
+        assert_eq!(
+            config.for_knowledge_base("hr").table_name(),
+            "embeddings_hr"
+        );
+        assert_eq!(
+            config.table_name(),
+            "embeddings",
+            "the base config is unchanged"
+        );
+        for bad in [
+            vec!["HR".to_string()],
+            vec!["a-b".to_string()],
+            vec![String::new()],
+            vec!["x; drop table y".to_string()],
+            vec!["hr".to_string(), "hr".to_string()],
+            vec!["k".repeat(50)],
+        ] {
+            config.knowledge_bases = bad.clone();
+            assert!(config.validate_knowledge_bases().is_err(), "{bad:?}");
+        }
+    }
+
+    /// A config file's knowledge-base list is validated when it loads.
+    #[test]
+    fn a_bad_knowledge_base_list_fails_the_file_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rag.toml");
+        std::fs::write(&path, "knowledge_bases = [\"ok\", \"Not-OK\"]\n").unwrap();
+        assert!(RagConfig::from_file(&path).is_err());
+        std::fs::write(&path, "knowledge_bases = [\"hr\"]\n").unwrap();
+        assert_eq!(
+            RagConfig::from_file(&path).unwrap().knowledge_bases,
+            vec!["hr".to_string()]
+        );
+    }
 
     #[test]
     fn test_index_type_default_is_hnsw() {

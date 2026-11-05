@@ -2299,22 +2299,54 @@ pub struct RagState {
 
 #[cfg(feature = "rag")]
 impl RagState {
-    /// The server's one knowledge base -- its configured store table, the
-    /// only storage there is -- registered under the table's name. Every
-    /// route resolves an id through [`Self::knowledge_base`]: an id that is
-    /// not registered is a 404, never a fallback onto this same table
-    /// (which made a `DELETE` of any id wipe it, and let "different"
-    /// knowledge bases read each other's documents).
+    /// The knowledge bases `rag_config` declares (or the single
+    /// [`crate::rag::DEFAULT_KNOWLEDGE_BASE`]), each registered under its id
+    /// with its own table (`RagConfig::for_knowledge_base`): documents
+    /// ingested into one are never seen by another. Every route resolves an
+    /// id through [`Self::knowledge_base`]; an undeclared id is a 404, never
+    /// a fallback onto some shared table.
     pub fn new(rag_config: crate::rag::RagConfig) -> Self {
-        let id = rag_config.table_name().to_string();
-        let default_kb = crate::rag::KnowledgeBaseConfig {
-            name: id.clone(),
-            storage: rag_config.clone(),
-            ..Default::default()
-        };
+        let knowledge_bases = rag_config
+            .knowledge_base_ids()
+            .into_iter()
+            .map(|id| {
+                let kb = crate::rag::KnowledgeBaseConfig {
+                    name: id.clone(),
+                    storage: rag_config.for_knowledge_base(&id),
+                    ..Default::default()
+                };
+                (id, kb)
+            })
+            .collect();
         Self {
-            knowledge_bases: tokio::sync::RwLock::new(HashMap::from([(id, default_kb)])),
+            knowledge_bases: tokio::sync::RwLock::new(knowledge_bases),
             rag_config,
+        }
+    }
+
+    /// Create every registered knowledge base's table that does not exist
+    /// yet (startup). A store that cannot be reached is logged, not fatal:
+    /// the RAG routes then answer 500 until it can be.
+    pub async fn ensure_tables(&self) {
+        let kbs: Vec<_> = self
+            .knowledge_bases
+            .read()
+            .await
+            .values()
+            .cloned()
+            .collect();
+        for kb in kbs {
+            match crate::rag::KnowledgeBase::create(kb.clone()).await {
+                Ok(_) => tracing::info!(
+                    knowledge_base = %kb.name,
+                    table = kb.storage.table_name(),
+                    "RAG knowledge base ready"
+                ),
+                Err(e) => tracing::warn!(
+                    knowledge_base = %kb.name,
+                    "could not create the knowledge base's table yet: {e}"
+                ),
+            }
         }
     }
 
@@ -2574,7 +2606,9 @@ pub async fn ingest(
         Err(not_found) => return not_found,
     };
 
-    let kb = match KnowledgeBase::connect(kb_config).await {
+    // Ingest creates the knowledge base's table if it is missing (a store
+    // that was down at startup), so the first ingest after an outage works.
+    let kb = match KnowledgeBase::create(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
             return fault_response(
@@ -3549,17 +3583,29 @@ pub(in crate::server) mod tests {
         assert_eq!(state.request_queue.queued_count(), 0);
     }
 
-    /// The server's one knowledge base is registered under its table name;
-    /// any other id is a 404, never a fallback onto that table.
+    /// Each declared knowledge base is registered with its own table; an
+    /// undeclared id is a 404; with none declared there is one, `default`.
     #[cfg(feature = "rag")]
     #[tokio::test]
-    async fn rag_state_resolves_only_the_registered_knowledge_base() {
-        let config = crate::rag::RagConfig::default();
-        let table = config.table_name().to_string();
+    async fn rag_state_isolates_each_declared_knowledge_base() {
+        let config = crate::rag::RagConfig {
+            knowledge_bases: vec!["hr".to_string(), "public".to_string()],
+            ..Default::default()
+        };
         let rag = RagState::new(config);
-        assert_eq!(rag.knowledge_base(&table).await.unwrap().name, table);
-        let missing = rag.knowledge_base("typo").await.err().expect("unknown id");
+        let hr = rag.knowledge_base("hr").await.unwrap();
+        let public = rag.knowledge_base("public").await.unwrap();
+        assert_eq!(hr.storage.table_name(), "embeddings_hr");
+        assert_eq!(public.storage.table_name(), "embeddings_public");
+        let missing = rag.knowledge_base("typo").await.expect_err("unknown id");
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let single = RagState::new(crate::rag::RagConfig::default());
+        let default = single
+            .knowledge_base(crate::rag::DEFAULT_KNOWLEDGE_BASE)
+            .await
+            .unwrap();
+        assert_eq!(default.storage.table_name(), "embeddings_default");
     }
 
     /// An empty batch is refused with a 400 before admission.

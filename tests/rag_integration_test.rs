@@ -1148,3 +1148,62 @@ async fn test_delete_nonexistent() {
 
     drop_table(&store, table).await;
 }
+
+// =============================================================================
+// Knowledge-base isolation
+// =============================================================================
+
+/// Two declared knowledge bases live in separate tables: a document
+/// ingested into one is never returned by a search of the other, and
+/// clearing one leaves the other intact.
+#[tokio::test]
+async fn test_knowledge_bases_are_isolated() {
+    let base = RagConfig {
+        knowledge_bases: vec!["iso_hr".into(), "iso_public".into()],
+        ..test_config("kb")
+    };
+    base.validate_knowledge_bases().expect("valid ids");
+    let hr_config = base.for_knowledge_base("iso_hr");
+    let public_config = base.for_knowledge_base("iso_public");
+    assert_ne!(hr_config.table_name(), public_config.table_name());
+    drop_table_direct(hr_config.table_name()).await;
+    drop_table_direct(public_config.table_name()).await;
+
+    let hr = RagStore::connect(hr_config.clone())
+        .await
+        .expect("connect hr");
+    hr.create_table().await.expect("create hr");
+    let public = RagStore::connect(public_config.clone())
+        .await
+        .expect("connect public");
+    public.create_table().await.expect("create public");
+
+    hr.insert(make_doc("salary bands", 7, None))
+        .await
+        .expect("insert hr");
+    public
+        .insert(make_doc("office hours", 9, None))
+        .await
+        .expect("insert public");
+
+    let from_public = public
+        .search(&make_embedding(7), Some(100))
+        .await
+        .expect("search");
+    assert!(
+        from_public.iter().all(|d| d.content != "salary bands"),
+        "an hr document leaked into the public knowledge base"
+    );
+    assert_eq!(hr.count().await.expect("count hr"), 1);
+
+    hr.clear().await.expect("clear hr");
+    assert_eq!(hr.count().await.expect("count hr"), 0);
+    assert_eq!(
+        public.count().await.expect("count public"),
+        1,
+        "clearing hr left public intact"
+    );
+
+    drop_table_direct(hr_config.table_name()).await;
+    drop_table_direct(public_config.table_name()).await;
+}
