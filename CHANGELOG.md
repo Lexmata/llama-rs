@@ -86,6 +86,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/retrieveAndGenerate` checks its sampling values before connecting to the store or retrieving, maps generation errors as the chat paths do (a refused prompt is a 400), and every RAG handler answers store failures with a fixed message (the detail is logged).
 - The cluster gateway checks sampling values before rendering or tokenizing the prompt; the `invalid_sampling` client message no longer restates the ranges, which live only in `sampling::validate_sampling`.
 - `/v1/messages` applies the shared sampling rules once (naming the rule broken), then its own stricter temperature bound.
+- RAG knowledge-base lookup and delete report a store connection failure as a 500 (not a 404), and delete drops a knowledge base's registry entry only once the store has deleted it; store faults are logged at error level, client-side 4xx ones at debug.
+- The Jev server sends no CORS headers and refuses any request carrying an `Origin` header (403 `permission_error`), so a web page in the operator's browser can neither read answers nor occupy the inference slot.
+- README and man page: the Jev body limit is 4 MiB, unknown fields are refused, line-break folding covers choice option names and descriptions, the RAM pre-check runs on Linux and Windows, and `/health` clears once a later request's encoder pass completes.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

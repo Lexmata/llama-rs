@@ -1692,7 +1692,13 @@ fn fault_response(
     error_type: &'static str,
     detail: &dyn std::fmt::Display,
 ) -> Response {
-    tracing::error!("{message}: {detail}");
+    // Logged at the level the status calls for: a server fault is an error,
+    // a client's own mistake only a debug record.
+    if status.is_server_error() {
+        tracing::error!("{message}: {detail}");
+    } else {
+        tracing::debug!("{message}: {detail}");
+    }
     let error = ErrorResponse::new(message, error_type);
     (status, Json(error)).into_response()
 }
@@ -2416,27 +2422,16 @@ pub async fn retrieve_and_generate(
 
     // The sampling values come from the request alone: checked first, so a
     // request refused for them never connects to the store or retrieves.
-    let (temperature, top_p, max_tokens) = if let Some(ref gen_config) = request
+    // The request's text inference settings, or the one set of defaults
+    // when any level of the configuration is absent.
+    let (temperature, top_p, max_tokens) = request
         .retrieve_and_generate_configuration
         .knowledge_base_configuration
         .generation_configuration
-    {
-        if let Some(ref inf_config) = gen_config.inference_config {
-            if let Some(ref text_config) = inf_config.text_inference_config {
-                (
-                    text_config.temperature,
-                    text_config.top_p,
-                    text_config.max_tokens,
-                )
-            } else {
-                (0.7, 0.9, 256)
-            }
-        } else {
-            (0.7, 0.9, 256)
-        }
-    } else {
-        (0.7, 0.9, 256)
-    };
+        .as_ref()
+        .and_then(|g| g.inference_config.as_ref())
+        .and_then(|i| i.text_inference_config.as_ref())
+        .map_or((0.7, 0.9, 256), |t| (t.temperature, t.top_p, t.max_tokens));
     if let Some(refusal) = invalid_sampling(temperature, top_p, 0.0, 0.0) {
         return refusal;
     }
@@ -2701,10 +2696,13 @@ pub async fn get_knowledge_base(
                 &e,
             ),
         },
+        // A failed connect is the store's outage (unreachable, credentials,
+        // pool), never a missing knowledge base: a 500, as on every other
+        // RAG route.
         Err(e) => fault_response(
-            StatusCode::NOT_FOUND,
-            "knowledge base not found",
-            "not_found",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to connect to the knowledge base",
+            "knowledge_base_error",
             &e,
         ),
     }
@@ -2717,22 +2715,31 @@ pub async fn delete_knowledge_base(
 ) -> Response {
     use crate::rag::{KnowledgeBase, KnowledgeBaseConfig};
 
+    // The registered config is only read here: it is dropped from the
+    // registry once the store has deleted the knowledge base, so a failed
+    // connect or delete leaves it registered (with its own storage
+    // settings) for a retry.
     let kb_config = {
-        let mut kbs = rag_state.knowledge_bases.write().await;
-        kbs.remove(&kb_id).unwrap_or_else(|| KnowledgeBaseConfig {
-            name: kb_id.clone(),
-            storage: rag_state.rag_config.clone(),
-            ..Default::default()
-        })
+        let kbs = rag_state.knowledge_bases.read().await;
+        kbs.get(&kb_id)
+            .cloned()
+            .unwrap_or_else(|| KnowledgeBaseConfig {
+                name: kb_id.clone(),
+                storage: rag_state.rag_config.clone(),
+                ..Default::default()
+            })
     };
 
     match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => match kb.delete().await {
-            Ok(_) => Json(serde_json::json!({
-                "knowledgeBaseId": kb_id,
-                "status": "DELETING"
-            }))
-            .into_response(),
+            Ok(_) => {
+                rag_state.knowledge_bases.write().await.remove(&kb_id);
+                Json(serde_json::json!({
+                    "knowledgeBaseId": kb_id,
+                    "status": "DELETING"
+                }))
+                .into_response()
+            }
             Err(e) => fault_response(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to delete the knowledge base",
@@ -2740,10 +2747,13 @@ pub async fn delete_knowledge_base(
                 &e,
             ),
         },
+        // A failed connect is the store's outage (unreachable, credentials,
+        // pool), never a missing knowledge base: a 500, as on every other
+        // RAG route.
         Err(e) => fault_response(
-            StatusCode::NOT_FOUND,
-            "knowledge base not found",
-            "not_found",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to connect to the knowledge base",
+            "knowledge_base_error",
             &e,
         ),
     }

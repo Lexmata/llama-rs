@@ -20,11 +20,10 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::json;
-use tower_http::cors::{Any, CorsLayer};
 
 use crate::jev::JevError;
 use crate::jev::protocol::{error_body, parse_request};
@@ -126,8 +125,21 @@ fn error_response(
 /// and `Authorization` are never consulted.
 async fn systemone(
     State(state): State<Arc<JevState>>,
+    headers: HeaderMap,
     body: Result<Bytes, BytesRejection>,
 ) -> Response {
+    // A browser always sends `Origin` on a cross-origin POST, including the
+    // "simple" `text/plain` one that skips the CORS preflight; the API
+    // clients this serves do not. Refusing it keeps a web page from
+    // occupying the single inference slot from the operator's browser.
+    if headers.contains_key(header::ORIGIN) {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "browser-originated requests are not accepted",
+            None,
+        );
+    }
     let body = match body {
         Ok(body) => body,
         Err(rejection) => {
@@ -361,11 +373,11 @@ pub async fn serve_jev_at(
     addr: SocketAddr,
     on_listening: impl FnOnce(SocketAddr),
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let cors = CorsLayer::new()
-        .allow_origin(Any)
-        .allow_methods(Any)
-        .allow_headers(Any);
-    let app = build_jev_router(state).layer(cors);
+    // No CORS layer: the classifier serves server-side API clients, and a
+    // permissive policy would let any page in the operator's browser call
+    // this localhost server and read its answers (see `systemone`'s
+    // `Origin` refusal for requests a browser sends without a preflight).
+    let app = build_jev_router(state);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
     // The caller logs the milestone (`run_jev_server_with` on the startup
@@ -541,6 +553,22 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    /// A request carrying `Origin` (one a browser sent) is refused before
+    /// admission, whatever its content type.
+    #[tokio::test]
+    async fn systemone_refuses_browser_originated_requests() {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/v1/systemone")
+            .header("content-type", "text/plain")
+            .header("origin", "https://example.com")
+            .body(Body::from(scaramucci().to_string()))
+            .expect("request");
+        let resp = app().oneshot(req).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert!(resp.headers().get("access-control-allow-origin").is_none());
     }
 
     #[tokio::test]
