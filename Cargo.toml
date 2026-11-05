@@ -81,10 +81,10 @@ rag-sqlite = ["dep:rusqlite", "dep:glob"]
 huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
 onnx = ["dep:prost"]
 hailo = ["dep:hailort-sys", "dep:directories"]
-distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures"]
+distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures", "dep:mdns-sd", "dep:socket2", "dep:hmac", "dep:subtle"]
 council = ["distributed", "server", "client", "huggingface", "dep:bytes"]
 council-e2e = ["council"]
-cluster = ["distributed", "server", "dep:hmac", "dep:subtle"]
+cluster = ["distributed", "server"]
 
 [dependencies]
 memmap2 = "0.9"
@@ -148,6 +148,10 @@ prost = { version = "0.14", optional = true }
 # Distributed inference (gRPC)
 tonic = { version = "0.14", optional = true }
 tonic-prost = { version = "0.14", optional = true }
+# Zero-config cluster formation (mDNS / DNS-SD); pure Rust, no system daemon.
+mdns-sd = { version = "0.21", optional = true }
+# Dual-stack listeners (IPV6_V6ONLY off) for the cluster's gRPC services.
+socket2 = { version = "0.6", optional = true }
 
 # Cluster router: request signing between the gateway and workers
 hmac = { version = "0.13", optional = true }

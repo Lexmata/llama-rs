@@ -22,9 +22,23 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub model_path: String,
 
-    /// Ordered list of shard nodes
+    /// The coordinator's OWN copy of the checkpoint (the engine sets it from
+    /// its model argument), when it differs from where the shards find it
+    /// (`model_path`). Empty: the coordinator opens `model_path` too.
+    #[serde(skip)]
+    pub coordinator_model_path: String,
+
+    /// Ordered list of shard nodes. May be empty when `[discovery]` lets
+    /// shards join this node instead (over mDNS or by IP); joined shards are
+    /// appended after any listed here.
     #[serde(default)]
     pub shards: Vec<ShardSpec>,
+
+    /// Let shards join this node (the root) instead of, or as well as, being
+    /// listed: the root runs a Join service, advertises it over mDNS, and
+    /// shards started with `llama-rs shard --mdns` and/or `--root HOST` join.
+    #[serde(default)]
+    pub discovery: Option<super::discovery::DiscoveryConfig>,
 
     /// Timeout for initial connection to shards (seconds)
     #[serde(default = "default_connect_timeout")]
@@ -82,7 +96,11 @@ pub struct ClusterConfig {
     #[serde(default)]
     pub auto_shard: bool,
 
-    /// Fault tolerance configuration
+    /// `[fault_tolerance]`: when present, the shards are health-checked and
+    /// a failed one (restarted, or gone and back) is set up again and
+    /// swapped into the running pipeline: a streamed cluster re-sends that
+    /// stage's layers (built from the checkpoint at recovery time), a
+    /// `local_load` one has the shard reload from its own disk.
     #[serde(default)]
     pub fault_tolerance: Option<super::fault::FaultConfig>,
 
@@ -251,7 +269,9 @@ impl Default for ClusterConfig {
     fn default() -> Self {
         Self {
             model_path: String::new(),
+            coordinator_model_path: String::new(),
             shards: Vec::new(),
+            discovery: None,
             connect_timeout_secs: default_connect_timeout(),
             request_timeout_secs: default_request_timeout(),
             max_forward_timeout_secs: default_max_forward_timeout(),
@@ -285,6 +305,154 @@ impl ClusterConfig {
         })?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// A cluster spec from the CLI: a TOML path, or
+    /// `mdns[:CLUSTER[:N]][,OPTION...]` for a cluster formed entirely by
+    /// joining -- this node advertises CLUSTER (default `default`) over mDNS,
+    /// accepts by-IP joins on [`super::discovery::DEFAULT_JOIN_PORT`], and
+    /// waits for N shards (default: whoever joins before the membership
+    /// settles).
+    ///
+    /// Options (comma-separated, after the cluster part): `local_load` (each
+    /// shard loads its layers from its own copy of the model -- required for
+    /// qwen4exp), `model_path=PATH` (that copy's path on the shards),
+    /// `wire_dtype=f32|f16|bf16`, `secret=env:VAR|file:PATH`, `join_port=N`,
+    /// `bind=IP` (the Join service's interface) and `no_mdns` (by-IP joins
+    /// only). Options are split at `,`, so a value cannot contain one -- but
+    /// a LITERAL `secret=` (dev flag only) takes everything after it, `,`s
+    /// included, so it must come last.
+    /// Anything a TOML file can say beyond these needs the file.
+    ///
+    /// An existing file is always read as a file, even one named `mdns...`.
+    pub fn from_spec(spec: &str) -> Result<Self, DistributedError> {
+        Self::from_spec_in(Path::new("."), spec)
+    }
+
+    /// [`Self::from_spec`] with a relative file path taken against `dir`.
+    fn from_spec_in(dir: &Path, spec: &str) -> Result<Self, DistributedError> {
+        let file = dir.join(spec);
+        if file.is_file() {
+            // Said out loud when the name is also an `mdns` spec: a stray file
+            // called `mdns` must not silently replace discovery.
+            if crate::cluster_spec::is_mdns_spec(spec) {
+                tracing::warn!(
+                    "--distributed {:?}: a file of that name exists, so it is read as the cluster \
+                     TOML (not as an mdns spec); rename it, or run elsewhere, for discovery",
+                    crate::cluster_spec::redact_cluster_spec(spec)
+                );
+            }
+            return Self::from_file(file);
+        }
+        let Some(rest) = spec.strip_prefix("mdns") else {
+            return Self::from_file(&file);
+        };
+        // `mdns` alone, `mdns:...` or `mdns,...`; anything else
+        // (`mdnsfoo.toml`) is a path.
+        let rest = match rest.chars().next() {
+            None => "",
+            Some(':') => &rest[1..],
+            Some(',') => rest,
+            Some(_) => return Self::from_file(&file),
+        };
+        let (head, options) = match rest.split_once(',') {
+            Some((h, o)) => (h, Some(o)),
+            None => (rest, None),
+        };
+        let usage = || {
+            DistributedError::Config(format!(
+                "cluster spec {:?}: want `mdns[:<cluster>[:<shard-count>]][,option...]` \
+                 (options: {})",
+                crate::cluster_spec::redact_cluster_spec(spec),
+                crate::cluster_spec::CLUSTER_SPEC_OPTIONS.join(", ")
+            ))
+        };
+        let mut parts = head.splitn(2, ':');
+        let cluster = match parts.next() {
+            Some("") | None => super::discovery::DEFAULT_CLUSTER.to_string(),
+            Some(n) => n.to_string(),
+        };
+        let expected_shards = match parts.next() {
+            None => 0,
+            Some(n) => n.parse::<usize>().map_err(|_| usage())?,
+        };
+        let mut discovery = super::discovery::DiscoveryConfig {
+            cluster,
+            expected_shards,
+            ..Default::default()
+        };
+        let mut config = Self::default();
+        // The one refusal of an option (redacted: it may be part of a
+        // literal secret after a ',').
+        let unknown = |option: &str| {
+            DistributedError::Config(format!(
+                "cluster spec {:?}: option {:?} is not one of {} (options are split at ',', so a \
+                 value cannot contain one -- use a cluster TOML for such a path)",
+                crate::cluster_spec::redact_cluster_spec(spec),
+                crate::cluster_spec::redact_cluster_option(spec, option),
+                crate::cluster_spec::CLUSTER_SPEC_OPTIONS.join(", ")
+            ))
+        };
+        // (An empty option -- a trailing or doubled ',' -- is skipped.)
+        let pieces: Vec<&str> = options.into_iter().flat_map(|o| o.split(',')).collect();
+        for (i, option) in pieces.iter().copied().enumerate() {
+            if option.trim().is_empty() {
+                continue;
+            }
+            // A LITERAL secret takes everything after it, ','s included (as
+            // the redactor hides everything after it): a fragment of it is
+            // never parsed -- or echoed -- as an option.
+            if let Some((key, value)) = option.split_once('=')
+                && key.trim() == "secret"
+                && !value.trim().starts_with("env:")
+                && !value.trim().starts_with("file:")
+            {
+                let mut secret = value.to_string();
+                for rest in &pieces[i + 1..] {
+                    secret.push(',');
+                    secret.push_str(rest);
+                }
+                let secret = secret.trim();
+                if secret.is_empty() {
+                    return Err(unknown(option));
+                }
+                discovery.secret = Some(secret.to_string());
+                break;
+            }
+            let (key, value) = match option.split_once('=') {
+                Some((k, v)) => (k.trim(), Some(v.trim())),
+                None => (option.trim(), None),
+            };
+            // The option names are listed once (the redactor reads the same
+            // list): a key outside it is refused here, before the match, so
+            // an option added below but not to the list cannot be parsed.
+            let known = crate::cluster_spec::CLUSTER_SPEC_OPTIONS.contains(&key);
+            match (key, value) {
+                _ if !known => return Err(unknown(option)),
+                ("local_load", None) => config.local_load = true,
+                ("no_mdns", None) => discovery.mdns = false,
+                ("model_path", Some(v)) if !v.is_empty() => config.model_path = v.to_string(),
+                ("wire_dtype", Some(v)) if !v.is_empty() => config.wire_dtype = v.to_string(),
+                ("secret", Some(v)) if !v.is_empty() => discovery.secret = Some(v.to_string()),
+                ("join_port", Some(v)) => {
+                    discovery.join_port = v.parse().map_err(|_| usage())?;
+                }
+                ("bind", Some(v)) if !v.is_empty() => discovery.bind = v.to_string(),
+                // A known name in a form it does not take (a value where
+                // none goes, or none where one must).
+                _ => return Err(unknown(option)),
+            }
+        }
+        config.discovery = Some(discovery);
+        config.validate()?;
+        // A typo'd precision fails here, not at the first forward pass.
+        config.wire_dtype()?;
+        Ok(config)
+    }
+
+    /// Whether shards join this node rather than (only) being listed.
+    pub fn discovers_shards(&self) -> bool {
+        self.discovery.is_some()
     }
 
     /// Connection timeout as a Duration.
@@ -333,6 +501,16 @@ impl ClusterConfig {
         Duration::from_secs(self.max_forward_timeout_secs)
     }
 
+    /// The checkpoint the COORDINATOR opens (its head, the layers it
+    /// streams): [`Self::coordinator_model_path`] if set, else `model_path`.
+    pub fn coordinator_path(&self) -> &str {
+        if self.coordinator_model_path.is_empty() {
+            &self.model_path
+        } else {
+            &self.coordinator_model_path
+        }
+    }
+
     /// Validate the configuration.
     ///
     /// Structural checks only: pipeline mode keeps the existing shard
@@ -341,14 +519,55 @@ impl ClusterConfig {
     /// coverage against the model's expert count needs the checkpoint and
     /// lives in [`ClusterConfig::validate_expert_partition`].
     pub fn validate(&self) -> Result<(), DistributedError> {
+        if let Some(fault) = &self.fault_tolerance {
+            fault.validate()?;
+        }
         if !self.expert_workers.is_empty() {
+            if self.discovers_shards() {
+                return Err(DistributedError::Config(
+                    "[discovery] forms a layer pipeline; expert-parallel mode lists its \
+                     expert workers instead"
+                        .into(),
+                ));
+            }
             return self.validate_expert_mode();
         }
 
-        if self.shards.is_empty() {
+        if self.shards.is_empty() && !self.discovers_shards() {
             return Err(DistributedError::Config(
-                "cluster must have at least one shard".into(),
+                "cluster must have at least one shard (list them, or add [discovery] so \
+                 shards can join)"
+                    .into(),
             ));
+        }
+        if let Some(d) = &self.discovery {
+            d.validate()?;
+            // Joined shards never carry a layer range, and the planner needs
+            // all-or-none; say so now rather than after the discovery wait.
+            if let Some(pinned) = self
+                .shards
+                .iter()
+                .find(|s| s.layer_start.is_some() || s.layer_end.is_some())
+            {
+                return Err(DistributedError::Config(format!(
+                    "shard '{}' pins a layer range, but with [discovery] joined shards are \
+                     planned automatically and ranges must be all-or-none; drop the \
+                     listed shards' layer_start/layer_end",
+                    pinned.name
+                )));
+            }
+        }
+
+        // Each stage is known by its shard's name (the health monitor, fault
+        // recovery, error messages): two shards of one name would be judged
+        // against each other's process -- a healthy stage taken for a
+        // restarted one and reloaded over and over.
+        let mut names = std::collections::HashSet::new();
+        if let Some(twice) = self.shards.iter().find(|s| !names.insert(s.name.as_str())) {
+            return Err(DistributedError::Config(format!(
+                "two shards are named '{}'; every [[shards]] entry needs a name of its own",
+                twice.name
+            )));
         }
 
         for shard in &self.shards {
@@ -637,7 +856,205 @@ impl ClusterConfig {
 
 #[cfg(test)]
 mod tests {
+    /// A literal secret in a `--distributed` spec never reaches an error;
+    /// `env:`/`file:` sources (not secrets) still do.
+    #[test]
+    fn a_literal_secret_in_a_spec_is_redacted() {
+        let literal = "a-literal-cluster-secret-0123456789abcdef";
+        let e = super::ClusterConfig::from_spec(&format!("mdns:lab:x,secret={literal}"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !e.contains(literal) && e.contains("secret=<redacted>"),
+            "{e}"
+        );
+        // Everything after a literal secret is the secret (it must come
+        // last): a ',' in it splits nothing off as an option.
+        let c =
+            super::ClusterConfig::from_spec(&format!("mdns:lab,secret={literal},bogus")).unwrap();
+        assert_eq!(
+            c.discovery.unwrap().secret.as_deref(),
+            Some(format!("{literal},bogus").as_str())
+        );
+        assert_eq!(
+            crate::cluster_spec::redact_cluster_spec("mdns:lab,secret=env:X,local_load"),
+            "mdns:lab,secret=env:X,local_load"
+        );
+        // A literal secret containing ',': its tail is hidden too.
+        assert_eq!(
+            crate::cluster_spec::redact_cluster_spec(
+                "mdns:lab,secret=abcdef0123456789abcdef,TAIL-of-it"
+            ),
+            "mdns:lab,secret=<redacted>"
+        );
+        // A tail shaped like an option is part of the secret, never parsed
+        // (and so never echoed by that option's own error).
+        let e = super::ClusterConfig::from_spec("mdns:lab,secret=s3cr3t,wire_dtype=tail-of-it")
+            .map(|_| String::new())
+            .unwrap_or_else(|e| e.to_string());
+        assert!(
+            !e.contains("tail-of-it") && !e.contains("wire_dtype"),
+            "{e}"
+        );
+    }
+
     use super::*;
+
+    /// Every stage is known by its shard's name (monitor, recovery): two
+    /// shards of one name are refused.
+    #[test]
+    fn shard_names_must_be_unique() {
+        let shard = |address: &str| ShardSpec {
+            name: "gpu".into(),
+            address: address.into(),
+            layer_start: None,
+            layer_end: None,
+        };
+        let c = ClusterConfig {
+            shards: vec![shard("10.0.0.2:50051"), shard("10.0.0.3:50051")],
+            ..Default::default()
+        };
+        let err = c.validate().expect_err("two shards named gpu");
+        assert!(err.to_string().contains("'gpu'"), "{err}");
+    }
+
+    #[test]
+    fn discovery_refuses_listed_shards_that_pin_layers() {
+        let mut c = ClusterConfig::from_spec("mdns:lab:2").unwrap();
+        c.shards.push(ShardSpec {
+            name: "pinned".into(),
+            address: "10.0.0.2:50051".into(),
+            layer_start: Some(0),
+            layer_end: Some(8),
+        });
+        let err = c
+            .validate()
+            .expect_err("pinned + discovery must be refused");
+        assert!(err.to_string().contains("layer_start"), "{err}");
+        c.shards[0].layer_start = None;
+        c.shards[0].layer_end = None;
+        c.validate().unwrap();
+    }
+
+    /// A cluster TOML that happens to be named like a spec is read as the
+    /// file it is.
+    #[test]
+    fn an_existing_file_named_like_a_spec_is_read_as_a_file() {
+        // In a scratch directory, not the checkout.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("mdns"),
+            "model_path = \"m.gguf\"\n[[shards]]\nname = \"a\"\naddress = \"127.0.0.1:50051\"\n",
+        )
+        .unwrap();
+        let c = ClusterConfig::from_spec_in(dir.path(), "mdns").unwrap();
+        assert!(c.discovery.is_none(), "read as a file, not as an mDNS spec");
+        assert_eq!(c.shards.len(), 1);
+        // Without the file, `mdns` is the spec.
+        let other = tempfile::TempDir::new().unwrap();
+        let c = ClusterConfig::from_spec_in(other.path(), "mdns").unwrap();
+        assert!(c.discovery.is_some());
+    }
+
+    #[test]
+    fn mdns_specs_parse_cluster_and_count() {
+        let c = ClusterConfig::from_spec("mdns").unwrap();
+        let d = c.discovery.as_ref().unwrap();
+        assert!(c.discovers_shards() && c.shards.is_empty());
+        assert_eq!((d.cluster.as_str(), d.expected_shards), ("default", 0));
+        assert_eq!(d.join_port, super::super::discovery::DEFAULT_JOIN_PORT);
+
+        let c = ClusterConfig::from_spec("mdns:lab").unwrap();
+        assert_eq!(c.discovery.unwrap().cluster, "lab");
+
+        let c = ClusterConfig::from_spec(
+            "mdns:lab:2,local_load,model_path=/m/q.gguf,wire_dtype=bf16,secret=file:/s,\
+             join_port=6000,bind=10.0.0.1,no_mdns",
+        )
+        .unwrap();
+        assert!(c.local_load);
+        assert_eq!(c.model_path, "/m/q.gguf");
+        assert_eq!(c.wire_dtype, "bf16");
+        let d = c.discovery.as_ref().unwrap();
+        assert_eq!(
+            (
+                d.cluster.as_str(),
+                d.expected_shards,
+                d.join_port,
+                d.bind.as_str(),
+                d.mdns
+            ),
+            ("lab", 2, 6000, "10.0.0.1", false)
+        );
+        assert_eq!(d.secret.as_deref(), Some("file:/s"));
+        let c = ClusterConfig::from_spec("mdns,local_load").unwrap();
+        assert!(c.local_load);
+        assert_eq!(c.discovery.as_ref().unwrap().cluster, "default");
+        assert!(ClusterConfig::from_spec("mdns:lab,local_load=yes").is_err());
+        assert!(ClusterConfig::from_spec("mdns:lab,wat").is_err());
+        // A comma inside a value splits it: the stray half is named.
+        // A trailing or doubled comma is no option.
+        assert!(
+            ClusterConfig::from_spec("mdns:lab,local_load,")
+                .unwrap()
+                .local_load
+        );
+        assert!(
+            ClusterConfig::from_spec("mdns,,local_load")
+                .unwrap()
+                .local_load
+        );
+        let e = ClusterConfig::from_spec("mdns:lab,model_path=/m/a,b.gguf")
+            .unwrap_err()
+            .to_string();
+        // The stray fragment is not echoed (a bare word may be a pasted
+        // secret); the error still says why the option split.
+        assert!(e.contains("cannot contain") && !e.contains("b.gguf"), "{e}");
+        assert!(ClusterConfig::from_spec("mdns:lab,wire_dtype=f8").is_err());
+        assert!(ClusterConfig::from_spec("mdns:lab,bind=not-an-ip").is_err());
+        let c = ClusterConfig::from_spec("mdns:lab:3").unwrap();
+        assert_eq!(c.discovery.unwrap().expected_shards, 3);
+
+        assert!(ClusterConfig::from_spec("mdns:lab:x").is_err());
+        assert!(ClusterConfig::from_spec("mdns:bad name").is_err());
+        // Not an mdns spec: treated as a path, which does not exist.
+        assert!(ClusterConfig::from_spec("mdnsfoo.toml").is_err());
+    }
+
+    #[test]
+    fn the_mdns_example_config_is_valid() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/cluster-mdns.toml");
+        let c = ClusterConfig::from_file(path).expect("examples/cluster-mdns.toml must load");
+        assert!(c.shards.is_empty() && c.discovers_shards());
+        assert_eq!(c.discovery.unwrap().expected_shards, 2);
+    }
+
+    #[test]
+    fn toml_discovery_parses_and_empty_clusters_are_still_refused() {
+        let c: ClusterConfig = toml::from_str(
+            r#"
+            [discovery]
+            cluster = "lab"
+            expected_shards = 2
+            join_port = 6000
+            "#,
+        )
+        .unwrap();
+        c.validate().unwrap();
+        let d = c.discovery.unwrap();
+        assert!(d.mdns && d.expected_shards == 2 && d.cluster == "lab" && d.join_port == 6000);
+
+        let ip_only: ClusterConfig = toml::from_str("[discovery]\nmdns = false\n").unwrap();
+        ip_only
+            .validate()
+            .expect("IP-only joining is a valid cluster");
+
+        let empty: ClusterConfig = toml::from_str("").unwrap();
+        assert!(
+            empty.validate().is_err(),
+            "no shards and no discovery is still refused"
+        );
+    }
 
     #[test]
     fn wire_dtype_parses_the_three_precisions_and_defaults_to_f32() {

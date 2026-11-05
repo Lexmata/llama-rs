@@ -4,9 +4,10 @@
 //! token ids into a bounded channel so a worker that outruns the gateway is
 //! throttled rather than buffered without limit.
 
+use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use tokio::sync::{OnceCell, mpsc};
+use tokio::sync::mpsc;
 use tonic::transport::{Channel, Endpoint};
 
 use super::proto;
@@ -18,10 +19,19 @@ const CHUNK_BUFFER: usize = 16;
 
 /// A [`PeerTransport`] over a gRPC channel.
 pub struct GrpcTransport {
-    endpoint: Endpoint,
-    channel: OnceCell<Channel>,
+    /// The peer address as given (`host:port`, no scheme).
+    addr: String,
+    /// The channel, and the literal address it reaches -- the first of the
+    /// name's addresses that connected -- which the relay check compares a
+    /// worker's proven bound address with.
+    /// Dropped when the worker fails verification (`forget_connection`), so
+    /// a host-name worker that moved is resolved again on the next use.
+    channel: std::sync::Mutex<Option<(Channel, std::net::SocketAddr)>>,
     /// Set on *any* `Hello` response; see [`GrpcTransport::hello_completed`].
     hello_completed: AtomicBool,
+    /// Session token attached to `Generate` and `Status`, set by the router
+    /// once this peer's `Hello` proof verified.
+    session: RwLock<Option<std::sync::Arc<super::auth::Session>>>,
 }
 
 impl GrpcTransport {
@@ -31,28 +41,70 @@ impl GrpcTransport {
     /// than silently mis-prefixed. The channel is opened on first use, so a
     /// worker may not be up yet.
     pub fn connect(addr: &str) -> Result<Self, ClusterError> {
-        let endpoint = Endpoint::from_shared(peer_uri(addr)?)?;
+        // Validated now (a bad scheme or address fails here, not at first use).
+        let uri = peer_uri(addr)?;
+        Endpoint::from_shared(uri.clone())?;
+        let addr = uri
+            .split_once("://")
+            .map_or(uri.as_str(), |(_, rest)| rest)
+            .to_string();
         Ok(Self {
-            endpoint,
-            channel: OnceCell::new(),
+            addr,
+            channel: std::sync::Mutex::new(None),
             hello_completed: AtomicBool::new(false),
+            session: RwLock::new(None),
         })
     }
 
     /// True once a `Hello` response has been received from this peer.
     ///
-    /// **Not a security boundary.** The flag is set on *any* `Hello` response,
-    /// and neither `server_nonce` nor `proof` is validated here; a caller must
-    /// verify those before trusting the peer. M2 owns that enforcement.
+    /// **Not a security boundary.** The flag is set on *any* `Hello` response;
+    /// the transport does not validate `proof`. The router verifies it (see
+    /// [`super::auth`]) before routing to the peer.
     pub fn hello_completed(&self) -> bool {
         self.hello_completed.load(Ordering::Relaxed)
     }
 
-    async fn channel(&self) -> Result<&Channel, ClusterError> {
-        Ok(self
-            .channel
-            .get_or_try_init(|| async { self.endpoint.connect().await })
-            .await?)
+    async fn channel(&self) -> Result<Channel, ClusterError> {
+        Ok(self.connected().await?.0)
+    }
+
+    /// The channel and the literal it reaches (opened on first use, and
+    /// again after `forget_connection`: each of the name's addresses in turn,
+    /// IPv4 first, until one connects).
+    async fn connected(&self) -> Result<(Channel, std::net::SocketAddr), ClusterError> {
+        if let Some(open) = crate::distributed::lock(&self.channel).clone() {
+            return Ok(open);
+        }
+        let (literal, channel) = crate::distributed::discovery::connect_first(&self.addr)
+            .await
+            .map_err(|e| match e {
+                crate::distributed::discovery::ConnectFirstError::Address(e) => {
+                    ClusterError::InvalidAddress {
+                        addr: self.addr.clone(),
+                        reason: e.to_string(),
+                    }
+                }
+                crate::distributed::discovery::ConnectFirstError::Unreachable(e) => {
+                    ClusterError::Transport(e)
+                }
+            })?;
+        // Two first uses dialing at once: the first stored wins, and both use
+        // it (so `connected_literal` always names the channel in use).
+        let mut slot = crate::distributed::lock(&self.channel);
+        Ok(slot.get_or_insert((channel, literal)).clone())
+    }
+
+    /// `msg` wrapped in a request to gRPC method `method` carrying the
+    /// current session token for it.
+    fn authed<T>(&self, method: &'static str, msg: T) -> tonic::Request<T> {
+        let mut req = tonic::Request::new(msg);
+        let session = crate::distributed::read_lock(&self.session).clone();
+        if let Some(token) = session.map(|s| s.token(method)) {
+            req.metadata_mut()
+                .insert(super::auth::SESSION_METADATA, token);
+        }
+        req
     }
 }
 
@@ -71,8 +123,14 @@ fn peer_uri(addr: &str) -> Result<String, ClusterError> {
 
 #[tonic::async_trait]
 impl PeerTransport for GrpcTransport {
-    async fn hello(&self, client_nonce: [u8; 32]) -> Result<proto::HelloResponse, ClusterError> {
-        let mut client = proto::peer_client::PeerClient::new(self.channel().await?.clone());
+    async fn hello(
+        &self,
+        client_nonce: [u8; 32],
+    ) -> Result<(proto::HelloResponse, Option<std::net::SocketAddr>), ClusterError> {
+        // The channel and its literal taken together: the literal reported
+        // is the one this Hello went over.
+        let (channel, literal) = self.connected().await?;
+        let mut client = proto::peer_client::PeerClient::new(channel);
         let response = client
             .hello(proto::HelloRequest {
                 peer_protocol_version: super::PEER_PROTOCOL_VERSION,
@@ -80,12 +138,33 @@ impl PeerTransport for GrpcTransport {
             })
             .await?;
         self.hello_completed.store(true, Ordering::Relaxed);
-        Ok(response.into_inner())
+        Ok((response.into_inner(), Some(literal)))
+    }
+
+    fn connected_literal(&self) -> Option<std::net::SocketAddr> {
+        crate::distributed::lock(&self.channel)
+            .as_ref()
+            .map(|(_, literal)| *literal)
+    }
+
+    fn forget_connection(&self) {
+        crate::distributed::lock(&self.channel).take();
+    }
+
+    fn session(&self) -> Option<std::sync::Arc<super::auth::Session>> {
+        crate::distributed::read_lock(&self.session).clone()
+    }
+
+    fn set_session(&self, session: Option<std::sync::Arc<super::auth::Session>>) {
+        *crate::distributed::write_lock(&self.session) = session;
     }
 
     async fn generate(&self, req: proto::GenerateRequest) -> Result<TokenStream, ClusterError> {
-        let mut client = proto::peer_client::PeerClient::new(self.channel().await?.clone());
-        let mut stream = client.generate(req).await?.into_inner();
+        let mut client = proto::peer_client::PeerClient::new(self.channel().await?);
+        let mut stream = client
+            .generate(self.authed("Generate", req))
+            .await?
+            .into_inner();
         let (tx, rx) = mpsc::channel(CHUNK_BUFFER);
         tokio::spawn(async move {
             loop {
@@ -112,8 +191,11 @@ impl PeerTransport for GrpcTransport {
     }
 
     async fn status(&self) -> Result<proto::StatusResponse, ClusterError> {
-        let mut client = proto::peer_client::PeerClient::new(self.channel().await?.clone());
-        Ok(client.status(proto::StatusRequest {}).await?.into_inner())
+        let mut client = proto::peer_client::PeerClient::new(self.channel().await?);
+        Ok(client
+            .status(self.authed("Status", proto::StatusRequest {}))
+            .await?
+            .into_inner())
     }
 }
 
@@ -146,6 +228,8 @@ mod tests {
                 context_window: 4096,
                 max_inflight: 1,
                 proof: vec![],
+                bound_address: String::new(),
+                cluster: String::new(),
             }))
         }
 
@@ -264,9 +348,9 @@ mod tests {
             .expect("loopback bind for a fake peer must succeed");
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            tonic::transport::Server::builder()
+            crate::distributed::transport::server()
                 .add_service(PeerServer::new(service))
-                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .serve_with_incoming(crate::distributed::transport::incoming(listener))
                 .await
                 .unwrap();
         });
@@ -303,7 +387,9 @@ mod tests {
         let addr = spawn_fake_peer().await;
         let t = GrpcTransport::connect(&addr).unwrap();
         assert!(!t.hello_completed());
-        let resp = t.hello([9u8; 32]).await.unwrap();
+        let (resp, carried_by) = t.hello([9u8; 32]).await.unwrap();
+        // The literal reported is the one the Hello went over.
+        assert_eq!(carried_by, t.connected_literal());
         assert_eq!(resp.instance_uuid, "fake-instance");
         assert_eq!(resp.role, "replica");
         assert_eq!(

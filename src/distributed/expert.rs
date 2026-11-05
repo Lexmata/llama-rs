@@ -61,13 +61,8 @@ impl RemoteExpert {
         request_timeout: Duration,
     ) -> DistributedResult<Self> {
         let name = name.into();
-        let endpoint = tonic::transport::Channel::from_shared(format!("http://{address}"))
-            .map_err(|e| {
-                DistributedError::Config(format!(
-                    "expert worker '{name}': invalid address '{address}': {e}"
-                ))
-            })?
-            .connect_timeout(connect_timeout);
+        let endpoint = super::transport::endpoint(address, connect_timeout)
+            .map_err(|e| DistributedError::Config(format!("expert worker '{name}': {e}")))?;
         let channel = endpoint.connect().await.map_err(|e| {
             DistributedError::Shard(format!(
                 "expert worker '{name}' at {address}: connect failed: {e}"
@@ -707,9 +702,9 @@ mod tests {
             .expect("loopback bind for a fake worker must succeed");
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            tonic::transport::Server::builder()
+            crate::distributed::transport::server()
                 .add_service(ExpertServiceServer::new(svc))
-                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .serve_with_incoming(crate::distributed::transport::incoming(listener))
                 .await
                 .unwrap();
         });

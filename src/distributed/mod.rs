@@ -31,15 +31,20 @@
 pub mod auto_shard;
 pub mod config;
 pub mod coordinator;
+pub mod discovery;
 pub mod expert;
 pub mod expert_shard;
 pub mod fault;
+pub(crate) mod join_auth;
 pub mod load_balancer;
 pub mod model;
 pub mod pipeline;
+pub mod secret;
 pub mod shard;
+pub mod shard_auth;
 pub mod tensor_parallel_distributed;
 pub mod tensor_transfer;
+pub mod transport;
 
 #[allow(clippy::all)]
 pub mod proto {
@@ -52,12 +57,14 @@ pub use auto_shard::{
 };
 pub use config::{ClusterConfig, ExpertWorkerSpec, ShardSpec};
 pub use coordinator::Coordinator;
+pub use discovery::{DiscoveryConfig, JoinPlan, RootAdvertisement, ShardIdentity, ShardJoiner};
 pub use expert::{
     RemoteExpert, ShardedExpertExecutor, connect_expert_workers, expert_dispatch_timeout,
 };
 pub use expert_shard::{ExpertShardData, ExpertShardServer, load_expert_range, parse_expert_range};
 pub use fault::{
-    ClusterHealth, FaultConfig, HealthMonitor, RecoveryManager, ShardHealthState, ShardStatus,
+    ClusterHealth, FaultConfig, HealthMonitor, RecoveredShard, RecoveryManager, ShardHealthState,
+    ShardStatus,
 };
 pub use load_balancer::{LoadBalanceConfig, LoadBalancer, RebalanceDecision, ShardMetrics};
 pub use model::DistributedModel;
@@ -232,6 +239,22 @@ pub enum DistributedError {
 }
 
 pub type DistributedResult<T> = std::result::Result<T, DistributedError>;
+
+/// Lock `m`, recovering the data if a panicking holder poisoned it: every
+/// lock here guards plain bookkeeping that stays consistent across a panic.
+pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`lock`] for an `RwLock` read.
+pub(crate) fn read_lock<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// [`lock`] for an `RwLock` write.
+pub(crate) fn write_lock<T>(l: &std::sync::RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 #[cfg(test)]
 mod tests {

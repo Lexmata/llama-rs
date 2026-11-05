@@ -6,22 +6,24 @@
 //! peer's token stream back into an SSE-shaped stream and applies stop
 //! handling. The peer does the forward pass and the sampling.
 //!
-//! A replica worker's fused KV is single-sequence, so the router never issues
-//! a second concurrent `Generate` to a peer: with M1's single peer it holds one
-//! semaphore permit for the life of a generation.
+//! Workers come from the configured seeds and from workers that join the
+//! gateway ([`super::discovery`]); every one must pass the secret challenge
+//! before it gets a request ([`super::membership`]). A replica worker's fused
+//! KV is single-sequence, so each worker serves one generation at a time and
+//! the router spreads concurrent requests across free workers.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 
 use crate::chat::ChatSetup;
 use crate::engine::ChatTemplate;
 use crate::tokenizer::Tokenizer;
 
 use super::config::{ClusterSection, ConfigError, Mode, Role};
-use super::transport::{ClusterError, PeerTransport};
-use super::{GrpcTransport, proto};
+use super::membership::{Membership, Origin, PeerEntry};
+use super::proto;
+use super::transport::ClusterError;
 
 /// The OpenAI chat request shape the gateway accepts, reusing the server's.
 pub type OpenAiChatRequest = crate::server::ChatCompletionRequest;
@@ -29,6 +31,28 @@ pub type OpenAiChatRequest = crate::server::ChatCompletionRequest;
 /// Chunks buffered between the generation task and the consumer. Bounds memory
 /// per request and applies backpressure to the peer.
 const CHUNK_BUFFER: usize = 16;
+
+/// Workers tried for one request before its error is returned: a worker that
+/// vanished or restarted costs a retry on the next, not a failed request.
+const MAX_ATTEMPTS: usize = 3;
+
+/// Base delay before retrying after a worker reported itself busy; grows
+/// with each busy refusal up to [`BUSY_RETRY_DELAY_MAX`], with jitter so
+/// requests waiting on one worker do not ask it in lockstep. (A busy worker
+/// is busy for ANOTHER gateway -- this one holds no lease on it -- so nothing
+/// here can signal it free: waking on this gateway's own lease releases
+/// would only make every waiter ask at once.)
+const BUSY_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(250);
+const BUSY_RETRY_DELAY_MAX: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// How long a request keeps retrying busy workers before giving up.
+const BUSY_RETRY_BUDGET: std::time::Duration = if cfg!(test) {
+    // Long enough for the busy tests' back-offs (a few seconds), short
+    // enough that a test of the budget ENDING runs in seconds.
+    std::time::Duration::from_secs(6)
+} else {
+    super::membership::NO_PEER_WAIT
+};
 
 /// One decoded step of a routed completion.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,31 +109,18 @@ impl std::fmt::Debug for ChatStream {
 impl std::fmt::Debug for Router {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Router")
-            .field("peers", &self.peers.len())
+            .field("peers", &self.membership.len())
             .finish_non_exhaustive()
     }
 }
 
-/// OpenAI chat over a list of peers.
-///
-/// The peer list is a `Vec` (with a round-robin cursor) even though M1 seeds a
-/// single peer, so M3's *selection* policy drops in without changing a caller.
-/// Its *concurrency* policy does not: see [`Router::slot`].
+/// OpenAI chat over the cluster's verified workers.
 pub struct Router {
     tokenizer: Arc<Tokenizer>,
     template: ChatTemplate,
     eog_ids: Vec<u32>,
-    peers: Vec<Arc<dyn PeerTransport>>,
-    rr: AtomicUsize,
-    /// One permit for the whole router: a replica's fused KV is
-    /// single-sequence, so overlapping `Generate`s would corrupt each other.
-    ///
-    /// This is a single global slot, so it serializes across *all* peers, not
-    /// just one. M3's selection policy drops into the `peers` vector without a
-    /// signature change, but its concurrency model does not: an M3 that wants
-    /// per-peer (or per-sequence) parallelism must replace this semaphore,
-    /// not just the round-robin cursor.
-    slot: Arc<Semaphore>,
+    /// Seeds and joined workers, each with its own single-sequence slot.
+    membership: Arc<Membership>,
 }
 
 impl Router {
@@ -135,22 +146,23 @@ impl Router {
         if cfg.mode != Mode::Replica {
             return Err(ClusterError::Config(ConfigError::PipelineUnsupported));
         }
-        if cfg.seeds.is_empty() {
-            return Err(ClusterError::Config(ConfigError::NoSeeds));
+        cfg.discovery.validate()?;
+        let membership =
+            Membership::new_in(&cfg.discovery.name, cfg.secret, cfg.verify_peer_address);
+        for addr in &cfg.seeds {
+            membership.add_seed(PeerEntry::connect(addr, Origin::Seed)?);
         }
-        let peers: Vec<Arc<dyn PeerTransport>> = cfg
-            .seeds
-            .iter()
-            .map(|addr| GrpcTransport::connect(addr).map(|t| Arc::new(t) as Arc<dyn PeerTransport>))
-            .collect::<Result<_, _>>()?;
         Ok(Self {
             tokenizer: Arc::new(tokenizer),
             template,
             eog_ids: chat.eog_ids,
-            peers,
-            rr: AtomicUsize::new(0),
-            slot: Arc::new(Semaphore::new(1)),
+            membership,
         })
+    }
+
+    /// The worker table, shared with the gateway's Join service.
+    pub(crate) fn membership(&self) -> &Arc<Membership> {
+        &self.membership
     }
 
     /// Route one OpenAI chat request and return its token stream.
@@ -205,33 +217,29 @@ impl Router {
             .chain(req.stop.iter().flatten().cloned())
             .collect();
 
-        let peer = &self.peers[self.rr.fetch_add(1, Ordering::Relaxed) % self.peers.len()];
-        let peer = peer.clone();
+        let membership = self.membership.clone();
         let tokenizer = self.tokenizer.clone();
         let eog_ids = self.eog_ids.clone();
-        let slot = self.slot.clone();
         let (tx, rx) = mpsc::channel(CHUNK_BUFFER);
 
         tokio::spawn(async move {
-            // One permit for the router's lifetime: a replica's fused KV holds
-            // one sequence, so a second overlapping `Generate` would corrupt
-            // the first. Waiting here (rather than in `chat`) lets both
-            // callers make progress once the first stream ends.
-            let _permit = slot
-                .acquire_owned()
-                .await
-                .expect("the router's own semaphore is never closed");
-
-            let mut stream = match peer
-                .generate(proto::GenerateRequest {
-                    token_ids: prompt_tokens,
-                    sampling: Some(to_proto_sampling(&sampling)),
-                    sequence_id: 0,
-                    position: 0,
-                })
-                .await
-            {
-                Ok(s) => s,
+            let request = proto::GenerateRequest {
+                token_ids: prompt_tokens,
+                sampling: Some(to_proto_sampling(&sampling)),
+                sequence_id: 0,
+                position: 0,
+            };
+            // The lease holds the worker's single-sequence slot for the whole
+            // generation: its fused KV holds one sequence, so a second
+            // overlapping `Generate` would corrupt the first.
+            // Stop waiting for a worker as soon as the client goes away, so
+            // an abandoned request neither waits forever nor holds a slot.
+            let started = tokio::select! {
+                started = start_generation(&membership, request) => started,
+                _ = tx.closed() => return,
+            };
+            let (_lease, mut stream) = match started {
+                Ok(started) => started,
                 Err(e) => {
                     let _ = tx.send(Err(e)).await;
                     return;
@@ -245,7 +253,16 @@ impl Router {
             let mut finish_reason = "length".to_string();
             let mut first = true;
 
-            while let Some(item) = stream.next().await {
+            loop {
+                // A client that leaves mid-prefill cancels the worker now,
+                // not at the first token.
+                let item = tokio::select! {
+                    item = stream.next() => item,
+                    _ = tx.closed() => return,
+                };
+                let Some(item) = item else {
+                    break;
+                };
                 let chunk = match item {
                     Ok(c) => c,
                     Err(e) => {
@@ -290,12 +307,17 @@ impl Router {
                 let (emit_end, full_stop) = crate::server::stop_boundary(&buf, &stop_refs);
                 if emit_end > 0 {
                     let mut text = buf[..emit_end].to_string();
+                    // Leading whitespace is trimmed until the FIRST visible
+                    // text: a first piece that is only whitespace ("\n")
+                    // sends nothing, and the next one is trimmed too.
                     if first {
-                        first = false;
                         text = text.trim_start().to_string();
                     }
-                    if !text.is_empty() && tx.send(Ok(ChatEvent::Delta(text))).await.is_err() {
-                        return; // consumer hung up; dropping the peer stream cancels it
+                    if !text.is_empty() {
+                        first = false;
+                        if tx.send(Ok(ChatEvent::Delta(text))).await.is_err() {
+                            return; // consumer hung up; dropping the peer stream cancels it
+                        }
                     }
                 }
                 if full_stop.is_some() {
@@ -342,6 +364,248 @@ impl Router {
     }
 }
 
+/// Lease a free verified worker and start `request` on it, moving on to the
+/// next worker when one turns out gone, restarted or busy elsewhere.
+async fn start_generation(
+    membership: &Arc<Membership>,
+    request: proto::GenerateRequest,
+) -> Result<(super::membership::Lease, super::TokenStream), ClusterError> {
+    // Failures (gone, restarted) are limited to MAX_ATTEMPTS. A busy refusal
+    // is not a failure -- the worker is just finishing a generation another
+    // gateway started, or one this gateway stopped early (a stop string, a
+    // client that left) whose decode step is still running -- so it is
+    // retried with back-off until BUSY_RETRY_BUDGET, the same budget a
+    // request waits for a worker to join.
+    let mut attempt = 0;
+    let mut busy = BusyBackoff::default();
+    let mut drift = Drift::default();
+    // Workers whose session this request found stale (they are re-verified
+    // once each without counting as a failed attempt).
+    let mut reverified: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // The one budget for refusals (busy or drifted), from the first of
+    // either: past it, the request ends -- unless a worker it may still use
+    // (not one that refused it) remains, which it goes on waiting for as it
+    // would with no refusal at all (one leased by this gateway's own
+    // requests, say).
+    let mut budget: Option<tokio::time::Instant> = None;
+    loop {
+        if budget.is_some_and(|d| tokio::time::Instant::now() >= d)
+            && !membership.any_usable_outside(&[&busy.refused, &drift.workers])
+        {
+            // The cause said as it is: workers busy elsewhere (a capacity
+            // condition: 503), or -- with no busy refusal -- clocks that
+            // refused the token.
+            return Err(match drift.take_error() {
+                Some(drift) if !busy.started() => drift,
+                _ => ClusterError::NoPeers(format!(
+                    "every worker this request could use stayed busy for \
+                     {BUSY_RETRY_BUDGET:?}"
+                )),
+            });
+        }
+        // Every worker left is one whose clock refused the token (the
+        // others gone meanwhile): the drift is the cause, said now -- not
+        // after waiting for some new worker to join.
+        if drift.started() && !membership.any_usable_outside(&[&drift.workers]) {
+            return Err(drift.take_error().unwrap_or_else(|| {
+                ClusterError::NoPeers("every worker refused this request's session".into())
+            }));
+        }
+        // After a refusal, any other free worker is taken before one that
+        // refused as busy, and a drifted one is never asked again.
+        let lease = if busy.started() || drift.started() {
+            match membership
+                .acquire_until(None, &busy.refused, &drift.workers)
+                .await
+            {
+                Ok(lease) => lease,
+                // Only drifted workers left (no busy refusal): the drift is
+                // the cause, with its remedy.
+                Err(e) => {
+                    return Err(match drift.take_error() {
+                        Some(drift) if !busy.started() => drift,
+                        _ => e,
+                    });
+                }
+            }
+        } else {
+            membership.acquire().await?
+        };
+        // About to re-ask a worker that refused as busy: the owed pause is
+        // taken with its slot RELEASED (another request here may take it
+        // meanwhile), then the request leases again.
+        if let Some(pause) = busy.owed_before(&lease.peer.address) {
+            drop(lease);
+            let jitter = 0.75 + 0.5 * rand::random::<f64>();
+            tokio::time::sleep(pause.mul_f64(jitter)).await;
+            continue;
+        }
+        // (A copy per attempt: tonic consumes the message. Even a long
+        // prompt is a few hundred KB, against an RPC and a back-off.)
+        let err = match lease.peer.transport.generate(request.clone()).await {
+            Ok(stream) => return Ok((lease, stream)),
+            Err(e) => e,
+        };
+        let mut refused_busy = false;
+        let mut refused_drift = false;
+        let mut reverify = false;
+        let retry = match &err {
+            // A genuine token the worker's clock no longer accepts: the
+            // clocks drifted. Not the worker's fault alone (the GATEWAY's
+            // clock may be the one off -- then every worker says this), so
+            // nobody is dropped from the table; the request moves on to
+            // another worker (a failed attempt: when every worker says it,
+            // the request fails with the fix -- resync the clocks).
+            ClusterError::Status(s) if crate::distributed::shard_auth::is_stale(s) => {
+                tracing::warn!(
+                    "cluster: {}",
+                    crate::distributed::shard_auth::clock_drift_message(
+                        &format!("worker {}", lease.peer.address),
+                        s.message()
+                    )
+                );
+                drift.refused_by(&lease.peer.address, s);
+                budget.get_or_insert_with(|| tokio::time::Instant::now() + BUSY_RETRY_BUDGET);
+                refused_drift = true;
+                true
+            }
+            // Restarted (new instance id) or re-keyed: challenge it again.
+            // The first such refusal from a worker is the expected way back
+            // (its cached session went stale), not a failure of the request:
+            // several workers restarted together must not use up its
+            // attempts before any is re-verified.
+            ClusterError::Status(s) if s.code() == tonic::Code::Unauthenticated => {
+                lease.invalidate();
+                reverify = reverified.insert(lease.peer.address.clone());
+                true
+            }
+            // Busy with another gateway's request: give it a moment rather
+            // than burning every attempt within milliseconds.
+            ClusterError::Status(s)
+                if s.code() == tonic::Code::ResourceExhausted
+                    && s.metadata()
+                        .get(super::worker::WORKER_BUSY_METADATA)
+                        .is_some() =>
+            {
+                busy.refused_by(&lease.peer.address);
+                budget.get_or_insert_with(|| tokio::time::Instant::now() + BUSY_RETRY_BUDGET);
+                // Free workers not yet verified are challenged now, in the
+                // background, so they can serve once the back-off ends.
+                membership.challenge_free_unverified(&busy.refused);
+                refused_busy = true;
+                true
+            }
+            ClusterError::Status(s) if s.code() == tonic::Code::Unavailable => {
+                lease.evict();
+                true
+            }
+            ClusterError::Transport(_) => {
+                lease.evict();
+                true
+            }
+            _ => false,
+        };
+        if refused_busy {
+            // (The budget is judged at the top of the loop.)
+            tracing::debug!("cluster: worker {} busy; retrying", lease.peer.address);
+        } else if reverify {
+            tracing::debug!(
+                "cluster: worker {}'s session is stale (it restarted?); re-verifying it",
+                lease.peer.address
+            );
+        } else if refused_drift {
+            // Not a failure of the request (its own bound is the drift
+            // deadline): every other worker is tried -- it fails, with the
+            // clock remedy, once no other worker could serve (the rest are
+            // drifted too, or backing off), or the deadline passed.
+            if !membership.any_usable_outside(&[&drift.workers]) {
+                return Err(err);
+            }
+        } else {
+            attempt += 1;
+            tracing::warn!(
+                "cluster: worker {} could not start a generation: {err}",
+                lease.peer.address
+            );
+            if !retry || attempt >= MAX_ATTEMPTS {
+                return Err(err);
+            }
+        }
+        drop(lease);
+    }
+}
+
+/// One request's workers whose clock refused its token as not current (see
+/// [`start_generation`]): never asked again for it -- another worker serves
+/// it -- and the last refusal kept to report should the request run out of
+/// workers by it.
+#[derive(Default)]
+struct Drift {
+    workers: std::collections::HashSet<String>,
+    last: Option<ClusterError>,
+}
+
+impl Drift {
+    /// Whether any worker refused as drifted.
+    fn started(&self) -> bool {
+        !self.workers.is_empty()
+    }
+
+    /// The worker at `address` refused this request's token as not current.
+    fn refused_by(&mut self, address: &str, status: &tonic::Status) {
+        self.workers.insert(address.to_string());
+        self.last = Some(ClusterError::Status(status.clone()));
+    }
+
+    /// The last drift refusal, to report (once).
+    fn take_error(&mut self) -> Option<ClusterError> {
+        self.last.take()
+    }
+}
+
+/// One request's back-off from workers refusing it as busy (see
+/// [`start_generation`]): ONE place pauses -- before asking again a worker
+/// that already refused, with its slot released -- so a free worker is tried
+/// at once and a busy one is never re-asked without a pause (no unpaced spin
+/// between busy workers). The time it all gets is the request's one refusal
+/// budget (see `start_generation`).
+#[derive(Default)]
+struct BusyBackoff {
+    /// Busy refusals so far (the pause grows with them).
+    retries: u32,
+    /// The workers that refused this request as busy: never counted idle
+    /// again (their free local slot says nothing about their other work).
+    refused: std::collections::HashSet<String>,
+    /// The pause owed since the last refusal, taken only if a worker that
+    /// refused is asked again.
+    pending: Option<std::time::Duration>,
+}
+
+impl BusyBackoff {
+    /// Whether a busy refusal has happened.
+    fn started(&self) -> bool {
+        self.retries > 0
+    }
+
+    /// The worker at `address` refused as busy.
+    fn refused_by(&mut self, address: &str) {
+        self.retries += 1;
+        self.refused.insert(address.to_string());
+        self.pending = Some((BUSY_RETRY_DELAY * self.retries).min(BUSY_RETRY_DELAY_MAX));
+    }
+
+    /// The pause owed before asking the worker at `address`, if it already
+    /// refused this request (taken: the next ask of it goes ahead). The ONE
+    /// place a busy request pauses (see `start_generation`).
+    fn owed_before(&mut self, address: &str) -> Option<std::time::Duration> {
+        if self.refused.contains(address) {
+            self.pending.take()
+        } else {
+            None
+        }
+    }
+}
+
 /// Field-for-field mapping of the engine's sampling shape onto the wire's.
 fn to_proto_sampling(s: &crate::engine::SamplingParams) -> proto::SamplingParams {
     proto::SamplingParams {
@@ -366,7 +630,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     use crate::chat::ChatSetup;
-    use crate::cluster::config::{ClusterSection, Mode, Role, Secret};
+    use crate::cluster::config::{ClusterSection, Mode, Role, test_secret};
     use crate::cluster::worker::WorkerService;
     use crate::cluster::{Router, proto};
     use crate::engine::ChatTemplate;
@@ -413,15 +677,16 @@ mod tests {
     /// Spawn a real in-process worker on a loopback tonic server and return
     /// its address, so the router exercises the actual gRPC transport.
     async fn spawn_in_process_worker(path: &Path) -> String {
-        let svc = WorkerService::load(path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("loopback bind for the worker must succeed");
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            tonic::transport::Server::builder()
+            crate::distributed::transport::server()
                 .add_service(proto::peer_server::PeerServer::new(svc))
-                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .serve_with_incoming(crate::distributed::transport::incoming(listener))
                 .await
                 .unwrap();
         });
@@ -432,9 +697,13 @@ mod tests {
         ClusterSection {
             role: Role::Gateway,
             mode: Mode::Replica,
-            secret: Secret::from_bytes(b"in-process-test-secret"),
+            secret: test_secret(),
             seeds: vec![addr.to_string()],
             peer_port: 0,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
         }
     }
 
@@ -729,9 +998,13 @@ mod tests {
         let cfg = ClusterSection {
             role: Role::Worker,
             mode: Mode::Replica,
-            secret: Secret::from_bytes(b"in-process-test-secret"),
+            secret: test_secret(),
             seeds: vec!["127.0.0.1:1".to_string()],
             peer_port: 0,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
         };
         match Router::new(cfg, tokenizer, template_of(&path), chat) {
             Err(super::ClusterError::Config(crate::cluster::ConfigError::WrongRole(
@@ -754,17 +1027,16 @@ mod tests {
         }
     }
 
+    /// Workers can join, so a gateway with no seeds is valid.
     #[test]
-    fn a_gateway_without_seeds_is_refused() {
+    fn a_gateway_without_seeds_builds() {
         let (_dir, path) = tiny_qwen4exp_model();
         let tokenizer = tokenizer_of(&path);
         let chat = chat_setup_of(&path, &tokenizer);
         let mut cfg = seed_cfg("127.0.0.1:1");
         cfg.seeds.clear();
-        match Router::new(cfg, tokenizer, template_of(&path), chat) {
-            Err(super::ClusterError::Config(crate::cluster::ConfigError::NoSeeds)) => {}
-            other => panic!("expected a no-seeds refusal, got {other:?}"),
-        }
+        let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
+        assert_eq!(router.membership().len(), 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -788,5 +1060,303 @@ mod tests {
         }
         assert!(saw_delta, "expected at least one content delta");
         assert!(!text.trim().is_empty());
+    }
+
+    /// A worker still finishing a generation (busy) is waited for, beyond
+    /// the failure retry limit.
+    #[tokio::test]
+    async fn busy_refusals_are_waited_out_not_counted_as_failures() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let worker = FakeWorker::new(test_secret(), "w-1");
+        worker
+            .busy_refusals
+            .store(5, std::sync::atomic::Ordering::SeqCst);
+        let refusals = worker.busy_refusals.clone();
+        let addr = spawn(worker).await;
+        let m = Membership::new(test_secret(), true);
+        m.add_seed(PeerEntry::connect(&addr, Origin::Seed).unwrap());
+        let started = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await
+        .expect("busy retries must not hang");
+        assert!(
+            started.is_ok(),
+            "five busy refusals then success: {started:?}"
+        );
+        assert_eq!(refusals.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// An unmarked `ResourceExhausted` (an over-size message) is not a busy
+    /// worker: it fails at once instead of being retried for 30 s.
+    #[tokio::test]
+    async fn an_unmarked_resource_exhausted_is_not_retried() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let worker = FakeWorker::new(test_secret(), "w-1");
+        worker
+            .plain_exhausted
+            .store(5, std::sync::atomic::Ordering::SeqCst);
+        let left = worker.plain_exhausted.clone();
+        let addr = spawn(worker).await;
+        let m = Membership::new(test_secret(), true);
+        m.add_seed(PeerEntry::connect(&addr, Origin::Seed).unwrap());
+        let started = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await
+        .expect("must fail fast, not retry");
+        assert!(started.is_err());
+        assert_eq!(
+            left.load(std::sync::atomic::Ordering::SeqCst),
+            4,
+            "exactly one attempt"
+        );
+    }
+
+    /// Two workers busy elsewhere (another gateway's request) -- their
+    /// LOCAL slots free -- are not tried back to back without a pause:
+    /// once both have refused, each retry backs off.
+    #[tokio::test]
+    async fn workers_busy_elsewhere_are_not_retried_in_a_spin() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let m = Membership::new(test_secret(), true);
+        let mut lefts = Vec::new();
+        for id in ["w-a", "w-b"] {
+            let worker = FakeWorker::new(test_secret(), id);
+            worker
+                .busy_refusals
+                .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+            lefts.push(worker.busy_refusals.clone());
+            let addr = spawn(worker).await;
+            m.add_seed(PeerEntry::connect(&addr, Origin::Seed).unwrap());
+        }
+        // Still retrying (within its 30 s budget) after two seconds.
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await;
+        assert!(outcome.is_err(), "still within the busy budget");
+        let tries: usize = lefts
+            .iter()
+            .map(|l| 1_000_000 - l.load(std::sync::atomic::Ordering::SeqCst))
+            .sum();
+        // Paused 250 ms, 500 ms, 750 ms, ... after both refused: a handful
+        // of tries, not hundreds.
+        assert!(tries <= 8, "{tries} Generate calls in 2 s: a spin");
+    }
+
+    /// A worker whose clock is off (it refuses the token as not current)
+    /// does not fail the request: another worker serves it.
+    #[tokio::test]
+    async fn a_drifted_worker_hands_the_request_to_another() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let m = Membership::new(test_secret(), true);
+        // Three of four workers' clocks are off: more drift refusals than
+        // the failure budget, yet the one good worker serves every request.
+        let mut counters = Vec::new();
+        for i in 0..3 {
+            let drifted = FakeWorker::new(test_secret(), &format!("w-off-{i}"));
+            drifted
+                .stale_refusals
+                .store(1_000, std::sync::atomic::Ordering::SeqCst);
+            counters.push(drifted.stale_refusals.clone());
+            let off = spawn(drifted).await;
+            m.add_seed(PeerEntry::connect(&off, Origin::Seed).unwrap());
+        }
+        let ok = spawn(FakeWorker::new(test_secret(), "w-ok")).await;
+        m.add_seed(PeerEntry::connect(&ok, Origin::Seed).unwrap());
+        for _ in 0..4 {
+            let (lease, _) = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                super::start_generation(&m, proto::GenerateRequest::default()),
+            )
+            .await
+            .expect("no hang")
+            .expect("served by the other worker");
+            assert_eq!(lease.peer.address, ok);
+        }
+        assert!(
+            counters
+                .iter()
+                .any(|c| c.load(std::sync::atomic::Ordering::SeqCst) < 1_000),
+            "a drifted worker was asked"
+        );
+    }
+
+    /// With no other worker able to serve (the only other one is down and
+    /// backing off), a drifted worker's refusal fails the request at once,
+    /// with the clock remedy -- not after re-asking it for the whole budget.
+    #[tokio::test]
+    async fn a_lone_drifted_worker_fails_fast() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let m = Membership::new(test_secret(), true);
+        let drifted = FakeWorker::new(test_secret(), "w-off");
+        drifted
+            .stale_refusals
+            .store(1_000, std::sync::atomic::Ordering::SeqCst);
+        let refusals = drifted.stale_refusals.clone();
+        let off = spawn(drifted).await;
+        m.add_seed(PeerEntry::connect(&off, Origin::Seed).unwrap());
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        m.add_seed(PeerEntry::connect(&dead, Origin::Seed).unwrap());
+        let started = std::time::Instant::now();
+        let err = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await
+        .expect("no hang")
+        .expect_err("only a drifted worker can serve");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "failed after {:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("not current"), "{err}");
+        let asked = 1_000 - refusals.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(asked <= 3, "the drifted worker was asked {asked} times");
+    }
+
+    /// A busy worker re-asked past the budget does not keep the request
+    /// alive just because a clock-drifted worker (never leased for it again)
+    /// sits idle: it fails at the budget, not when the busy one frees.
+    #[tokio::test]
+    async fn an_idle_drifted_worker_does_not_extend_the_busy_budget() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let m = Membership::new(test_secret(), true);
+        let drifted = FakeWorker::new(test_secret(), "w-off");
+        drifted
+            .stale_refusals
+            .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+        let busy = FakeWorker::new(test_secret(), "w-busy");
+        busy.busy_refusals
+            .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+        let off = spawn(drifted).await;
+        let elsewhere = spawn(busy).await;
+        m.add_seed(PeerEntry::connect(&off, Origin::Seed).unwrap());
+        m.add_seed(PeerEntry::connect(&elsewhere, Origin::Seed).unwrap());
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            super::BUSY_RETRY_BUDGET * 3,
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await
+        .expect("ends at its budget, not when the busy worker frees");
+        assert!(outcome.is_err());
+        assert!(
+            started.elapsed() < super::BUSY_RETRY_BUDGET * 2,
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A worker that refused as busy (it frees on ANOTHER gateway's
+    /// schedule) is asked again even while every other worker stays leased
+    /// here -- the request is served by it, not failed at the budget.
+    #[tokio::test]
+    async fn a_busy_worker_that_frees_is_asked_again_while_others_are_leased() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let m = Membership::new(test_secret(), true);
+        let elsewhere = FakeWorker::new(test_secret(), "w-elsewhere");
+        elsewhere
+            .busy_refusals
+            .store(2, std::sync::atomic::Ordering::SeqCst);
+        let first = spawn(elsewhere).await;
+        let second = spawn(FakeWorker::new(test_secret(), "w-local")).await;
+        m.add_seed(PeerEntry::connect(&first, Origin::Seed).unwrap());
+        m.add_seed(PeerEntry::connect(&second, Origin::Seed).unwrap());
+        // Verify both, then keep the second leased (a long local generation).
+        let a = m.acquire().await.unwrap();
+        let b = m.acquire().await.unwrap();
+        let (local, other) = if b.peer.address == second {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        drop(other);
+        let started = std::time::Instant::now();
+        let (lease, _) = tokio::time::timeout(
+            super::BUSY_RETRY_BUDGET * 2,
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await
+        .expect("no hang")
+        .expect("served once the busy worker frees");
+        assert_eq!(lease.peer.address, first);
+        assert!(
+            started.elapsed() < super::BUSY_RETRY_BUDGET,
+            "took {:?}",
+            started.elapsed()
+        );
+        drop(local);
+    }
+
+    /// A clock-drifted worker's refusal does not cap the wait for a worker
+    /// this gateway's own requests are using: once that one frees -- past
+    /// the refusal budget -- it serves the request (no 502 for a drift).
+    #[tokio::test]
+    async fn a_drift_refusal_does_not_cut_short_a_wait_for_a_leased_worker() {
+        use crate::cluster::config::test_secret;
+        use crate::cluster::membership::test_support::{FakeWorker, spawn};
+        use crate::cluster::membership::{Membership, Origin, PeerEntry};
+
+        let m = Membership::new(test_secret(), true);
+        let drifted = FakeWorker::new(test_secret(), "w-off");
+        drifted
+            .stale_refusals
+            .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+        let off = spawn(drifted).await;
+        let local = spawn(FakeWorker::new(test_secret(), "w-local")).await;
+        m.add_seed(PeerEntry::connect(&off, Origin::Seed).unwrap());
+        m.add_seed(PeerEntry::connect(&local, Origin::Seed).unwrap());
+        let a = m.acquire().await.unwrap();
+        let b = m.acquire().await.unwrap();
+        let (held, other) = if b.peer.address == local {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        drop(other);
+        // The local worker stays leased past the whole refusal budget.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(super::BUSY_RETRY_BUDGET + std::time::Duration::from_secs(1)).await;
+            drop(held);
+        });
+        let (lease, _) = tokio::time::timeout(
+            super::BUSY_RETRY_BUDGET * 3,
+            super::start_generation(&m, proto::GenerateRequest::default()),
+        )
+        .await
+        .expect("no hang")
+        .expect("served by the leased worker once it frees");
+        assert_eq!(lease.peer.address, local);
+        release.await.unwrap();
     }
 }

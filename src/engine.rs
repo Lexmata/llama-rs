@@ -1131,15 +1131,32 @@ impl Engine {
         tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
-        use crate::distributed::{ClusterConfig, Coordinator};
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
+        let cluster = crate::distributed::ClusterConfig::from_spec(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
+        Self::load_distributed_parsed(config, gguf, tokenizer, &shown, cluster)
+    }
 
-        let mut cluster = ClusterConfig::from_file(cluster_path)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+    /// [`Self::load_distributed`] for a cluster spec already parsed (and
+    /// validated) as `cluster`; `shown` names it in errors -- already
+    /// redacted by the caller (the one place that decides what is shown).
+    #[cfg(feature = "distributed")]
+    fn load_distributed_parsed(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        shown: &str,
+        mut cluster: crate::distributed::ClusterConfig,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::Coordinator;
+
         // The TOML's `model_path` is where the SHARDS find the checkpoint; the
         // CLI argument is the coordinator's copy. They are usually the same
         // path on every node, so an empty TOML value falls back to the
         // argument -- but a TOML value is never overwritten, because it is
         // the only place a different shard-side location can be named.
+        // The coordinator always opens its own copy.
+        cluster.coordinator_model_path = config.model_path.clone();
         if cluster.model_path.is_empty() {
             cluster.model_path = config.model_path.clone();
         } else if cluster.model_path != config.model_path {
@@ -1149,7 +1166,7 @@ impl Engine {
                 config.model_path
             );
         }
-        if cluster.shards.is_empty() {
+        if cluster.shards.is_empty() && !cluster.discovers_shards() {
             // Only an expert-parallel cluster validates without pipeline
             // stages, and those are V41-only (V41 never reaches this
             // pipeline entry). Anything else arriving here named expert
@@ -1165,7 +1182,7 @@ impl Engine {
                     format!("architecture '{a}'")
                 });
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: no [[shards]] pipeline stages, but \
+                "cluster config {shown}: no [[shards]] pipeline stages, but \
                  {arch_note} has no expert-parallel path (expert_workers are \
                  DeepSeek-V4.1 only); add pipeline stages or drop the expert workers"
             )));
@@ -1234,7 +1251,7 @@ impl Engine {
         tracing::info!(
             "distributed model: {} layers across {} shards ({} load)",
             model_config.num_layers,
-            cluster.shards.len(),
+            model.num_shards(),
             if cluster.local_load {
                 "local"
             } else {
@@ -1318,8 +1335,9 @@ impl Engine {
         _tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
         Err(EngineError::Other(format!(
-            "--distributed {cluster_path} requires a build with --features distributed"
+            "--distributed {shown} requires a build with --features distributed"
         )))
     }
 
@@ -1333,14 +1351,16 @@ impl Engine {
         tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
         use crate::distributed::ClusterConfig;
 
-        let cluster = ClusterConfig::from_file(cluster_path)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        let cluster = ClusterConfig::from_spec(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
         if !cluster.local_load {
             return Err(Self::qwen4exp_distributed_refusal());
         }
-        Self::load_distributed(config, gguf, tokenizer, cluster_path)
+        // Parsed once: handed on rather than read and validated again.
+        Self::load_distributed_parsed(config, gguf, tokenizer, &shown, cluster)
     }
 
     /// Qwen4exp + `--distributed` without the feature: there is no
@@ -1381,14 +1401,15 @@ impl Engine {
         tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
         use crate::distributed::ClusterConfig;
 
-        let cluster = ClusterConfig::from_file(cluster_path)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        let cluster = ClusterConfig::from_spec(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
         if cluster.expert_workers.is_empty() {
             return Err(Self::v41_distributed_refusal());
         }
-        Self::load_v41_expert_parallel(config, gguf, tokenizer, cluster, cluster_path)
+        Self::load_v41_expert_parallel(config, gguf, tokenizer, cluster, &shown)
     }
 
     /// V41 + `--distributed` without the feature: the refusal stands —
@@ -1423,7 +1444,8 @@ impl Engine {
         gguf: GgufFile,
         tokenizer: Tokenizer,
         cluster: crate::distributed::ClusterConfig,
-        cluster_path: &str,
+        // The spec as errors name it: already redacted by the caller.
+        shown: &str,
     ) -> Result<Self, EngineError> {
         use crate::distributed::expert::{connect_expert_workers, expert_dispatch_timeout};
 
@@ -1439,7 +1461,7 @@ impl Engine {
         let n_experts = gguf.data.get_u32(&expert_count_key).unwrap_or(0) as usize;
         if n_experts == 0 {
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: V41 expert-parallel needs a nonzero \
+                "cluster config {shown}: V41 expert-parallel needs a nonzero \
                  {expert_count_key} in {}; the coordinator cannot validate the \
                  expert partition without it",
                 config.model_path
@@ -1447,12 +1469,12 @@ impl Engine {
         }
         cluster
             .validate_expert_partition(n_experts)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
 
         let (local_start, local_end) = cluster.local_experts;
         if local_start != 0 {
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: local_experts {local_start}..{local_end} \
+                "cluster config {shown}: local_experts {local_start}..{local_end} \
                  must start at 0 in Plan 3 (the sharded executor indexes local \
                  experts by global id); tile the workers above the low range"
             )));
@@ -1467,7 +1489,7 @@ impl Engine {
         }
         if config.streaming.as_ref().is_some_and(|s| s.enabled) {
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: --streaming and expert-parallel both \
+                "cluster config {shown}: --streaming and expert-parallel both \
                  own the coordinator's expert weights; Plan 3 needs the local \
                  range resident, so drop --streaming for this run"
             )));

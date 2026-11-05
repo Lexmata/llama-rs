@@ -80,6 +80,7 @@ pub mod cli_args;
 pub mod client;
 #[cfg(feature = "cluster")]
 pub mod cluster;
+pub(crate) mod cluster_spec;
 pub mod config;
 pub mod convert;
 #[cfg(feature = "council")]
