@@ -46,17 +46,16 @@ pub struct Tensor {
     name: Option<String>,
 }
 
-/// An owned copy of `bytes` whose byte `inner` lands on an `align`-aligned
-/// address, as `(storage, start)` with `bytes` copied to `start..`. A
-/// `Vec<u8>` is only promised 1-byte alignment, so the copy is placed at the
-/// right position inside a buffer `align - 1` bytes larger: aligned under
-/// any allocator. Every owned copy a tensor makes of its bytes (a
-/// misaligned view, copy-on-write, a view materialized by `reshape` or
-/// `contiguous`) goes through this, so none loses the alignment.
-fn aligned_copy(bytes: &[u8], align: usize, inner: usize) -> (TensorStorage, usize) {
+/// An owned copy of `bytes` starting at an `align`-aligned address, as
+/// `(storage, start)` with `bytes` copied to `start..`. A `Vec<u8>` is only
+/// promised 1-byte alignment, so the copy is placed at the first aligned
+/// position inside a buffer `align - 1` bytes larger: aligned under any
+/// allocator. Every owned copy a tensor makes of its bytes (a misaligned
+/// view, copy-on-write, a view materialized by `reshape`) goes through
+/// this, so none loses the alignment.
+fn aligned_copy(bytes: &[u8], align: usize) -> (TensorStorage, usize) {
     let mut buf = vec![0u8; bytes.len() + align - 1];
-    let base = buf.as_ptr() as usize;
-    let start = (align - (base + inner) % align) % align;
+    let start = buf.as_ptr().align_offset(align);
     buf[start..start + bytes.len()].copy_from_slice(bytes);
     (TensorStorage::owned(buf), start)
 }
@@ -137,7 +136,7 @@ impl Tensor {
                 if !(data as usize).wrapping_add(offset).is_multiple_of(align) =>
             {
                 let span = &storage.as_bytes()[offset..offset + required_size];
-                aligned_copy(span, align, 0)
+                aligned_copy(span, align)
             }
             other => (other, offset),
         };
@@ -266,7 +265,7 @@ impl Tensor {
             // Shared: a private copy of this tensor's span, kept aligned for
             // its element type (a plain clone of the Vec need not be).
             let span = &data[self.offset..self.offset + size];
-            let (storage, start) = aligned_copy(span, element_align(self.dtype), 0);
+            let (storage, start) = aligned_copy(span, element_align(self.dtype));
             self.storage = storage;
             self.offset = start;
         }
@@ -416,7 +415,6 @@ impl Tensor {
                 aligned_copy(
                     &self.storage.as_bytes()[self.offset..self.offset + size],
                     element_align(self.dtype),
-                    0,
                 )
             }
         };

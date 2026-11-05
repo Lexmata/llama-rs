@@ -222,41 +222,33 @@ impl PeerSlot {
         self.permit = None;
     }
 
-    /// Free the slot once the peer reports idle (see [`wait_until_idle`]).
+    /// Free the slot once the peer reports idle, in this task.
     async fn release_when_idle(mut self) {
         if let Some(permit) = self.permit.take() {
-            wait_until_idle(&*self.peer).await;
-            drop(permit);
+            release_when_idle(Arc::clone(&self.peer), permit).await;
         }
     }
 }
 
 impl Drop for PeerSlot {
+    /// Not released explicitly: the same idle wait, in a background task.
     fn drop(&mut self) {
-        if let Some(permit) = self.permit.take() {
-            let peer = Arc::clone(&self.peer);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    wait_until_idle(&*peer).await;
-                    drop(permit);
-                });
-            }
+        if let Some(permit) = self.permit.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(release_when_idle(Arc::clone(&self.peer), permit));
         }
     }
 }
 
-/// A send to the client's stream, bounded like the direct server's
-/// (`SEND_STALL_TIMEOUT`): a client that keeps its connection open but stops
-/// reading must not park this task -- and the peer's slot it holds --
-/// forever. False when the client is gone or stalled.
-async fn send_stalled<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
-    match tokio::time::timeout(crate::server::SEND_STALL_TIMEOUT, tx.send(msg)).await {
-        Ok(sent) => sent.is_ok(),
-        Err(_) => {
-            tracing::warn!("gateway client stopped reading; abandoning generation");
-            false
-        }
-    }
+/// The one "wait for idle, then free the slot" rule (see
+/// [`wait_until_idle`]), for an explicit release and a dropped slot alike.
+async fn release_when_idle(
+    peer: Arc<dyn PeerTransport>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) {
+    wait_until_idle(&*peer).await;
+    drop(permit);
 }
 
 /// How long [`wait_until_idle`] keeps polling a peer whose `Status` calls
@@ -436,7 +428,14 @@ impl Router {
             let tx_ref = &tx;
             let send = |text: &str, trim: &mut crate::engine::ReplyTrim| {
                 let text = trim.push(text);
-                async move { text.is_empty() || send_stalled(tx_ref, Ok(ChatEvent::Delta(text))).await }
+                async move {
+                    text.is_empty()
+                        || crate::server::send_with_stall_timeout(
+                            tx_ref,
+                            Ok(ChatEvent::Delta(text)),
+                        )
+                        .await
+                }
             };
 
             // One text buffer for the whole reply (cleared each token).
@@ -525,14 +524,14 @@ impl Router {
                     if let Some(rest) = render.finish(&stop_refs) {
                         let _ = send(&rest, &mut first).await;
                     }
-                    let _ = send_stalled(&tx, Err(e)).await;
+                    let _ = crate::server::send_with_stall_timeout(&tx, Err(e)).await;
                 } else {
                     // Held-back text and a character the stream ended inside
                     // (as U+FFFD); nothing after a stop sequence.
                     if let Some(rest) = render.finish(&stop_refs) {
                         let _ = send(&rest, &mut first).await;
                     }
-                    let _ = send_stalled(
+                    let _ = crate::server::send_with_stall_timeout(
                         &tx,
                         Ok(ChatEvent::Done {
                             finish_reason,

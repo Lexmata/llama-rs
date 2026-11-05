@@ -975,6 +975,25 @@ pub async fn reload_model_from_path(
     state: &AppState,
     model_path: &str,
 ) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
+    reload_model(state, Some(model_path)).await
+}
+
+/// Reload the checkpoint currently served (SIGHUP). Its path is read only
+/// once the reload lock is held, so a reload queued behind a running
+/// `/v1/models/load` reloads the model that load installed -- never the
+/// path it read beforehand, which would revert the swap.
+pub async fn reload_current_model(
+    state: &AppState,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
+    reload_model(state, None).await
+}
+
+/// [`reload_model_from_path`] / [`reload_current_model`]: `model_path`
+/// `None` reloads the current path, read under the reload lock.
+async fn reload_model(
+    state: &AppState,
+    model_path: Option<&str>,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(cluster) = &state.distributed_cluster {
         tracing::warn!(
             cluster = %cluster,
@@ -990,6 +1009,11 @@ pub async fn reload_model_from_path(
     // a client that disconnects mid-load drops this future, but the guard
     // stays held by the load still running, so no second load can start.
     let reloading = Arc::clone(&state.reload_lock).lock_owned().await;
+    let model_path = match model_path {
+        Some(p) => p.to_string(),
+        None => state.model_path.read().await.clone(),
+    };
+    let model_path = model_path.as_str();
 
     // The startup loader itself (context clamp, qwen4exp engine route, GPU
     // tier choice), run on the blocking pool: opening and building a
@@ -1463,6 +1487,15 @@ impl<'a> ServerDecoder<'a> {
         cancelled: &dyn Fn() -> bool,
     ) -> Option<StepEnd> {
         self.sampled = None;
+        // A prompt that already ends in EOS has nothing to generate: the
+        // engine's decode loop (a routed request) stops there too, so the
+        // direct and routed paths agree. (A sampled end id never reaches
+        // `all_tokens`, so this only ever fires on the prompt.)
+        if let Some(&last) = self.all_tokens.last()
+            && self.tokenizer.is_eos(last)
+        {
+            return Some(StepEnd::Stop);
+        }
         let core = crate::engine::constrained_step(
             self.model.as_ref(),
             &mut self.ctx,
@@ -2008,16 +2041,22 @@ pub(crate) const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// no runtime at all it falls back to an unbounded `blocking_send`.
 pub(crate) fn send_bounded<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
     match tokio::runtime::Handle::try_current() {
-        Ok(handle) => {
-            match handle.block_on(tokio::time::timeout(SEND_STALL_TIMEOUT, tx.send(msg))) {
-                Ok(sent) => sent.is_ok(),
-                Err(_) => {
-                    tracing::warn!("client stopped reading; abandoning generation");
-                    false
-                }
-            }
-        }
+        Ok(handle) => handle.block_on(send_with_stall_timeout(tx, msg)),
         Err(_) => tx.blocking_send(msg).is_ok(),
+    }
+}
+
+/// The one stall policy for every stream send, async (the cluster
+/// gateway awaits it; [`send_bounded`] blocks on it): wait for channel room
+/// for at most [`SEND_STALL_TIMEOUT`]. False when the receiver is gone or
+/// has stopped consuming.
+pub(crate) async fn send_with_stall_timeout<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
+    match tokio::time::timeout(SEND_STALL_TIMEOUT, tx.send(msg)).await {
+        Ok(sent) => sent.is_ok(),
+        Err(_) => {
+            tracing::warn!("client stopped reading; abandoning generation");
+            false
+        }
     }
 }
 

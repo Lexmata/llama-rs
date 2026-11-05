@@ -1657,7 +1657,10 @@ impl GrammarSampler {
             Grammar::None => true,
             Grammar::Regex(r) => r.is_accepting(),
             Grammar::Gbnf(g) => g.is_accepting(),
-            Grammar::Json(_) | Grammar::Choice(_) => self.is_complete(),
+            Grammar::Json(_) => self.is_complete(),
+            // Any exact choice may end (the end ids open there), even one
+            // that a longer choice extends ("yes" under "yesterday").
+            Grammar::Choice(choices) => choices.iter().any(|c| c == &self.generated),
         }
     }
 
@@ -1918,7 +1921,10 @@ impl GrammarSampler {
         if self.generated.is_empty() || !self.pending.is_empty() {
             return false;
         }
-        matches!(self.grammar, Grammar::Regex(_) | Grammar::Gbnf(_)) && self.is_accepting()
+        matches!(
+            self.grammar,
+            Grammar::Regex(_) | Grammar::Gbnf(_) | Grammar::Choice(_)
+        ) && self.is_accepting()
     }
 
     /// Check if generation is complete according to grammar.
@@ -1927,12 +1933,21 @@ impl GrammarSampler {
     /// no string/number lexeme mid-flight, and a top-level object or array
     /// consumed — and the document must not have been tainted by rejected
     /// input. Always `false` for `Grammar::None`, `Grammar::Regex`, and
-    /// `Grammar::Gbnf`; for `Grammar::Choice`, exact equality with a choice.
+    /// `Grammar::Gbnf`; for `Grammar::Choice`, exact equality with a choice
+    /// that no longer choice extends.
     pub fn is_complete(&self) -> bool {
         match &self.grammar {
             Grammar::None => false,
             Grammar::Json(_) => !self.json_tainted && self.json_state.is_complete(),
-            Grammar::Choice(choices) => choices.iter().any(|c| c == &self.generated),
+            // Complete -- the decoders stop on their own -- only once no
+            // longer choice can still follow: at "yes" under ["yes",
+            // "yesterday"] the model may end (an end id) or go on.
+            Grammar::Choice(choices) => {
+                choices.iter().any(|c| c == &self.generated)
+                    && !choices
+                        .iter()
+                        .any(|c| c.len() > self.generated.len() && c.starts_with(&self.generated))
+            }
             _ => false,
         }
     }
@@ -2284,6 +2299,25 @@ mod tests {
         assert!(!mask[0], "an overshooting token matches no choice");
         assert!(mask[1]);
         ch.record_token("yes");
+        assert!(ch.is_complete());
+    }
+
+    /// A choice that is a prefix of another ("yes" under "yesterday") is
+    /// accepting -- the end ids open there -- but not complete, so the longer
+    /// choice stays reachable; the longer one completes.
+    #[test]
+    fn a_choice_prefix_of_another_is_accepting_not_complete() {
+        let vocab = vec!["yes".to_string(), "terday".to_string(), "</s>".to_string()];
+        let mut ch = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "yesterday".to_string()]),
+            vocab,
+        )
+        .with_end_ids([2]);
+        ch.record_token("yes");
+        assert!(ch.is_accepting() && !ch.is_complete());
+        let mask = ch.get_token_mask();
+        assert!(mask[1] && mask[2], "may continue or end");
+        ch.record_token("terday");
         assert!(ch.is_complete());
     }
 

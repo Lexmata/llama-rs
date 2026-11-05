@@ -447,8 +447,9 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
             loop {
                 stream.recv().await;
                 tracing::info!("SIGHUP received: reloading model...");
-                let path = state_for_signal.model_path.read().await.clone();
-                match handlers::reload_model_from_path(&state_for_signal, &path).await {
+                // The current path is read under the reload lock (see
+                // `reload_current_model`), never ahead of a running swap.
+                match handlers::reload_current_model(&state_for_signal).await {
                     Ok((name, ctx)) => {
                         tracing::info!("Model reloaded via SIGHUP: {} (ctx={})", name, ctx);
                     }

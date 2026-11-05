@@ -2239,7 +2239,11 @@ impl GpuOnlyInference {
             .ok_or_else(|| BackendError::OperationFailed("Expected attention layer".into()))?;
         let qp_w = attn.num_heads * attn.key_length;
         let out_w = attn.num_heads * attn.value_length;
-        if o_k != out_w || out_w > q_n || qp_w > self.attn_q_proper.len() {
+        // A gated layer's output gate is written into the Q-sized chunk
+        // buffer (`c.attn_q`), so only then must the output fit within the
+        // Q width (its Q projection carries the gate, so it does); a
+        // non-gated layer may have a value width above its key width.
+        if o_k != out_w || (attn.has_gate && out_w > q_n) || qp_w > self.attn_q_proper.len() {
             return Err(BackendError::OperationFailed(format!(
                 "layer {}: attention widths (q {}, out-proj in {}) do not match {} heads x {}",
                 layer_idx, q_n, o_k, attn.num_heads, attn.value_length

@@ -315,10 +315,17 @@ impl Sampler {
             return self.sample_mirostat(&mut probs, mirostat);
         }
 
+        // A temperature so small that 1/T overflows is greedy in the limit
+        // (and would turn the scaled softmax into NaN): treat it as greedy.
+        let inv_temp = if self.config.temperature > 0.0 {
+            1.0 / self.config.temperature
+        } else {
+            1.0
+        };
         // Greedy decoding: argmax is invariant under temperature scaling and
         // softmax (both monotonic), so pick straight from the penalized logits
         // and skip those transforms entirely.
-        if self.config.is_greedy() {
+        if self.config.is_greedy() || !inv_temp.is_finite() {
             let token = argmax(&probs).unwrap_or(0);
             // Count it like every other path, so frequency/presence
             // penalties build up under greedy decoding too.
@@ -326,19 +333,15 @@ impl Sampler {
             return token as u32;
         }
 
-        // Apply temperature
-        if self.config.temperature > 0.0 && self.config.temperature != 1.0 {
-            let inv_temp = 1.0 / self.config.temperature;
-            for p in &mut probs {
-                *p *= inv_temp;
-            }
-        }
-
-        // Convert to probabilities with softmax
+        // Temperature and softmax together: the max is subtracted *before*
+        // scaling, so every scaled value is <= 0 and a tiny temperature can
+        // only push a logit toward -inf (probability 0), never overflow it
+        // to +inf (which made the softmax NaN). Same distribution as scaling
+        // first: softmax is shift-invariant.
         let max_logit = probs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0f32;
         for p in &mut probs {
-            *p = (*p - max_logit).exp();
+            *p = ((*p - max_logit) * inv_temp).exp();
             sum += *p;
         }
         for p in &mut probs {
@@ -650,6 +653,28 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temperature tiny enough to overflow the scaled logits (or 1/T
+    /// itself) never turns the softmax into NaN: the draw stays on the top
+    /// logit, never the last (padded or masked) id.
+    #[test]
+    fn a_tiny_temperature_never_overflows_the_softmax() {
+        for temperature in [1e-38f32, 1e-45] {
+            let mut s = Sampler::new(
+                SamplerConfig {
+                    temperature,
+                    top_k: 0,
+                    top_p: 1.0,
+                    ..Default::default()
+                },
+                4,
+            );
+            let logits = Tensor::from_f32(&[5.0, 9.0, 1.0, f32::NEG_INFINITY], vec![4]).unwrap();
+            for _ in 0..8 {
+                assert_eq!(s.sample(&logits, &[]), 1, "temperature {temperature}");
+            }
+        }
+    }
 
     /// A draw past the rounded total falls back to the last live candidate,
     /// never a zero-probability (masked or padded) id after it.

@@ -63,6 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The cluster gateway's sends to a client are bounded by the same 120 s stall timeout as the direct server's, so a client that stops reading cannot hold a replica's slot forever.
 - The hot-swap's lock guard moves into the blocking load, so a client that disconnects mid-load cannot let a second load start beside it.
 - The gateway releases a replica's slot only once the peer is idle however the request ends (a request future dropped while the Generate RPC is in flight included).
+- Sampling subtracts the max logit before applying the temperature (a tiny temperature can no longer overflow the scaled logits into a NaN softmax), and a temperature whose reciprocal overflows samples greedily.
+- A SIGHUP reload reads the served model's path only once it holds the reload lock, so it never reverts a hot-swap that was in progress.
+- GPU chunked prefill accepts a non-gated attention layer whose value width exceeds its key width (the output-width bound applies to gated layers only).
+- A Choice grammar is accepting at any exact choice (the end ids open there) but complete only once no longer choice extends the output, so ["yes", "yesterday"] can produce either.
+- The direct server stops at once on a prompt that already ends in EOS, as the engine's decode loop does.
+- The gateway and direct-server stream sends share one async stall policy (`send_with_stall_timeout`), and the gateway's idle-release rule is one function.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.
