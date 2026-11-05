@@ -608,6 +608,13 @@ pub enum IndexState {
     Busy,
 }
 
+/// What one index needs (see [`RagStore::index_action`]).
+enum IndexAction {
+    Present,
+    Wait,
+    Build { replace: bool },
+}
+
 /// One index of a store's table (see [`RagStore::index_statements`]).
 struct IndexStatement {
     /// The `CREATE INDEX ... IF NOT EXISTS` statement.
@@ -624,6 +631,10 @@ struct IndexStatement {
 pub struct RagStore {
     pool: Pool,
     config: std::sync::Arc<RagConfig>,
+    /// The pool's own connection settings (host, credentials, connect
+    /// timeout, options), for the one-off connection an index build uses:
+    /// it reaches the database exactly as a pooled connection does.
+    pg: std::sync::Arc<tokio_postgres::Config>,
 }
 
 impl RagStore {
@@ -664,6 +675,11 @@ impl RagStore {
             config.statement_timeout_secs().saturating_mul(1000)
         ));
 
+        let pg = std::sync::Arc::new(
+            pg_config
+                .get_pg_config()
+                .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?,
+        );
         let pool = pg_config
             .create_pool(Some(Runtime::Tokio1), NoTls)
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
@@ -690,6 +706,7 @@ impl RagStore {
         Ok(Self {
             pool,
             config: std::sync::Arc::new(config),
+            pg,
         })
     }
 
@@ -835,17 +852,26 @@ impl RagStore {
             .await
             .map_err(q)?
             .get(0);
-        drop(client);
         if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
             return Ok(IndexState::Complete);
+        }
+        // What needs building, read on the pooled connection: the common
+        // case (nothing) never opens a connection of its own.
+        let (needed, state) = self.pending_indexes(&client).await?;
+        drop(client);
+        if !needed {
+            return Ok(state);
         }
         // The build runs on a connection of its own, never a pooled one: it
         // holds a session-level advisory lock and runs without the statement
         // timeout, and if the build is cancelled or fails that session
         // simply ends -- releasing the lock, dropping the setting -- instead
         // of a pooled connection going back still locked and untimed. Nor
-        // can builds starve request traffic of pooled connections.
-        let (build, connection) = tokio_postgres::connect(self.config.connection_string(), NoTls)
+        // can builds starve request traffic of pooled connections. It uses
+        // the pool's own settings (credentials, connect timeout, options).
+        let (build, connection) = self
+            .pg
+            .connect(NoTls)
             .await
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
         let connection = tokio::spawn(connection);
@@ -853,6 +879,63 @@ impl RagStore {
         drop(build);
         connection.abort();
         result
+    }
+
+    /// Whether any index needs building now (missing or invalid, and for
+    /// IVFFlat only with rows enough), and the state if nothing does.
+    async fn pending_indexes(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> RagResult<(bool, IndexState)> {
+        let mut state = IndexState::Complete;
+        for index in self.index_statements(true) {
+            match self.index_action(client, &index).await? {
+                IndexAction::Present => {}
+                IndexAction::Wait => state = IndexState::Waiting,
+                IndexAction::Build { .. } => return Ok((true, state)),
+            }
+        }
+        Ok((false, state))
+    }
+
+    /// What `index` needs: nothing, to wait for rows (IVFFlat), or a build
+    /// (`replace` when an invalid one must be dropped first).
+    async fn index_action(
+        &self,
+        client: &tokio_postgres::Client,
+        index: &IndexStatement,
+    ) -> RagResult<IndexAction> {
+        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
+        // `None`: missing; `Some(false)`: left invalid.
+        let valid: Option<bool> = client
+            .query_opt(
+                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+                &[&index.qualified_name],
+            )
+            .await
+            .map_err(q)?
+            .map(|row| row.get(0));
+        if valid == Some(true) {
+            return Ok(IndexAction::Present);
+        }
+        if let Some(lists) = index.ivfflat_lists {
+            let needed = i64::from(lists) * IVFFLAT_ROWS_PER_LIST;
+            let table = self.config.table_name();
+            let rows: i64 = client
+                .query_one(
+                    &format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT {needed}) s"),
+                    &[],
+                )
+                .await
+                .map_err(q)?
+                .get(0);
+            if rows < needed {
+                return Ok(IndexAction::Wait);
+            }
+        }
+        Ok(IndexAction::Build {
+            replace: valid == Some(false),
+        })
     }
 
     /// [`Self::ensure_indexes`] on its build connection: one builder per
@@ -891,40 +974,19 @@ impl RagStore {
         &self,
         client: &tokio_postgres::Client,
     ) -> RagResult<IndexState> {
-        let table = self.config.table_name();
-        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
         let mut state = IndexState::Complete;
         let mut failures = Vec::new();
         for index in self.index_statements(true) {
-            // `None`: missing; `Some(false)`: left invalid.
-            let valid: Option<bool> = client
-                .query_opt(
-                    "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
-                    &[&index.qualified_name],
-                )
-                .await
-                .map_err(q)?
-                .map(|row| row.get(0));
-            if valid == Some(true) {
-                continue;
-            }
-            if let Some(lists) = index.ivfflat_lists {
-                let needed = i64::from(lists) * IVFFLAT_ROWS_PER_LIST;
-                let rows: i64 = client
-                    .query_one(
-                        &format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT {needed}) s"),
-                        &[],
-                    )
-                    .await
-                    .map_err(q)?
-                    .get(0);
-                if rows < needed {
+            let replace = match self.index_action(client, &index).await? {
+                IndexAction::Present => continue,
+                IndexAction::Wait => {
                     state = IndexState::Waiting;
                     continue;
                 }
-            }
+                IndexAction::Build { replace } => replace,
+            };
             let built = async {
-                if valid == Some(false) {
+                if replace {
                     client
                         .execute(
                             &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.qualified_name),
@@ -944,6 +1006,12 @@ impl RagStore {
         } else {
             Err(RagError::QueryFailed(failures.join("; ")))
         }
+    }
+
+    /// Whether this store's table exists (a catalog lookup, no DDL).
+    pub async fn table_exists(&self) -> RagResult<bool> {
+        let client = self.client().await?;
+        Self::relation_exists(&client, self.config.table_name()).await
     }
 
     /// The table's index statements -- the vector index (unless the index
@@ -1001,6 +1069,7 @@ impl RagStore {
         Self {
             pool: self.pool.clone(),
             config: std::sync::Arc::new(config),
+            pg: std::sync::Arc::clone(&self.pg),
         }
     }
 
@@ -1745,10 +1814,12 @@ mod tests {
         let mut pg = deadpool_postgres::Config::new();
         pg.dbname = Some("db".to_string());
         pg.host = Some("localhost".to_string());
+        let pg_config = std::sync::Arc::new(pg.get_pg_config().unwrap());
         let pool = pg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
         let store = RagStore {
             pool,
             config: std::sync::Arc::new(config),
+            pg: pg_config,
         };
         let statements = store.index_statements(true);
         assert_eq!(statements.len(), 2);

@@ -442,6 +442,13 @@ impl KnowledgeBase {
         self.store.ensure_indexes().await
     }
 
+    /// Whether this knowledge base's table exists yet (no DDL): what a
+    /// read-only command checks, reporting a missing table as empty
+    /// instead of creating it.
+    pub async fn table_exists(&self) -> RagResult<bool> {
+        self.store.table_exists().await
+    }
+
     /// A knowledge base over an already-connected store (one sharing a
     /// pool, see `RagStore::for_table_config`): no new connection.
     pub fn with_store(config: KnowledgeBaseConfig, store: RagStore) -> Self {

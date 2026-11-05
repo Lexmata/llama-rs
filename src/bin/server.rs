@@ -324,9 +324,9 @@ fn main() {
         // broken declaration must never silently become `default`); with no
         // other source it is only warned about, so a stray file never stops
         // a server that does not use RAG.
-        let url_elsewhere = cli.rag_database_url.is_some()
-            || rag_config_url.is_some()
-            || cfg.server.rag_database_url.is_some();
+        // (Discovery runs only without a settings file, so no URL of a
+        // settings file can be among these.)
+        let url_elsewhere = cli.rag_database_url.is_some() || cfg.server.rag_database_url.is_some();
         let discovered = if rag_file.is_none() {
             match llama_rs::rag::RagConfig::load(None::<&str>) {
                 Ok(config) => Some(config),

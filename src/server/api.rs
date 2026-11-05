@@ -532,6 +532,7 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         // reachable, and an ingest creates a table still missing.
         let tables = Arc::clone(&rag_state);
         tokio::spawn(async move { tables.ensure_tables().await });
+        tokio::spawn(Arc::clone(&rag_state).watch_indexes());
 
         let rag_routes = Router::new()
             .route("/knowledgebases", post(handlers::list_knowledge_bases))

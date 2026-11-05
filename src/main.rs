@@ -2629,7 +2629,13 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::create(kb_config).await?;
+                let kb = KnowledgeBase::connect(kb_config).await?;
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                if !kb.table_exists().await? {
+                    println!("Knowledge base '{}' has no documents yet.", name);
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
 
                 let retrieval_config = RetrievalConfig {
                     max_results: limit,
@@ -2686,7 +2692,13 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::create(kb_config).await?;
+                let kb = KnowledgeBase::connect(kb_config).await?;
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                if !kb.table_exists().await? {
+                    println!("Knowledge base '{}' has no documents yet.", name);
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
 
                 let retrieval_config = RetrievalConfig {
                     max_results: limit,
@@ -2735,7 +2747,13 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::create(kb_config).await?;
+                let kb = KnowledgeBase::connect(kb_config).await?;
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                if !kb.table_exists().await? {
+                    println!("Knowledge base '{}' has no documents yet.", name);
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
                 let stats = kb.stats().await?;
 
                 println!("Knowledge Base: {}", stats.name);
@@ -2772,7 +2790,13 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::create(kb_config).await?;
+                let kb = KnowledgeBase::connect(kb_config).await?;
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                if !kb.table_exists().await? {
+                    println!("Knowledge base '{}' has no documents yet.", name);
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                }
                 let stats = kb.stats().await?;
 
                 println!(

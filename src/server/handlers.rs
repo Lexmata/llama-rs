@@ -2303,7 +2303,20 @@ pub struct RagState {
     store: tokio::sync::OnceCell<crate::rag::RagStore>,
     /// Caps the index builds running at once, server-wide.
     index_builds: Arc<tokio::sync::Semaphore>,
+    /// When opening the shared pool last failed: requests within
+    /// [`CONNECT_BACKOFF`] of it fail at once instead of each waiting out
+    /// its own connect timeout in turn behind the pool's init.
+    connect_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
+
+/// How long a failed open of the shared pool answers requests at once.
+#[cfg(feature = "rag")]
+const CONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often every opened knowledge base's indexes are checked again, so a
+/// threshold crossed by another replica's (or the CLI's) ingest, or a
+/// build that failed, is acted on here too.
+#[cfg(feature = "rag")]
+pub const INDEX_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// Index builds that may run at once, server-wide (each on a connection of
 /// its own): enough to make progress, few enough not to load the database.
@@ -2368,6 +2381,7 @@ impl RagState {
             base: rag_config,
             store: tokio::sync::OnceCell::new(),
             index_builds: Arc::new(tokio::sync::Semaphore::new(MAX_INDEX_BUILDS)),
+            connect_failed_at: std::sync::Mutex::new(None),
         })
     }
 
@@ -2392,7 +2406,26 @@ impl RagState {
     /// The shared store, connected on first use.
     async fn shared_store(&self) -> crate::rag::RagResult<crate::rag::RagStore> {
         self.store
-            .get_or_try_init(|| crate::rag::RagStore::connect(self.base.clone()))
+            .get_or_try_init(|| async {
+                let recent = self
+                    .connect_failed_at
+                    .lock()
+                    .ok()
+                    .and_then(|at| *at)
+                    .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
+                if recent {
+                    return Err(crate::rag::RagError::ConnectionFailed(
+                        "the RAG database was unreachable moments ago; retrying shortly".into(),
+                    ));
+                }
+                let opened = crate::rag::RagStore::connect(self.base.clone()).await;
+                if opened.is_err()
+                    && let Ok(mut at) = self.connect_failed_at.lock()
+                {
+                    *at = Some(std::time::Instant::now());
+                }
+                opened
+            })
             .await
             .cloned()
     }
@@ -2488,12 +2521,17 @@ impl RagState {
                 {
                     let _busy = Busy(Arc::clone(&indexing));
                     while rerun.swap(false, Ordering::AcqRel) {
-                        let Ok(_permit) = builds.acquire().await else {
-                            return; // shutting down
-                        };
                         let mut busy_tries = 0;
                         loop {
-                            match store.ensure_indexes().await {
+                            // A permit per attempt, never held across the
+                            // pause below: a table another session builds
+                            // must not keep other knowledge bases waiting.
+                            let Ok(permit) = builds.acquire().await else {
+                                return; // shutting down
+                            };
+                            let outcome = store.ensure_indexes().await;
+                            drop(permit);
+                            match outcome {
                                 // Another session builds it now: look again
                                 // once it may have finished (bounded).
                                 Ok(crate::rag::IndexState::Busy) if busy_tries < BUSY_RETRIES => {
@@ -2521,6 +2559,23 @@ impl RagState {
                 }
             }
         });
+    }
+
+    /// Every [`INDEX_RECHECK`], look again at each opened knowledge base's
+    /// indexes (cheap when nothing is missing: catalog lookups on a pooled
+    /// connection), so a replica that never ingests still builds an index
+    /// once another replica or the CLI has filled the table.
+    pub async fn watch_indexes(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(INDEX_RECHECK);
+        tick.tick().await; // the first tick is immediate; startup covers it
+        loop {
+            tick.tick().await;
+            for (id, entry) in &self.entries {
+                if let Some(store) = entry.store.get() {
+                    self.after_ingest(id, store);
+                }
+            }
+        }
     }
 
     /// Check every declared knowledge base's table at startup (in the
