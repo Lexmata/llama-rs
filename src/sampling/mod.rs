@@ -295,6 +295,9 @@ impl Sampler {
         // be picked), noting +inf entries in the same pass.
         let mut first_inf = None;
         let mut inf_count = 0usize;
+        // Whether any logit is usable (not NaN, not -inf), tracked in this
+        // one pass rather than a second scan of the vocabulary.
+        let mut any_live = false;
         let mut probs: Vec<f32> = logits_data
             .iter()
             .enumerate()
@@ -305,6 +308,9 @@ impl Sampler {
                     if l == f32::INFINITY {
                         first_inf.get_or_insert(i);
                         inf_count += 1;
+                    }
+                    if l != f32::NEG_INFINITY {
+                        any_live = true;
                     }
                     l
                 }
@@ -340,7 +346,7 @@ impl Sampler {
         // the grammar callers stop on an empty mask, and a mask whose allowed
         // logits are all NaN/-inf makes them uniform itself
         // (`GrammarSampler::apply_mask_into`), so no forbidden id is drawn.
-        if probs.iter().all(|&l| l == f32::NEG_INFINITY) {
+        if !any_live {
             probs.fill(0.0);
         }
 

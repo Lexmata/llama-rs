@@ -1682,25 +1682,18 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
     (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
 }
 
-/// An error response with a fixed client-facing `message`; the `detail`
-/// (store errors carrying hosts, connection strings or SQL) is logged, never
-/// returned -- the rule every handler follows.
+/// A 500 with a fixed client-facing `message` for a server-side fault; the
+/// `detail` (store errors carrying hosts, connection strings or SQL) is
+/// logged, never returned -- the rule every handler follows.
 #[cfg_attr(not(feature = "rag"), allow(dead_code))]
 fn fault_response(
-    status: StatusCode,
     message: &'static str,
     error_type: &'static str,
     detail: &dyn std::fmt::Display,
 ) -> Response {
-    // Logged at the level the status calls for: a server fault is an error,
-    // a client's own mistake only a debug record.
-    if status.is_server_error() {
-        tracing::error!("{message}: {detail}");
-    } else {
-        tracing::debug!("{message}: {detail}");
-    }
+    tracing::error!("{message}: {detail}");
     let error = ErrorResponse::new(message, error_type);
-    (status, Json(error)).into_response()
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
 }
 
 /// The refusal for a request that renders to no prompt tokens: the one text
@@ -2306,11 +2299,41 @@ pub struct RagState {
 
 #[cfg(feature = "rag")]
 impl RagState {
+    /// The server's one knowledge base -- its configured store table, the
+    /// only storage there is -- registered under the table's name. Every
+    /// route resolves an id through [`Self::knowledge_base`]: an id that is
+    /// not registered is a 404, never a fallback onto this same table
+    /// (which made a `DELETE` of any id wipe it, and let "different"
+    /// knowledge bases read each other's documents).
     pub fn new(rag_config: crate::rag::RagConfig) -> Self {
+        let id = rag_config.table_name().to_string();
+        let default_kb = crate::rag::KnowledgeBaseConfig {
+            name: id.clone(),
+            storage: rag_config.clone(),
+            ..Default::default()
+        };
         Self {
-            knowledge_bases: tokio::sync::RwLock::new(HashMap::new()),
+            knowledge_bases: tokio::sync::RwLock::new(HashMap::from([(id, default_kb)])),
             rag_config,
         }
+    }
+
+    /// The registered knowledge base `kb_id`, or the 404 to answer.
+    #[allow(clippy::result_large_err)]
+    async fn knowledge_base(
+        &self,
+        kb_id: &str,
+    ) -> Result<crate::rag::KnowledgeBaseConfig, Response> {
+        self.knowledge_bases
+            .read()
+            .await
+            .get(kb_id)
+            .cloned()
+            .ok_or_else(|| {
+                let error =
+                    ErrorResponse::new(format!("knowledge base '{kb_id}' not found"), "not_found");
+                (StatusCode::NOT_FOUND, Json(error)).into_response()
+            })
     }
 }
 
@@ -2319,24 +2342,17 @@ pub async fn retrieve(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<RetrieveRequest>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+    use crate::rag::{KnowledgeBase, RetrievalConfig};
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&request.knowledge_base_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: request.knowledge_base_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    let kb_config = match rag_state.knowledge_base(&request.knowledge_base_id).await {
+        Ok(config) => config,
+        Err(not_found) => return not_found,
     };
 
     let kb = match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
             return fault_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to connect to the knowledge base",
                 "knowledge_base_error",
                 &e,
@@ -2404,12 +2420,7 @@ pub async fn retrieve(
             })
             .into_response()
         }
-        Err(e) => fault_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "retrieval failed",
-            "retrieval_error",
-            &e,
-        ),
+        Err(e) => fault_response("retrieval failed", "retrieval_error", &e),
     }
 }
 
@@ -2418,7 +2429,7 @@ pub async fn retrieve_and_generate(
     State((app_state, rag_state)): State<(Arc<AppState>, Arc<RagState>)>,
     Json(request): Json<RetrieveAndGenerateRequest>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+    use crate::rag::{KnowledgeBase, RetrievalConfig};
 
     // The sampling values come from the request alone: checked first, so a
     // request refused for them never connects to the store or retrieves.
@@ -2441,22 +2452,24 @@ pub async fn retrieve_and_generate(
         .knowledge_base_configuration
         .knowledge_base_id;
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(kb_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: kb_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    let kb_config = match rag_state.knowledge_base(kb_id).await {
+        Ok(config) => config,
+        Err(not_found) => return not_found,
+    };
+
+    // Admission before any store or retrieval work, as on the chat paths:
+    // a request the queue turns away never connects, embeds or searches.
+    // The slot then travels into the generation, which runs on the blocking
+    // pool: it is released when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(app_state.clone()).await {
+        Ok(v) => v,
+        Err(r) => return r,
     };
 
     let kb = match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
             return fault_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to connect to the knowledge base",
                 "knowledge_base_error",
                 &e,
@@ -2494,20 +2507,8 @@ pub async fn retrieve_and_generate(
     {
         Ok(resp) => resp,
         Err(e) => {
-            return fault_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "retrieval failed",
-                "rag_error",
-                &e,
-            );
+            return fault_response("retrieval failed", "rag_error", &e);
         }
-    };
-
-    // The slot travels into the generation, which runs on the blocking pool:
-    // it is released when the work ends, not when the client goes away.
-    let slot = match acquire_inference_slot_owned(app_state.clone()).await {
-        Ok(v) => v,
-        Err(r) => return r,
     };
 
     let sampler_config = SamplerConfig {
@@ -2566,24 +2567,17 @@ pub async fn ingest(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<IngestRequest>,
 ) -> Response {
-    use crate::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
+    use crate::rag::{DataSource, KnowledgeBase};
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&request.knowledge_base_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: request.knowledge_base_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    let kb_config = match rag_state.knowledge_base(&request.knowledge_base_id).await {
+        Ok(config) => config,
+        Err(not_found) => return not_found,
     };
 
     let kb = match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
             return fault_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to connect to the knowledge base",
                 "knowledge_base_error",
                 &e,
@@ -2660,17 +2654,11 @@ pub async fn get_knowledge_base(
     State(rag_state): State<Arc<RagState>>,
     Path(kb_id): Path<String>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig};
+    use crate::rag::KnowledgeBase;
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&kb_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: kb_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    let kb_config = match rag_state.knowledge_base(&kb_id).await {
+        Ok(config) => config,
+        Err(not_found) => return not_found,
     };
 
     match KnowledgeBase::connect(kb_config.clone()).await {
@@ -2690,7 +2678,6 @@ pub async fn get_knowledge_base(
             })
             .into_response(),
             Err(e) => fault_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to get knowledge base stats",
                 "knowledge_base_error",
                 &e,
@@ -2700,7 +2687,6 @@ pub async fn get_knowledge_base(
         // pool), never a missing knowledge base: a 500, as on every other
         // RAG route.
         Err(e) => fault_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
             "failed to connect to the knowledge base",
             "knowledge_base_error",
             &e,
@@ -2713,45 +2699,30 @@ pub async fn delete_knowledge_base(
     State(rag_state): State<Arc<RagState>>,
     Path(kb_id): Path<String>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig};
+    use crate::rag::KnowledgeBase;
 
-    // The registered config is only read here: it is dropped from the
-    // registry once the store has deleted the knowledge base, so a failed
-    // connect or delete leaves it registered (with its own storage
-    // settings) for a retry.
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&kb_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: kb_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    // Only a registered knowledge base is deleted (an unknown id is a 404,
+    // never the shared store). Deleting clears its documents; it stays
+    // registered -- it is the server's own store -- so a later ingest
+    // repopulates it.
+    let kb_config = match rag_state.knowledge_base(&kb_id).await {
+        Ok(config) => config,
+        Err(not_found) => return not_found,
     };
 
     match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => match kb.delete().await {
-            Ok(_) => {
-                rag_state.knowledge_bases.write().await.remove(&kb_id);
-                Json(serde_json::json!({
-                    "knowledgeBaseId": kb_id,
-                    "status": "DELETING"
-                }))
-                .into_response()
-            }
-            Err(e) => fault_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "failed to delete the knowledge base",
-                "delete_error",
-                &e,
-            ),
+            Ok(_) => Json(serde_json::json!({
+                "knowledgeBaseId": kb_id,
+                "status": "DELETING"
+            }))
+            .into_response(),
+            Err(e) => fault_response("failed to delete the knowledge base", "delete_error", &e),
         },
         // A failed connect is the store's outage (unreachable, credentials,
         // pool), never a missing knowledge base: a 500, as on every other
         // RAG route.
         Err(e) => fault_response(
-            StatusCode::INTERNAL_SERVER_ERROR,
             "failed to connect to the knowledge base",
             "knowledge_base_error",
             &e,
@@ -3576,6 +3547,19 @@ pub(in crate::server) mod tests {
             assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {body}");
         }
         assert_eq!(state.request_queue.queued_count(), 0);
+    }
+
+    /// The server's one knowledge base is registered under its table name;
+    /// any other id is a 404, never a fallback onto that table.
+    #[cfg(feature = "rag")]
+    #[tokio::test]
+    async fn rag_state_resolves_only_the_registered_knowledge_base() {
+        let config = crate::rag::RagConfig::default();
+        let table = config.table_name().to_string();
+        let rag = RagState::new(config);
+        assert_eq!(rag.knowledge_base(&table).await.unwrap().name, table);
+        let missing = rag.knowledge_base("typo").await.err().expect("unknown id");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     /// An empty batch is refused with a 400 before admission.

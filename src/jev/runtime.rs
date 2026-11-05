@@ -667,9 +667,17 @@ impl JevRuntime {
         // prompt is rendered and encoded before the first forward pass, so a
         // question that cannot be prompted (too long, say) is refused without
         // spending the earlier questions' inference first.
+        // A client gone before (or during) the encodes frees the turn without
+        // paying for the rest: checked before the state and each prompt.
+        if cancelled() {
+            return Err(JevError::Cancelled);
+        }
         let state = encode_state(&self.tokenizer, &render_state(req))?;
         let mut prompts = Vec::with_capacity(req.questions.len());
         for (name, question) in &req.questions {
+            if cancelled() {
+                return Err(JevError::Cancelled);
+            }
             let rq = render_question(question);
             let tokens = encode_prompt_with(&self.tokenizer, name, &rq, &state)?;
             prompts.push((name, rq, tokens));
