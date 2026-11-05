@@ -597,6 +597,17 @@ const OWNED_TABLE_MARKER: &str = "llama-rs: table created by the server";
 /// rows keeps poor centroids, and so poor recall, for good).
 const IVFFLAT_ROWS_PER_LIST: i64 = 10;
 
+/// What [`RagStore::ensure_indexes`] found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexState {
+    /// Every index exists (or the table is not the store's own to index).
+    Complete,
+    /// An IVFFlat index waits for the table to hold rows enough.
+    Waiting,
+    /// Another session holds the table's build lock (it is building).
+    Busy,
+}
+
 /// One index of a store's table (see [`RagStore::index_statements`]).
 struct IndexStatement {
     /// The `CREATE INDEX ... IF NOT EXISTS` statement.
@@ -786,16 +797,9 @@ impl RagStore {
             }
             return Err(RagError::QueryFailed(format!("{}", e)));
         }
-        drop(client);
-        // The indexes now, except an IVFFlat one (it waits for enough rows
-        // to train on): `ensure_indexes` builds or repairs them later. A
-        // failed build is logged and retried there, never reported done.
-        if let Err(e) = self.ensure_indexes().await {
-            tracing::warn!(
-                table = self.config.table_name(),
-                "building the table's indexes failed (retried after the next ingest): {e}"
-            );
-        }
+        // Its indexes are not built here: a first request must never wait
+        // on a build. The caller runs `ensure_indexes` (the server in the
+        // background, the CLI once its command is done).
         Ok(true)
     }
 
@@ -819,7 +823,7 @@ impl RagStore {
     /// next time). A table without the marker -- an operator's own -- is
     /// never altered (`Ok(true)`). Catalog lookups only when nothing is
     /// missing.
-    pub async fn ensure_indexes(&self) -> RagResult<bool> {
+    pub async fn ensure_indexes(&self) -> RagResult<IndexState> {
         let client = self.client().await?;
         let table = self.config.table_name();
         let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
@@ -831,54 +835,66 @@ impl RagStore {
             .await
             .map_err(q)?
             .get(0);
+        drop(client);
         if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
-            return Ok(true);
+            return Ok(IndexState::Complete);
         }
-        // One builder per table across every session (replicas, the CLI):
-        // a session-level advisory lock keyed by the table. Whoever does not
-        // get it leaves the work to the holder -- so an index another
-        // session is still building CONCURRENTLY (also `indisvalid = false`)
-        // is never mistaken for a failed one and dropped under it.
-        let lock_key = format!("llama-rs index build: {table}");
+        // The build runs on a connection of its own, never a pooled one: it
+        // holds a session-level advisory lock and runs without the statement
+        // timeout, and if the build is cancelled or fails that session
+        // simply ends -- releasing the lock, dropping the setting -- instead
+        // of a pooled connection going back still locked and untimed. Nor
+        // can builds starve request traffic of pooled connections.
+        let (build, connection) = tokio_postgres::connect(self.config.connection_string(), NoTls)
+            .await
+            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let connection = tokio::spawn(connection);
+        let result = self.locked_build(&build).await;
+        drop(build);
+        connection.abort();
+        result
+    }
+
+    /// [`Self::ensure_indexes`] on its build connection: one builder per
+    /// table across every session (replicas, the CLI), a session-level
+    /// advisory lock keyed by the table; whoever does not get it reports
+    /// [`IndexState::Busy`] -- so an index another session is still building
+    /// CONCURRENTLY (also `indisvalid = false`) is never mistaken for a
+    /// failed one and dropped under it.
+    async fn locked_build(&self, client: &tokio_postgres::Client) -> RagResult<IndexState> {
+        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
+        let lock_key = format!("llama-rs index build: {}", self.config.table_name());
         let locked: bool = client
             .query_one("SELECT pg_try_advisory_lock(hashtext($1))", &[&lock_key])
             .await
             .map_err(q)?
             .get(0);
         if !locked {
-            return Ok(false);
+            return Ok(IndexState::Busy);
         }
-        // A build may take longer than the pool's statement timeout (a large
-        // table): it runs without one, and the pooled connection gets its
-        // timeout and the lock back whatever happens.
-        let built = async {
-            client
-                .batch_execute("SET statement_timeout = 0")
-                .await
-                .map_err(q)?;
-            self.build_missing_indexes(&client).await
-        }
-        .await;
-        let restored = client
-            .batch_execute("RESET statement_timeout")
+        // A build may take longer than any statement timeout (a large
+        // table); this connection is the build's alone.
+        client
+            .batch_execute("SET statement_timeout = 0")
             .await
-            .map_err(q);
-        let _ = client
-            .query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&lock_key])
-            .await;
-        let complete = built?;
-        restored?;
-        Ok(complete)
+            .map_err(q)?;
+        self.build_missing_indexes(client).await
     }
 
     /// The body of [`Self::ensure_indexes`], under its lock: each missing
     /// index built (an IVFFlat one only with rows enough), each invalid one
     /// -- left by a failed concurrent build, since the lock rules out one in
-    /// progress -- dropped and rebuilt. Returns whether all now exist.
-    async fn build_missing_indexes(&self, client: &deadpool_postgres::Object) -> RagResult<bool> {
+    /// progress -- dropped and rebuilt. Each index on its own: one that
+    /// keeps failing never keeps another from being built (every failure is
+    /// reported, after all were tried).
+    async fn build_missing_indexes(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> RagResult<IndexState> {
         let table = self.config.table_name();
         let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
-        let mut complete = true;
+        let mut state = IndexState::Complete;
+        let mut failures = Vec::new();
         for index in self.index_statements(true) {
             // `None`: missing; `Some(false)`: left invalid.
             let valid: Option<bool> = client
@@ -903,22 +919,31 @@ impl RagStore {
                     .map_err(q)?
                     .get(0);
                 if rows < needed {
-                    complete = false;
+                    state = IndexState::Waiting;
                     continue;
                 }
             }
-            if valid == Some(false) {
-                client
-                    .execute(
-                        &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.qualified_name),
-                        &[],
-                    )
-                    .await
-                    .map_err(q)?;
+            let built = async {
+                if valid == Some(false) {
+                    client
+                        .execute(
+                            &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.qualified_name),
+                            &[],
+                        )
+                        .await?;
+                }
+                client.execute(&index.sql, &[]).await
             }
-            client.execute(&index.sql, &[]).await.map_err(q)?;
+            .await;
+            if let Err(e) = built {
+                failures.push(format!("{}: {e}", index.qualified_name));
+            }
         }
-        Ok(complete)
+        if failures.is_empty() {
+            Ok(state)
+        } else {
+            Err(RagError::QueryFailed(failures.join("; ")))
+        }
     }
 
     /// The table's index statements -- the vector index (unless the index

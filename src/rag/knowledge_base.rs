@@ -438,7 +438,7 @@ impl KnowledgeBase {
     /// Build any index missing on this knowledge base's table, if the
     /// table is one a store created (see `RagStore::ensure_indexes`): what
     /// a CLI ingest calls when done, as the server does after each ingest.
-    pub async fn ensure_indexes(&self) -> RagResult<bool> {
+    pub async fn ensure_indexes(&self) -> RagResult<super::store::IndexState> {
         self.store.ensure_indexes().await
     }
 

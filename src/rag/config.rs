@@ -509,8 +509,15 @@ impl RagConfig {
                 }
             }
             // `<table>_<id>` plus the longest implicit relation suffix
-            // (`_content_tsv_idx`, 16 bytes).
-            let longest = self.embeddings.table_name.len() + 1 + id.len() + 16;
+            // (`_content_tsv_idx`, 16 bytes). Postgres limits each
+            // identifier separately, so a schema prefix (`schema.table`) is
+            // not counted: only the table's own name.
+            let bare = self
+                .embeddings
+                .table_name
+                .rsplit_once('.')
+                .map_or(self.embeddings.table_name.as_str(), |(_, bare)| bare);
+            let longest = bare.len() + 1 + id.len() + 16;
             if longest > 63 {
                 return Err(super::RagError::ConfigError(format!(
                     "knowledge base id {id:?} makes a table or index name longer than \
@@ -963,6 +970,11 @@ mod tests {
             config.knowledge_bases = bad.clone();
             assert!(config.validate_knowledge_bases().is_err(), "{bad:?}");
         }
+        // A schema prefix does not count toward the per-identifier limit.
+        config.knowledge_bases = vec!["k".repeat(21)];
+        config.embeddings.table_name = "knowledge_store.embeddings".to_string();
+        assert!(config.validate_knowledge_bases().is_ok());
+        config.embeddings.table_name = "embeddings".to_string();
         // The implicit `default` is checked too: a base table name long
         // enough to push its table past 63 bytes is refused.
         config.knowledge_bases.clear();

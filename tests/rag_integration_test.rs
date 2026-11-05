@@ -12,7 +12,8 @@
 #![cfg(feature = "rag")]
 
 use llama_rs::rag::{
-    DistanceMetric, MetadataFilter, NewDocument, RagConfig, RagContextBuilder, RagStore, SearchType,
+    DistanceMetric, IndexState, MetadataFilter, NewDocument, RagConfig, RagContextBuilder,
+    RagStore, SearchType,
 };
 use serde_json::json;
 
@@ -1247,7 +1248,10 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
         !relation_exists(&index).await,
         "no IVFFlat index on an empty table"
     );
-    assert!(!store.ensure_indexes().await.expect("still empty"));
+    assert_eq!(
+        store.ensure_indexes().await.expect("still empty"),
+        IndexState::Waiting
+    );
 
     for seed in 0..9 {
         store
@@ -1256,7 +1260,7 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
             .expect("insert");
     }
     assert!(
-        !store.ensure_indexes().await.expect("too few rows"),
+        store.ensure_indexes().await.expect("too few rows") == IndexState::Waiting,
         "nine rows do not train one list's worth"
     );
     assert!(!relation_exists(&index).await);
@@ -1266,7 +1270,10 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
         .expect("insert");
     // A fresh store (no process state, as after a restart) builds it.
     let restarted = RagStore::connect(config.clone()).await.expect("reconnect");
-    assert!(restarted.ensure_indexes().await.expect("build"));
+    assert_eq!(
+        restarted.ensure_indexes().await.expect("build"),
+        IndexState::Complete
+    );
     assert!(
         relation_exists(&index).await,
         "built once the table has rows"
@@ -1289,7 +1296,10 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
         .insert(make_doc("two", 2, None))
         .await
         .expect("insert");
-    assert!(server.ensure_indexes().await.expect("untouched"));
+    assert_eq!(
+        server.ensure_indexes().await.expect("untouched"),
+        IndexState::Complete
+    );
     assert!(!relation_exists(&format!("{own}_embedding_idx")).await);
     drop_table_direct(own).await;
 }
@@ -1353,7 +1363,7 @@ async fn test_index_build_defers_to_the_lock_holder() {
         .await
         .expect("take the lock");
     assert!(
-        !store.ensure_indexes().await.expect("deferred"),
+        store.ensure_indexes().await.expect("deferred") == IndexState::Busy,
         "the lock holder builds, not this session"
     );
     assert!(!relation_exists(&format!("{table}_embedding_idx")).await);
@@ -1361,7 +1371,10 @@ async fn test_index_build_defers_to_the_lock_holder() {
         .query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
         .await
         .expect("release");
-    assert!(store.ensure_indexes().await.expect("build"));
+    assert_eq!(
+        store.ensure_indexes().await.expect("build"),
+        IndexState::Complete
+    );
     assert!(relation_exists(&format!("{table}_embedding_idx")).await);
     drop_table_direct(table).await;
 }

@@ -2301,7 +2301,20 @@ pub struct RagState {
     /// on first use (a database down at startup is retried by the next
     /// request) and kept: no request pays for a new pool or connection.
     store: tokio::sync::OnceCell<crate::rag::RagStore>,
+    /// Caps the index builds running at once, server-wide.
+    index_builds: Arc<tokio::sync::Semaphore>,
 }
+
+/// Index builds that may run at once, server-wide (each on a connection of
+/// its own): enough to make progress, few enough not to load the database.
+#[cfg(feature = "rag")]
+const MAX_INDEX_BUILDS: usize = 2;
+/// How often, and how long apart, a build waits on a table another session
+/// is building before leaving it to that session (about ten minutes).
+#[cfg(feature = "rag")]
+const BUSY_RETRIES: u32 = 20;
+#[cfg(feature = "rag")]
+const BUSY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// One declared knowledge base: its config; its store on its own table,
 /// built once from the shared pool with the table checked (a `OnceCell`:
@@ -2354,6 +2367,7 @@ impl RagState {
             entries,
             base: rag_config,
             store: tokio::sync::OnceCell::new(),
+            index_builds: Arc::new(tokio::sync::Semaphore::new(MAX_INDEX_BUILDS)),
         })
     }
 
@@ -2415,7 +2429,8 @@ impl RagState {
     /// once in this process. A failed check leaves the cell empty, so the
     /// next request retries it.
     async fn entry_store(&self, entry: &KbEntry) -> crate::rag::RagResult<crate::rag::RagStore> {
-        entry
+        let mut opened_now = false;
+        let store = entry
             .store
             .get_or_try_init(|| async {
                 let store = self
@@ -2423,21 +2438,29 @@ impl RagState {
                     .await?
                     .for_table_config(entry.config.storage.clone());
                 store.ensure_table().await?;
-                Ok(store)
+                opened_now = true;
+                Ok::<_, crate::rag::RagError>(store)
             })
-            .await
-            .cloned()
+            .await?
+            .clone();
+        // Its indexes, in the background, once the table is first opened
+        // (a table just created has none; one left half-built is repaired).
+        if opened_now {
+            self.after_ingest(&entry.config.name, &store);
+        }
+        Ok(store)
     }
 
-    /// After an ingest that wrote rows (and at startup): build any index
-    /// missing on a table the server created (an IVFFlat one once it has
-    /// rows enough, or one whose build failed before) -- decided from the
-    /// database, so it holds across restarts and replicas; an operator's own
-    /// table is untouched. In the background (a reply never waits on a
-    /// build, and the build is concurrent, so inserts continue), one build
-    /// at a time per knowledge base: a call while one runs asks it to run
-    /// once more after (an ingest that crossed the IVFFlat row threshold
-    /// mid-build is never lost).
+    /// After an ingest that wrote rows, at startup, and once a table is
+    /// first opened: build any index missing on a table the server created
+    /// (an IVFFlat one once it has rows enough, or one whose build failed
+    /// before) -- decided from the database, so it holds across restarts
+    /// and replicas; an operator's own table is untouched. Always in the
+    /// background (no request waits on a build; the build is concurrent and
+    /// on a connection of its own, so inserts and the pool carry on), at
+    /// most [`MAX_INDEX_BUILDS`] at once server-wide, one at a time per
+    /// knowledge base: a call while one runs asks it to look once more, and
+    /// a table another session is building is retried after a pause.
     fn after_ingest(&self, kb_id: &str, store: &crate::rag::RagStore) {
         use std::sync::atomic::Ordering;
         let Some(entry) = self.entries.get(kb_id) else {
@@ -2455,18 +2478,46 @@ impl RagState {
                 self.0.store(false, std::sync::atomic::Ordering::Release);
             }
         }
-        let busy = Busy(Arc::clone(&entry.indexing));
+        let indexing = Arc::clone(&entry.indexing);
         let rerun = Arc::clone(&entry.rerun);
+        let builds = Arc::clone(&self.index_builds);
         let store = store.clone();
         let kb_id = kb_id.to_string();
         tokio::spawn(async move {
-            let _busy = busy;
-            while rerun.swap(false, Ordering::AcqRel) {
-                if let Err(e) = store.ensure_indexes().await {
-                    tracing::warn!(
-                        knowledge_base = %kb_id,
-                        "building the knowledge base's indexes failed (retried after the next ingest): {e}"
-                    );
+            loop {
+                {
+                    let _busy = Busy(Arc::clone(&indexing));
+                    while rerun.swap(false, Ordering::AcqRel) {
+                        let Ok(_permit) = builds.acquire().await else {
+                            return; // shutting down
+                        };
+                        let mut busy_tries = 0;
+                        loop {
+                            match store.ensure_indexes().await {
+                                // Another session builds it now: look again
+                                // once it may have finished (bounded).
+                                Ok(crate::rag::IndexState::Busy) if busy_tries < BUSY_RETRIES => {
+                                    busy_tries += 1;
+                                    tokio::time::sleep(BUSY_RETRY_PAUSE).await;
+                                }
+                                Ok(_) => break,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        knowledge_base = %kb_id,
+                                        "building the knowledge base's indexes failed \
+                                         (retried after the next ingest): {e}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                // The flag is clear: a request that arrived between the last
+                // look and here (it saw the flag still set and left the work
+                // to this task) is picked up rather than lost.
+                if !rerun.load(Ordering::Acquire) || indexing.swap(true, Ordering::AcqRel) {
+                    break;
                 }
             }
         });
@@ -2479,10 +2530,10 @@ impl RagState {
     pub async fn ensure_tables(&self) {
         for (id, entry) in &self.entries {
             match self.entry_store(entry).await {
-                // Indexes too: a build that crashed mid-way, or a threshold
-                // crossed before a restart, is repaired at startup.
-                Ok(store) => {
-                    self.after_ingest(id, &store);
+                // Opening it also starts its index check (a build that
+                // crashed mid-way, or a threshold crossed before a restart,
+                // is repaired at startup).
+                Ok(_) => {
                     tracing::info!(
                         knowledge_base = %id,
                         table = entry.config.storage.table_name(),

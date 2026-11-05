@@ -2533,6 +2533,11 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 }
 
                 let kb = builder.create().await?;
+                // Its indexes now (the CLI may wait on them; an IVFFlat one
+                // waits for rows enough and is built by a later ingest).
+                if let Err(e) = kb.ensure_indexes().await {
+                    tracing::warn!("building the knowledge base's indexes failed: {e}");
+                }
 
                 println!("Created knowledge base: {}", kb.name());
                 println!("  Chunking: {:?}", kb.config().chunking);
@@ -2563,7 +2568,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
+                let kb = KnowledgeBase::create(kb_config).await?;
 
                 let source_path = Path::new(&path);
                 let source = if source_path.is_file() {
@@ -2587,7 +2592,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 if result.chunks_created > 0
                     && let Err(e) = kb.ensure_indexes().await
                 {
-                    eprintln!("Warning: building the vector index failed: {e}");
+                    tracing::warn!("building the knowledge base's indexes failed: {e}");
                 }
 
                 println!("\nIngestion complete:");
@@ -2624,7 +2629,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
+                let kb = KnowledgeBase::create(kb_config).await?;
 
                 let retrieval_config = RetrievalConfig {
                     max_results: limit,
@@ -2681,7 +2686,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
+                let kb = KnowledgeBase::create(kb_config).await?;
 
                 let retrieval_config = RetrievalConfig {
                     max_results: limit,
@@ -2730,7 +2735,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
+                let kb = KnowledgeBase::create(kb_config).await?;
                 let stats = kb.stats().await?;
 
                 println!("Knowledge Base: {}", stats.name);
@@ -2767,7 +2772,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
+                let kb = KnowledgeBase::create(kb_config).await?;
                 let stats = kb.stats().await?;
 
                 println!(
