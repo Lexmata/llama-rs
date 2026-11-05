@@ -33,7 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Tokenizer::encode_continuation` adds no HF `Prepend`/`add_prefix_space` prefix to the start of the continued text, matching the whole-text encode.
 - Control-token splitting uses a byte trie built at load (linear in the text times the longest control string).
 - The JEV CPU footprint estimate reads the loader's already-parsed shard headers instead of reopening every shard.
-- The JEV model id is taken from the canonical checkpoint directory (`--jev .` reports the directory's name).
+- The JEV model id is taken from the canonical checkpoint directory (`--jev .` reports the directory's name), and `JevRuntime::load` keeps it for a directory source (a repo id still names the model by the repo).
+- `encode_continuation` leaves only the piece at the continuation's byte 0 unprefixed; a piece after a control token is prefixed as in the whole-text encode.
+- A streamed tools turn that fails mid-generation sends the text produced so far as content before the error event.
+- Every owned copy a tensor makes (misaligned view, copy-on-write, `reshape`/`contiguous` of a view) is placed at an aligned offset, so none loses the element alignment.
+- JEV `judge_config.json`: a null `weights_mode`, `adapter_subfolder` or `slots.verbalizers` means the default, like a null `softcap`.
+- A stream whose worker abandoned a stalled client ends with an "abandoned" error event and no worker-failure error log.
+- The direct server's tools JSON sampler admits the end-of-generation ids once the JSON is complete, as the routed engine path does.
+- `OwnedQueueGuard::promote` uses the queue's shared `promote_to_active`.
+- HF `tokenizer.json`: every `"special": true` added token (`<|im_start|>`, not only BOS/EOS/pad/unk) is a control token, matched whole when encoding and silent when decoding, as the GGUF loader treats token type 3.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

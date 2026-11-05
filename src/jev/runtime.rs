@@ -529,10 +529,18 @@ impl JevRuntime {
     }
 
     /// Resolve `source` (directory or HF repo id) and load it.
+    ///
+    /// A directory keeps the id [`Self::load_dir`] derives from its
+    /// canonical path (`--jev .` names the directory); a repo id names the
+    /// model by the repo (`autotrust/JEV-9B` -> `jev-9b-local`), not by the
+    /// cache directory it was downloaded into.
     pub fn load(source: &str, opts: &JevLoadOptions) -> Result<Self, JevError> {
+        let is_dir = Path::new(source).is_dir();
         let dir = Self::resolve_source_with_progress(source, opts.show_progress)?;
         let mut rt = Self::load_dir(&dir, opts)?;
-        rt.model_id = model_id_for(source);
+        if !is_dir {
+            rt.model_id = model_id_for(source);
+        }
         Ok(rt)
     }
 

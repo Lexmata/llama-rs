@@ -46,6 +46,21 @@ pub struct Tensor {
     name: Option<String>,
 }
 
+/// An owned copy of `bytes` whose byte `inner` lands on an `align`-aligned
+/// address, as `(storage, start)` with `bytes` copied to `start..`. A
+/// `Vec<u8>` is only promised 1-byte alignment, so the copy is placed at the
+/// right position inside a buffer `align - 1` bytes larger: aligned under
+/// any allocator. Every owned copy a tensor makes of its bytes (a
+/// misaligned view, copy-on-write, a view materialized by `reshape` or
+/// `contiguous`) goes through this, so none loses the alignment.
+fn aligned_copy(bytes: &[u8], align: usize, inner: usize) -> (TensorStorage, usize) {
+    let mut buf = vec![0u8; bytes.len() + align - 1];
+    let base = buf.as_ptr() as usize;
+    let start = (align - (base + inner) % align) % align;
+    buf[start..start + bytes.len()].copy_from_slice(bytes);
+    (TensorStorage::owned(buf), start)
+}
+
 /// The alignment a typed slice of `dtype`'s elements needs: the element
 /// type's own alignment for the plain numeric types the accessors cast to,
 /// and 1 for block-quantized types (read as bytes).
@@ -122,13 +137,7 @@ impl Tensor {
                 if !(data as usize).wrapping_add(offset).is_multiple_of(align) =>
             {
                 let span = &storage.as_bytes()[offset..offset + required_size];
-                // A `Vec<u8>` is only promised 1-byte alignment, so the copy
-                // is placed at the first aligned position inside a buffer
-                // `align - 1` bytes larger: aligned under any allocator.
-                let mut buf = vec![0u8; required_size + align - 1];
-                let start = buf.as_ptr().align_offset(align);
-                buf[start..start + required_size].copy_from_slice(span);
-                (TensorStorage::owned(buf), start)
+                aligned_copy(span, align, 0)
             }
             other => (other, offset),
         };
@@ -251,11 +260,17 @@ impl Tensor {
     /// (memory-mapped) storage, which is never mutable in place.
     pub fn data_mut(&mut self) -> Option<&mut [u8]> {
         let size = self.dtype.size_for_elements(self.numel());
-        let offset = self.offset;
-        if let TensorStorage::Owned(data) = &mut self.storage {
-            // Clones the underlying Vec only when the Arc is shared.
-            Arc::make_mut(data);
+        if let TensorStorage::Owned(data) = &mut self.storage
+            && Arc::get_mut(data).is_none()
+        {
+            // Shared: a private copy of this tensor's span, kept aligned for
+            // its element type (a plain clone of the Vec need not be).
+            let span = &data[self.offset..self.offset + size];
+            let (storage, start) = aligned_copy(span, element_align(self.dtype), 0);
+            self.storage = storage;
+            self.offset = start;
         }
+        let offset = self.offset;
         self.storage
             .as_bytes_mut()
             .map(|bytes| &mut bytes[offset..offset + size])
@@ -361,8 +376,12 @@ impl Tensor {
             return Err(TensorError::NotContiguous);
         }
 
-        // Create a new contiguous tensor with the same data
-        let new_storage = self.storage.to_owned();
+        // Create a new contiguous tensor with the same data (an aligned copy).
+        let (new_storage, start) = aligned_copy(
+            self.storage.as_bytes(),
+            element_align(self.dtype),
+            self.offset,
+        );
         let new_strides = compute_strides(&self.shape);
 
         Ok(Self {
@@ -370,7 +389,7 @@ impl Tensor {
             shape: self.shape.clone(),
             strides: new_strides,
             dtype: self.dtype,
-            offset: self.offset,
+            offset: start + self.offset,
             name: self.name.clone(),
         })
     }
@@ -401,13 +420,21 @@ impl Tensor {
 
         let new_strides = compute_strides(&new_shape);
 
-        let storage = match &self.storage {
+        let (storage, offset) = match &self.storage {
             // Cheap Arc refcount bump; mutation goes through the
             // copy-on-write path in `data_mut`.
-            TensorStorage::Owned(_) => self.storage.clone(),
+            TensorStorage::Owned(_) => (self.storage.clone(), self.offset),
             // Views (memory-mapped) are never mutable in place; materialize
-            // an owned copy to preserve reshape's mutability guarantee.
-            TensorStorage::View { .. } => self.storage.to_owned(),
+            // an owned (aligned) copy of the span to preserve reshape's
+            // mutability guarantee.
+            TensorStorage::View { .. } => {
+                let size = self.dtype.size_for_elements(self.numel());
+                aligned_copy(
+                    &self.storage.as_bytes()[self.offset..self.offset + size],
+                    element_align(self.dtype),
+                    0,
+                )
+            }
         };
 
         Ok(Self {
@@ -415,7 +442,7 @@ impl Tensor {
             shape: new_shape,
             strides: new_strides,
             dtype: self.dtype,
-            offset: self.offset,
+            offset,
             name: self.name.clone(),
         })
     }
@@ -459,6 +486,16 @@ mod tests {
         let storage = unsafe { TensorStorage::view(bytes.as_ptr().add(start), 8) };
         let t = unsafe { Tensor::from_storage(storage, vec![2], DType::F32, 0) }.unwrap();
         assert_eq!(t.as_f32().unwrap(), &[1.5, -2.0]);
+        // Copy-on-write of a shared tensor and a reshape keep it aligned.
+        let shared = t.clone();
+        let mut written = t.reshape(vec![2]).unwrap();
+        written.as_f32_mut().unwrap()[0] = 3.0;
+        assert_eq!(written.as_f32().unwrap(), &[3.0, -2.0]);
+        assert_eq!(shared.as_f32().unwrap(), &[1.5, -2.0]);
+        let mut cow = shared.clone();
+        cow.as_f32_mut().unwrap()[1] = 4.0;
+        assert_eq!(cow.as_f32().unwrap(), &[1.5, 4.0]);
+        assert_eq!(shared.as_f32().unwrap(), &[1.5, -2.0]);
     }
 
     #[test]

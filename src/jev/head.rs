@@ -138,7 +138,7 @@ fn expected_verbalizers() -> Vec<String> {
 /// must say what this runtime implements, or the load is refused (never a
 /// silently different model): no logit softcap, an unmerged adapter in
 /// `adapter/`, and the slot verbalizers of [`expected_verbalizers`]. An
-/// absent field means the default this runtime implements.
+/// absent or null field means the default this runtime implements.
 fn check_layout(cfg: &Value, slots: &Value) -> Result<(), JevError> {
     match cfg.get("softcap") {
         None | Some(Value::Null) => {}
@@ -149,7 +149,7 @@ fn check_layout(cfg: &Value, slots: &Value) -> Result<(), JevError> {
         }
     }
     match cfg.get("weights_mode") {
-        None => {}
+        None | Some(Value::Null) => {}
         Some(Value::String(s)) if s == "unmerged" => {}
         Some(other) => {
             return Err(load_err(format!(
@@ -159,7 +159,7 @@ fn check_layout(cfg: &Value, slots: &Value) -> Result<(), JevError> {
         }
     }
     match cfg.get("adapter_subfolder") {
-        None => {}
+        None | Some(Value::Null) => {}
         Some(Value::String(s)) if s == "adapter" => {}
         Some(other) => {
             return Err(load_err(format!(
@@ -167,7 +167,7 @@ fn check_layout(cfg: &Value, slots: &Value) -> Result<(), JevError> {
             )));
         }
     }
-    if let Some(v) = slots.get("verbalizers") {
+    if let Some(v) = slots.get("verbalizers").filter(|v| !v.is_null()) {
         let got: Option<Vec<String>> = v
             .as_array()
             .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect());
@@ -366,6 +366,19 @@ mod tests {
         let res = DecisionHead::load(&dir);
         let _ = std::fs::remove_dir_all(&dir);
         res
+    }
+
+    /// A null layout field (a Python exporter's unset field) means the
+    /// default, like an absent one, for every such field alike.
+    #[test]
+    fn head_load_treats_null_layout_fields_as_defaults() {
+        let head = load_modified("nulls", |c| {
+            c["softcap"] = Value::Null;
+            c["weights_mode"] = Value::Null;
+            c["adapter_subfolder"] = Value::Null;
+            c["slots"]["verbalizers"] = Value::Null;
+        });
+        assert!(head.is_ok(), "{:?}", head.err());
     }
 
     #[test]

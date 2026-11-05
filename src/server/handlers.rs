@@ -40,10 +40,13 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
 /// [`json_grammar_sampler`] over the tokenizer's cached grammar vocabulary
 /// (built once per tokenizer, see [`Tokenizer::grammar_vocab`]). The first
 /// build runs off the async runtime; a hot-swap replaces the tokenizer and
-/// with it the cache.
+/// with it the cache. `end_ids` (the server's end-of-generation ids) are
+/// admissible once the JSON is complete -- the same end ids the engine's
+/// routed path gives its tools sampler, so both mask alike.
 async fn cached_json_grammar_sampler(
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
+    end_ids: &[u32],
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
     // Warm cache: no blocking-pool handoff for an `Arc` already built.
     let vocab = match tokenizer.cached_grammar_vocab(vocab_size) {
@@ -53,7 +56,7 @@ async fn cached_json_grammar_sampler(
             tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
         }
     };
-    Ok(GrammarSampler::json(&vocab))
+    Ok(GrammarSampler::json(&vocab).with_end_ids(end_ids.iter().copied()))
 }
 
 // =============================================================================
@@ -318,11 +321,11 @@ pub struct OwnedQueueGuard {
 }
 
 impl OwnedQueueGuard {
+    /// Join the active set: the queue's own `promote_to_active`, the one
+    /// increment [`QueueGuard::promote`] uses too (paired with the
+    /// `release_active` both guards' `Drop` makes).
     fn promote(&mut self) {
-        self.state
-            .request_queue
-            .active
-            .fetch_add(1, Ordering::AcqRel);
+        self.state.request_queue.promote_to_active();
         self.promoted = true;
     }
 }
@@ -383,8 +386,8 @@ pub(super) async fn acquire_inference_slot_typed(
     // owned by a guard at that moment is leaked for the lifetime of the
     // process. Enough of those and `max_queue_depth` is exhausted by clients
     // that are no longer connected, so the server 429s everything until it is
-    // restarted. This is why the borrowed sibling returns its `QueueGuard`
-    // before awaiting, and the two paths must stay symmetric.
+    // restarted. (The public `RequestQueue::try_enqueue` returns its
+    // `QueueGuard` before any await for the same reason.)
     if let Err(e) = state.request_queue.reserve_slot() {
         return Err(SlotError::QueueFull(e.to_string()));
     }
@@ -1265,7 +1268,7 @@ async fn generate_response(
     // Optional grammar sampler for structured JSON output, built only for a
     // prompt that passed its checks (a cold cache decodes the whole vocab).
     let grammar = if use_json_grammar {
-        Some(cached_json_grammar_sampler(&tokenizer, vocab_size).await?)
+        Some(cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await?)
     } else {
         None
     };
@@ -1757,7 +1760,7 @@ async fn stream_chat_completion(
     // Optional JSON grammar for tool calling (mirrors `generate_response`),
     // over the state's cached grammar vocabulary.
     let grammar: Option<GrammarSampler> = if has_tools {
-        match cached_json_grammar_sampler(&tokenizer, vocab_size).await {
+        match cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await {
             Ok(g) => Some(g),
             Err(e) => {
                 // The panic text stays in the log; the client gets a fixed message.
@@ -1774,6 +1777,10 @@ async fn stream_chat_completion(
     // client is slow, so generation cannot outrun consumption, and gives up
     // (freeing the slot) on a client that stops reading entirely.
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
+    // Set when the worker gives up on a send (a stalled or gone client), so
+    // the stream reports a stream that ends early as abandoned, not a crash.
+    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_abandoned = Arc::clone(&abandoned);
     let dec_prompt_len = prompt_tokens.len();
 
     tokio::task::spawn_blocking(move || {
@@ -1808,17 +1815,26 @@ async fn stream_chat_completion(
         // produced so far, then an error event instead of a normal finish.
         let mut failure: Option<(String, bool)> = None;
 
+        // Every message goes out through this: false (and the abandoned flag
+        // set for the stream) when the client is gone or stopped reading.
+        let send = |msg: StreamMsg| -> bool {
+            let sent = send_bounded(&tx, msg);
+            if !sent {
+                worker_abandoned.store(true, std::sync::atomic::Ordering::Release);
+            }
+            sent
+        };
         // Send a content delta, returning false if the client has gone away.
         // Trimmed as the non-streaming reply is (`trim()`): leading
         // whitespace dropped, trailing whitespace held until more text
         // follows (and never sent at the end).
         let mut trim = crate::engine::ReplyTrim::default();
-        let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: &str| -> bool {
+        let mut emit = |text: &str| -> bool {
             let out = trim.push(text);
             if out.is_empty() {
                 return true;
             }
-            send_bounded(tx, StreamMsg::Delta(out))
+            send(StreamMsg::Delta(out))
         };
 
         for _ in 0..max_tokens {
@@ -1833,7 +1849,7 @@ async fn stream_chat_completion(
             // streamed as content deltas.
             if has_tools {
                 full_text.push_str(&out);
-            } else if !out.is_empty() && !emit(&tx, &out) {
+            } else if !out.is_empty() && !emit(&out) {
                 return; // client disconnected
             }
             match end {
@@ -1859,20 +1875,25 @@ async fn stream_chat_completion(
         if let Some(rest) = dec.finish() {
             if has_tools {
                 full_text.push_str(&rest);
-            } else if !emit(&tx, &rest) {
+            } else if !emit(&rest) {
                 return;
             }
         }
         if let Some(message) = failure {
-            // The text produced so far is real output; a tool-call body is
-            // incomplete by definition, so it is not resolved.
-            send_bounded(
-                &tx,
-                StreamMsg::Error {
-                    message: message.0,
-                    client: message.1,
-                },
-            );
+            // The text produced so far is real output: a tools turn, which
+            // streamed nothing yet, sends it as content (as its no-tool-call
+            // finish does) before the error. A tool-call body is incomplete
+            // by definition, so it is not resolved.
+            if has_tools {
+                let content = full_text.trim();
+                if !content.is_empty() && !emit(content) {
+                    return;
+                }
+            }
+            send(StreamMsg::Error {
+                message: message.0,
+                client: message.1,
+            });
             return;
         }
 
@@ -1884,7 +1905,7 @@ async fn stream_chat_completion(
                     // No tool call was produced: emit the accumulated text as a
                     // single content delta so the client still sees the reply.
                     let content = full_text.trim().to_string();
-                    if !content.is_empty() && !emit(&tx, &content) {
+                    if !content.is_empty() && !emit(&content) {
                         return;
                     }
                     (None, finish_reason.to_string())
@@ -1894,18 +1915,22 @@ async fn stream_chat_completion(
             (None, finish_reason.to_string())
         };
 
-        send_bounded(
-            &tx,
-            StreamMsg::Final(StreamFinal {
-                finish_reason: final_reason,
-                tool_calls,
-                prompt_tokens: prompt_len,
-                completion_tokens,
-            }),
-        );
+        send(StreamMsg::Final(StreamFinal {
+            finish_reason: final_reason,
+            tool_calls,
+            prompt_tokens: prompt_len,
+            completion_tokens,
+        }));
     });
 
-    let stream = build_sse_stream(request_id, model_name, created, include_usage, rx);
+    let stream = build_sse_stream(
+        request_id,
+        model_name,
+        created,
+        include_usage,
+        rx,
+        abandoned,
+    );
     Ok(Sse::new(stream).into_response())
 }
 
@@ -1955,6 +1980,8 @@ enum SseStage {
 struct SseState {
     stage: SseStage,
     rx: mpsc::Receiver<StreamMsg>,
+    /// Set by the worker when it gave up on a send (see `send_bounded`).
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
     id: String,
     model: String,
     created: u64,
@@ -1973,10 +2000,12 @@ fn build_sse_stream(
     created: u64,
     include_usage: bool,
     rx: mpsc::Receiver<StreamMsg>,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     let init = SseState {
         stage: SseStage::Role,
         rx,
+        abandoned,
         id,
         model,
         created,
@@ -2081,14 +2110,19 @@ fn build_sse_stream(
                         Some((Ok(ev), st))
                     }
                     None => {
-                        // Worker dropped the sender without a Final message.
-                        // It returns early only for a gone client (nobody is
-                        // reading this), so here it failed (a panic): say so
-                        // rather than make a cut-off reply look complete.
+                        // Worker dropped the sender without a Final message:
+                        // either it gave up on a send (a client that stopped
+                        // reading past the stall timeout -- already logged)
+                        // or it failed (a panic). Either way the reply is cut
+                        // off, so say so rather than make it look complete.
                         st.stage = SseStage::Sentinel;
-                        tracing::error!("streaming generation worker ended without finishing");
-                        let body =
-                            stream_error_body("generation ended unexpectedly", "server_error");
+                        let message = if st.abandoned.load(std::sync::atomic::Ordering::Acquire) {
+                            "generation was abandoned because the client stopped reading"
+                        } else {
+                            tracing::error!("streaming generation worker ended without finishing");
+                            "generation ended unexpectedly"
+                        };
+                        let body = stream_error_body(message, "server_error");
                         Some((Ok(Event::default().data(body)), st))
                     }
                 }

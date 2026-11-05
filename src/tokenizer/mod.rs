@@ -1140,13 +1140,16 @@ impl Tokenizer {
     ) -> TokenizerResult<()> {
         let segments = self.split_with_special_tokens(text);
         let mut first_text = true;
-        for segment in segments {
+        for (i, segment) in segments.into_iter().enumerate() {
             match segment {
                 TextSegment::Text(t) => {
+                    // Only a piece at byte 0 of a continuation carries on
+                    // earlier text; one after a control token starts a new
+                    // piece, which HF prefixes as in the whole-text encode.
                     tokens.extend(self.encode_text_segment(
                         t,
                         space_prefix && first_text,
-                        !(continuation && first_text),
+                        !(continuation && i == 0),
                     )?);
                     first_text = false;
                 }
@@ -2446,6 +2449,10 @@ impl Tokenizer {
         let mut pad_token_id: Option<u32> = None;
         let mut unk_token_id: Option<u32> = None;
         let mut non_special_added: Vec<String> = Vec::new();
+        // Ids of `"special": true` added tokens: control tokens, matched
+        // whole when encoding (HF matches every added token whole) and
+        // silent when decoding -- as the GGUF loader treats token type 3.
+        let mut special_added: Vec<u32> = Vec::new();
 
         if let Some(added_tokens) = root.get("added_tokens").and_then(|v| v.as_array()) {
             for token_obj in added_tokens {
@@ -2470,8 +2477,12 @@ impl Tokenizer {
                         scores.resize(idx + 1, 0.0);
                     }
                     id_to_token[idx] = content.to_string();
-                    if !special && !content.is_empty() {
-                        non_special_added.push(content.to_string());
+                    if !content.is_empty() {
+                        if special {
+                            special_added.push(id);
+                        } else {
+                            non_special_added.push(content.to_string());
+                        }
                     }
 
                     if special {
@@ -2586,7 +2597,7 @@ impl Tokenizer {
 
         // Build token types
         let mut token_types = vec![TokenType::Normal; vocab_size];
-        for id in named.into_iter().flatten() {
+        for id in named.into_iter().flatten().chain(special_added) {
             if (id as usize) < token_types.len() {
                 token_types[id as usize] = TokenType::Control;
             }
@@ -3211,6 +3222,21 @@ mod tests {
         };
         assert_eq!(bl.apply("a b", true), vec![" a", " b"]);
         assert_eq!(bl.apply("a b", false), vec!["a", " b"]);
+    }
+
+    /// Only the piece at byte 0 of a continuation goes unprefixed: a piece
+    /// after a control token is prefixed as in the whole-text encode.
+    #[test]
+    fn continuation_prefixes_the_piece_after_a_control_token() {
+        let json = r#"{
+            "model": {"type":"BPE","vocab":{"a":0,"\u2581a":1,"\u2581":2,"<c>":3},"merges":["\u2581 a"]},
+            "normalizer": {"type":"Prepend","prepend":"\u2581"},
+            "added_tokens": [{"id":3,"content":"<c>","special":true}]
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.encode("<c>a", false).unwrap(), vec![3, 1]);
+        assert_eq!(tok.encode_continuation("<c>a").unwrap(), vec![3, 1]);
+        assert_eq!(tok.encode_continuation("a").unwrap(), vec![0]);
     }
 
     /// The SentencePiece dummy prefix belongs to the start of the prompt, not
@@ -4441,15 +4467,14 @@ aGk= 5
         }"#;
 
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
-        assert_eq!(tok.decode(&[5]).unwrap(), "<foo>");
+        // A special added token is a control token (decoded silently, as a
+        // GGUF type-3 token); a plain one renders as its text. Neither is an
+        // unknown id.
+        assert_eq!(tok.decode(&[5]).unwrap(), "");
         assert_eq!(tok.decode(&[6]).unwrap(), "bar");
-        // Id 1 coincides with the default BOS id and is skipped on decode;
-        // the added id must still render alongside the base token.
-        let s = tok.decode(&[0, 5, 1]).unwrap();
-        assert!(
-            s.contains('a') && s.contains("<foo>"),
-            "added id must render with base tokens, got {s:?}"
-        );
+        assert_eq!(tok.decode(&[0, 6, 5, 1]).unwrap(), "abarb");
+        // Both are matched whole when encoding, as HF matches added tokens.
+        assert_eq!(tok.encode("a<foo>bar", false).unwrap(), vec![0, 5, 6]);
     }
 
     #[test]
