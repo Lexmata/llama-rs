@@ -29,8 +29,9 @@ pub struct RopeConfig {
     /// RoPE implementation type (Normal vs NeoX)
     pub rope_type: RopeType,
     /// MRoPE dimension sections (number of pairs per axis).
-    /// E.g., [11, 11, 10] means 3 axes with 22, 22, 20 dims each.
-    /// When present, frequency index resets per section.
+    /// E.g., [11, 11, 10] means 3 axes with 22, 22, 20 dims each. They only
+    /// choose the position axis per pair; for text positions MRoPE equals
+    /// plain RoPE (see `Attention::mrope_sections`).
     pub mrope_sections: Option<Vec<usize>>,
     /// YaRN: high-frequency boundary (in wavelength terms). DeepSeek default 32.
     pub yarn_beta_fast: f32,

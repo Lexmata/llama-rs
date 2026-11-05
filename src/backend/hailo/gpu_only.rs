@@ -62,6 +62,14 @@ impl HailoGpuInference {
         max_seq_len: usize,
         hailo_config: HailoConfig,
     ) -> BackendResult<Self> {
+        if let Some(reason) = crate::backend::generic_gpu_unsupported(
+            &model,
+            "Hailo",
+            crate::backend::GenericGpuCaps::HAILO,
+            max_seq_len,
+        ) {
+            return Err(BackendError::InitializationFailed(reason));
+        }
         let (
             config,
             token_embedding,

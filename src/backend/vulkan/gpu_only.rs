@@ -106,12 +106,30 @@ impl VulkanWeightStore {
         name: &str,
         tensor: &Tensor,
     ) -> BackendResult<()> {
+        // Re-uploading under an existing name (the per-token MoE scratch
+        // entries) must free the previous buffer: `GpuBuffer` has no `Drop`,
+        // so replacing the map entry would leak its device memory.
+        self.remove(ctx, name);
         let dt = tensor.dtype();
         let is_2d = tensor.shape().len() >= 2;
         if is_2d && dt.is_quantized() && matches!(dt, DType::Q8_0 | DType::Q4K | DType::Q6K) {
             self.upload_quantized(ctx, name, tensor)
         } else {
             self.upload_f32(ctx, name, tensor)
+        }
+    }
+
+    /// Drop `name` from the store, freeing its device buffer.
+    fn remove(&mut self, ctx: &VulkanContext, name: &str) {
+        if let Some(old) = self.f32_weights.remove(name) {
+            self.total_bytes = self
+                .total_bytes
+                .saturating_sub(old.shape.iter().product::<usize>() * 4);
+            ctx.free_buffer(old.buffer);
+        }
+        if let Some(old) = self.quant_weights.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.buffer.size as usize);
+            ctx.free_buffer(old.buffer);
         }
     }
 
@@ -214,6 +232,14 @@ fn bytes_of_f32(n: usize) -> u64 {
 
 impl VulkanGpuInference {
     pub fn from_model(model: LlamaModel, max_seq_len: usize) -> BackendResult<Self> {
+        if let Some(reason) = crate::backend::generic_gpu_unsupported(
+            &model,
+            "Vulkan",
+            crate::backend::GenericGpuCaps::VULKAN,
+            max_seq_len,
+        ) {
+            return Err(BackendError::InitializationFailed(reason));
+        }
         let (
             model_config,
             token_embedding,
@@ -310,7 +336,10 @@ impl VulkanGpuInference {
         let residual = ctx.create_persistent_buffer(config.hidden_size)?;
         let ffn_gate = ctx.create_persistent_buffer(config.intermediate_size)?;
         let ffn_up = ctx.create_persistent_buffer(config.intermediate_size)?;
-        let ffn_down = ctx.create_persistent_buffer(config.intermediate_size)?;
+        // Used both as the gate*up product (intermediate wide) and as
+        // hidden-size scratch.
+        let ffn_down =
+            ctx.create_persistent_buffer(config.intermediate_size.max(config.hidden_size))?;
         let logits = ctx.create_output_buffer(config.vocab_size)?;
         let dequant_scratch = ctx.create_persistent_buffer(dequant_scratch_floats)?;
 
@@ -365,14 +394,32 @@ impl VulkanGpuInference {
 
         // MoE scratch
         let moe_hidden = ctx.create_persistent_buffer(config.hidden_size)?;
-        let moe_expert_gate = ctx.create_persistent_buffer(expert_intermediate)?;
-        let moe_expert_up = ctx.create_persistent_buffer(expert_intermediate)?;
-        let moe_expert_down = ctx.create_persistent_buffer(config.hidden_size)?;
+        // One expert's gate / up / gate*up activations: sized for the widest
+        // routed or shared expert in any layer, not the first routed one.
+        let widest_expert = layers
+            .iter()
+            .filter_map(|l| l.moe())
+            .flat_map(|m| {
+                m.experts
+                    .as_resident()
+                    .into_iter()
+                    .flatten()
+                    .chain(m.shared_experts.iter())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
+            .max()
+            .unwrap_or(0)
+            .max(expert_intermediate);
+        let moe_expert_gate = ctx.create_persistent_buffer(widest_expert)?;
+        let moe_expert_up = ctx.create_persistent_buffer(widest_expert)?;
+        let moe_expert_down =
+            ctx.create_persistent_buffer(widest_expert.max(config.hidden_size))?;
         let moe_expert_out = ctx.create_persistent_buffer(config.hidden_size)?;
         let scratch_size = config
             .hidden_size
             .max(config.intermediate_size)
-            .max(expert_intermediate);
+            .max(expert_intermediate)
+            .max(widest_expert);
         let moe_temp = ctx.create_persistent_buffer(scratch_size)?;
 
         // RMS norm partial sums buffer
@@ -897,7 +944,6 @@ impl VulkanGpuInference {
     fn moe_forward(&mut self, layer_idx: usize) -> BackendResult<()> {
         let prefix = format!("blk.{}", layer_idx);
         let hs = self.config.hidden_size;
-        let expert_inter = self.config.expert_intermediate;
 
         let moe = self.layers[layer_idx]
             .moe()
@@ -965,7 +1011,7 @@ impl VulkanGpuInference {
                 &BufferRef::HiddenNorm,
                 &BufferRef::MoeGate,
             )?;
-            self.dispatch_silu(&self.moe_expert_gate, expert_inter)?;
+            self.dispatch_silu(&self.moe_expert_gate, expert.gate_proj.shape()[1])?;
 
             // up projection
             self.linear_gpu(&up_name, None, &BufferRef::HiddenNorm, &BufferRef::MoeUp)?;
@@ -975,7 +1021,7 @@ impl VulkanGpuInference {
                 &self.moe_expert_gate,
                 &self.moe_expert_up,
                 &self.moe_expert_down,
-                expert_inter,
+                expert.gate_proj.shape()[1],
             )?;
 
             // down projection → moe_expert_out
@@ -1014,13 +1060,16 @@ impl VulkanGpuInference {
                 let dn = format!("{}.ffn_down_shexp.{}.weight", prefix, se_idx);
 
                 self.linear_gpu(&gn, None, &BufferRef::HiddenNorm, &BufferRef::MoeGate)?;
-                self.dispatch_silu(&self.moe_expert_gate, expert_inter)?;
+                self.dispatch_silu(
+                    &self.moe_expert_gate,
+                    moe.shared_experts[se_idx].gate_proj.shape()[1],
+                )?;
                 self.linear_gpu(&un, None, &BufferRef::HiddenNorm, &BufferRef::MoeUp)?;
                 self.dispatch_mul(
                     &self.moe_expert_gate,
                     &self.moe_expert_up,
                     &self.moe_expert_down,
-                    expert_inter,
+                    moe.shared_experts[se_idx].gate_proj.shape()[1],
                 )?;
                 self.linear_gpu(&dn, None, &BufferRef::MoeDown, &BufferRef::MoeOut)?;
 
@@ -1278,6 +1327,12 @@ impl VulkanGpuInference {
         use_neox: bool,
         rope_dims: usize,
     ) -> BackendResult<()> {
+        // 0 (or anything past the head) means full-head RoPE.
+        let rope_dims = if rope_dims == 0 || rope_dims > head_dim {
+            head_dim
+        } else {
+            rope_dims
+        };
         let mut push = Vec::with_capacity(32);
         push.extend_from_slice(&(num_q_heads as i32).to_le_bytes());
         push.extend_from_slice(&(num_k_heads as i32).to_le_bytes());

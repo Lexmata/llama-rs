@@ -574,6 +574,14 @@ pub fn attention_cached(
     scale: f32,
     kv_len: usize,
 ) -> BackendResult<()> {
+    // The shader holds a 256-wide head and reads V with the key stride, so
+    // wider heads and a value width different from the key width take the
+    // exact host kernel instead.
+    if q.shape().last().copied().unwrap_or(0) > 256
+        || v_cache.shape().last() != k_cache.shape().last()
+    {
+        return crate::backend::cpu::ops::attention_cached(q, k_cache, v_cache, out, scale, kv_len);
+    }
     let q_data = q.as_f32()?;
     let k_data = k_cache.as_f32()?;
     let v_data = v_cache.as_f32()?;
@@ -589,13 +597,15 @@ pub fn attention_cached(
     let v_buf = ctx.create_buffer_with_data(v_data)?;
     let out_buf = ctx.create_output_buffer(num_heads * head_dim)?;
 
-    let mut push = Vec::with_capacity(24);
+    let mut push = Vec::with_capacity(28);
     push.extend_from_slice(&(num_heads as i32).to_le_bytes());
     push.extend_from_slice(&(num_kv_heads as i32).to_le_bytes());
     push.extend_from_slice(&(kv_len as i32).to_le_bytes());
     push.extend_from_slice(&(max_seq_len as i32).to_le_bytes());
     push.extend_from_slice(&(head_dim as i32).to_le_bytes());
     push.extend_from_slice(&scale.to_le_bytes());
+    // The shader's `softcap` field: off.
+    push.extend_from_slice(&0.0f32.to_le_bytes());
 
     let wg = (num_heads as u32, 1, 1);
     ctx.dispatch(
@@ -657,7 +667,7 @@ pub fn rope(
     let q_buf = ctx.create_buffer_with_data(q_data)?;
     let k_buf = ctx.create_buffer_with_data(k_data)?;
 
-    let mut push = Vec::with_capacity(28);
+    let mut push = Vec::with_capacity(32);
     push.extend_from_slice(&(num_q_heads as i32).to_le_bytes());
     push.extend_from_slice(&(num_k_heads as i32).to_le_bytes());
     push.extend_from_slice(&(head_dim as i32).to_le_bytes());
@@ -665,6 +675,8 @@ pub fn rope(
     push.extend_from_slice(&freq_base.to_le_bytes());
     push.extend_from_slice(&freq_scale.to_le_bytes());
     push.extend_from_slice(&(if use_neox { 1i32 } else { 0i32 }).to_le_bytes());
+    // Full-head rotation: the shader's `rope_dims` field.
+    push.extend_from_slice(&(head_dim as i32).to_le_bytes());
 
     let max_heads = num_q_heads.max(num_k_heads);
     let wg = (max_heads as u32, 1, 1);

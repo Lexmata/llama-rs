@@ -200,6 +200,27 @@ impl LlamaModel {
         &self.layers
     }
 
+    /// The first layer whose dense feed-forward is wider than the
+    /// model-wide `intermediate_size` (the fused GPU engines size their FFN
+    /// buffers from the latter, and read each layer's own weight shape, so
+    /// only a wider layer overflows), if any.
+    pub fn first_irregular_ffn_width(&self) -> Option<(usize, usize)> {
+        use super::layers::FfnLayer;
+        self.layers.iter().enumerate().find_map(|(i, l)| {
+            let width = match &l.ffn_layer {
+                FfnLayer::Dense(f) => f.intermediate_size,
+                FfnLayer::NoGate(f) => f.intermediate_size,
+                _ => return None,
+            };
+            (width > self.config.intermediate_size).then_some((i, width))
+        })
+    }
+
+    /// Whether the model carries Gemma 4 per-layer input embeddings (PLIE).
+    pub fn has_per_layer_embeddings(&self) -> bool {
+        self.per_layer_token_embd.is_some()
+    }
+
     /// Decompose the model into its parts for GPU hybrid inference.
     /// The layers are moved out to avoid duplicating the weights.
     #[allow(clippy::type_complexity)]

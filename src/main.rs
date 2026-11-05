@@ -130,7 +130,8 @@ enum Commands {
         tokenizer: Option<String>,
 
         /// KV cache type: f32 (default), turboquant2 (2-bit MSE), turboquant3 (3-bit MSE),
-        /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL)
+        /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL).
+        /// TurboQuant applies to distributed shards only; single-node runs use f32.
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
 
@@ -205,6 +206,7 @@ enum Commands {
         tokenizer: Option<String>,
 
         /// KV cache type: f32 (default), turboquant2, turboquant3, turboquant2-qjl, turboquant3-qjl
+        /// (TurboQuant applies to distributed shards only; single-node runs use f32)
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
     },

@@ -286,7 +286,7 @@ llama-rs info model.onnx
 | Qwen2/Qwen2.5 | ✅ | Includes attention biases |
 | Qwen3 | ✅ | Dense model with QK norm, partial RoPE |
 | Qwen3Moe | ✅ | MoE with top-k expert routing |
-| Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers |
+| Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers; GGUF or SafeTensors (e.g. Qwen3-Coder-Next) |
 | Mixtral | ✅ | MoE with top-2 expert routing |
 | TinyLlama | ✅ | GQA support |
 | DeepSeek-Coder | ✅ | Linear RoPE scaling |
