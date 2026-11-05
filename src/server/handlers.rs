@@ -40,13 +40,12 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
 /// [`json_grammar_sampler`] over the tokenizer's cached grammar vocabulary
 /// (built once per tokenizer, see [`Tokenizer::grammar_vocab`]). The first
 /// build runs off the async runtime; a hot-swap replaces the tokenizer and
-/// with it the cache. `end_ids` (the server's end-of-generation ids) are
-/// admissible once the JSON is complete -- the same end ids the engine's
-/// routed path gives its tools sampler, so both mask alike.
+/// with it the cache. No end ids are set: generation stops the moment the
+/// JSON is complete (here and on the engine's routed path alike), so a mask
+/// is never computed in an accepting JSON state.
 async fn cached_json_grammar_sampler(
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
-    end_ids: &[u32],
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
     // Warm cache: no blocking-pool handoff for an `Arc` already built.
     let vocab = match tokenizer.cached_grammar_vocab(vocab_size) {
@@ -56,7 +55,7 @@ async fn cached_json_grammar_sampler(
             tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
         }
     };
-    Ok(GrammarSampler::json(&vocab).with_end_ids(end_ids.iter().copied()))
+    Ok(GrammarSampler::json(&vocab))
 }
 
 // =============================================================================
@@ -457,15 +456,10 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     Json(request): Json<EmbeddingRequest>,
 ) -> Response {
-    // Owned: the slot moves into the blocking work below and is released
-    // when that work ends, not when the client disconnects.
-    let (permit, guard) = match acquire_inference_slot_owned(Arc::clone(&state)).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    // Validate encoding_format up front: "float" (default) returns raw arrays,
-    // "base64" returns little-endian f32 bytes as base64; anything else is a 400.
+    // encoding_format is checked before admission (a request-only check: a
+    // malformed request never takes queue depth or waits for a permit).
+    // "float" (default) returns raw arrays, "base64" returns little-endian
+    // f32 bytes as base64; anything else is a 400.
     match request.encoding_format.as_str() {
         "float" | "base64" => {}
         other => {
@@ -476,6 +470,13 @@ pub async fn embeddings(
             return (StatusCode::BAD_REQUEST, Json(error)).into_response();
         }
     }
+
+    // Owned: the slot moves into the blocking work below and is released
+    // when that work ends, not when the client disconnects.
+    let (permit, guard) = match acquire_inference_slot_owned(Arc::clone(&state)).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
 
     let texts = match request.input {
         EmbeddingInput::Single(ref s) => vec![s.as_str()],
@@ -1268,7 +1269,7 @@ async fn generate_response(
     // Optional grammar sampler for structured JSON output, built only for a
     // prompt that passed its checks (a cold cache decodes the whole vocab).
     let grammar = if use_json_grammar {
-        Some(cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await?)
+        Some(cached_json_grammar_sampler(&tokenizer, vocab_size).await?)
     } else {
         None
     };
@@ -1760,7 +1761,7 @@ async fn stream_chat_completion(
     // Optional JSON grammar for tool calling (mirrors `generate_response`),
     // over the state's cached grammar vocabulary.
     let grammar: Option<GrammarSampler> = if has_tools {
-        match cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await {
+        match cached_json_grammar_sampler(&tokenizer, vocab_size).await {
             Ok(g) => Some(g),
             Err(e) => {
                 // The panic text stays in the log; the client gets a fixed message.

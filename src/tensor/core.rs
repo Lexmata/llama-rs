@@ -376,20 +376,40 @@ impl Tensor {
             return Err(TensorError::NotContiguous);
         }
 
-        // Create a new contiguous tensor with the same data (an aligned copy).
-        let (new_storage, start) = aligned_copy(
-            self.storage.as_bytes(),
-            element_align(self.dtype),
-            self.offset,
-        );
-        let new_strides = compute_strides(&self.shape);
+        // Gather the elements in logical (row-major) order: element `idx`
+        // lives at `offset + sum(idx[d] * strides[d])` elements into the
+        // storage. Only the tensor's own elements are copied (never the
+        // rest of a large backing mapping), into an aligned buffer.
+        let esize = self.dtype.size_for_elements(1);
+        let numel = self.numel();
+        let src = self.storage.as_bytes();
+        let mut packed = Vec::with_capacity(numel * esize);
+        let mut idx = vec![0usize; self.shape.len()];
+        for _ in 0..numel {
+            let elem: usize = idx.iter().zip(&self.strides).map(|(i, s)| i * s).sum();
+            let at = self.offset + elem * esize;
+            let bytes = src.get(at..at + esize).ok_or(TensorError::SizeMismatch {
+                expected: at + esize,
+                got: src.len(),
+            })?;
+            packed.extend_from_slice(bytes);
+            // Advance the row-major index (last dimension fastest).
+            for d in (0..idx.len()).rev() {
+                idx[d] += 1;
+                if idx[d] < self.shape[d] {
+                    break;
+                }
+                idx[d] = 0;
+            }
+        }
+        let (new_storage, start) = aligned_copy(&packed, element_align(self.dtype), 0);
 
         Ok(Self {
             storage: new_storage,
             shape: self.shape.clone(),
-            strides: new_strides,
+            strides: compute_strides(&self.shape),
             dtype: self.dtype,
-            offset: start + self.offset,
+            offset: start,
             name: self.name.clone(),
         })
     }
@@ -658,6 +678,23 @@ mod tests {
         t.strides = vec![1, 2];
         assert!(!t.is_contiguous());
         assert!(matches!(t.as_i32(), Err(TensorError::NotContiguous)));
+    }
+
+    /// `contiguous` of a strided (transposed) tensor gathers its elements in
+    /// logical order, not storage order.
+    #[test]
+    fn contiguous_gathers_a_transposed_tensor_in_logical_order() {
+        let bytes: Vec<u8> = [1i32, 2, 3, 4, 5, 6]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        // Storage is [[1, 2], [3, 4], [5, 6]] (3x2); viewed as its 2x3
+        // transpose [[1, 3, 5], [2, 4, 6]].
+        let mut t = Tensor::new(bytes, vec![2, 3], DType::I32).unwrap();
+        t.strides = vec![1, 2];
+        let c = t.contiguous().unwrap();
+        assert!(c.is_contiguous());
+        assert_eq!(c.as_i32().unwrap(), &[1, 3, 5, 2, 4, 6]);
     }
 
     #[test]

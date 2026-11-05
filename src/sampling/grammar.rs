@@ -234,11 +234,29 @@ enum NumRes {
 /// `feed` returns `false` when a character makes the accumulated text no longer
 /// a prefix of any valid JSON document; otherwise the state advances and returns
 /// `true`. A mid-string / mid-number position is a valid prefix.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct JsonPrefixState {
     stack: Vec<Container>,
     expect: Expect,
     lex: Lex,
+}
+
+/// Manual so `clone_from` reuses the stack's allocation: the mask pass
+/// resets one scratch state per token instead of allocating a clone.
+impl Clone for JsonPrefixState {
+    fn clone(&self) -> Self {
+        Self {
+            stack: self.stack.clone(),
+            expect: self.expect,
+            lex: self.lex,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.stack.clone_from(&source.stack);
+        self.expect = source.expect;
+        self.lex = source.lex;
+    }
 }
 
 impl JsonPrefixState {
@@ -1564,13 +1582,15 @@ impl GrammarSampler {
         s
     }
 
-    /// Whether appending `text` keeps the grammar viable.
-    fn text_viable(&self, text: &str) -> bool {
+    /// Whether appending `text` keeps the grammar viable. `scratch` is a
+    /// caller-held JSON state (reset from the current state here), so a
+    /// pass over the vocabulary does not allocate per token.
+    fn text_viable_in(&self, text: &str, scratch: &mut JsonPrefixState) -> bool {
         match &self.grammar {
             Grammar::None => true,
             Grammar::Json(_) => {
-                let mut st = self.json_state.clone();
-                text.chars().all(|c| st.feed(c))
+                scratch.clone_from(&self.json_state);
+                text.chars().all(|c| scratch.feed(c))
             }
             Grammar::Regex(r) => r.token_viable(text),
             Grammar::Gbnf(g) => g.token_viable(text),
@@ -1586,12 +1606,12 @@ impl GrammarSampler {
     /// Whether, after `text`, the grammar can take at least one more
     /// character: a token that leaves an incomplete character pending is
     /// admissible only then (otherwise it could only end as U+FFFD).
-    fn can_continue_after(&self, text: &str) -> bool {
+    fn can_continue_after_in(&self, text: &str, scratch: &mut JsonPrefixState) -> bool {
         match &self.grammar {
             Grammar::None => true,
             Grammar::Json(_) => {
-                let mut st = self.json_state.clone();
-                text.chars().all(|c| st.feed(c)) && !st.is_complete()
+                scratch.clone_from(&self.json_state);
+                text.chars().all(|c| scratch.feed(c)) && !scratch.is_complete()
             }
             Grammar::Regex(r) => r.can_continue_after(text),
             Grammar::Gbnf(g) => g.can_continue_after(text),
@@ -1665,6 +1685,24 @@ impl GrammarSampler {
         Self::from_vocab(Grammar::Json(JsonGrammar::any()), vocab)
     }
 
+    /// Whether a token whose own bytes are `own`, appended to the pending
+    /// bytes, keeps the output a viable prefix: the complete characters
+    /// must be viable text, and an incomplete tail is admissible only where
+    /// the grammar can still take a character after that text. `scratch`
+    /// and `st` are reused across a whole mask pass.
+    fn bytes_viable(&self, scratch: &mut Vec<u8>, own: &[u8], st: &mut JsonPrefixState) -> bool {
+        scratch.clear();
+        scratch.extend_from_slice(&self.pending);
+        scratch.extend_from_slice(own);
+        match split_utf8(scratch) {
+            Some((text, tail)) => {
+                self.text_viable_in(text, st)
+                    && (tail.is_empty() || self.can_continue_after_in(text, st))
+            }
+            None => false,
+        }
+    }
+
     /// Fill `mask` with the allowed-token flags (true = allowed, false =
     /// blocked), reusing the buffer's allocation. `mask` is resized to the
     /// vocabulary, so a caller can keep one `Vec<bool>` across decode steps.
@@ -1672,53 +1710,22 @@ impl GrammarSampler {
         mask.clear();
         mask.resize(self.vocab.len(), true);
 
-        // A character split across tokens: check each token by the text it
-        // completes (pending bytes plus its own), its incomplete tail being
-        // a valid UTF-8 start.
-        if !matches!(self.grammar, Grammar::None)
-            && (!self.pending.is_empty() || !self.partial.is_empty())
-        {
-            // One scratch buffer for the whole pass (no per-token
-            // allocation); a complete token with nothing pending is checked
-            // by its text directly.
+        // A character half written (pending bytes): every token is checked
+        // by the text it completes (pending plus its own bytes), its
+        // incomplete tail being a valid UTF-8 start. Only mid-character, so
+        // the common step takes the per-grammar pass below.
+        if !matches!(self.grammar, Grammar::None) && !self.pending.is_empty() {
             let mut scratch: Vec<u8> = Vec::with_capacity(self.pending.len() + 16);
+            let mut st = self.json_state.clone();
             for (i, allowed) in mask.iter_mut().enumerate() {
-                // One lookup: a partial token's bytes, else its text's.
-                let partial = self.partial.get(&(i as u32));
-                if self.pending.is_empty() && partial.is_none() {
-                    let piece = &self.vocab[i];
-                    *allowed = !piece.is_empty() && self.text_viable(piece);
-                    continue;
-                }
-                let own: &[u8] = match partial {
+                let own: &[u8] = match self.partial.get(&(i as u32)) {
                     Some(bytes) => bytes,
                     None => self.vocab[i].as_bytes(),
                 };
-                if own.is_empty() {
-                    *allowed = false;
-                    continue;
-                }
-                scratch.clear();
-                scratch.extend_from_slice(&self.pending);
-                scratch.extend_from_slice(own);
-                *allowed = match split_utf8(&scratch) {
-                    // An incomplete tail is admissible only where the
-                    // grammar can still take a character after the text.
-                    Some((text, tail)) => {
-                        self.text_viable(text) && (tail.is_empty() || self.can_continue_after(text))
-                    }
-                    None => false,
-                };
+                *allowed = !own.is_empty() && self.bytes_viable(&mut scratch, own, &mut st);
             }
             // Never end while a character is half written (it would come
             // out as U+FFFD, which the grammar never checked).
-            if self.pending.is_empty() && self.is_accepting() {
-                for &id in &self.end_ids {
-                    if let Some(allowed) = mask.get_mut(id as usize) {
-                        *allowed = true;
-                    }
-                }
-            }
             return;
         }
         match &self.grammar {
@@ -1747,6 +1754,19 @@ impl GrammarSampler {
                     *allowed = false;
                 }
             }
+            // A token leaving an incomplete character (its own bytes start
+            // one) is decided by those bytes, not its lossy text: only these
+            // ids are re-checked, never the whole vocabulary.
+            if !self.partial.is_empty() {
+                let mut scratch: Vec<u8> = Vec::with_capacity(16);
+                let mut st = self.json_state.clone();
+                for (&id, bytes) in self.partial.iter() {
+                    if let Some(allowed) = mask.get_mut(id as usize) {
+                        *allowed =
+                            !bytes.is_empty() && self.bytes_viable(&mut scratch, bytes, &mut st);
+                    }
+                }
+            }
             // A complete match may end: the end ids are admissible there.
             if self.is_accepting() {
                 for &id in &self.end_ids {
@@ -1766,16 +1786,11 @@ impl GrammarSampler {
     }
 
     fn filter_json_tokens(&self, mask: &mut [bool]) {
+        // One scratch state, reset per token (no per-token allocation).
+        let mut st = self.json_state.clone();
         for (i, token) in self.vocab.iter().enumerate() {
-            let mut st = self.json_state.clone();
-            let mut ok = true;
-            for c in token.chars() {
-                if !st.feed(c) {
-                    ok = false;
-                    break;
-                }
-            }
-            mask[i] = ok;
+            st.clone_from(&self.json_state);
+            mask[i] = token.chars().all(|c| st.feed(c));
         }
     }
 

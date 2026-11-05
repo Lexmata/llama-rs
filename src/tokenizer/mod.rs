@@ -2449,9 +2449,11 @@ impl Tokenizer {
         let mut pad_token_id: Option<u32> = None;
         let mut unk_token_id: Option<u32> = None;
         let mut non_special_added: Vec<String> = Vec::new();
-        // Ids of `"special": true` added tokens: control tokens, matched
-        // whole when encoding (HF matches every added token whole) and
-        // silent when decoding -- as the GGUF loader treats token type 3.
+        // Ids of `"special": true` added tokens. Each is matched whole when
+        // encoding (HF matches every added token whole); beyond the named
+        // roles (BOS/EOS/pad/unk, control tokens below) it still decodes as
+        // its text, so a chat template's stop pattern spelled by one
+        // (Mistral's `[INST]`, ChatML's `<|im_start|>`) keeps matching.
         let mut special_added: Vec<u32> = Vec::new();
 
         if let Some(added_tokens) = root.get("added_tokens").and_then(|v| v.as_array()) {
@@ -2597,7 +2599,7 @@ impl Tokenizer {
 
         // Build token types
         let mut token_types = vec![TokenType::Normal; vocab_size];
-        for id in named.into_iter().flatten().chain(special_added) {
+        for id in named.into_iter().flatten() {
             if (id as usize) < token_types.len() {
                 token_types[id as usize] = TokenType::Control;
             }
@@ -2621,6 +2623,11 @@ impl Tokenizer {
                 && (id as usize) < token_types.len()
                 && token_types[id as usize] == TokenType::Normal
             {
+                token_types[id as usize] = TokenType::UserDefined;
+            }
+        }
+        for id in special_added {
+            if (id as usize) < token_types.len() && token_types[id as usize] == TokenType::Normal {
                 token_types[id as usize] = TokenType::UserDefined;
             }
         }
@@ -4467,12 +4474,12 @@ aGk= 5
         }"#;
 
         let tok = Tokenizer::from_hf_json_str(json).unwrap();
-        // A special added token is a control token (decoded silently, as a
-        // GGUF type-3 token); a plain one renders as its text. Neither is an
-        // unknown id.
-        assert_eq!(tok.decode(&[5]).unwrap(), "");
+        // An added token beyond the base vocab decodes as its text, special
+        // (not a BOS/EOS/pad/unk role) or not -- a template stop pattern
+        // spelled by one must see it -- and neither is an unknown id.
+        assert_eq!(tok.decode(&[5]).unwrap(), "<foo>");
         assert_eq!(tok.decode(&[6]).unwrap(), "bar");
-        assert_eq!(tok.decode(&[0, 6, 5, 1]).unwrap(), "abarb");
+        assert_eq!(tok.decode(&[0, 6, 5, 1]).unwrap(), "abar<foo>b");
         // Both are matched whole when encoding, as HF matches added tokens.
         assert_eq!(tok.encode("a<foo>bar", false).unwrap(), vec![0, 5, 6]);
     }

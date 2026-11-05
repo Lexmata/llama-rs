@@ -375,8 +375,11 @@ impl Router {
                 };
                 let chunk = match item {
                     Ok(c) => c,
+                    // An error item does not prove the worker stopped: a
+                    // broken transport leaves it decoding. The slot waits
+                    // for it to report idle (immediate for a worker that
+                    // sent the error itself, or one that is unreachable).
                     Err(e) => {
-                        peer_finished = true;
                         failure = Some(e);
                         break;
                     }
