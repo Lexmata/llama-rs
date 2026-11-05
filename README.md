@@ -470,7 +470,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Server knowledge bases
 
-`llama-rs-server --rag-config rag.toml` serves the knowledge bases the file declares, each isolated in its own table of the same database (`<embeddings.table_name>_<id>`), so documents ingested into one are never returned by another:
+`llama-rs-server --rag-config rag.toml` (or `[server] rag_config` in `config.toml`) serves the knowledge bases the file declares, each isolated in its own table of the same database (`<embeddings.table_name>_<id>`), so documents ingested into one are never returned by another:
 
 ```toml
 knowledge_bases = ["hr", "public"]   # before any [section]
@@ -479,7 +479,7 @@ knowledge_bases = ["hr", "public"]   # before any [section]
 connection_string = "postgres://user:pass@localhost:5432/mydb"
 ```
 
-Ids are lowercase letters, digits and `_`, declared once each, and short enough that each table name fits Postgres's 63-byte limit (checked after environment overrides such as `RAG_TABLE_NAME`); a bad list, or a `--rag-config` path that does not exist, stops the server at startup. Without `--rag-config`, a `rag.toml` in the working directory is the settings file even when the URL comes from `RAG_DATABASE_URL` or `config.toml`. A file may declare only `knowledge_bases`, leaving the URL to those sources. With none declared there is one knowledge base, `default`. Missing tables are created in the background at startup, so a slow database never delays the server; an existing table is never altered, so tables an operator created in advance work under a role that may only read and write rows. A database that is down then is logged, and an ingest creates a table still missing. An IVFFlat index is built after the first ingest, once the table has rows to train on. Every `/v1/rag` route that takes a knowledge-base id answers `404` for an undeclared one; clients cannot create knowledge bases, and adding or removing one is a config edit and a restart. A `DELETE` clears that knowledge base's documents and leaves it declared.
+Ids are lowercase letters, digits and `_`, declared once each, and short enough that each table name fits Postgres's 63-byte limit (checked after environment overrides such as `RAG_TABLE_NAME`); a bad list, or a `--rag-config` path that does not exist, stops the server at startup. Without `--rag-config`, a `rag.toml` in the working directory is the settings file even when the URL comes from `RAG_DATABASE_URL` or `config.toml`. A file may declare only `knowledge_bases`, leaving the URL to those sources. With none declared there is one knowledge base, `default`. Missing tables are created in the background at startup, so a slow database never delays the server; an existing table is never altered, so tables an operator created in advance work under a role that may only read and write rows. A database that is down then is logged, and an ingest creates a table still missing. An IVFFlat index is built after the first ingest, once the table has rows to train on. The `llama-rs rag kb-*` commands use the same tables for the same ids (`--config rag.toml`) and refuse an undeclared name. A settings file with no database URL from any source (the file, `--rag-database-url` / `RAG_DATABASE_URL`, or `config.toml`) stops the server. Every `/v1/rag` route that takes a knowledge-base id answers `404` for an undeclared one; clients cannot create knowledge bases, and adding or removing one is a config edit and a restart. A `DELETE` clears that knowledge base's documents and leaves it declared.
 
 ### CLI
 

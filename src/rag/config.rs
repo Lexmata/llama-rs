@@ -9,6 +9,11 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// The suffixes of the relations Postgres and the store create beside each
+/// knowledge base's table (`<table>_<suffix>`), which share the table
+/// namespace: an id must not reproduce another one's.
+const RELATION_SUFFIXES: [&str; 4] = ["_id_seq", "_pkey", "_embedding_idx", "_content_tsv_idx"];
+
 /// The knowledge base a server serves when its config declares none.
 pub const DEFAULT_KNOWLEDGE_BASE: &str = "default";
 
@@ -371,10 +376,24 @@ impl RagConfig {
             super::RagError::ConfigError(format!("Failed to read config file: {}", e))
         })?;
 
-        let config: Self = toml::from_str(&content)
-            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
-        config.validate_knowledge_bases()?;
-        Ok(config)
+        toml::from_str(&content)
+            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))
+    }
+
+    /// The store configuration of the declared knowledge base `id` (see
+    /// [`Self::for_knowledge_base`]), or an error naming the declared ones:
+    /// the CLI and the server reach the same table for the same id, and an
+    /// undeclared id is refused rather than given a table of its own.
+    pub fn declared_knowledge_base(&self, id: &str) -> Result<Self, super::RagError> {
+        let ids = self.knowledge_base_ids();
+        if ids.iter().any(|known| known == id) {
+            Ok(self.for_knowledge_base(id))
+        } else {
+            Err(super::RagError::ConfigError(format!(
+                "knowledge base {id:?} is not declared (declared: {})",
+                ids.join(", ")
+            )))
+        }
     }
 
     /// The declared knowledge-base ids, in order, or the single
@@ -420,7 +439,21 @@ impl RagConfig {
                     "knowledge base id {id:?} is declared twice"
                 )));
             }
-            // `<table>_<id>` plus the longest index suffix
+            // Postgres puts tables, sequences and indexes in one namespace,
+            // and each table brings implicit relations named after it: an id
+            // that spells another one's (`hr_id_seq` beside `hr`) would land
+            // on that relation instead of a table of its own.
+            for suffix in RELATION_SUFFIXES {
+                if let Some(base) = id.strip_suffix(suffix)
+                    && self.knowledge_base_ids().iter().any(|other| other == base)
+                {
+                    return Err(super::RagError::ConfigError(format!(
+                        "knowledge base id {id:?} names a relation of knowledge base {base:?}'s \
+                         table ({suffix}); choose another id"
+                    )));
+                }
+            }
+            // `<table>_<id>` plus the longest implicit relation suffix
             // (`_content_tsv_idx`, 16 bytes).
             let longest = self.embeddings.table_name.len() + 1 + id.len() + 16;
             if longest > 63 {
@@ -833,6 +866,8 @@ mod tests {
             vec!["x; drop table y".to_string()],
             vec!["hr".to_string(), "hr".to_string()],
             vec!["k".repeat(50)],
+            vec!["hr".to_string(), "hr_id_seq".to_string()],
+            vec!["hr".to_string(), "hr_embedding_idx".to_string()],
         ] {
             config.knowledge_bases = bad.clone();
             assert!(config.validate_knowledge_bases().is_err(), "{bad:?}");
@@ -850,12 +885,15 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rag.toml");
         std::fs::write(&path, "knowledge_bases = [\"ok\", \"Not-OK\"]\n").unwrap();
-        assert!(RagConfig::from_file(&path).is_err());
+        assert!(RagConfig::load(Some(&path)).is_err());
         std::fs::write(&path, "knowledge_bases = [\"hr\"]\n").unwrap();
+        let config = RagConfig::load(Some(&path)).unwrap();
+        assert_eq!(config.knowledge_bases, vec!["hr".to_string()]);
         assert_eq!(
-            RagConfig::from_file(&path).unwrap().knowledge_bases,
-            vec!["hr".to_string()]
+            config.declared_knowledge_base("hr").unwrap().table_name(),
+            "embeddings_hr"
         );
+        assert!(config.declared_knowledge_base("other").is_err());
     }
 
     #[test]

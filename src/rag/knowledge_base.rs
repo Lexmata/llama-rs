@@ -432,23 +432,14 @@ impl KnowledgeBase {
         })
     }
 
-    /// Connect, creating the knowledge base's table only if it does not
-    /// exist (`RagStore::ensure_table`): no DDL against an existing table,
-    /// so a row-only role and a pre-created table both work.
-    pub async fn connect_ensuring_table(config: KnowledgeBaseConfig) -> RagResult<Self> {
-        let store = RagStore::connect(config.storage.clone()).await?;
-        store.ensure_table().await?;
-        Ok(Self {
+    /// A knowledge base over an already-connected store (one sharing a
+    /// pool, see `RagStore::for_table_config`): no new connection.
+    pub fn with_store(config: KnowledgeBaseConfig, store: RagStore) -> Self {
+        Self {
             config,
             store,
             embedding_gen: None,
-        })
-    }
-
-    /// Build a deferred vector index once the table has rows (see
-    /// `RagStore::ensure_vector_index`).
-    pub async fn ensure_vector_index(&self) -> RagResult<()> {
-        self.store.ensure_vector_index().await
+        }
     }
 
     /// Connect to an existing knowledge base

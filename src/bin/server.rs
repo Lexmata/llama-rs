@@ -279,7 +279,13 @@ fn main() {
         // A path that does not exist is as fatal as one that does not parse
         // (`RagConfig::load` would quietly fall back to defaults, serving
         // only `default` instead of the declared knowledge bases).
-        let rag_file = match &cli.rag_config {
+        // The explicit settings file: `--rag-config`, else config.toml's
+        // `[server] rag_config`.
+        let explicit_path = cli
+            .rag_config
+            .clone()
+            .or_else(|| cfg.server.rag_config.clone());
+        let rag_file = match &explicit_path {
             Some(config_path) if !std::path::Path::new(config_path).exists() => {
                 tracing::error!("RAG config file {config_path} does not exist");
                 std::process::exit(1);
@@ -293,10 +299,13 @@ fn main() {
             },
             None => None,
         };
-        // The file's URL counts only when it has one: a file that only
-        // declares knowledge bases leaves the URL to the next source.
-        let rag_config_url = rag_file
-            .as_ref()
+        // The URL the file itself states -- read without the environment
+        // overrides `load` applies, so an unrelated `DATABASE_URL` never
+        // poses as the file's -- and only when it states one: a file that
+        // only declares knowledge bases leaves the URL to the next source.
+        let rag_config_url = explicit_path
+            .as_deref()
+            .and_then(|path| llama_rs::rag::RagConfig::from_file(path).ok())
             .map(|config| config.connection_string().to_string())
             .filter(|url| !url.is_empty());
 
@@ -336,6 +345,18 @@ fn main() {
             cfg.server.rag_database_url.clone(),
             discovered_url,
         );
+        // An explicit settings file means RAG is wanted: with no database
+        // URL from any source its knowledge bases would be dropped without
+        // a word (the RAG routes never mounted), so that is fatal too.
+        if url.is_none()
+            && let Some(path) = &explicit_path
+        {
+            tracing::error!(
+                "RAG config file {path} is set but no RAG database URL was given \
+                 (in the file, --rag-database-url / RAG_DATABASE_URL, or config.toml)"
+            );
+            std::process::exit(1);
+        }
         // The settings (declared knowledge bases, tables) come from the
         // explicit file, else a discovered one; the URL from the precedence
         // chain above.

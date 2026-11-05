@@ -543,10 +543,11 @@ enum RagAction {
     // =========================================================================
     // Knowledge Base Commands (Bedrock-style API)
     // =========================================================================
-    /// Create a new knowledge base
+    /// Create a declared knowledge base's table (`knowledge_bases` in the
+    /// config file, else `default`)
     #[command(name = "kb-create")]
     KbCreate {
-        /// Knowledge base name
+        /// Knowledge base id, as declared in the config file
         name: String,
 
         /// Description
@@ -2495,7 +2496,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 use llama_rs::rag::{ChunkingStrategy, KnowledgeBaseBuilder};
 
                 // Load base config
-                let storage = RagConfig::load(config.as_deref())?;
+                let storage = RagConfig::load(config.as_deref())?.declared_knowledge_base(&name)?;
 
                 // Parse chunking strategy
                 let chunking_strategy = match chunking.to_lowercase().as_str() {
@@ -2553,7 +2554,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 use llama_rs::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
                 use std::path::Path;
 
-                let storage = RagConfig::load(config.as_deref())?;
+                let storage = RagConfig::load(config.as_deref())?.declared_knowledge_base(&name)?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,
@@ -2606,7 +2607,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             rt.block_on(async {
                 use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
 
-                let storage = RagConfig::load(config.as_deref())?;
+                let storage = RagConfig::load(config.as_deref())?.declared_knowledge_base(&name)?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,
@@ -2662,7 +2663,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             rt.block_on(async {
                 use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
 
-                let storage = RagConfig::load(config.as_deref())?;
+                let storage = RagConfig::load(config.as_deref())?.declared_knowledge_base(&name)?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,
@@ -2710,7 +2711,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             rt.block_on(async {
                 use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
 
-                let storage = RagConfig::load(config.as_deref())?;
+                let storage = RagConfig::load(config.as_deref())?.declared_knowledge_base(&name)?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,
@@ -2746,7 +2747,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             rt.block_on(async {
                 use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
 
-                let storage = RagConfig::load(config.as_deref())?;
+                let storage = RagConfig::load(config.as_deref())?.declared_knowledge_base(&name)?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,

@@ -1254,3 +1254,33 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
 
     drop_table_direct(table).await;
 }
+
+/// Two stores creating one missing table at the same time both succeed
+/// (exactly one reports having created it): a concurrent CREATE by another
+/// session counts as success, never a failed request.
+#[tokio::test]
+async fn test_concurrent_ensure_table_both_succeed() {
+    let table = "test_concurrent_ensure";
+    drop_table_direct(table).await;
+    let a = RagStore::connect(test_config(table))
+        .await
+        .expect("connect a");
+    let b = RagStore::connect(test_config(table))
+        .await
+        .expect("connect b");
+    let (ra, rb) = tokio::join!(a.ensure_table(), b.ensure_table());
+    let (ca, cb) = (ra.expect("a"), rb.expect("b"));
+    assert!(ca || cb, "one of them created the table");
+    assert_eq!(a.count().await.expect("count"), 0);
+
+    // A store for another table shares the pool and reaches its own table.
+    let other = "test_concurrent_ensure_other";
+    drop_table_direct(other).await;
+    let shared = a.for_table_config(test_config(other));
+    assert!(shared.ensure_table().await.expect("ensure other"));
+    shared.insert(make_doc("x", 3, None)).await.expect("insert");
+    assert_eq!(a.count().await.expect("count a"), 0, "tables stay apart");
+
+    drop_table_direct(table).await;
+    drop_table_direct(other).await;
+}

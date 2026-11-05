@@ -14,6 +14,8 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 
 #[cfg(feature = "rag")]
 use axum::extract::Path;
+#[cfg(feature = "rag")]
+use std::collections::HashMap;
 
 use crate::engine::ChatTemplate;
 use crate::model::ModelConfig;
@@ -2295,6 +2297,24 @@ pub struct RagState {
     /// table. Fixed at startup (declared ahead of time; a change is a
     /// config edit and a restart), so it needs no lock.
     pub knowledge_bases: indexmap::IndexMap<String, crate::rag::KnowledgeBaseConfig>,
+    /// The connection settings the one shared store is opened with.
+    base: crate::rag::RagConfig,
+    /// The one connection pool every knowledge base's store shares, opened
+    /// on first use (a database down at startup is retried by the next
+    /// request) and kept: no request pays for a new pool or connection.
+    store: tokio::sync::OnceCell<crate::rag::RagStore>,
+    /// Per knowledge base: whether its table has been checked (behind a
+    /// lock, so the startup task and an early ingest never both create it)
+    /// and whether this server created it with its IVFFlat index deferred.
+    tables: HashMap<String, KbTable>,
+}
+
+/// One knowledge base's table state (see [`RagState::ensure_table`]).
+#[cfg(feature = "rag")]
+#[derive(Default)]
+struct KbTable {
+    checked: tokio::sync::Mutex<bool>,
+    index_pending: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(feature = "rag")]
@@ -2303,16 +2323,16 @@ impl RagState {
     /// [`crate::rag::DEFAULT_KNOWLEDGE_BASE`]), each registered under its id
     /// with its own table (`RagConfig::for_knowledge_base`): documents
     /// ingested into one are never seen by another. Every route resolves an
-    /// id through [`Self::knowledge_base`]; an undeclared id is a 404, never
-    /// a fallback onto some shared table.
+    /// id through [`Self::open`]; an undeclared id is a 404, never a
+    /// fallback onto some shared table.
     ///
     /// Refused unless every id (the implicit `default` included) can name
     /// its own table, checked on the final settings -- after any
     /// environment override of the base table name -- so no two knowledge
-    /// bases can ever be cut down to one Postgres identifier.
+    /// bases can ever resolve to one Postgres relation.
     pub fn new(rag_config: crate::rag::RagConfig) -> Result<Self, crate::rag::RagError> {
         rag_config.validate_knowledge_bases()?;
-        let knowledge_bases = rag_config
+        let knowledge_bases: indexmap::IndexMap<_, _> = rag_config
             .knowledge_base_ids()
             .into_iter()
             .map(|id| {
@@ -2324,24 +2344,124 @@ impl RagState {
                 (id, kb)
             })
             .collect();
-        Ok(Self { knowledge_bases })
+        let tables = knowledge_bases
+            .keys()
+            .map(|id| (id.clone(), KbTable::default()))
+            .collect();
+        Ok(Self {
+            knowledge_bases,
+            base: rag_config,
+            store: tokio::sync::OnceCell::new(),
+            tables,
+        })
     }
 
-    /// Create every declared knowledge base's table that does not exist yet
-    /// (`RagStore::ensure_table`: an existing table gets no DDL). A store
-    /// that cannot be reached is logged, not fatal: the RAG routes answer
-    /// 500 until it can be, and an ingest creates a still-missing table.
+    /// The shared store, connected on first use.
+    async fn shared_store(&self) -> crate::rag::RagResult<crate::rag::RagStore> {
+        self.store
+            .get_or_try_init(|| crate::rag::RagStore::connect(self.base.clone()))
+            .await
+            .cloned()
+    }
+
+    /// Knowledge base `kb_id`'s config and a store on its own table (through
+    /// the shared pool), or the response to answer: 404 for an undeclared
+    /// id, 500 when the database cannot be reached.
+    #[allow(clippy::result_large_err)]
+    async fn open(
+        &self,
+        kb_id: &str,
+    ) -> Result<(crate::rag::KnowledgeBaseConfig, crate::rag::RagStore), Response> {
+        let config = self.knowledge_base(kb_id)?;
+        let store = self.shared_store().await.map_err(|e| {
+            fault_response(
+                "failed to connect to the knowledge base",
+                "knowledge_base_error",
+                &e,
+            )
+        })?;
+        let store = store.for_table_config(config.storage.clone());
+        Ok((config, store))
+    }
+
+    /// Create `kb_id`'s table if it does not exist, once per process
+    /// (serialized: the startup task and an early ingest never race on the
+    /// CREATE). Only a table created here has its IVFFlat index deferred
+    /// (see [`Self::after_ingest`]); an existing table is never altered.
+    async fn ensure_table(
+        &self,
+        kb_id: &str,
+        store: &crate::rag::RagStore,
+    ) -> crate::rag::RagResult<()> {
+        let Some(table) = self.tables.get(kb_id) else {
+            return Ok(());
+        };
+        let mut checked = table.checked.lock().await;
+        if !*checked {
+            let created = store.ensure_table().await?;
+            if created
+                && matches!(
+                    store.config().index_type(),
+                    crate::rag::IndexType::IvfFlat { .. }
+                )
+            {
+                table
+                    .index_pending
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            *checked = true;
+        }
+        Ok(())
+    }
+
+    /// After an ingest that wrote rows: build the IVFFlat index this server
+    /// deferred on a table it created, once the table has data. Nothing for
+    /// any other table.
+    async fn after_ingest(&self, kb_id: &str, store: &crate::rag::RagStore) {
+        let Some(table) = self.tables.get(kb_id) else {
+            return;
+        };
+        if !table
+            .index_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        match store.ensure_vector_index().await {
+            Ok(true) => table
+                .index_pending
+                .store(false, std::sync::atomic::Ordering::Release),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(
+                knowledge_base = kb_id,
+                "building the knowledge base's vector index failed: {e}"
+            ),
+        }
+    }
+
+    /// Create every declared knowledge base's missing table (startup, in the
+    /// background). A database that cannot be reached is logged once, not
+    /// fatal: the RAG routes answer 500 until it can be, and an ingest
+    /// creates a table still missing.
     pub async fn ensure_tables(&self) {
-        for kb in self.knowledge_bases.values() {
-            match crate::rag::KnowledgeBase::connect_ensuring_table(kb.clone()).await {
-                Ok(_) => tracing::info!(
-                    knowledge_base = %kb.name,
+        let store = match self.shared_store().await {
+            Ok(store) => store,
+            Err(e) => {
+                tracing::warn!("RAG database not reachable yet: {e}");
+                return;
+            }
+        };
+        for (id, kb) in &self.knowledge_bases {
+            let kb_store = store.for_table_config(kb.storage.clone());
+            match self.ensure_table(id, &kb_store).await {
+                Ok(()) => tracing::info!(
+                    knowledge_base = %id,
                     table = kb.storage.table_name(),
                     "RAG knowledge base ready"
                 ),
                 Err(e) => tracing::warn!(
-                    knowledge_base = %kb.name,
-                    "could not open the knowledge base's table yet: {e}"
+                    knowledge_base = %id,
+                    "could not create the knowledge base's table yet: {e}"
                 ),
             }
         }
@@ -2365,20 +2485,9 @@ pub async fn retrieve(
 ) -> Response {
     use crate::rag::{KnowledgeBase, RetrievalConfig};
 
-    let kb_config = match rag_state.knowledge_base(&request.knowledge_base_id) {
-        Ok(config) => config,
-        Err(not_found) => return not_found,
-    };
-
-    let kb = match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => kb,
-        Err(e) => {
-            return fault_response(
-                "failed to connect to the knowledge base",
-                "knowledge_base_error",
-                &e,
-            );
-        }
+    let kb = match rag_state.open(&request.knowledge_base_id).await {
+        Ok((config, store)) => KnowledgeBase::with_store(config, store),
+        Err(response) => return response,
     };
 
     let mut retrieval_config = RetrievalConfig::default();
@@ -2473,10 +2582,10 @@ pub async fn retrieve_and_generate(
         .knowledge_base_configuration
         .knowledge_base_id;
 
-    let kb_config = match rag_state.knowledge_base(kb_id) {
-        Ok(config) => config,
-        Err(not_found) => return not_found,
-    };
+    // An undeclared knowledge base is a 404 before admission.
+    if let Err(not_found) = rag_state.knowledge_base(kb_id) {
+        return not_found;
+    }
 
     // Admission before any store or retrieval work, as on the chat paths:
     // a request the queue turns away never connects, embeds or searches.
@@ -2487,15 +2596,9 @@ pub async fn retrieve_and_generate(
         Err(r) => return r,
     };
 
-    let kb = match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => kb,
-        Err(e) => {
-            return fault_response(
-                "failed to connect to the knowledge base",
-                "knowledge_base_error",
-                &e,
-            );
-        }
+    let kb = match rag_state.open(kb_id).await {
+        Ok((config, store)) => KnowledgeBase::with_store(config, store),
+        Err(response) => return response,
     };
 
     let mut retrieval_config = RetrievalConfig::default();
@@ -2590,24 +2693,22 @@ pub async fn ingest(
 ) -> Response {
     use crate::rag::{DataSource, KnowledgeBase};
 
-    let kb_config = match rag_state.knowledge_base(&request.knowledge_base_id) {
-        Ok(config) => config,
-        Err(not_found) => return not_found,
+    let kb_id = request.knowledge_base_id.clone();
+    let (kb_config, store) = match rag_state.open(&kb_id).await {
+        Ok(opened) => opened,
+        Err(response) => return response,
     };
-
     // The knowledge base's table is created only if it is missing (a store
-    // that was down at startup): an existing table gets no DDL, so a role
-    // that may only read and write rows works and no DDL lock is taken.
-    let kb = match KnowledgeBase::connect_ensuring_table(kb_config).await {
-        Ok(kb) => kb,
-        Err(e) => {
-            return fault_response(
-                "failed to connect to the knowledge base",
-                "knowledge_base_error",
-                &e,
-            );
-        }
-    };
+    // that was down at startup), once per process: an existing table gets
+    // no DDL, so a role that may only read and write rows works.
+    if let Err(e) = rag_state.ensure_table(&kb_id, &store).await {
+        return fault_response(
+            "failed to open the knowledge base's table",
+            "knowledge_base_error",
+            &e,
+        );
+    }
+    let kb = KnowledgeBase::with_store(kb_config, store.clone());
 
     let mut total_docs = 0;
     let mut total_chunks = 0;
@@ -2643,12 +2744,10 @@ pub async fn ingest(
             }
         }
     }
-    // An IVFFlat vector index deferred while the table was empty is built
-    // once it has rows (a catalog lookup when it already exists).
-    if total_chunks > 0
-        && let Err(e) = kb.ensure_vector_index().await
-    {
-        tracing::warn!("building the knowledge base's vector index failed: {e}");
+    // An IVFFlat index this server deferred on a table it created is built
+    // once the table has rows.
+    if total_chunks > 0 {
+        rag_state.after_ingest(&kb_id, &store).await;
     }
 
     Json(IngestResponse {
@@ -2691,38 +2790,29 @@ pub async fn get_knowledge_base(
 ) -> Response {
     use crate::rag::KnowledgeBase;
 
-    let kb_config = match rag_state.knowledge_base(&kb_id) {
-        Ok(config) => config,
-        Err(not_found) => return not_found,
+    let (kb_config, store) = match rag_state.open(&kb_id).await {
+        Ok(opened) => opened,
+        Err(response) => return response,
     };
 
-    match KnowledgeBase::connect(kb_config.clone()).await {
-        Ok(kb) => match kb.stats().await {
-            Ok(stats) => Json(GetKnowledgeBaseResponse {
-                knowledge_base: KnowledgeBaseDetail {
-                    knowledge_base_id: kb_id,
-                    name: stats.name,
-                    description: kb_config.description,
-                    status: "ACTIVE".to_string(),
-                    storage_configuration: StorageConfigurationResponse {
-                        storage_type: "PGVECTOR".to_string(),
-                        vector_dimension: stats.embedding_dimension,
-                    },
-                    updated_at: current_timestamp(),
+    let kb = KnowledgeBase::with_store(kb_config.clone(), store);
+    match kb.stats().await {
+        Ok(stats) => Json(GetKnowledgeBaseResponse {
+            knowledge_base: KnowledgeBaseDetail {
+                knowledge_base_id: kb_id,
+                name: stats.name,
+                description: kb_config.description,
+                status: "ACTIVE".to_string(),
+                storage_configuration: StorageConfigurationResponse {
+                    storage_type: "PGVECTOR".to_string(),
+                    vector_dimension: stats.embedding_dimension,
                 },
-            })
-            .into_response(),
-            Err(e) => fault_response(
-                "failed to get knowledge base stats",
-                "knowledge_base_error",
-                &e,
-            ),
-        },
-        // A failed connect is the store's outage (unreachable, credentials,
-        // pool), never a missing knowledge base: a 500, as on every other
-        // RAG route.
+                updated_at: current_timestamp(),
+            },
+        })
+        .into_response(),
         Err(e) => fault_response(
-            "failed to connect to the knowledge base",
+            "failed to get knowledge base stats",
             "knowledge_base_error",
             &e,
         ),
@@ -2740,28 +2830,17 @@ pub async fn delete_knowledge_base(
     // never the shared store). Deleting clears its documents; it stays
     // registered -- it is the server's own store -- so a later ingest
     // repopulates it.
-    let kb_config = match rag_state.knowledge_base(&kb_id) {
-        Ok(config) => config,
-        Err(not_found) => return not_found,
+    let (kb_config, store) = match rag_state.open(&kb_id).await {
+        Ok(opened) => opened,
+        Err(response) => return response,
     };
-
-    match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => match kb.delete().await {
-            Ok(_) => Json(serde_json::json!({
-                "knowledgeBaseId": kb_id,
-                "status": "DELETING"
-            }))
-            .into_response(),
-            Err(e) => fault_response("failed to delete the knowledge base", "delete_error", &e),
-        },
-        // A failed connect is the store's outage (unreachable, credentials,
-        // pool), never a missing knowledge base: a 500, as on every other
-        // RAG route.
-        Err(e) => fault_response(
-            "failed to connect to the knowledge base",
-            "knowledge_base_error",
-            &e,
-        ),
+    match KnowledgeBase::with_store(kb_config, store).delete().await {
+        Ok(_) => Json(serde_json::json!({
+            "knowledgeBaseId": kb_id,
+            "status": "DELETING"
+        }))
+        .into_response(),
+        Err(e) => fault_response("failed to delete the knowledge base", "delete_error", &e),
     }
 }
 
@@ -3617,6 +3696,38 @@ pub(in crate::server) mod tests {
             .knowledge_base(crate::rag::DEFAULT_KNOWLEDGE_BASE)
             .unwrap();
         assert_eq!(default.storage.table_name(), "embeddings_default");
+    }
+
+    /// Against a real store (when `RAG_TEST_DATABASE_URL` names one; skipped
+    /// otherwise): startup creates each declared knowledge base's table
+    /// through the one shared pool, and a document in one is never counted
+    /// in another.
+    #[cfg(feature = "rag")]
+    #[tokio::test]
+    async fn rag_state_against_a_store_keeps_knowledge_bases_apart() {
+        let Ok(url) = std::env::var("RAG_TEST_DATABASE_URL") else {
+            return;
+        };
+        let mut config = crate::rag::RagConfig::new(url);
+        config.knowledge_bases = vec!["st_hr".to_string(), "st_public".to_string()];
+        config.embeddings.dimension = 4;
+        let rag = RagState::new(config).unwrap();
+        let (_, hr) = rag.open("st_hr").await.unwrap();
+        let (_, public) = rag.open("st_public").await.unwrap();
+        let _ = hr.clear().await;
+        let _ = public.clear().await;
+        rag.ensure_tables().await;
+        hr.insert(crate::rag::NewDocument {
+            content: "salary bands".to_string(),
+            embedding: vec![0.5; 4],
+            metadata: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(hr.count().await.unwrap(), 1);
+        assert_eq!(public.count().await.unwrap(), 0, "kept apart");
+        assert!(rag.open("undeclared").await.is_err());
+        hr.clear().await.unwrap();
     }
 
     /// An empty batch is refused with a 400 before admission.
