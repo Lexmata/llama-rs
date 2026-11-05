@@ -389,19 +389,16 @@ pub struct RetrievalConfiguration {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VectorSearchConfiguration {
-    /// Number of results to return
-    #[serde(default = "default_num_results")]
-    pub number_of_results: usize,
+    /// Number of results to return; omitted, the knowledge base's own
+    /// `search.max_results`.
+    #[serde(default)]
+    pub number_of_results: Option<usize>,
     /// Override search type
     #[serde(default)]
     pub override_search_type: Option<String>,
     /// Metadata filter
     #[serde(default)]
     pub filter: Option<RetrievalFilter>,
-}
-
-fn default_num_results() -> usize {
-    5
 }
 
 /// Retrieval filter

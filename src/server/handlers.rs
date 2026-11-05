@@ -2619,48 +2619,12 @@ pub async fn retrieve(
 
     // The store's own search settings (its max_results, min_similarity and
     // search type), which the request may override.
-    let hybrid_store = kb.config().storage.search_type() == crate::rag::SearchType::Hybrid;
     let mut retrieval_config = RetrievalConfig::for_store(&kb.config().storage);
-
     if let Some(ref config) = request.retrieval_configuration
         && let Some(ref vs_config) = config.vector_search_configuration
+        && let Err(refusal) = apply_vector_search(&mut retrieval_config, vs_config)
     {
-        retrieval_config.max_results = vs_config.number_of_results;
-
-        // Map overrideSearchType onto the retrieval config's search strategy.
-        // The engine supports semantic/vector and hybrid; anything else
-        // (including keyword-only, which has no backing variant) is rejected.
-        if let Some(ref st) = vs_config.override_search_type {
-            match st.to_ascii_lowercase().as_str() {
-                "semantic" | "vector" => {
-                    retrieval_config.search_type = Some(crate::rag::SearchType::Semantic);
-                }
-                // Hybrid needs the keyword column only a hybrid knowledge
-                // base's table has: asking a semantic one for it is the
-                // client's error, not a silently ignored override.
-                "hybrid" if !hybrid_store => {
-                    let error = ErrorResponse::new(
-                        "this knowledge base is not configured for hybrid search",
-                        "invalid_request_error",
-                    );
-                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-                }
-                "hybrid" => {
-                    retrieval_config.search_type = Some(crate::rag::SearchType::Hybrid);
-                }
-                other => {
-                    let error = ErrorResponse::new(
-                        format!("Unsupported overrideSearchType: {}", other),
-                        "invalid_request_error",
-                    );
-                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-                }
-            }
-        }
-
-        if let Some(ref filter) = vs_config.filter {
-            retrieval_config.filter = convert_filter(filter);
-        }
+        return refusal;
     }
 
     match kb.retrieve(&request.query, Some(retrieval_config)).await {
@@ -2690,7 +2654,7 @@ pub async fn retrieve(
             })
             .into_response()
         }
-        Err(e) => fault_response("retrieval failed", "retrieval_error", &e),
+        Err(e) => rag_error_response(e, "retrieval failed", "retrieval_error"),
     }
 }
 
@@ -2744,13 +2708,15 @@ pub async fn retrieve_and_generate(
     // The store's own search settings, which the request may override.
     let mut retrieval_config = RetrievalConfig::for_store(&kb.config().storage);
 
+    // The same overrides as `/retrieve` (result count, search type, filter).
     if let Some(ref config) = request
         .retrieve_and_generate_configuration
         .knowledge_base_configuration
         .retrieval_configuration
         && let Some(ref vs_config) = config.vector_search_configuration
+        && let Err(refusal) = apply_vector_search(&mut retrieval_config, vs_config)
     {
-        retrieval_config.max_results = vs_config.number_of_results;
+        return refusal;
     }
 
     if let Some(ref gen_config) = request
@@ -2771,9 +2737,7 @@ pub async fn retrieve_and_generate(
         .await
     {
         Ok(resp) => resp,
-        Err(e) => {
-            return fault_response("retrieval failed", "rag_error", &e);
-        }
+        Err(e) => return rag_error_response(e, "retrieval failed", "rag_error"),
     };
 
     let sampler_config = SamplerConfig {
@@ -2976,6 +2940,58 @@ pub async fn delete_knowledge_base(
     }
 }
 
+/// A request's `vectorSearchConfiguration` applied to the store's retrieval
+/// defaults -- the one parser for `/retrieve` and `/retrieveAndGenerate`:
+/// `numberOfResults` (omitted, the store's own), `overrideSearchType`
+/// (`semantic`/`vector` or `hybrid`; anything else is a 400) and the
+/// metadata filter. Whether the knowledge base supports the search asked
+/// for is `KnowledgeBase::retrieve`'s to judge (see [`rag_error_response`]).
+#[cfg(feature = "rag")]
+#[allow(clippy::result_large_err)]
+fn apply_vector_search(
+    retrieval_config: &mut crate::rag::RetrievalConfig,
+    vs_config: &VectorSearchConfiguration,
+) -> Result<(), Response> {
+    if let Some(n) = vs_config.number_of_results {
+        retrieval_config.max_results = n;
+    }
+    if let Some(ref st) = vs_config.override_search_type {
+        retrieval_config.search_type = match st.to_ascii_lowercase().as_str() {
+            "semantic" | "vector" => Some(crate::rag::SearchType::Semantic),
+            "hybrid" => Some(crate::rag::SearchType::Hybrid),
+            other => {
+                let error = ErrorResponse::new(
+                    format!("Unsupported overrideSearchType: {other}"),
+                    "invalid_request_error",
+                );
+                return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+            }
+        };
+    }
+    if let Some(ref filter) = vs_config.filter {
+        retrieval_config.filter = convert_filter(filter);
+    }
+    Ok(())
+}
+
+/// A retrieval error as an answer: a request the knowledge base cannot
+/// serve (`RagError::Unsupported`, e.g. hybrid search on a semantic one) is
+/// the client's 400; anything else a fixed-text 500.
+#[cfg(feature = "rag")]
+fn rag_error_response(
+    e: crate::rag::RagError,
+    message: &'static str,
+    error_type: &'static str,
+) -> Response {
+    match e {
+        crate::rag::RagError::Unsupported(reason) => {
+            let error = ErrorResponse::new(reason, "invalid_request_error");
+            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+        }
+        e => fault_response(message, error_type, &e),
+    }
+}
+
 #[cfg(feature = "rag")]
 fn convert_filter(filter: &RetrievalFilter) -> Option<crate::rag::MetadataFilter> {
     use crate::rag::MetadataFilter;
@@ -3046,6 +3062,45 @@ pub(in crate::server) mod tests {
     use axum::http::{Request, StatusCode};
     use axum::routing::post;
     use tower::ServiceExt; // for `oneshot`
+
+    /// `apply_vector_search` keeps the store's defaults for omitted fields,
+    /// maps the override names, and rejects an unknown override with a 400.
+    #[cfg(feature = "rag")]
+    #[test]
+    fn apply_vector_search_overrides_only_what_is_given() {
+        let vs = |json: &str| -> VectorSearchConfiguration {
+            serde_json::from_str(json).expect("valid vector search config")
+        };
+        let mut config = crate::rag::RetrievalConfig {
+            max_results: 7,
+            ..Default::default()
+        };
+        assert!(apply_vector_search(&mut config, &vs("{}")).is_ok());
+        assert_eq!(config.max_results, 7);
+        assert_eq!(config.search_type, None);
+
+        assert!(
+            apply_vector_search(
+                &mut config,
+                &vs(r#"{"numberOfResults": 3, "overrideSearchType": "HYBRID"}"#)
+            )
+            .is_ok()
+        );
+        assert_eq!(config.max_results, 3);
+        assert_eq!(config.search_type, Some(crate::rag::SearchType::Hybrid));
+
+        assert!(
+            apply_vector_search(&mut config, &vs(r#"{"overrideSearchType": "vector"}"#)).is_ok()
+        );
+        assert_eq!(config.search_type, Some(crate::rag::SearchType::Semantic));
+
+        let Err(response) =
+            apply_vector_search(&mut config, &vs(r#"{"overrideSearchType": "fuzzy"}"#))
+        else {
+            panic!("an unknown override must be rejected");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 
     // -------------------------------------------------------------------------
     // Tool-call JSON grammar

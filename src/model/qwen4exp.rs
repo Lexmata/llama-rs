@@ -6408,6 +6408,9 @@ pub(crate) mod tests {
         /// The ID-parity fixture as is (`<tokN>` pieces, no BOS).
         Plain,
         /// An explicit BOS, so a rendered prompt is non-empty.
+        // Only the `cluster`-gated chat fixtures construct it; without that
+        // feature the variant is still matched by the shared writer.
+        #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
         Bos,
         /// [`Self::Bos`] plus JSON pieces in the low ids, so a tools turn
         /// can produce (and finish) a JSON document.

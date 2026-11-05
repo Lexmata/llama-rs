@@ -608,13 +608,14 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Maximum results
-        #[arg(short, long, default_value = "5")]
-        limit: usize,
+        /// Maximum results (default: the config's search.max_results)
+        #[arg(short, long)]
+        limit: Option<usize>,
 
-        /// Minimum similarity score
-        #[arg(long, default_value = "0.5")]
-        min_score: f32,
+        /// Minimum similarity score (default: the config's
+        /// search.min_similarity)
+        #[arg(long)]
+        min_score: Option<f32>,
     },
 
     /// Retrieve and generate (RAG pipeline)
@@ -631,9 +632,10 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Maximum results to retrieve
-        #[arg(short, long, default_value = "5")]
-        limit: usize,
+        /// Maximum results to retrieve (default: the config's
+        /// search.max_results)
+        #[arg(short, long)]
+        limit: Option<usize>,
 
         /// Custom prompt template (use {context} and {query} placeholders)
         #[arg(long)]
@@ -2478,7 +2480,13 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             std::fs::write(&output, example_config())?;
             println!("Generated example configuration: {}", output);
             println!("\nEdit this file to configure your RAG database connection.");
-            println!("Then use: llama-rs rag init --config {}", output);
+            println!(
+                "Then create its knowledge bases' tables: llama-rs rag kb-create default --config {}",
+                output
+            );
+            println!(
+                "(one kb-create per id in knowledge_bases; the server creates missing ones too)"
+            );
         }
 
         // =====================================================================
@@ -2627,10 +2635,11 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
 
+                let store_defaults = RetrievalConfig::for_store(&kb.config().storage);
                 let retrieval_config = RetrievalConfig {
-                    max_results: limit,
-                    min_score,
-                    ..RetrievalConfig::for_store(&kb.config().storage)
+                    max_results: limit.unwrap_or(store_defaults.max_results),
+                    min_score: min_score.unwrap_or(store_defaults.min_score),
+                    ..store_defaults
                 };
 
                 println!("Querying knowledge base '{}': \"{}\"", name, query);
@@ -2680,10 +2689,11 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
 
+                let store_defaults = RetrievalConfig::for_store(&kb.config().storage);
                 let retrieval_config = RetrievalConfig {
-                    max_results: limit,
+                    max_results: limit.unwrap_or(store_defaults.max_results),
                     prompt_template,
-                    ..RetrievalConfig::for_store(&kb.config().storage)
+                    ..store_defaults
                 };
 
                 println!("Retrieve and Generate from '{}': \"{}\"", name, query);

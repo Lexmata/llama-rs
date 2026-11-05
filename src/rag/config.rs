@@ -424,12 +424,26 @@ impl RagConfig {
         config
     }
 
+    /// An IVFFlat index needs at least one list (`WITH (lists = 0)` is
+    /// refused by Postgres, so every build would fail).
+    pub fn validate_index(&self) -> Result<(), super::RagError> {
+        if self.embeddings.index_type.eq_ignore_ascii_case("ivfflat")
+            && self.embeddings.ivfflat_lists == 0
+        {
+            return Err(super::RagError::ConfigError(
+                "embeddings.ivfflat_lists must be at least 1".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Refuse knowledge-base ids that cannot name a table safely: each must
     /// be non-empty lowercase ASCII letters, digits and `_` (it is spliced
     /// into SQL as part of an identifier), unique, and short enough that
     /// `<table_name>_<id>` (with its index-name suffixes) fits Postgres's
     /// 63-byte identifier limit.
     pub fn validate_knowledge_bases(&self) -> Result<(), super::RagError> {
+        self.validate_index()?;
         let mut seen = std::collections::HashSet::new();
         // The final id list: the implicit `default` too (its table name must
         // fit as well), built once.
@@ -710,6 +724,8 @@ impl RagConfig {
                 "Embedding dimension must be greater than 0".into(),
             ));
         }
+
+        self.validate_index()?;
 
         if self.search.min_similarity < -1.0 || self.search.min_similarity > 1.0 {
             return Err(super::RagError::ConfigError(

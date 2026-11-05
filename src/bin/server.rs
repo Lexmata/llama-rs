@@ -376,8 +376,19 @@ fn main() {
         }
         // The settings (declared knowledge bases, tables) come from the
         // explicit file, else a discovered one; the URL from the precedence
-        // chain above.
-        (url, rag_file.or(discovered))
+        // chain above. With RAG on, they are validated here -- before the
+        // model loads, which can take minutes -- so a bad declaration in a
+        // discovered rag.toml stops the server at startup, as an explicit
+        // file's does.
+        let settings = rag_file.or(discovered);
+        if url.is_some()
+            && let Some(settings) = &settings
+            && let Err(e) = settings.validate_knowledge_bases()
+        {
+            tracing::error!("Invalid RAG config: {e}");
+            std::process::exit(1);
+        }
+        (url, settings)
     };
 
     let cluster = resolve_distributed_cluster(cli.dist.distributed.clone(), &cfg);

@@ -555,7 +555,10 @@ impl KnowledgeBase {
         Ok(result)
     }
 
-    /// Retrieve relevant chunks for a query
+    /// Retrieve relevant chunks for a query.
+    ///
+    /// Returns [`RagError::Unsupported`] for a hybrid request on a knowledge
+    /// base whose store is not hybrid.
     pub async fn retrieve(
         &self,
         query: &str,
@@ -563,23 +566,22 @@ impl KnowledgeBase {
     ) -> RagResult<RetrievalResponse> {
         let config = config.unwrap_or_else(|| self.config.retrieval.clone());
 
-        // Generate query embedding
-        let query_embedding = self.embed_query(query)?;
-
         // Dispatch to hybrid or semantic search: the request's override, else
         // the store's own type. Hybrid needs the keyword column only a
-        // hybrid store's table has.
+        // hybrid store's table has, so an unservable request is refused
+        // before the query is embedded.
         let search_type = config
             .search_type
             .unwrap_or_else(|| self.config.storage.search_type());
         if search_type == SearchType::Hybrid
             && self.config.storage.search_type() != SearchType::Hybrid
         {
-            return Err(RagError::ConfigError(
-                "hybrid search needs a knowledge base configured for it (search_type = \"hybrid\")"
-                    .into(),
+            return Err(RagError::Unsupported(
+                "this knowledge base is not configured for hybrid search".into(),
             ));
         }
+
+        let query_embedding = self.embed_query(query)?;
         let docs = if search_type == SearchType::Hybrid {
             self.store
                 .search_hybrid(
@@ -595,10 +597,9 @@ impl KnowledgeBase {
                 .await?
         };
 
-        // Convert to retrieved chunks
         let mut chunks: Vec<RetrievedChunk> = docs
             .into_iter()
-            .filter(|d| d.score.unwrap_or(0.0) >= config.min_score)
+            .filter(|d| passes_min_score(search_type, d.score, config.min_score))
             .map(|d| self.doc_to_chunk(d))
             .collect();
 
@@ -685,7 +686,10 @@ impl KnowledgeBase {
             document_count,
             embedding_dimension: self.config.storage.embedding_dim(),
             chunking_strategy: format!("{:?}", self.config.chunking),
-            hybrid_search_enabled: self.config.hybrid_search,
+            // What retrieval actually runs: the store's search type (or the
+            // builder's explicit flag).
+            hybrid_search_enabled: self.config.hybrid_search
+                || self.config.storage.search_type() == SearchType::Hybrid,
         })
     }
 
@@ -1161,9 +1165,29 @@ impl KnowledgeBaseBuilder {
 // Tests
 // =============================================================================
 
+/// Whether a search result clears the retrieval's `min_score`.
+///
+/// `min_score` is a similarity, so it applies to a semantic search's scores.
+/// A hybrid search's scores are rank-fusion values (around 0.03 at most) that
+/// no similarity threshold fits -- its vector leg already applied the store's
+/// `min_similarity` -- so they are not filtered again.
+fn passes_min_score(search_type: SearchType, score: Option<f32>, min_score: f32) -> bool {
+    search_type == SearchType::Hybrid || score.unwrap_or(0.0) >= min_score
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn min_score_filters_semantic_but_not_hybrid_scores() {
+        assert!(passes_min_score(SearchType::Semantic, Some(0.8), 0.5));
+        assert!(!passes_min_score(SearchType::Semantic, Some(0.3), 0.5));
+        assert!(!passes_min_score(SearchType::Semantic, None, 0.5));
+        // A rank-fusion score far below any similarity threshold is kept.
+        assert!(passes_min_score(SearchType::Hybrid, Some(0.016), 0.5));
+        assert!(passes_min_score(SearchType::Hybrid, None, 0.5));
+    }
 
     #[test]
     fn test_rerank_score_based() {

@@ -127,6 +127,11 @@ pub enum RagError {
 
     #[error("Embedding error: {0}")]
     EmbeddingError(String),
+
+    /// The request asks for something this knowledge base cannot do (hybrid
+    /// search on one not configured for it): the caller's error.
+    #[error("Unsupported request: {0}")]
+    Unsupported(String),
 }
 
 pub type RagResult<T> = Result<T, RagError>;
