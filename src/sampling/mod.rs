@@ -170,6 +170,26 @@ pub fn argmax(values: &[f32]) -> Option<usize> {
     best
 }
 
+/// One multinomial draw: the first candidate whose cumulative probability
+/// passes `r` (uniform in `[0, 1)`). Float rounding can leave the final
+/// cumulative sum just under `r`; the draw then falls back to the last
+/// candidate with nonzero probability, never a masked (-inf, probability 0)
+/// or padded id. `None` only when no candidate has any probability.
+fn multinomial_draw(r: f32, candidates: impl Iterator<Item = (usize, f32)>) -> Option<usize> {
+    let mut cumsum = 0.0f32;
+    let mut last_live = None;
+    for (i, p) in candidates {
+        if p > 0.0 {
+            last_live = Some(i);
+        }
+        cumsum += p;
+        if r < cumsum {
+            return Some(i);
+        }
+    }
+    last_live
+}
+
 impl Sampler {
     /// Create a new sampler
     pub fn new(config: SamplerConfig, vocab_size: usize) -> Self {
@@ -336,15 +356,8 @@ impl Sampler {
             || self.config.top_p < 1.0;
         if !ranked_filter {
             let r: f32 = self.rng.random::<f32>();
-            let mut cumsum = 0.0f32;
-            let mut chosen = vocab_size - 1;
-            for (i, p) in probs.iter().enumerate() {
-                cumsum += *p;
-                if r < cumsum {
-                    chosen = i;
-                    break;
-                }
-            }
+            let chosen =
+                multinomial_draw(r, probs.iter().copied().enumerate()).unwrap_or(vocab_size - 1);
             self.count_token(chosen);
             return chosen as u32;
         }
@@ -417,20 +430,10 @@ impl Sampler {
 
         // Sample from filtered distribution
         let r: f32 = self.rng.random::<f32>();
-        let mut cumsum = 0.0f32;
-        for &i in &indices {
-            cumsum += probs[i];
-            if r < cumsum {
-                let token_id = i as u32;
-                self.count_token(i);
-                return token_id;
-            }
-        }
-
-        // Fallback to last token in filtered set
-        let token_id = *indices.last().unwrap() as u32;
-        self.count_token(token_id as usize);
-        token_id
+        let token_id = multinomial_draw(r, indices.iter().map(|&i| (i, probs[i])))
+            .unwrap_or(*indices.last().unwrap());
+        self.count_token(token_id);
+        token_id as u32
     }
 
     /// Mirostat v1's candidate count `k`, derived from the distribution's own
@@ -647,6 +650,27 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A draw past the rounded total falls back to the last live candidate,
+    /// never a zero-probability (masked or padded) id after it.
+    #[test]
+    fn multinomial_fallback_is_the_last_live_candidate() {
+        let probs = [0.3f32, 0.69, 0.0, 0.0];
+        assert_eq!(
+            multinomial_draw(0.1, probs.iter().copied().enumerate()),
+            Some(0)
+        );
+        assert_eq!(
+            multinomial_draw(0.5, probs.iter().copied().enumerate()),
+            Some(1)
+        );
+        // r beyond the cumulative sum (0.99): never id 2 or 3.
+        assert_eq!(
+            multinomial_draw(0.995, probs.iter().copied().enumerate()),
+            Some(1)
+        );
+        assert_eq!(multinomial_draw(0.5, [(0, 0.0f32)].into_iter()), None);
+    }
 
     /// Non-finite logits never panic or pick garbage on any path: NaN is
     /// never chosen, +inf wins, and a row with no usable logit is uniform.

@@ -362,7 +362,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         backend: RwLock::new(loaded.backend),
         use_gpu: config.use_gpu,
         max_context_len: config.max_context_len,
-        reload_lock: tokio::sync::Mutex::new(()),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         distributed_cluster: config.distributed.as_ref().map(|d| d.cluster_path.clone()),
         inference_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         request_queue: RequestQueue::new(max_queue_depth, max_concurrent),

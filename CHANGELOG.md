@@ -59,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Model hot-swaps are serialized (one load and swap at a time), and the served model name has one rule for startup and the hot-swap.
 - The gateway keeps a replica's slot through failed `Status` polls for a 30 s grace before releasing it (a broken link can fail the poll while the worker still decodes).
 - The CUDA `flash_attention_rows` kernel takes a value width separate from the key width, so chunked prefill also serves attention with `key_length != value_length`.
+- A multinomial draw that float rounding leaves past the cumulative total falls back to the last candidate with nonzero probability, never a masked or padded id at the end of the vocabulary.
+- The cluster gateway's sends to a client are bounded by the same 120 s stall timeout as the direct server's, so a client that stops reading cannot hold a replica's slot forever.
+- The hot-swap's lock guard moves into the blocking load, so a client that disconnects mid-load cannot let a second load start beside it.
+- The gateway releases a replica's slot only once the peer is idle however the request ends (a request future dropped while the Generate RPC is in flight included).
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

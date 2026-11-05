@@ -86,8 +86,9 @@ pub struct AppState {
     /// The server's `--max-context-len` (0 = each model's own context):
     /// kept so a hot-swapped model is clamped exactly as the first load was.
     pub max_context_len: usize,
-    /// Serializes model hot-swaps (see `reload_model_from_path`).
-    pub reload_lock: tokio::sync::Mutex<()>,
+    /// Serializes model hot-swaps (see `reload_model_from_path`). An `Arc`
+    /// so the guard can move into the blocking load it covers.
+    pub reload_lock: Arc<tokio::sync::Mutex<()>>,
     /// The cluster TOML this server was started with, when its model runs
     /// across gRPC shards. `None` for a locally loaded model.
     ///
@@ -984,18 +985,23 @@ pub async fn reload_model_from_path(
 
     // One reload at a time, for the whole load and swap: concurrent loads
     // would hold several extra models at once, and the one that finished
-    // last (not the one requested last) would end up installed.
-    let _reloading = state.reload_lock.lock().await;
+    // last (not the one requested last) would end up installed. The owned
+    // guard moves into the blocking load and comes back with its result:
+    // a client that disconnects mid-load drops this future, but the guard
+    // stays held by the load still running, so no second load can start.
+    let reloading = Arc::clone(&state.reload_lock).lock_owned().await;
 
     // The startup loader itself (context clamp, qwen4exp engine route, GPU
     // tier choice), run on the blocking pool: opening and building a
     // multi-GB checkpoint never occupies a reactor thread.
     let (path, max_context_len, use_gpu) =
         (model_path.to_string(), state.max_context_len, state.use_gpu);
-    let loaded = tokio::task::spawn_blocking(move || {
-        super::api::load_local_checkpoint(&path, max_context_len, use_gpu)
+    let (loaded, _reloading) = tokio::task::spawn_blocking(move || {
+        let loaded = super::api::load_local_checkpoint(&path, max_context_len, use_gpu);
+        (loaded, reloading)
     })
-    .await??;
+    .await?;
+    let loaded = loaded?;
     let model_config = loaded.config;
     let chat_setup = loaded.chat_setup;
 
@@ -3357,7 +3363,7 @@ pub(in crate::server) mod tests {
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
             use_gpu: false,
             max_context_len,
-            reload_lock: tokio::sync::Mutex::new(()),
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             distributed_cluster: None,
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),

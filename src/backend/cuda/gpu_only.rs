@@ -1923,8 +1923,8 @@ impl GpuOnlyInference {
     }
 
     /// Whether every layer is one the chunked prefill handles: GPU
-    /// attention (equal key/value head size, at most
-    /// `FLASH_ROWS_MAX_HEAD_DIM`) or Gated DeltaNet, followed by
+    /// attention (key and value head sizes each at most
+    /// `FLASH_ROWS_MAX_HEAD_DIM`, equal or not) or Gated DeltaNet, followed by
     /// a serial-residual SiLU dense FFN with no Gemma sandwich norms or
     /// output scale.
     fn chunk_supported(&self) -> bool {

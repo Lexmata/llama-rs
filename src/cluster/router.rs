@@ -206,6 +206,59 @@ async fn wait_until_idle(peer: &dyn PeerTransport) {
     }
 }
 
+/// A peer's slot (its single-sequence permit), released only once the peer
+/// is idle unless the peer already reported finishing. Dropped without an
+/// explicit release (a cancelled request future, an early return), it hands
+/// the permit to a background task that waits for the peer to go idle, so a
+/// worker still decoding is never handed a second request.
+struct PeerSlot {
+    peer: Arc<dyn PeerTransport>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl PeerSlot {
+    /// The peer reported it finished: free the slot at once.
+    fn release_now(mut self) {
+        self.permit = None;
+    }
+
+    /// Free the slot once the peer reports idle (see [`wait_until_idle`]).
+    async fn release_when_idle(mut self) {
+        if let Some(permit) = self.permit.take() {
+            wait_until_idle(&*self.peer).await;
+            drop(permit);
+        }
+    }
+}
+
+impl Drop for PeerSlot {
+    fn drop(&mut self) {
+        if let Some(permit) = self.permit.take() {
+            let peer = Arc::clone(&self.peer);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    wait_until_idle(&*peer).await;
+                    drop(permit);
+                });
+            }
+        }
+    }
+}
+
+/// A send to the client's stream, bounded like the direct server's
+/// (`SEND_STALL_TIMEOUT`): a client that keeps its connection open but stops
+/// reading must not park this task -- and the peer's slot it holds --
+/// forever. False when the client is gone or stalled.
+async fn send_stalled<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
+    match tokio::time::timeout(crate::server::SEND_STALL_TIMEOUT, tx.send(msg)).await {
+        Ok(sent) => sent.is_ok(),
+        Err(_) => {
+            tracing::warn!("gateway client stopped reading; abandoning generation");
+            false
+        }
+    }
+}
+
 /// How long [`wait_until_idle`] keeps polling a peer whose `Status` calls
 /// fail before it releases the peer's slot.
 const UNREACHABLE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
@@ -351,6 +404,14 @@ impl Router {
         // a busy or unreachable peer) is this call's `Err`, so the gateway
         // answers it with a 4xx/502 instead of a committed 200.
         let (peer, permit) = acquire_peer(&self.peers, &self.slots, start).await;
+        // From here the slot is released only once the peer is idle,
+        // however this call or its task ends (see `PeerSlot`): a client that
+        // disconnects while the Generate RPC is in flight drops this future,
+        // and the peer may already be prefilling.
+        let slot = PeerSlot {
+            peer: Arc::clone(&peer),
+            permit: Some(permit),
+        };
         let mut stream = peer
             .generate(proto::GenerateRequest {
                 token_ids: prompt_tokens,
@@ -375,7 +436,7 @@ impl Router {
             let tx_ref = &tx;
             let send = |text: &str, trim: &mut crate::engine::ReplyTrim| {
                 let text = trim.push(text);
-                async move { text.is_empty() || tx_ref.send(Ok(ChatEvent::Delta(text))).await.is_ok() }
+                async move { text.is_empty() || send_stalled(tx_ref, Ok(ChatEvent::Delta(text))).await }
             };
 
             // One text buffer for the whole reply (cleared each token).
@@ -448,9 +509,9 @@ impl Router {
             // already finished is idle: its slot is released at once, before
             // anything that can wait on a slow client.
             drop(stream);
-            let mut permit = Some(permit);
-            if peer_finished {
-                permit = None;
+            let mut slot = Some(slot);
+            if peer_finished && let Some(s) = slot.take() {
+                s.release_now();
             }
 
             // The reply is complete: finish it for the client first, so the
@@ -464,29 +525,30 @@ impl Router {
                     if let Some(rest) = render.finish(&stop_refs) {
                         let _ = send(&rest, &mut first).await;
                     }
-                    let _ = tx.send(Err(e)).await;
+                    let _ = send_stalled(&tx, Err(e)).await;
                 } else {
                     // Held-back text and a character the stream ended inside
                     // (as U+FFFD); nothing after a stop sequence.
                     if let Some(rest) = render.finish(&stop_refs) {
                         let _ = send(&rest, &mut first).await;
                     }
-                    let _ = tx
-                        .send(Ok(ChatEvent::Done {
+                    let _ = send_stalled(
+                        &tx,
+                        Ok(ChatEvent::Done {
                             finish_reason,
                             prompt_tokens: prompt_len,
                             completion_tokens,
-                        }))
-                        .await;
+                        }),
+                    )
+                    .await;
                 }
             }
             drop(tx);
 
             // A peer still winding down keeps its slot until it reports idle,
             // so the next request routed here is not refused as busy.
-            if let Some(permit) = permit {
-                wait_until_idle(&*peer).await;
-                drop(permit);
+            if let Some(s) = slot {
+                s.release_when_idle().await;
             }
         });
 
