@@ -276,7 +276,14 @@ fn main() {
 
         // An explicit --rag-config that fails to load is fatal — silently
         // degrading to a lower-precedence source would hide a broken setup.
+        // A path that does not exist is as fatal as one that does not parse
+        // (`RagConfig::load` would quietly fall back to defaults, serving
+        // only `default` instead of the declared knowledge bases).
         let rag_file = match &cli.rag_config {
+            Some(config_path) if !std::path::Path::new(config_path).exists() => {
+                tracing::error!("RAG config file {config_path} does not exist");
+                std::process::exit(1);
+            }
             Some(config_path) => match llama_rs::rag::RagConfig::load(Some(config_path)) {
                 Ok(config) => Some(config),
                 Err(e) => {
@@ -286,19 +293,30 @@ fn main() {
             },
             None => None,
         };
+        // The file's URL counts only when it has one: a file that only
+        // declares knowledge bases leaves the URL to the next source.
         let rag_config_url = rag_file
             .as_ref()
-            .map(|config| config.connection_string().to_string());
+            .map(|config| config.connection_string().to_string())
+            .filter(|url| !url.is_empty());
 
-        // Only probe for a discovered RagConfig when no higher-precedence
-        // source exists, so a broken CWD file can't warn on unrelated runs.
-        let discovered = if cli.rag_database_url.is_none()
-            && rag_config_url.is_none()
-            && cfg.server.rag_database_url.is_none()
-        {
+        // A discovered rag.toml (working directory) is the settings source
+        // when no --rag-config was given: its knowledge bases apply even
+        // when the URL comes from elsewhere (RAG_DATABASE_URL, config.toml).
+        // A broken one is fatal when RAG is on through another source (a
+        // broken declaration must never silently become `default`); with no
+        // other source it is only warned about, so a stray file never stops
+        // a server that does not use RAG.
+        let url_elsewhere = cli.rag_database_url.is_some()
+            || rag_config_url.is_some()
+            || cfg.server.rag_database_url.is_some();
+        let discovered = if rag_file.is_none() {
             match llama_rs::rag::RagConfig::load(None::<&str>) {
-                Ok(config) if !config.connection_string().is_empty() => Some(config),
-                Ok(_) => None,
+                Ok(config) => Some(config),
+                Err(e) if url_elsewhere => {
+                    tracing::error!("Error loading the discovered RAG config: {e}");
+                    std::process::exit(1);
+                }
                 Err(e) => {
                     tracing::warn!("ignoring discovered RAG config: {e}");
                     None
@@ -309,7 +327,8 @@ fn main() {
         };
         let discovered_url = discovered
             .as_ref()
-            .map(|config| config.connection_string().to_string());
+            .map(|config| config.connection_string().to_string())
+            .filter(|url| !url.is_empty());
 
         let url = resolve_rag_url(
             cli.rag_database_url,

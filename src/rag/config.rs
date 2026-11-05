@@ -403,7 +403,9 @@ impl RagConfig {
     /// 63-byte identifier limit.
     pub fn validate_knowledge_bases(&self) -> Result<(), super::RagError> {
         let mut seen = std::collections::HashSet::new();
-        for id in &self.knowledge_bases {
+        // The final id list: the implicit `default` too (its table name must
+        // fit as well).
+        for id in &self.knowledge_base_ids() {
             if id.is_empty()
                 || !id
                     .bytes()
@@ -532,6 +534,9 @@ impl RagConfig {
 
         // Override with environment variables
         config.apply_env()?;
+        // Re-checked on the final settings: an environment override of the
+        // base table name can make a declared id's table name too long.
+        config.validate_knowledge_bases()?;
 
         Ok(config)
     }
@@ -832,6 +837,11 @@ mod tests {
             config.knowledge_bases = bad.clone();
             assert!(config.validate_knowledge_bases().is_err(), "{bad:?}");
         }
+        // The implicit `default` is checked too: a base table name long
+        // enough to push its table past 63 bytes is refused.
+        config.knowledge_bases.clear();
+        config.embeddings.table_name = "t".repeat(45);
+        assert!(config.validate_knowledge_bases().is_err());
     }
 
     /// A config file's knowledge-base list is validated when it loads.

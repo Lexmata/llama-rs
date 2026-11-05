@@ -522,11 +522,16 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
             .clone()
             .unwrap_or_else(|| RagConfig::new(""));
         rag_config.database.connection_string = db_url.clone();
-        let rag_state = Arc::new(RagState::new(rag_config));
-        // Each declared knowledge base's own table, created if missing. A
-        // store that is down now is not fatal: the RAG routes answer 500
-        // until it is reachable (and the tables exist).
-        rag_state.ensure_tables().await;
+        // A declaration that cannot name its tables (checked on the final
+        // settings) stops the server, as a bad config file does.
+        let rag_state = Arc::new(RagState::new(rag_config)?);
+        // Each declared knowledge base's own table, created if missing, in
+        // the background: a slow or unreachable store never delays binding
+        // the port (every connect can wait out its timeout). A store that is
+        // down is not fatal: the RAG routes answer 500 until it is
+        // reachable, and an ingest creates a table still missing.
+        let tables = Arc::clone(&rag_state);
+        tokio::spawn(async move { tables.ensure_tables().await });
 
         let rag_routes = Router::new()
             .route("/knowledgebases", post(handlers::list_knowledge_bases))

@@ -663,6 +663,32 @@ impl RagStore {
         Self::connect(config).await
     }
 
+    /// The `CREATE TABLE IF NOT EXISTS` statement for this store's table.
+    fn create_table_sql(&self) -> String {
+        let tsv_column = if self.config.search_type() == super::SearchType::Hybrid {
+            format!(
+                ", content_tsv tsvector GENERATED ALWAYS AS (to_tsvector('{}', content)) STORED",
+                self.config.text_search_language()
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"
+            CREATE TABLE IF NOT EXISTS {} (
+                id BIGSERIAL PRIMARY KEY,
+                content TEXT NOT NULL,
+                embedding vector({}) NOT NULL,
+                metadata JSONB,
+                created_at TIMESTAMPTZ DEFAULT NOW(){}
+            )
+            "#,
+            self.config.table_name(),
+            self.config.embedding_dim(),
+            tsv_column,
+        )
+    }
+
     /// Create the embeddings table if it doesn't exist
     ///
     /// The table schema and indexes are driven by the [`RagConfig`]:
@@ -677,29 +703,7 @@ impl RagStore {
             .await
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
 
-        let tsv_column = if self.config.search_type() == super::SearchType::Hybrid {
-            format!(
-                ", content_tsv tsvector GENERATED ALWAYS AS (to_tsvector('{}', content)) STORED",
-                self.config.text_search_language()
-            )
-        } else {
-            String::new()
-        };
-
-        let create_table = format!(
-            r#"
-            CREATE TABLE IF NOT EXISTS {} (
-                id BIGSERIAL PRIMARY KEY,
-                content TEXT NOT NULL,
-                embedding vector({}) NOT NULL,
-                metadata JSONB,
-                created_at TIMESTAMPTZ DEFAULT NOW(){}
-            )
-            "#,
-            self.config.table_name(),
-            self.config.embedding_dim(),
-            tsv_column,
-        );
+        let create_table = self.create_table_sql();
 
         client
             .execute(&create_table, &[])
@@ -709,6 +713,80 @@ impl RagStore {
         // Create vector and (optionally) GIN indexes
         self.create_index_inner(&client).await?;
 
+        Ok(())
+    }
+
+    /// [`Self::create_table`] without its indexes (see [`Self::ensure_table`]).
+    async fn create_table_only(&self) -> RagResult<()> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        client
+            .execute(&self.create_table_sql(), &[])
+            .await
+            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        Ok(())
+    }
+
+    /// Whether the relation `name` exists (`to_regclass`): a catalog
+    /// lookup, no DDL, so it needs no CREATE privilege and takes no lock.
+    async fn relation_exists(client: &deadpool_postgres::Object, name: &str) -> RagResult<bool> {
+        let row = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
+            .await
+            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        Ok(row.get(0))
+    }
+
+    /// Create this store's table only if it does not exist yet, and report
+    /// whether it was created. An existing table is left alone -- no
+    /// `CREATE ... IF NOT EXISTS` is run, so a role that may only read and
+    /// write rows (a table the operator created in advance) works, and no
+    /// DDL lock is taken. An IVFFlat vector index is not built on the new,
+    /// empty table (it would be trained on no rows, with poor recall that a
+    /// later `IF NOT EXISTS` never repairs): [`Self::ensure_vector_index`]
+    /// builds it once the table has data.
+    pub async fn ensure_table(&self) -> RagResult<bool> {
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        if Self::relation_exists(&client, self.config.table_name()).await? {
+            return Ok(false);
+        }
+        drop(client);
+        if matches!(self.config.index_type(), super::IndexType::IvfFlat { .. }) {
+            self.create_table_only().await?;
+        } else {
+            self.create_table().await?;
+        }
+        Ok(true)
+    }
+
+    /// Build the vector (and GIN) indexes if the vector index is missing and
+    /// the table has rows: the deferred IVFFlat index after a first ingest.
+    /// A catalog lookup when the index exists; nothing for other index
+    /// types, whose index [`Self::ensure_table`] built with the table.
+    pub async fn ensure_vector_index(&self) -> RagResult<()> {
+        if !matches!(self.config.index_type(), super::IndexType::IvfFlat { .. }) {
+            return Ok(());
+        }
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let index_name = format!("{}_embedding_idx", self.config.table_name());
+        if Self::relation_exists(&client, &index_name).await? {
+            return Ok(());
+        }
+        drop(client);
+        if self.count().await? > 0 {
+            self.create_index().await?;
+        }
         Ok(())
     }
 

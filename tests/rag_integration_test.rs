@@ -1207,3 +1207,50 @@ async fn test_knowledge_bases_are_isolated() {
     drop_table_direct(hr_config.table_name()).await;
     drop_table_direct(public_config.table_name()).await;
 }
+
+/// `ensure_table` creates only a missing table (an existing one is left
+/// alone), and an IVFFlat index is deferred until the table has rows.
+#[tokio::test]
+async fn test_ensure_table_and_deferred_ivfflat_index() {
+    let table = "test_ensure_ivfflat";
+    drop_table_direct(table).await;
+    let mut config = test_config(table);
+    config.embeddings.index_type = "ivfflat".to_string();
+    let store = RagStore::connect(config).await.expect("connect");
+
+    assert!(store.ensure_table().await.expect("ensure"), "created");
+    assert!(
+        !store.ensure_table().await.expect("ensure again"),
+        "left alone"
+    );
+
+    let index_exists = || async {
+        let (client, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+            .await
+            .expect("connect for check");
+        tokio::spawn(connection);
+        let row = client
+            .query_one(
+                "SELECT to_regclass($1) IS NOT NULL",
+                &[&format!("{table}_embedding_idx")],
+            )
+            .await
+            .expect("query");
+        row.get::<_, bool>(0)
+    };
+    assert!(!index_exists().await, "no IVFFlat index on an empty table");
+    store
+        .ensure_vector_index()
+        .await
+        .expect("no-op while empty");
+    assert!(!index_exists().await);
+
+    store
+        .insert(make_doc("one", 1, None))
+        .await
+        .expect("insert");
+    store.ensure_vector_index().await.expect("build");
+    assert!(index_exists().await, "built once the table has rows");
+
+    drop_table_direct(table).await;
+}
