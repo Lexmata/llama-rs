@@ -4587,6 +4587,9 @@ impl CudaKernels {
             || !num_heads.is_multiple_of(num_kv_heads)
             || first_kv_len == 0
             || n_rows == 0
+            // grid (heads, rows): CUDA caps grid y at 65535, grid x at 2^31-1.
+            || n_rows > 65_535
+            || num_heads > i32::MAX as usize
             || first_kv_len + n_rows - 1 > max_seq_len
         {
             return Err(BackendError::OperationFailed(format!(
@@ -5263,6 +5266,7 @@ mod tests {
         assert!(bad(8, 3, 2, 1, 1), "heads not a multiple of kv heads");
         assert!(bad(8, 1, 1, 0, 1), "zero first kv_len");
         assert!(bad(8, 1, 1, 1, 2), "rows past max_seq_len");
+        assert!(bad(8, 1, 1, 1, 65_536), "rows past the grid y limit");
     }
 
     /// Device `deltanet_ba_pack` against a host permute at the real

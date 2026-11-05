@@ -447,8 +447,15 @@ impl Router {
             loop {
                 let item = match stream.next().await {
                     Some(item) => item,
+                    // The stream ended without a `done` chunk: the worker's
+                    // task is gone (its sender dropped -- a panic or an early
+                    // exit), so the reply is cut off. A failure, never a
+                    // normal finish; the worker is idle, so its slot frees.
                     None => {
                         peer_finished = true;
+                        failure = Some(ClusterError::Status(tonic::Status::unavailable(
+                            "the peer's stream ended before the generation finished",
+                        )));
                         break;
                     }
                 };

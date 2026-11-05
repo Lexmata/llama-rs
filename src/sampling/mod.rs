@@ -170,6 +170,23 @@ pub fn argmax(values: &[f32]) -> Option<usize> {
     best
 }
 
+/// The accepted frequency/presence penalty range (OpenAI's documented
+/// [-2, 2]): every request path refuses a value outside it.
+pub const PENALTY_RANGE: std::ops::RangeInclusive<f32> = -2.0..=2.0;
+
+/// A penalized logit, kept finite: a huge penalty (or count) can overflow
+/// the arithmetic to +/-inf or NaN, after the sampler's +inf and all-masked
+/// checks have run, which would turn the softmax into NaN and the draw into a
+/// fixed (possibly grammar-masked) id. Clamped to the finite range, a
+/// penalized token stays a live candidate and a masked one stays masked.
+fn penalized(logit: f32) -> f32 {
+    if logit.is_nan() {
+        f32::MIN
+    } else {
+        logit.clamp(f32::MIN, f32::MAX)
+    }
+}
+
 /// One multinomial draw: the first candidate whose cumulative probability
 /// passes `r` (uniform in `[0, 1)`). Float rounding can leave the final
 /// cumulative sum just under `r`; the draw then falls back to the last
@@ -604,12 +621,15 @@ impl Sampler {
         let start = recent_tokens.len().saturating_sub(window);
         for &token_id in &recent_tokens[start..] {
             let idx = token_id as usize;
-            if idx < logits.len() {
-                if logits[idx] > 0.0 {
-                    logits[idx] /= self.config.repeat_penalty;
+            // Only a finite logit is penalized, and it stays finite (see
+            // `penalized`): a masked -inf is never turned into NaN.
+            if idx < logits.len() && logits[idx].is_finite() {
+                let l = logits[idx];
+                logits[idx] = penalized(if l > 0.0 {
+                    l / self.config.repeat_penalty
                 } else {
-                    logits[idx] *= self.config.repeat_penalty;
-                }
+                    l * self.config.repeat_penalty
+                });
             }
         }
     }
@@ -648,11 +668,15 @@ impl Sampler {
         // Counts may cover more ids than these logits (a narrower head);
         // only penalise the ids present.
         for (logit, &count) in logits.iter_mut().zip(self.token_counts.iter()) {
-            if count > 0 {
-                // Frequency penalty: scales with count
-                *logit -= self.config.frequency_penalty * count as f32;
-                // Presence penalty: constant if present
-                *logit -= self.config.presence_penalty;
+            // A masked (-inf) logit stays masked; a finite one stays finite
+            // (see `penalized`), whatever the penalty and count.
+            if count > 0 && logit.is_finite() {
+                // Frequency penalty scales with the count; presence is constant.
+                *logit = penalized(
+                    *logit
+                        - self.config.frequency_penalty * count as f32
+                        - self.config.presence_penalty,
+                );
             }
         }
     }
@@ -702,6 +726,31 @@ mod tests {
         for _ in 0..64 {
             let id = s.sample(&logits, &[]);
             assert!(id == 0 || id == 2, "drew masked id {id}");
+        }
+    }
+
+    /// A huge penalty never overflows a logit to +/-inf or NaN: an allowed
+    /// (finite) token stays a candidate and a masked (-inf) one stays masked.
+    #[test]
+    fn huge_penalties_keep_logits_finite_and_masks_intact() {
+        let mut s = Sampler::new(
+            SamplerConfig {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                frequency_penalty: -3e38,
+                presence_penalty: 0.0,
+                ..Default::default()
+            },
+            3,
+        );
+        s.count_token(0);
+        s.count_token(0);
+        s.count_token(2);
+        let logits = Tensor::from_f32(&[1.0, 2.0, f32::NEG_INFINITY], vec![3]).unwrap();
+        for _ in 0..16 {
+            let id = s.sample(&logits, &[]);
+            assert!(id != 2, "drew the masked id");
         }
     }
 

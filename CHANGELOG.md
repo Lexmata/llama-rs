@@ -73,6 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The direct OpenAI chat, completions and RAG endpoints refuse a non-finite or negative `temperature`, a `top_p` outside (0, 1] and non-finite penalties with a 400 before admission -- the rules the cluster worker applies to a routed request.
 - A prompt that is a lone BOS sharing its id with EOS (`<|endoftext|>`) still generates; the "prompt ends in EOS" rule is one function for the engine and the server decoder.
 - A qwen4exp load (startup, hot-swap or SIGHUP) routes to the engine from the open GGUF header, before building a tokenizer it would discard.
+- Repetition, frequency and presence penalties touch only finite logits and keep them finite, so no penalty can overflow a logit into a NaN softmax or unmask a masked token; frequency and presence penalties are limited to OpenAI's [-2, 2] on every path (`sampling::PENALTY_RANGE`).
+- A worker stream that ends without a `done` chunk is a gateway failure, not a normal finish with `finish_reason: "length"`.
+- `/v1/messages` refuses `top_p: 0`, as every other path does.
+- `flash_attention_rows` refuses a row count past CUDA's grid limit with its own geometry error.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

@@ -202,9 +202,11 @@ fn validate_sampling_params(s: &proto::SamplingParams) -> Result<(), Status> {
             "SamplingParams.top_p must be finite and in (0, 1]",
         ));
     }
-    if !s.frequency_penalty.is_finite() || !s.presence_penalty.is_finite() {
+    if !crate::sampling::PENALTY_RANGE.contains(&s.frequency_penalty)
+        || !crate::sampling::PENALTY_RANGE.contains(&s.presence_penalty)
+    {
         return Err(Status::invalid_argument(
-            "SamplingParams.frequency_penalty and presence_penalty must be finite",
+            "SamplingParams.frequency_penalty and presence_penalty must be in [-2, 2]",
         ));
     }
     Ok(())

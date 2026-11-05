@@ -2093,7 +2093,8 @@ pub(crate) fn send_or_abandon<T>(
 /// admission -- the same rules the cluster worker applies to a routed
 /// request (`validate_sampling_params`), so the direct and routed paths
 /// agree: `temperature` finite and >= 0 (0 = greedy), `top_p` finite and in
-/// (0, 1], the penalties finite.
+/// (0, 1], the frequency and presence penalties in OpenAI's documented
+/// [-2, 2] ([`crate::sampling::PENALTY_RANGE`]).
 fn invalid_sampling(
     temperature: f32,
     top_p: f32,
@@ -2104,8 +2105,10 @@ fn invalid_sampling(
         "temperature must be finite and >= 0"
     } else if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
         "top_p must be finite and in (0, 1]"
-    } else if !frequency_penalty.is_finite() || !presence_penalty.is_finite() {
-        "frequency_penalty and presence_penalty must be finite"
+    } else if !crate::sampling::PENALTY_RANGE.contains(&frequency_penalty)
+        || !crate::sampling::PENALTY_RANGE.contains(&presence_penalty)
+    {
+        "frequency_penalty and presence_penalty must be in [-2, 2]"
     } else {
         return None;
     };
