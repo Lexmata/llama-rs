@@ -150,6 +150,10 @@ pub struct Sampler {
     token_counts: Vec<u32>,
     /// Mirostat mu (adaptive parameter)
     mirostat_mu: f32,
+    /// Scratch for the repetition penalty: marks the ids already penalized
+    /// this step (cleared again after), so each distinct id is penalized
+    /// once without a per-step allocation.
+    repeat_seen: Vec<bool>,
 }
 
 /// Index of the largest value, ignoring NaN (a NaN never wins, so one bad
@@ -249,6 +253,7 @@ impl Sampler {
             rng,
             token_counts: vec![0; vocab_size],
             mirostat_mu,
+            repeat_seen: Vec::new(),
         }
     }
 
@@ -633,7 +638,7 @@ impl Sampler {
     }
 
     /// Apply repetition penalty to logits
-    fn apply_repetition_penalty(&self, logits: &mut [f32], recent_tokens: &[u32]) {
+    fn apply_repetition_penalty(&mut self, logits: &mut [f32], recent_tokens: &[u32]) {
         let window = if self.config.repeat_window > 0 {
             recent_tokens.len().min(self.config.repeat_window)
         } else {
@@ -641,17 +646,34 @@ impl Sampler {
         };
 
         let start = recent_tokens.len().saturating_sub(window);
-        for &token_id in &recent_tokens[start..] {
+        let recent = &recent_tokens[start..];
+        if self.repeat_seen.len() < logits.len() {
+            self.repeat_seen.resize(logits.len(), false);
+        }
+        // Each distinct id in the window is penalized once, however often it
+        // occurs (a token seen 20 times is scaled by the penalty, not by its
+        // 20th power).
+        for &token_id in recent {
             let idx = token_id as usize;
+            if idx >= logits.len() || self.repeat_seen[idx] {
+                continue;
+            }
+            self.repeat_seen[idx] = true;
             // Only a finite logit is penalized, and it stays finite (see
             // `penalized`): a masked -inf is never turned into NaN.
-            if idx < logits.len() && logits[idx].is_finite() {
+            if logits[idx].is_finite() {
                 let l = logits[idx];
                 logits[idx] = penalized(if l > 0.0 {
                     l / self.config.repeat_penalty
                 } else {
                     l * self.config.repeat_penalty
                 });
+            }
+        }
+        // Clear only the marks this step set.
+        for &token_id in recent {
+            if let Some(seen) = self.repeat_seen.get_mut(token_id as usize) {
+                *seen = false;
             }
         }
     }
@@ -774,6 +796,26 @@ mod tests {
             let id = s.sample(&logits, &[]);
             assert!(id != 2, "drew the masked id");
         }
+    }
+
+    /// The repetition penalty scales each distinct id in the window once,
+    /// however many times it occurs there.
+    #[test]
+    fn repetition_penalty_applies_once_per_distinct_id() {
+        let mut s = Sampler::new(
+            SamplerConfig {
+                repeat_penalty: 2.0,
+                ..Default::default()
+            },
+            3,
+        );
+        let mut logits = vec![4.0f32, -4.0, 1.0];
+        s.apply_repetition_penalty(&mut logits, &[0, 0, 0, 1, 1]);
+        assert_eq!(logits, vec![2.0, -8.0, 1.0]);
+        // The scratch marks are cleared for the next step.
+        let mut again = vec![4.0f32, -4.0, 1.0];
+        s.apply_repetition_penalty(&mut again, &[0]);
+        assert_eq!(again, vec![2.0, -4.0, 1.0]);
     }
 
     /// A draw past the rounded total falls back to the last live candidate,

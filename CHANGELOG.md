@@ -82,6 +82,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A worker stream that ends without `done` keeps the replica's slot until the worker reports idle.
 - A Choice that a longer choice extends completes outright when no end ids are set (it could not otherwise be produced).
 - The served model name strips only a `.gguf` extension (an extensionless `qwen2.5-7b-instruct` keeps its full name).
+- The repetition penalty scales each distinct id in the window once, however often it occurs there (a token seen 20 times was scaled by the penalty's 20th power).
+- `/retrieveAndGenerate` checks its sampling values before connecting to the store or retrieving, maps generation errors as the chat paths do (a refused prompt is a 400), and every RAG handler answers store failures with a fixed message (the detail is logged).
+- The cluster gateway checks sampling values before rendering or tokenizing the prompt; the `invalid_sampling` client message no longer restates the ranges, which live only in `sampling::validate_sampling`.
+- `/v1/messages` applies the shared sampling rules once (naming the rule broken), then its own stricter temperature bound.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

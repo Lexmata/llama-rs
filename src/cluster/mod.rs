@@ -68,7 +68,7 @@ pub(crate) mod client_errors {
         InvalidSampling,
     }
 
-    const KINDS: [Kind; 6] = [
+    pub(crate) const KINDS: [Kind; 6] = [
         Kind::EmptyPrompt,
         Kind::PromptTooLong,
         Kind::GrammarInvalid,
@@ -105,9 +105,11 @@ pub(crate) mod client_errors {
                     "the grammar admits no next token; generation cannot continue"
                 }
                 Kind::TokenizationFailed => crate::server::PROMPT_NOT_TOKENIZABLE,
+                // The rules themselves live only in
+                // `crate::sampling::validate_sampling`.
                 Kind::InvalidSampling => {
-                    "a sampling value is out of range: temperature must be finite and >= 0, \
-                     top_p in (0, 1], frequency and presence penalties in [-2, 2]"
+                    "a sampling value (temperature, top_p, frequency_penalty or \
+                     presence_penalty) is out of range"
                 }
             }
         }
@@ -146,13 +148,9 @@ mod tests {
     #[test]
     fn peer_client_errors_map_to_local_messages() {
         use client_errors::*;
-        for kind in [
-            Kind::EmptyPrompt,
-            Kind::PromptTooLong,
-            Kind::GrammarInvalid,
-            Kind::GrammarDeadEnd,
-            Kind::TokenizationFailed,
-        ] {
+        // Every kind (the array the decoder searches), so a new one is
+        // covered without editing this test.
+        for kind in KINDS {
             let status = kind.status();
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
             assert_eq!(Kind::of(&status), Some(kind));

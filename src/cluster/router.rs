@@ -322,6 +322,22 @@ impl Router {
     /// unreachable address) come back here; a failure once the stream has
     /// started is delivered as an `Err` item from [`ChatStream::next`].
     pub async fn chat(&self, req: OpenAiChatRequest) -> Result<ChatStream, ClusterError> {
+        // The sampling values depend on the request alone: refused first,
+        // before any render, tokenization or replica (the direct paths
+        // refuse them before admission too; the worker would only refuse
+        // them after holding its slot).
+        if crate::sampling::validate_sampling(
+            req.temperature,
+            req.top_p,
+            req.frequency_penalty,
+            req.presence_penalty,
+        )
+        .is_err()
+        {
+            return Err(ClusterError::Status(
+                crate::cluster::client_errors::Kind::InvalidSampling.status(),
+            ));
+        }
         let prompt = self.render_prompt(&req);
         // The model's BOS policy, the same call the direct OpenAI path makes,
         // run off the async runtime (it is CPU work proportional to the
@@ -364,21 +380,6 @@ impl Router {
                 .then(|| crate::engine::JSON_GRAMMAR_SENTINEL.to_string()),
             ..Default::default()
         };
-        // Refused before a replica is taken (the direct paths refuse these
-        // before admission too): the worker would only refuse them after
-        // holding the slot.
-        if crate::sampling::validate_sampling(
-            sampling.temperature,
-            sampling.top_p,
-            sampling.frequency_penalty,
-            sampling.presence_penalty,
-        )
-        .is_err()
-        {
-            return Err(ClusterError::Status(
-                crate::cluster::client_errors::Kind::InvalidSampling.status(),
-            ));
-        }
 
         // Chat-template patterns plus the caller's own stops; the same set the
         // direct server path scans.

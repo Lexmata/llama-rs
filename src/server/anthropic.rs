@@ -591,17 +591,15 @@ pub async fn messages(
     // Checked before admission: they depend only on the request, so a
     // request that will be refused never takes a slot or a render pass.
     let temperature = req.temperature.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&temperature) {
+    let top_p = req.top_p.unwrap_or(1.0);
+    // The one shared rule set every path applies (the message names the
+    // rule broken), then this API's own stricter temperature bound.
+    if let Err(rule) = crate::sampling::validate_sampling(temperature, top_p, 0.0, 0.0) {
+        return invalid(rule.to_string());
+    }
+    if temperature > 1.0 {
         return invalid(format!(
             "temperature: {temperature} is out of range; must be between 0 and 1"
-        ));
-    }
-    // Beyond this API's own stricter temperature range (0..=1, above), the
-    // one shared rule set every path applies (`top_p` in (0, 1]).
-    let top_p = req.top_p.unwrap_or(1.0);
-    if let Err(rule) = crate::sampling::validate_sampling(temperature, top_p, 0.0, 0.0) {
-        return invalid(format!(
-            "{rule} (top_p: {top_p}, temperature: {temperature})"
         ));
     }
 

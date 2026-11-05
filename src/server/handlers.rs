@@ -1682,6 +1682,21 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
     (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
 }
 
+/// An error response with a fixed client-facing `message`; the `detail`
+/// (store errors carrying hosts, connection strings or SQL) is logged, never
+/// returned -- the rule every handler follows.
+#[cfg_attr(not(feature = "rag"), allow(dead_code))]
+fn fault_response(
+    status: StatusCode,
+    message: &'static str,
+    error_type: &'static str,
+    detail: &dyn std::fmt::Display,
+) -> Response {
+    tracing::error!("{message}: {detail}");
+    let error = ErrorResponse::new(message, error_type);
+    (status, Json(error)).into_response()
+}
+
 /// The refusal for a request that renders to no prompt tokens: the one text
 /// every path (OpenAI, Anthropic, the cluster gateway) answers with.
 pub(crate) const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
@@ -2314,11 +2329,12 @@ pub async fn retrieve(
     let kb = match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
-            let error = ErrorResponse::new(
-                format!("Failed to connect to knowledge base: {}", e),
+            return fault_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to connect to the knowledge base",
                 "knowledge_base_error",
+                &e,
             );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
         }
     };
 
@@ -2382,10 +2398,12 @@ pub async fn retrieve(
             })
             .into_response()
         }
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Retrieval failed: {}", e), "retrieval_error");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-        }
+        Err(e) => fault_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "retrieval failed",
+            "retrieval_error",
+            &e,
+        ),
     }
 }
 
@@ -2395,6 +2413,33 @@ pub async fn retrieve_and_generate(
     Json(request): Json<RetrieveAndGenerateRequest>,
 ) -> Response {
     use crate::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+
+    // The sampling values come from the request alone: checked first, so a
+    // request refused for them never connects to the store or retrieves.
+    let (temperature, top_p, max_tokens) = if let Some(ref gen_config) = request
+        .retrieve_and_generate_configuration
+        .knowledge_base_configuration
+        .generation_configuration
+    {
+        if let Some(ref inf_config) = gen_config.inference_config {
+            if let Some(ref text_config) = inf_config.text_inference_config {
+                (
+                    text_config.temperature,
+                    text_config.top_p,
+                    text_config.max_tokens,
+                )
+            } else {
+                (0.7, 0.9, 256)
+            }
+        } else {
+            (0.7, 0.9, 256)
+        }
+    } else {
+        (0.7, 0.9, 256)
+    };
+    if let Some(refusal) = invalid_sampling(temperature, top_p, 0.0, 0.0) {
+        return refusal;
+    }
 
     let kb_id = &request
         .retrieve_and_generate_configuration
@@ -2415,11 +2460,12 @@ pub async fn retrieve_and_generate(
     let kb = match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
-            let error = ErrorResponse::new(
-                format!("Failed to connect to knowledge base: {}", e),
+            return fault_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to connect to the knowledge base",
                 "knowledge_base_error",
+                &e,
             );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
         }
     };
 
@@ -2453,35 +2499,14 @@ pub async fn retrieve_and_generate(
     {
         Ok(resp) => resp,
         Err(e) => {
-            let error = ErrorResponse::new(format!("RAG failed: {}", e), "rag_error");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+            return fault_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "retrieval failed",
+                "rag_error",
+                &e,
+            );
         }
     };
-
-    let (temperature, top_p, max_tokens) = if let Some(ref gen_config) = request
-        .retrieve_and_generate_configuration
-        .knowledge_base_configuration
-        .generation_configuration
-    {
-        if let Some(ref inf_config) = gen_config.inference_config {
-            if let Some(ref text_config) = inf_config.text_inference_config {
-                (
-                    text_config.temperature,
-                    text_config.top_p,
-                    text_config.max_tokens,
-                )
-            } else {
-                (0.7, 0.9, 256)
-            }
-        } else {
-            (0.7, 0.9, 256)
-        }
-    } else {
-        (0.7, 0.9, 256)
-    };
-    if let Some(refusal) = invalid_sampling(temperature, top_p, 0.0, 0.0) {
-        return refusal;
-    }
 
     // The slot travels into the generation, which runs on the blocking pool:
     // it is released when the work ends, not when the client goes away.
@@ -2508,10 +2533,10 @@ pub async fn retrieve_and_generate(
     .await
     {
         Ok((text, _, _, _)) => text,
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Generation failed: {}", e), "generation_error");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
+        // The same mapping as the chat paths: a refused prompt (one the
+        // retrieved context pushed past the context window, an empty or
+        // untokenizable one) is a 400, a server fault a fixed 500.
+        Err(e) => return generation_error_response(e.as_ref()),
     };
 
     let citations: Vec<Citation> = rag_response
@@ -2562,11 +2587,12 @@ pub async fn ingest(
     let kb = match KnowledgeBase::connect(kb_config).await {
         Ok(kb) => kb,
         Err(e) => {
-            let error = ErrorResponse::new(
-                format!("Failed to connect to knowledge base: {}", e),
+            return fault_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to connect to the knowledge base",
                 "knowledge_base_error",
+                &e,
             );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
         }
     };
 
@@ -2668,18 +2694,19 @@ pub async fn get_knowledge_base(
                 },
             })
             .into_response(),
-            Err(e) => {
-                let error = ErrorResponse::new(
-                    format!("Failed to get stats: {}", e),
-                    "knowledge_base_error",
-                );
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-            }
+            Err(e) => fault_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to get knowledge base stats",
+                "knowledge_base_error",
+                &e,
+            ),
         },
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Knowledge base not found: {}", e), "not_found");
-            (StatusCode::NOT_FOUND, Json(error)).into_response()
-        }
+        Err(e) => fault_response(
+            StatusCode::NOT_FOUND,
+            "knowledge base not found",
+            "not_found",
+            &e,
+        ),
     }
 }
 
@@ -2706,15 +2733,19 @@ pub async fn delete_knowledge_base(
                 "status": "DELETING"
             }))
             .into_response(),
-            Err(e) => {
-                let error = ErrorResponse::new(format!("Failed to delete: {}", e), "delete_error");
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-            }
+            Err(e) => fault_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to delete the knowledge base",
+                "delete_error",
+                &e,
+            ),
         },
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Knowledge base not found: {}", e), "not_found");
-            (StatusCode::NOT_FOUND, Json(error)).into_response()
-        }
+        Err(e) => fault_response(
+            StatusCode::NOT_FOUND,
+            "knowledge base not found",
+            "not_found",
+            &e,
+        ),
     }
 }
 
