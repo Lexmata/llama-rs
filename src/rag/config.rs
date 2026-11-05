@@ -14,32 +14,6 @@ use std::path::Path;
 /// namespace: an id must not reproduce another one's.
 const RELATION_SUFFIXES: [&str; 4] = ["_id_seq", "_pkey", "_embedding_idx", "_content_tsv_idx"];
 
-/// The dotted path of a nested table (or an array of tables) that holds a
-/// `knowledge_bases` key, at any depth below the top level, if one does.
-fn misplaced_knowledge_bases(table: &toml::value::Table, prefix: &str) -> Option<String> {
-    for (name, value) in table {
-        let path = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{prefix}.{name}")
-        };
-        let nested: Vec<&toml::value::Table> = match value {
-            toml::Value::Table(t) => vec![t],
-            toml::Value::Array(items) => items.iter().filter_map(toml::Value::as_table).collect(),
-            _ => Vec::new(),
-        };
-        for t in nested {
-            if t.contains_key("knowledge_bases") {
-                return Some(path);
-            }
-            if let Some(deeper) = misplaced_knowledge_bases(t, &path) {
-                return Some(deeper);
-            }
-        }
-    }
-    None
-}
-
 /// The knowledge base a server serves when its config declares none.
 pub const DEFAULT_KNOWLEDGE_BASE: &str = "default";
 
@@ -67,7 +41,7 @@ pub const DEFAULT_KNOWLEDGE_BASE: &str = "default";
 /// distance_metric = "cosine"  # cosine, l2, or inner_product
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[derive(Default)]
 pub struct RagConfig {
     /// The server's knowledge bases, declared by id ahead of time: each is
@@ -93,7 +67,7 @@ pub struct RagConfig {
 
 /// Database connection configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct DatabaseConfig {
     /// PostgreSQL connection string
     /// Format: postgres://user:password@host:port/database
@@ -118,7 +92,7 @@ pub struct DatabaseConfig {
 
 /// Embeddings table configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct EmbeddingsConfig {
     /// Name of the embeddings table
     #[serde(default = "default_table_name")]
@@ -147,7 +121,7 @@ pub struct EmbeddingsConfig {
 
 /// Search configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct SearchConfig {
     /// Maximum number of results to return
     #[serde(default = "default_max_results")]
@@ -402,20 +376,12 @@ impl RagConfig {
             super::RagError::ConfigError(format!("Failed to read config file: {}", e))
         })?;
 
-        // `knowledge_bases` is a top-level key: written under a [section]
-        // header TOML files it into that section, where it would be dropped
-        // without a word -- leaving only `default` served. Refused instead.
+        // Every section refuses unknown keys (`deny_unknown_fields`): a
+        // typo (`knowledge_base = [...]`) or `knowledge_bases` written under
+        // a [section] header is an error naming the key, never silently
+        // dropped -- which would leave only `default` served.
         let raw: toml::Value = toml::from_str(&content)
             .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
-        if let Some(section) = raw
-            .as_table()
-            .and_then(|top| misplaced_knowledge_bases(top, ""))
-        {
-            return Err(super::RagError::ConfigError(format!(
-                "knowledge_bases is under [{section}]; it must be a top-level key, \
-                 before any [section] header"
-            )));
-        }
         raw.try_into()
             .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))
     }
@@ -453,6 +419,8 @@ impl RagConfig {
     pub fn for_knowledge_base(&self, id: &str) -> Self {
         let mut config = self.clone();
         config.embeddings.table_name = format!("{}_{id}", self.embeddings.table_name);
+        // A knowledge base's own settings need not carry every declared id.
+        config.knowledge_bases.clear();
         config
     }
 
@@ -869,6 +837,12 @@ pub fn example_config() -> &'static str {
     r#"# RAG Configuration
 # This file configures the Retrieval-Augmented Generation system
 
+# The knowledge bases the server serves, each isolated in its own table
+# named <embeddings.table_name>_<id> (ids: lowercase letters, digits, _).
+# Must come before any [section]. Omitted, a single knowledge base named
+# "default" is served (table embeddings_default).
+knowledge_bases = ["default"]
+
 [database]
 # PostgreSQL connection string (required)
 # Can also be set via RAG_DATABASE_URL or DATABASE_URL environment variable
@@ -885,7 +859,8 @@ connect_timeout_secs = 30
 statement_timeout_secs = 300
 
 [embeddings]
-# Name of the table storing embeddings
+# Prefix of the knowledge bases' tables (each is <table_name>_<id>; the
+# raw-table `llama-rs rag` tools use the name as is)
 table_name = "embeddings"
 
 # Dimension of embedding vectors (auto-detected from model if not set)
@@ -982,6 +957,18 @@ mod tests {
         assert!(config.validate_knowledge_bases().is_err());
     }
 
+    /// The generated example config parses under the strict key rules and
+    /// declares the default knowledge base.
+    #[test]
+    fn example_config_parses_and_declares_default() {
+        let config: RagConfig = toml::from_str(example_config()).expect("example parses");
+        assert_eq!(
+            config.knowledge_base_ids(),
+            vec![DEFAULT_KNOWLEDGE_BASE.to_string()]
+        );
+        assert!(config.validate_knowledge_bases().is_ok());
+    }
+
     /// A config file's knowledge-base list is validated when it loads.
     #[test]
     fn a_bad_knowledge_base_list_fails_the_file_load() {
@@ -1000,11 +987,14 @@ mod tests {
         )
         .unwrap();
         let err = RagConfig::load(Some(&path)).unwrap_err().to_string();
-        assert!(err.contains("top-level"), "{err}");
+        assert!(err.contains("knowledge_bases"), "{err}");
         // At any depth, and in an array of tables, too.
         std::fs::write(&path, "[database.extra]\nknowledge_bases = [\"hr\"]\n").unwrap();
         assert!(RagConfig::load(Some(&path)).is_err());
         std::fs::write(&path, "[[x]]\nknowledge_bases = [\"hr\"]\n").unwrap();
+        assert!(RagConfig::load(Some(&path)).is_err());
+        // A misspelled key is refused too, not dropped.
+        std::fs::write(&path, "knowledge_base = [\"hr\"]\n").unwrap();
         assert!(RagConfig::load(Some(&path)).is_err());
         std::fs::write(&path, "knowledge_bases = [\"hr\"]\n").unwrap();
         let config = RagConfig::load(Some(&path)).unwrap();

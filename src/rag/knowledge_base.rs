@@ -161,9 +161,11 @@ pub struct RetrievalConfig {
     #[serde(default = "default_min_score")]
     pub min_score: f32,
 
-    /// Search type
+    /// Search type to run; `None` runs the knowledge base's own
+    /// (`storage.search.search_type`). An override can only ask for what
+    /// the store supports: hybrid needs the table's keyword column.
     #[serde(default)]
-    pub search_type: SearchType,
+    pub search_type: Option<SearchType>,
 
     /// Optional metadata filter
     #[serde(skip)]
@@ -181,12 +183,24 @@ fn default_min_score() -> f32 {
     0.5
 }
 
+impl RetrievalConfig {
+    /// The retrieval defaults a store's own settings give: its
+    /// `search.max_results` and `search.min_similarity`, and its search type.
+    pub fn for_store(storage: &RagConfig) -> Self {
+        Self {
+            max_results: storage.max_results(),
+            min_score: storage.min_similarity(),
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for RetrievalConfig {
     fn default() -> Self {
         Self {
             max_results: 5,
             min_score: 0.5,
-            search_type: SearchType::Semantic,
+            search_type: None,
             filter: None,
             prompt_template: None,
         }
@@ -414,7 +428,9 @@ pub fn rerank(mut chunks: Vec<RetrievedChunk>, config: &RerankingConfig) -> Vec<
 
 /// Knowledge Base - high-level RAG interface
 pub struct KnowledgeBase {
-    config: KnowledgeBaseConfig,
+    /// Shared (an `Arc`): a server opening one per request clones a pointer,
+    /// not the config tree.
+    config: Arc<KnowledgeBaseConfig>,
     store: RagStore,
     embedding_gen: Option<EmbeddingGenerator>,
 }
@@ -429,7 +445,7 @@ impl KnowledgeBase {
         store.ensure_table().await?;
 
         Ok(Self {
-            config,
+            config: Arc::new(config),
             store,
             embedding_gen: None,
         })
@@ -451,7 +467,7 @@ impl KnowledgeBase {
 
     /// A knowledge base over an already-connected store (one sharing a
     /// pool, see `RagStore::for_table_config`): no new connection.
-    pub fn with_store(config: KnowledgeBaseConfig, store: RagStore) -> Self {
+    pub fn with_store(config: Arc<KnowledgeBaseConfig>, store: RagStore) -> Self {
         Self {
             config,
             store,
@@ -463,7 +479,7 @@ impl KnowledgeBase {
     pub async fn connect(config: KnowledgeBaseConfig) -> RagResult<Self> {
         let store = RagStore::connect(config.storage.clone()).await?;
         Ok(Self {
-            config,
+            config: Arc::new(config),
             store,
             embedding_gen: None,
         })
@@ -550,8 +566,21 @@ impl KnowledgeBase {
         // Generate query embedding
         let query_embedding = self.embed_query(query)?;
 
-        // Dispatch to hybrid or semantic search based on configuration
-        let docs = if self.config.storage.search_type() == SearchType::Hybrid {
+        // Dispatch to hybrid or semantic search: the request's override, else
+        // the store's own type. Hybrid needs the keyword column only a
+        // hybrid store's table has.
+        let search_type = config
+            .search_type
+            .unwrap_or_else(|| self.config.storage.search_type());
+        if search_type == SearchType::Hybrid
+            && self.config.storage.search_type() != SearchType::Hybrid
+        {
+            return Err(RagError::ConfigError(
+                "hybrid search needs a knowledge base configured for it (search_type = \"hybrid\")"
+                    .into(),
+            ));
+        }
+        let docs = if search_type == SearchType::Hybrid {
             self.store
                 .search_hybrid(
                     &query_embedding,

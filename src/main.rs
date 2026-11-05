@@ -2619,28 +2619,18 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             min_score,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+                use llama_rs::rag::RetrievalConfig;
 
-                let storage =
-                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
-                };
-
-                let kb = KnowledgeBase::connect(kb_config).await?;
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                if !kb.table_exists().await? {
-                    println!("Knowledge base '{}' has no documents yet.", name);
+                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
-                }
+                };
 
                 let retrieval_config = RetrievalConfig {
                     max_results: limit,
                     min_score,
-                    ..Default::default()
+                    ..RetrievalConfig::for_store(&kb.config().storage)
                 };
 
                 println!("Querying knowledge base '{}': \"{}\"", name, query);
@@ -2682,28 +2672,18 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             citations,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+                use llama_rs::rag::RetrievalConfig;
 
-                let storage =
-                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
-                };
-
-                let kb = KnowledgeBase::connect(kb_config).await?;
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                if !kb.table_exists().await? {
-                    println!("Knowledge base '{}' has no documents yet.", name);
+                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
-                }
+                };
 
                 let retrieval_config = RetrievalConfig {
                     max_results: limit,
                     prompt_template,
-                    ..Default::default()
+                    ..RetrievalConfig::for_store(&kb.config().storage)
                 };
 
                 println!("Retrieve and Generate from '{}': \"{}\"", name, query);
@@ -2737,23 +2717,11 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
         RagAction::KbStats { name, config } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
-
-                let storage =
-                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
-                };
-
-                let kb = KnowledgeBase::connect(kb_config).await?;
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                if !kb.table_exists().await? {
-                    println!("Knowledge base '{}' has no documents yet.", name);
+                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
-                }
+                };
                 let stats = kb.stats().await?;
 
                 println!("Knowledge Base: {}", stats.name);
@@ -2780,23 +2748,11 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             force,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
-
-                let storage =
-                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
-                };
-
-                let kb = KnowledgeBase::connect(kb_config).await?;
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                if !kb.table_exists().await? {
-                    println!("Knowledge base '{}' has no documents yet.", name);
+                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
-                }
+                };
                 let stats = kb.stats().await?;
 
                 println!(
@@ -3158,4 +3114,29 @@ fn parse_size(spec: &str) -> Result<u64, Box<dyn std::error::Error>> {
     })?;
     n.checked_mul(mult)
         .ok_or_else(|| format!("size {spec:?} overflows").into())
+}
+
+/// A declared knowledge base for a read-only `llama-rs rag kb-*` command,
+/// opened without DDL: `None` (after saying so) when its table does not
+/// exist yet -- the knowledge base is empty -- so no read ever creates one.
+#[cfg(feature = "rag")]
+async fn open_declared_kb(
+    name: &str,
+    config: Option<&str>,
+) -> Result<Option<llama_rs::rag::KnowledgeBase>, Box<dyn std::error::Error>> {
+    use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RagConfig};
+    let storage = RagConfig::load_cli(config)?.declared_knowledge_base(name)?;
+    let retrieval = llama_rs::rag::RetrievalConfig::for_store(&storage);
+    let kb = KnowledgeBase::connect(KnowledgeBaseConfig {
+        name: name.to_string(),
+        storage,
+        retrieval,
+        ..Default::default()
+    })
+    .await?;
+    if !kb.table_exists().await? {
+        println!("Knowledge base '{name}' has no documents yet.");
+        return Ok(None);
+    }
+    Ok(Some(kb))
 }

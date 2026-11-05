@@ -2336,7 +2336,7 @@ const BUSY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30)
 /// an index build is running for it (one at a time, in the background).
 #[cfg(feature = "rag")]
 struct KbEntry {
-    config: crate::rag::KnowledgeBaseConfig,
+    config: Arc<crate::rag::KnowledgeBaseConfig>,
     store: tokio::sync::OnceCell<crate::rag::RagStore>,
     indexing: Arc<std::sync::atomic::AtomicBool>,
     /// Asks the running index build to look once more.
@@ -2362,11 +2362,13 @@ impl RagState {
             .knowledge_base_ids()
             .into_iter()
             .map(|id| {
-                let config = crate::rag::KnowledgeBaseConfig {
+                let storage = rag_config.for_knowledge_base(&id);
+                let config = Arc::new(crate::rag::KnowledgeBaseConfig {
                     name: id.clone(),
-                    storage: rag_config.for_knowledge_base(&id),
+                    retrieval: crate::rag::RetrievalConfig::for_store(&storage),
+                    storage,
                     ..Default::default()
-                };
+                });
                 let entry = KbEntry {
                     config,
                     store: tokio::sync::OnceCell::new(),
@@ -2389,7 +2391,7 @@ impl RagState {
     pub fn knowledge_bases(
         &self,
     ) -> impl Iterator<Item = (&String, &crate::rag::KnowledgeBaseConfig)> {
-        self.entries.iter().map(|(id, entry)| (id, &entry.config))
+        self.entries.iter().map(|(id, entry)| (id, &*entry.config))
     }
 
     /// Whether `kb_id` is declared.
@@ -2442,7 +2444,7 @@ impl RagState {
     async fn open(
         &self,
         kb_id: &str,
-    ) -> Result<(crate::rag::KnowledgeBaseConfig, crate::rag::RagStore), Response> {
+    ) -> Result<(Arc<crate::rag::KnowledgeBaseConfig>, crate::rag::RagStore), Response> {
         let entry = self
             .entries
             .get(kb_id)
@@ -2455,7 +2457,7 @@ impl RagState {
             )
         };
         let store = self.entry_store(entry).await.map_err(|e| fault(&e))?;
-        Ok((entry.config.clone(), store))
+        Ok((Arc::clone(&entry.config), store))
     }
 
     /// `entry`'s store (built once from the shared pool), its table checked
@@ -2615,7 +2617,10 @@ pub async fn retrieve(
         Err(response) => return response,
     };
 
-    let mut retrieval_config = RetrievalConfig::default();
+    // The store's own search settings (its max_results, min_similarity and
+    // search type), which the request may override.
+    let hybrid_store = kb.config().storage.search_type() == crate::rag::SearchType::Hybrid;
+    let mut retrieval_config = RetrievalConfig::for_store(&kb.config().storage);
 
     if let Some(ref config) = request.retrieval_configuration
         && let Some(ref vs_config) = config.vector_search_configuration
@@ -2628,10 +2633,20 @@ pub async fn retrieve(
         if let Some(ref st) = vs_config.override_search_type {
             match st.to_ascii_lowercase().as_str() {
                 "semantic" | "vector" => {
-                    retrieval_config.search_type = crate::rag::SearchType::Semantic;
+                    retrieval_config.search_type = Some(crate::rag::SearchType::Semantic);
+                }
+                // Hybrid needs the keyword column only a hybrid knowledge
+                // base's table has: asking a semantic one for it is the
+                // client's error, not a silently ignored override.
+                "hybrid" if !hybrid_store => {
+                    let error = ErrorResponse::new(
+                        "this knowledge base is not configured for hybrid search",
+                        "invalid_request_error",
+                    );
+                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
                 }
                 "hybrid" => {
-                    retrieval_config.search_type = crate::rag::SearchType::Hybrid;
+                    retrieval_config.search_type = Some(crate::rag::SearchType::Hybrid);
                 }
                 other => {
                     let error = ErrorResponse::new(
@@ -2726,7 +2741,8 @@ pub async fn retrieve_and_generate(
         Err(response) => return response,
     };
 
-    let mut retrieval_config = RetrievalConfig::default();
+    // The store's own search settings, which the request may override.
+    let mut retrieval_config = RetrievalConfig::for_store(&kb.config().storage);
 
     if let Some(ref config) = request
         .retrieve_and_generate_configuration
@@ -2917,7 +2933,7 @@ pub async fn get_knowledge_base(
             knowledge_base: KnowledgeBaseDetail {
                 knowledge_base_id: kb_id,
                 name: stats.name,
-                description: kb_config.description,
+                description: kb_config.description.clone(),
                 status: "ACTIVE".to_string(),
                 storage_configuration: StorageConfigurationResponse {
                     storage_type: "PGVECTOR".to_string(),

@@ -608,6 +608,12 @@ pub enum IndexState {
     Busy,
 }
 
+/// A failed query, as the store reports it: the one conversion every store
+/// method uses.
+fn query_failed(e: tokio_postgres::Error) -> RagError {
+    RagError::QueryFailed(format!("{}", e))
+}
+
 /// What one index needs (see [`RagStore::index_action`]).
 enum IndexAction {
     Present,
@@ -759,7 +765,7 @@ impl RagStore {
         client
             .execute(&create_table, &[])
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
 
         // Create vector and (optionally) GIN indexes
         self.create_index_inner(&client).await?;
@@ -773,7 +779,7 @@ impl RagStore {
         let row = client
             .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
         Ok(row.get(0))
     }
 
@@ -843,14 +849,13 @@ impl RagStore {
     pub async fn ensure_indexes(&self) -> RagResult<IndexState> {
         let client = self.client().await?;
         let table = self.config.table_name();
-        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
         let marked: Option<String> = client
             .query_one(
                 "SELECT obj_description(to_regclass($1), 'pg_class')",
                 &[&table],
             )
             .await
-            .map_err(q)?
+            .map_err(query_failed)?
             .get(0);
         if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
             return Ok(IndexState::Complete);
@@ -876,8 +881,11 @@ impl RagStore {
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
         let connection = tokio::spawn(connection);
         let result = self.locked_build(&build).await;
+        // Dropping the client lets the connection send its Terminate and
+        // finish: the session ends cleanly (its lock released) rather than
+        // by a cut socket.
         drop(build);
-        connection.abort();
+        let _ = connection.await;
         result
     }
 
@@ -905,7 +913,6 @@ impl RagStore {
         client: &tokio_postgres::Client,
         index: &IndexStatement,
     ) -> RagResult<IndexAction> {
-        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
         // `None`: missing; `Some(false)`: left invalid.
         let valid: Option<bool> = client
             .query_opt(
@@ -913,7 +920,7 @@ impl RagStore {
                 &[&index.qualified_name],
             )
             .await
-            .map_err(q)?
+            .map_err(query_failed)?
             .map(|row| row.get(0));
         if valid == Some(true) {
             return Ok(IndexAction::Present);
@@ -927,7 +934,7 @@ impl RagStore {
                     &[],
                 )
                 .await
-                .map_err(q)?
+                .map_err(query_failed)?
                 .get(0);
             if rows < needed {
                 return Ok(IndexAction::Wait);
@@ -945,12 +952,11 @@ impl RagStore {
     /// CONCURRENTLY (also `indisvalid = false`) is never mistaken for a
     /// failed one and dropped under it.
     async fn locked_build(&self, client: &tokio_postgres::Client) -> RagResult<IndexState> {
-        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
         let lock_key = format!("llama-rs index build: {}", self.config.table_name());
         let locked: bool = client
             .query_one("SELECT pg_try_advisory_lock(hashtext($1))", &[&lock_key])
             .await
-            .map_err(q)?
+            .map_err(query_failed)?
             .get(0);
         if !locked {
             return Ok(IndexState::Busy);
@@ -960,7 +966,7 @@ impl RagStore {
         client
             .batch_execute("SET statement_timeout = 0")
             .await
-            .map_err(q)?;
+            .map_err(query_failed)?;
         self.build_missing_indexes(client).await
     }
 
@@ -1109,10 +1115,7 @@ impl RagStore {
         let client = self.client().await?;
 
         let query = format!("SET hnsw.ef_search = {}", ef_search);
-        client
-            .execute(&query, &[])
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        client.execute(&query, &[]).await.map_err(query_failed)?;
 
         Ok(())
     }
@@ -1138,7 +1141,7 @@ impl RagStore {
         let row = client
             .query_one(&query, &[&doc.content, &embedding, &doc.metadata])
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
 
         Ok(row.get(0))
     }
@@ -1174,7 +1177,7 @@ impl RagStore {
             let row = client
                 .query_one(&query, &[&id, &doc.content, &embedding, &doc.metadata])
                 .await
-                .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+                .map_err(query_failed)?;
             Ok(row.get(0))
         } else {
             let query = format!(
@@ -1184,7 +1187,7 @@ impl RagStore {
             let row = client
                 .query_one(&query, &[&doc.content, &embedding, &doc.metadata])
                 .await
-                .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+                .map_err(query_failed)?;
             Ok(row.get(0))
         }
     }
@@ -1234,7 +1237,7 @@ impl RagStore {
                 let row = tx
                     .query_one(&stmt, &[&doc.content, &embedding, &doc.metadata])
                     .await
-                    .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+                    .map_err(query_failed)?;
                 ids.push(row.get::<_, i64>(0));
             }
 
@@ -1345,10 +1348,7 @@ impl RagStore {
             params.push(p);
         }
 
-        let rows = client
-            .query(&query, &params)
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        let rows = client.query(&query, &params).await.map_err(query_failed)?;
 
         let docs = rows
             .iter()
@@ -1407,10 +1407,7 @@ impl RagStore {
             params.push(p);
         }
 
-        let rows = client
-            .query(&query, &params)
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        let rows = client.query(&query, &params).await.map_err(query_failed)?;
 
         let results = rows
             .iter()
@@ -1489,10 +1486,7 @@ impl RagStore {
                 .map(|id| id as &(dyn ToSql + Sync))
                 .collect();
 
-            let rows = client
-                .query(&query, &params)
-                .await
-                .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            let rows = client.query(&query, &params).await.map_err(query_failed)?;
 
             for row in &rows {
                 let doc = Document {
@@ -1546,7 +1540,7 @@ impl RagStore {
         let row = client
             .query_one(&query, &params)
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
 
         Ok(row.get(0))
     }
@@ -1573,7 +1567,7 @@ impl RagStore {
         let affected = client
             .execute(&query, &params)
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
 
         Ok(affected)
     }
@@ -1600,7 +1594,7 @@ impl RagStore {
         let rows = client
             .query(&query, &[&limit])
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
 
         let values = rows
             .iter()
@@ -1622,7 +1616,7 @@ impl RagStore {
         let row = client
             .query_opt(&query, &[&id])
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .map_err(query_failed)?;
 
         Ok(row.map(|r| Document {
             id: r.get(0),
@@ -1637,10 +1631,7 @@ impl RagStore {
         let client = self.client().await?;
 
         let query = format!("DELETE FROM {} WHERE id = $1", self.config.table_name());
-        let affected = client
-            .execute(&query, &[&id])
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        let affected = client.execute(&query, &[&id]).await.map_err(query_failed)?;
 
         Ok(affected > 0)
     }
@@ -1650,10 +1641,7 @@ impl RagStore {
         let client = self.client().await?;
 
         let query = format!("SELECT COUNT(*) FROM {}", self.config.table_name());
-        let row = client
-            .query_one(&query, &[])
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        let row = client.query_one(&query, &[]).await.map_err(query_failed)?;
 
         Ok(row.get(0))
     }
@@ -1663,10 +1651,7 @@ impl RagStore {
         let client = self.client().await?;
 
         let query = format!("DELETE FROM {}", self.config.table_name());
-        let affected = client
-            .execute(&query, &[])
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        let affected = client.execute(&query, &[]).await.map_err(query_failed)?;
 
         Ok(affected)
     }
