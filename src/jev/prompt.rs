@@ -247,14 +247,21 @@ pub struct EncodedState {
     prefixes: [std::cell::OnceCell<Vec<u32>>; 3],
 }
 
+/// The fixed client-facing text for input the tokenizer cannot encode (the
+/// detail is logged, never returned), as on the other API surfaces.
+pub const NOT_TOKENIZABLE: &str = "the input could not be tokenized";
+
 /// Tokenize the state segment of a request (see [`state_segment`]) as a
 /// continuation, for [`encode_prompt_with`].
 pub fn encode_state(tok: &Tokenizer, state: &str) -> Result<EncodedState, RequestError> {
     let tokens = tok
         .encode_continuation(&state_segment(state))
-        .map_err(|e| RequestError {
-            message: format!("tokenization failed: {e}"),
-            param: Some("state".to_string()),
+        .map_err(|e| {
+            tracing::debug!("JEV state could not be tokenized: {e}");
+            RequestError {
+                message: NOT_TOKENIZABLE.to_string(),
+                param: Some("state".to_string()),
+            }
         })?;
     Ok(EncodedState {
         text: state.to_string(),
@@ -299,9 +306,12 @@ pub fn encode_prompt_with(
     rq: &RenderedQuestion,
     state: &EncodedState,
 ) -> Result<Vec<u32>, RequestError> {
-    let enc_err = |e: &dyn std::fmt::Display| RequestError {
-        message: format!("tokenization failed: {e}"),
-        param: Some(format!("questions.{name}")),
+    let enc_err = |e: &dyn std::fmt::Display| {
+        tracing::debug!("JEV question '{name}' could not be tokenized: {e}");
+        RequestError {
+            message: NOT_TOKENIZABLE.to_string(),
+            param: Some(format!("questions.{name}")),
+        }
     };
     let slot = &state.prefixes[rq.kind as usize];
     let prefix = match slot.get() {

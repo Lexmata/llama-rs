@@ -677,16 +677,20 @@ pub async fn messages(
         user_stops: req.stop_sequences.clone().unwrap_or_default(),
     };
     let (tx, rx) = mpsc::channel::<WorkerMsg>(64);
+    // Set when the worker gives up on a send (a stalled or gone client), so
+    // a stream that ends early is reported as abandoned, not a crash.
+    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_abandoned = Arc::clone(&abandoned);
     // The inference slot lives with the work: released when the generation
     // ends, not when the client (the stream, or this handler) goes away.
     tokio::task::spawn_blocking(move || {
         let _slot = (permit, guard);
-        worker.run(tx)
+        worker.run(tx, &worker_abandoned)
     });
 
     if req.stream {
         let emitter = SseEmitter::new(msg_id, model_name, input_tokens);
-        let s = sse_stream(rx, emitter);
+        let s = sse_stream(rx, emitter, abandoned);
         let ping = Event::default().event("ping").data(r#"{"type":"ping"}"#);
         return Sse::new(s)
             .keep_alive(
@@ -807,7 +811,16 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, tx: mpsc::Sender<WorkerMsg>) {
+    fn run(mut self, tx: mpsc::Sender<WorkerMsg>, abandoned: &std::sync::atomic::AtomicBool) {
+        // Every message goes out through this: false (and the abandoned flag
+        // set for the stream) when the client is gone or stopped reading.
+        let send = |msg: WorkerMsg| -> bool {
+            let sent = send_bounded(&tx, msg);
+            if !sent {
+                abandoned.store(true, Ordering::Release);
+            }
+            sent
+        };
         // The OpenAI server's decode step, with no stop patterns (the tool
         // parser owns this path's stops): the same forward (chunked and
         // cancellable first step), end-id handling, byte-safe decode into a
@@ -863,7 +876,7 @@ impl Worker {
                 if let ParserEvent::Stop(ref s) = ev {
                     (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
                 }
-                if !is_stop && !send_bounded(&tx, WorkerMsg::Event(ev)) {
+                if !is_stop && !send(WorkerMsg::Event(ev)) {
                     return; // client went away
                 }
                 if is_stop {
@@ -903,13 +916,13 @@ impl Worker {
                     (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
                     break;
                 }
-                if !send_bounded(&tx, WorkerMsg::Event(ev)) {
+                if !send(WorkerMsg::Event(ev)) {
                     return;
                 }
             }
         }
         for ev in self.parser.finish() {
-            if !send_bounded(&tx, WorkerMsg::Event(ev)) {
+            if !send(WorkerMsg::Event(ev)) {
                 return;
             }
         }
@@ -919,17 +932,14 @@ impl Worker {
             );
         }
         if let Some(message) = failure {
-            send_bounded(&tx, WorkerMsg::Error(message));
+            send(WorkerMsg::Error(message));
             return;
         }
-        send_bounded(
-            &tx,
-            WorkerMsg::Done(Finish {
-                stop_reason,
-                stop_sequence,
-                output_tokens,
-            }),
-        );
+        send(WorkerMsg::Done(Finish {
+            stop_reason,
+            stop_sequence,
+            output_tokens,
+        }));
     }
 }
 
@@ -1206,6 +1216,8 @@ impl SseEmitter {
 
 struct SseState {
     rx: mpsc::Receiver<WorkerMsg>,
+    /// Set by the worker when it gave up on a send (see `send_bounded`).
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
     emitter: SseEmitter,
     queue: VecDeque<Frame>,
     done: bool,
@@ -1214,6 +1226,7 @@ struct SseState {
 fn sse_stream(
     rx: mpsc::Receiver<WorkerMsg>,
     emitter: SseEmitter,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     // `message_start` goes out before the first token so the client has the
     // message id immediately and a long prefill shows as pings after it, as
@@ -1223,6 +1236,7 @@ fn sse_stream(
     emitter.start(&mut queue);
     let init = SseState {
         rx,
+        abandoned,
         emitter,
         queue,
         done: false,
@@ -1236,15 +1250,18 @@ fn sse_stream(
                 return None;
             }
             let msg = st.rx.recv().await;
-            st.done = apply_worker_msg(msg, &mut st.emitter, &mut st.queue);
+            let abandoned = st.abandoned.load(Ordering::Acquire);
+            st.done = apply_worker_msg(msg, abandoned, &mut st.emitter, &mut st.queue);
         }
     })
 }
 
 /// Feed one worker message (or channel closure, `None`) to the emitter.
+/// `abandoned`: the worker gave up on a send (a client that stopped reading).
 /// Returns true once the stream is finished.
 fn apply_worker_msg(
     msg: Option<WorkerMsg>,
+    abandoned: bool,
     emitter: &mut SseEmitter,
     queue: &mut VecDeque<Frame>,
 ) -> bool {
@@ -1262,9 +1279,18 @@ fn apply_worker_msg(
             true
         }
         None => {
-            // Worker dropped the sender without `Done`: a panic or an early
-            // return. Never leave the client waiting on a half-open stream.
-            emitter.error("generation ended unexpectedly".into(), queue);
+            // Worker dropped the sender without `Done`: it gave up on a
+            // client that stopped reading (already logged), or it failed.
+            // Never leave the client waiting on a half-open stream.
+            if abandoned {
+                emitter.error(
+                    "generation was abandoned because the client stopped reading".into(),
+                    queue,
+                );
+            } else {
+                tracing::error!("anthropic generation worker ended without finishing");
+                emitter.error("generation ended unexpectedly".into(), queue);
+            }
             true
         }
     }
@@ -1765,11 +1791,13 @@ mod tests {
         let mut q = VecDeque::new();
         assert!(!apply_worker_msg(
             Some(WorkerMsg::Event(ParserEvent::Text("par".into()))),
+            false,
             &mut em,
             &mut q
         ));
         assert!(apply_worker_msg(
             Some(WorkerMsg::Error("forward pass failed: boom".into())),
+            false,
             &mut em,
             &mut q
         ));
@@ -1789,8 +1817,18 @@ mod tests {
     fn worker_channel_closed_without_done_ends_stream_with_error_frame() {
         let mut em = SseEmitter::new("msg_1".into(), "m".into(), 1);
         let mut q = VecDeque::new();
-        assert!(apply_worker_msg(None, &mut em, &mut q));
+        assert!(apply_worker_msg(None, false, &mut em, &mut q));
         assert_eq!(names(&q), vec!["message_start", "error"]);
+        // A worker that abandoned a stalled client says so.
+        let mut em = SseEmitter::new("msg_1".into(), "m".into(), 1);
+        let mut q = VecDeque::new();
+        assert!(apply_worker_msg(None, true, &mut em, &mut q));
+        assert!(
+            q.back().unwrap().1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("abandoned")
+        );
     }
 
     #[test]

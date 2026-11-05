@@ -42,9 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `OwnedQueueGuard::promote` uses the queue's shared `promote_to_active`.
 - HF `tokenizer.json`: every `"special": true` added token (`<|im_start|>`, `[INST]`, not only BOS/EOS/pad/unk) is matched whole when encoding; beyond the BOS/EOS/pad/unk roles it still decodes as its text, so template stop patterns spelled by one keep matching.
 - A gateway stream that ends in an error item keeps the replica's slot until the worker reports idle (a broken transport leaves it decoding).
-- `Tensor::contiguous` gathers a strided tensor's elements in logical order (it copied storage order before), copying only the tensor's own elements.
+- `Tensor::contiguous` refuses a strided tensor (`NotContiguous`) instead of copying it in storage order, which misplaced its elements; no public constructor produces one.
 - Grammar masking takes the byte-aware path only mid-character; otherwise the per-grammar pass runs and only partial-byte tokens are re-checked, and JSON checks reuse one scratch state per pass instead of cloning per token.
 - `/v1/embeddings` checks `encoding_format` before admission.
+- A grammar's end ids are blocked everywhere except at a complete match (and always mid-character), whatever their decoded text; the direct server's tools sampler is given the end-of-generation ids again, so an HF special end token that decodes as text can never end a tools turn mid-document.
+- A `/v1/messages` stream whose worker abandoned a stalled client ends with an "abandoned" error event, not "generation ended unexpectedly".
+- `/v1/systemone` reports an untokenizable state or question with a fixed message (the tokenizer detail is logged).
+- A partial-byte token under a JSON grammar is checked in one walk.
+- `/v1/embeddings` reuses one inference context per request, releasing and resetting the sequence between inputs.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

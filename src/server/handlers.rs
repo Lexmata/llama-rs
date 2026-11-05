@@ -40,12 +40,14 @@ fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSamp
 /// [`json_grammar_sampler`] over the tokenizer's cached grammar vocabulary
 /// (built once per tokenizer, see [`Tokenizer::grammar_vocab`]). The first
 /// build runs off the async runtime; a hot-swap replaces the tokenizer and
-/// with it the cache. No end ids are set: generation stops the moment the
-/// JSON is complete (here and on the engine's routed path alike), so a mask
-/// is never computed in an accepting JSON state.
+/// with it the cache. `end_ids` (the server's end-of-generation ids) are
+/// given to the sampler, which blocks them until the JSON is complete -- as
+/// the engine's routed path does -- so an end id whose piece is text the
+/// grammar would take never ends a tools turn mid-document.
 async fn cached_json_grammar_sampler(
     tokenizer: &Arc<Tokenizer>,
     vocab_size: usize,
+    end_ids: &[u32],
 ) -> Result<GrammarSampler, tokio::task::JoinError> {
     // Warm cache: no blocking-pool handoff for an `Arc` already built.
     let vocab = match tokenizer.cached_grammar_vocab(vocab_size) {
@@ -55,7 +57,7 @@ async fn cached_json_grammar_sampler(
             tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
         }
     };
-    Ok(GrammarSampler::json(&vocab))
+    Ok(GrammarSampler::json(&vocab).with_end_ids(end_ids.iter().copied()))
 }
 
 // =============================================================================
@@ -128,6 +130,22 @@ impl SequenceGuard {
     fn new(model: Arc<dyn Model>, backend: Arc<dyn Backend>) -> Self {
         let ctx = model.create_context(backend);
         Self { model, ctx }
+    }
+
+    /// End this sequence and start a fresh one in the same context: the
+    /// model's out-of-context state (a distributed model's shard KV) is
+    /// released, the context reset and given a new sequence id. One
+    /// allocation of the context (and its KV cache) then serves several
+    /// independent sequences in turn.
+    fn restart(&mut self) {
+        if let Err(e) = self.model.release_sequence(&self.ctx) {
+            tracing::warn!(
+                sequence_id = self.ctx.sequence_id,
+                "releasing the sequence failed: {e}"
+            );
+        }
+        self.ctx.reset();
+        self.ctx.sequence_id = crate::model::next_sequence_id();
     }
 }
 
@@ -505,6 +523,8 @@ pub async fn embeddings(
         // The admitted slot lives with the work it admitted.
         let _slot = (permit, guard);
         let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
+        // One context for the whole batch (see `SequenceGuard::restart`).
+        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
         let mut results = Vec::with_capacity(texts.len());
         let mut total_prompt_tokens = 0usize;
         for (i, text) in texts.iter().enumerate() {
@@ -541,8 +561,12 @@ pub async fn embeddings(
             };
             total_prompt_tokens += tokens.len();
 
-            // One sequence per text, released as soon as its embedding is out.
-            let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
+            // One sequence per text, in the request's one context: the
+            // previous text's sequence is released and the context reset
+            // (never a fresh KV cache allocation per input).
+            if i > 0 {
+                ctx.restart();
+            }
             match extractor.embed_tokens(model.as_ref(), &mut ctx, &tokens) {
                 Ok(embedding) => {
                     results.push(EmbeddingData {
@@ -1269,7 +1293,7 @@ async fn generate_response(
     // Optional grammar sampler for structured JSON output, built only for a
     // prompt that passed its checks (a cold cache decodes the whole vocab).
     let grammar = if use_json_grammar {
-        Some(cached_json_grammar_sampler(&tokenizer, vocab_size).await?)
+        Some(cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await?)
     } else {
         None
     };
@@ -1761,7 +1785,7 @@ async fn stream_chat_completion(
     // Optional JSON grammar for tool calling (mirrors `generate_response`),
     // over the state's cached grammar vocabulary.
     let grammar: Option<GrammarSampler> = if has_tools {
-        match cached_json_grammar_sampler(&tokenizer, vocab_size).await {
+        match cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await {
             Ok(g) => Some(g),
             Err(e) => {
                 // The panic text stays in the log; the client gets a fixed message.

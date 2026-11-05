@@ -1695,6 +1695,12 @@ impl GrammarSampler {
         scratch.extend_from_slice(&self.pending);
         scratch.extend_from_slice(own);
         match split_utf8(scratch) {
+            // JSON: one walk answers both questions (viable, and not yet
+            // complete when a character is left half written).
+            Some((text, tail)) if matches!(self.grammar, Grammar::Json(_)) => {
+                st.clone_from(&self.json_state);
+                text.chars().all(|c| st.feed(c)) && (tail.is_empty() || !st.is_complete())
+            }
             Some((text, tail)) => {
                 self.text_viable_in(text, st)
                     && (tail.is_empty() || self.can_continue_after_in(text, st))
@@ -1725,7 +1731,13 @@ impl GrammarSampler {
                 *allowed = !own.is_empty() && self.bytes_viable(&mut scratch, own, &mut st);
             }
             // Never end while a character is half written (it would come
-            // out as U+FFFD, which the grammar never checked).
+            // out as U+FFFD, which the grammar never checked), whatever an
+            // end id's own text is.
+            for &id in &self.end_ids {
+                if let Some(allowed) = mask.get_mut(id as usize) {
+                    *allowed = false;
+                }
+            }
             return;
         }
         match &self.grammar {
@@ -1767,12 +1779,15 @@ impl GrammarSampler {
                     }
                 }
             }
-            // A complete match may end: the end ids are admissible there.
-            if self.is_accepting() {
-                for &id in &self.end_ids {
-                    if let Some(allowed) = mask.get_mut(id as usize) {
-                        *allowed = true;
-                    }
+            // The end ids are admissible exactly at a complete match, and
+            // blocked anywhere else -- even an end id whose piece is text
+            // the grammar would take (an HF special token that decodes as
+            // `<|endoftext|>` inside a JSON string), which would otherwise
+            // end the turn mid-document.
+            let accepting = self.is_accepting();
+            for &id in &self.end_ids {
+                if let Some(allowed) = mask.get_mut(id as usize) {
+                    *allowed = accepting;
                 }
             }
         }
@@ -2256,6 +2271,22 @@ mod tests {
         let mask = re.get_token_mask();
         assert!(mask[2], "a complete match may end");
         assert!(mask[0] && mask[1], "and may still continue");
+    }
+
+    /// An end id whose piece is text the grammar would take (an HF special
+    /// token decoding as `<|endoftext|>`) is still blocked mid-document.
+    #[test]
+    fn a_text_end_id_is_blocked_until_the_json_is_complete() {
+        let vocab = GrammarVocab::from_pieces(vec![
+            "{\"a\":\"".to_string(),
+            "<|endoftext|>".to_string(),
+            "\"}".to_string(),
+        ]);
+        let mut js = GrammarSampler::json(&vocab).with_end_ids([1]);
+        js.record_token("{\"a\":\"");
+        let mask = js.get_token_mask();
+        assert!(!mask[1], "inside the string the end id is blocked");
+        assert!(mask[2]);
     }
 
     /// Logits past the grammar vocabulary (a padded head) are masked, and a

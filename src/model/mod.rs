@@ -470,7 +470,7 @@ pub struct InferenceContext {
     pub qwen4exp_state: Option<qwen4exp::Qwen4ExpState>,
 }
 
-fn next_sequence_id() -> u64 {
+pub(crate) fn next_sequence_id() -> u64 {
     loop {
         let id: u64 = rand::random();
         if id != 0 {
