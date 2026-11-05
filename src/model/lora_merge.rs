@@ -164,6 +164,18 @@ impl PeftLora {
                 )));
             }
             let values = read_f32(data, info.dtype, key)?;
+            // The reader checks only that the data span fits the file: the
+            // value count must match the header shape, or the merge's
+            // shape-derived indexing would run past the data.
+            let expected = info.shape[0].checked_mul(info.shape[1]);
+            if expected != Some(values.len()) {
+                return Err(cfg_err(format!(
+                    "adapter tensor {key} holds {} values but its shape {:?} needs {}",
+                    values.len(),
+                    info.shape,
+                    expected.map_or_else(|| "more than usize::MAX".to_string(), |n| n.to_string())
+                )));
+            }
             let slot = if is_a { &mut a_raw } else { &mut b_raw };
             if slot
                 .insert(internal, (values, info.shape.clone()))
@@ -585,6 +597,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// An adapter tensor whose data holds fewer values than its header shape
+    /// is a load error, never an out-of-bounds index in the merge.
+    #[test]
+    fn adapter_shape_value_count_mismatch_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        write_adapter(
+            dir.path(),
+            &cfg(""),
+            &[
+                (Q_A, vec![1, 3], vec![0.5, -1.25]),
+                (Q_B, vec![2, 1], vec![0.75, -0.3]),
+            ],
+        );
+        let err = PeftLora::load(dir.path(), Architecture::Qwen35)
+            .err()
+            .expect("a short tensor must be refused");
+        assert!(err.to_string().contains("holds 2 values"), "{err}");
     }
 
     /// One element where rounding once (`bf16(w + delta)`) and rounding the

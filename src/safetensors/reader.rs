@@ -476,6 +476,14 @@ impl ShardedSafeTensors {
         self.tensor_to_shard.keys().cloned().collect()
     }
 
+    /// Every tensor's name and header across all shards, borrowed from the
+    /// already-parsed headers (no clone, no re-parse).
+    pub fn tensor_infos(&self) -> impl Iterator<Item = (&str, &SafeTensorInfo)> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.tensors.iter().map(|(n, i)| (n.as_str(), i)))
+    }
+
     /// Get the number of tensors across all shards
     pub fn num_tensors(&self) -> usize {
         self.tensor_to_shard.len()

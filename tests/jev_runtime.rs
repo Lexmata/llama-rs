@@ -258,6 +258,11 @@ fn model_id_for_repo_and_dir() {
     assert_eq!(model_id_for("autotrust/JEV-9B"), "jev-9b-local");
     assert_eq!(model_id_for("/x/My-Model"), "my-model-local");
     assert_eq!(model_id_for("/x/My-Model/"), "my-model-local");
+    // A bare relative `.`/`..` names no checkpoint (the loader canonicalizes
+    // a directory before naming it).
+    assert_eq!(model_id_for("."), "jev-local");
+    assert_eq!(model_id_for("./"), "jev-local");
+    assert_eq!(model_id_for(".."), "jev-local");
 }
 
 #[test]

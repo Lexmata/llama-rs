@@ -25,7 +25,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Special-token splitting is one left-to-right pass over borrowed text (no rescan of the rest of the text per match, no per-segment copy).
 - On a tiktoken vocabulary, "decodes silently" follows the tiktoken decoder's own rule, so a marker decoded as text is never re-injected twice and its bytes reach the grammar view.
 - The Anthropic worker pushes every step's text to the parser before acting on how the step ended, and a failed step goes through the shared tail flush before its error event.
-- A zero-copy tensor view not aligned for its element type takes an aligned owned copy instead of failing the typed accessors.
+- A zero-copy tensor view not aligned for its element type takes an owned copy placed at an aligned offset (aligned under any allocator) instead of failing the typed accessors.
+- `/v1/embeddings` moves its admitted slot into the blocking work (released when the work ends, not when the client disconnects) and stops at the next input once the client is gone.
+- A LoRA adapter tensor whose value count does not match its header shape is a load error, not an out-of-bounds panic in the merge.
+- JEV `judge_config.json`: a non-null `softcap`, a `weights_mode` other than `unmerged`, an `adapter_subfolder` other than `adapter`, or `slots.verbalizers` other than the runtime's slot layout is refused at load.
+- `/v1/systemone` refuses unknown fields at the top level, in a question, in noul criteria and in a structured choice criterion (a 400), instead of ignoring them.
+- `Tokenizer::encode_continuation` adds no HF `Prepend`/`add_prefix_space` prefix to the start of the continued text, matching the whole-text encode.
+- Control-token splitting uses a byte trie built at load (linear in the text times the longest control string).
+- The JEV CPU footprint estimate reads the loader's already-parsed shard headers instead of reopening every shard.
+- The JEV model id is taken from the canonical checkpoint directory (`--jev .` reports the directory's name).
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

@@ -38,9 +38,10 @@ pub struct SystemOneRequest {
     pub model: Option<String>,
 }
 
-/// One question to answer about the state.
+/// One question to answer about the state. An unknown field (a misspelled
+/// `criteria`, say) is a 400, never silently ignored.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Question {
     /// Yes/no probability question.
     Noul {
@@ -79,6 +80,7 @@ impl Question {
 
 /// Descriptions for the two outcomes of a noul question.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct NoulCriteria {
     /// When the answer should be true.
     #[serde(rename = "true", default)]
@@ -88,9 +90,11 @@ pub struct NoulCriteria {
     pub when_false: Option<String>,
 }
 
-/// Description of one choice option.
+/// Description of one choice option. The structured form takes only its
+/// own fields: an object with any other key (`description`, `notFor`) is
+/// refused rather than parsed as an empty description.
 #[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 pub enum ChoiceCriterion {
     /// Plain description.
     Text(String),
@@ -419,6 +423,14 @@ pub fn parse_request(body: &[u8]) -> Result<SystemOneRequest, RequestError> {
     })?;
     if let Some(key) = root.duplicate() {
         return Err(rerr(format!("duplicate key '{key}'"), key));
+    }
+    // A misspelled top-level field is refused, not ignored.
+    if let Some((key, _)) = root
+        .0
+        .iter()
+        .find(|(k, _)| !["state", "questions", "model"].contains(&k.as_str()))
+    {
+        return Err(rerr(format!("unknown field '{key}'"), key.clone()));
     }
 
     let state_raw = root
@@ -800,6 +812,44 @@ mod tests {
                 assert_eq!(k, ["z", "a", "m"]);
             }
             _ => panic!("not choice"),
+        }
+    }
+
+    /// Unknown fields are refused at every level -- top level, question,
+    /// noul criteria and a structured choice criterion -- never parsed into
+    /// a request that silently drops them.
+    #[test]
+    fn unknown_fields_are_refused() {
+        let cases = [
+            (
+                json!({"state": "s", "question": {}, "questions": {"a": {"type": "noul", "instructions": "x"}}}),
+                "question",
+            ),
+            (
+                json!({"state": "s", "questions": {"a": {"type": "noul", "instructions": "x", "criterion": {}}}}),
+                "questions.a",
+            ),
+            (
+                json!({"state": "s", "questions": {"a": {"type": "noul", "instructions": "x",
+                    "criteria": {"true": "t", "maybe": "m"}}}}),
+                "questions.a",
+            ),
+            (
+                json!({"state": "s", "questions": {"a": {"type": "choice", "instructions": "x",
+                    "criteria": {"refund": {"description": "money back"}, "other": null}}}}),
+                "questions.a",
+            ),
+            (
+                json!({"state": "s", "questions": {"a": {"type": "choice", "instructions": "x",
+                    "criteria": {"refund": {"what": "w", "notFor": "n"}, "other": null}}}}),
+                "questions.a",
+            ),
+        ];
+        for (body, param) in cases {
+            let e = parse_request(body.to_string().as_bytes())
+                .err()
+                .unwrap_or_else(|| panic!("must be refused: {body}"));
+            assert_eq!(e.param.as_deref(), Some(param), "{body}: {}", e.message);
         }
     }
 

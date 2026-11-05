@@ -303,36 +303,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Acquire a queue slot, returning 429 if full, then acquire the inference semaphore.
-// `Response` is axum's own type and is genuinely large, but it IS the error
-// here: these helpers return an already-rendered HTTP response for the
-// failure path. Boxing it to satisfy the lint would add an allocation on
-// every rejected request -- the hot path for the 429 this exists to send --
-// and every caller would have to unbox before returning it to axum.
-#[allow(clippy::result_large_err)]
-async fn acquire_inference_slot(
-    state: &AppState,
-) -> Result<(tokio::sync::OwnedSemaphorePermit, QueueGuard<'_>), Response> {
-    let mut guard = state.request_queue.try_enqueue().map_err(|e| {
-        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
-        (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
-    })?;
-
-    // Wait for a semaphore permit (FIFO by tokio Semaphore fairness)
-    let permit = state
-        .inference_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            let error = ErrorResponse::new("Server shutting down", "server_error");
-            (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
-        })?;
-
-    guard.promote();
-    Ok((permit, guard))
-}
-
 /// Owned analogue of [`QueueGuard`] that holds an `Arc<AppState>` instead of
 /// borrowing it. Required by the streaming chat path, where the queue slot must
 /// outlive the handler and travel into the `'static` SSE stream. On drop it
@@ -366,15 +336,6 @@ impl Drop for OwnedQueueGuard {
     }
 }
 
-/// Owned counterpart to [`acquire_inference_slot`]: acquires a queue slot and
-/// the inference semaphore, returning an owned permit and an [`OwnedQueueGuard`]
-/// so both can be moved into a `'static` SSE stream that finishes generating
-/// after the handler has returned.
-// `Response` is axum's own type and is genuinely large, but it IS the error
-// here: these helpers return an already-rendered HTTP response for the
-// failure path. Boxing it to satisfy the lint would add an allocation on
-// every rejected request -- the hot path for the 429 this exists to send --
-// and every caller would have to unbox before returning it to axum.
 /// Why an inference slot was not granted: each API surface renders its own
 /// envelope from this (the OpenAI one in [`acquire_inference_slot_owned`]).
 pub(super) enum SlotError {
@@ -384,6 +345,15 @@ pub(super) enum SlotError {
     ShuttingDown,
 }
 
+/// Acquires a queue slot (429 if full) and the inference semaphore (503 on
+/// shutdown), returning an owned permit and an [`OwnedQueueGuard`] so both
+/// can move into the blocking work (or `'static` SSE stream) they admit,
+/// released when that work ends rather than when the handler returns.
+// `Response` is axum's own type and is genuinely large, but it IS the error
+// here: this returns an already-rendered HTTP response for the failure
+// path. Boxing it to satisfy the lint would add an allocation on every
+// rejected request -- the hot path for the 429 this exists to send -- and
+// every caller would have to unbox before returning it to axum.
 #[allow(clippy::result_large_err)]
 pub(super) async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
@@ -484,7 +454,9 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     Json(request): Json<EmbeddingRequest>,
 ) -> Response {
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    // Owned: the slot moves into the blocking work below and is released
+    // when that work ends, not when the client disconnects.
+    let (permit, guard) = match acquire_inference_slot_owned(Arc::clone(&state)).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -521,11 +493,24 @@ pub async fn embeddings(
     // Tokenizing and the forward passes are CPU-bound: they run on the
     // blocking pool (holding the admitted slot), never on a reactor thread.
     let texts: Vec<String> = texts.into_iter().map(str::to_owned).collect();
+    // A client that disconnects drops this future; the flag stops the
+    // blocking loop at the next input (one forward is not interruptible).
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let joined = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        // The admitted slot lives with the work it admitted.
+        let _slot = (permit, guard);
         let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
         let mut results = Vec::with_capacity(texts.len());
         let mut total_prompt_tokens = 0usize;
         for (i, text) in texts.iter().enumerate() {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                // Nobody reads the reply; the response is discarded.
+                let error = ErrorResponse::new("request cancelled", "server_error");
+                return Err(Box::new(
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+                ));
+            }
             // The exact tokens embedded, so usage matches the work done.
             let tokens = match extractor.tokenize(&tokenizer, text) {
                 Ok(t) => t,

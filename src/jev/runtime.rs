@@ -16,13 +16,12 @@ use super::prompt::{
 use super::protocol::{SystemOneRequest, SystemOneResponse, Usage};
 use crate::backend::Backend;
 use crate::backend::cpu::CpuBackend;
-use crate::model::Architecture;
 use crate::model::lora_merge::{LoraMergedSource, PeftLora};
 use crate::model::{
     InferenceContext, LlamaModel, Model, ModelSource, build_llama_model_hidden_only,
     kv_cache_bytes, recurrent_config_for, recurrent_layer_mask,
 };
-use crate::safetensors::{SafeTensorsDtype, SafeTensorsFile, SafeTensorsLoader, hf_to_internal};
+use crate::safetensors::{SafeTensorsDtype, SafeTensorsLoader, hf_to_internal};
 use crate::tokenizer::Tokenizer;
 
 /// Hugging Face repository used when no source is given.
@@ -211,7 +210,13 @@ pub fn model_id_for(source: &str) -> String {
         .rsplit(['/', '\\'])
         .next()
         .unwrap_or_default();
-    let name = if name.is_empty() { "jev" } else { name };
+    // A relative `.`/`..` (or nothing) names no checkpoint: the caller
+    // canonicalizes a directory first, and this keeps the id meaningful.
+    let name = if name.is_empty() || name == "." || name == ".." {
+        "jev"
+    } else {
+        name
+    };
     format!("{}-local", name.to_lowercase())
 }
 
@@ -347,7 +352,7 @@ pub fn cpu_prefill_bytes(config: &crate::model::ModelConfig) -> u64 {
 }
 
 /// Estimated host RAM, in bytes, for the CPU backbone weights of the
-/// checkpoint in `dir`. [`JevRuntime::load_dir`] adds
+/// checkpoint `loader` opened. [`JevRuntime::load_dir`] adds
 /// [`cpu_context_bytes`] for the inference context and
 /// [`cpu_prefill_bytes`] for the forward's activations on top.
 ///
@@ -360,31 +365,22 @@ pub fn cpu_prefill_bytes(config: &crate::model::ModelConfig) -> u64 {
 /// to a backbone tensor for `architecture` ([`hf_to_internal`]), minus the
 /// LM head. MTP draft stages, vision towers and other unmapped tensors in
 /// the files are skipped, as the loader skips them.
-pub fn estimate_cpu_footprint(dir: &Path, architecture: Architecture) -> Result<u64, JevError> {
+pub fn estimate_cpu_footprint(loader: &SafeTensorsLoader) -> u64 {
+    // The loader's own parsed shard headers: no shard is reopened.
+    let architecture = loader.architecture();
     let mut weights: u64 = 0;
-    for path in weight_files(dir)? {
-        let file = SafeTensorsFile::open(&path).map_err(|e| {
-            load_err(format!(
-                "{}: {e}",
-                path.file_name().unwrap_or_default().to_string_lossy()
-            ))
-        })?;
-        for name in file.tensor_names() {
-            match hf_to_internal(name, architecture) {
-                // The encoder never loads the LM head.
-                Some(internal) if internal != "output.weight" => {}
-                _ => continue,
-            }
-            let Some(info) = file.tensor_info(name) else {
-                continue;
-            };
-            let numel: u64 = info.shape.iter().map(|&d| d as u64).product();
-            let half = matches!(info.dtype, SafeTensorsDtype::BF16 | SafeTensorsDtype::F16);
-            let bytes_per = if info.shape.len() == 2 && half { 2 } else { 4 };
-            weights += numel * bytes_per;
+    for (name, info) in loader.files().tensor_infos() {
+        match hf_to_internal(name, architecture) {
+            // The encoder never loads the LM head.
+            Some(internal) if internal != "output.weight" => {}
+            _ => continue,
         }
+        let numel: u64 = info.shape.iter().map(|&d| d as u64).product();
+        let half = matches!(info.dtype, SafeTensorsDtype::BF16 | SafeTensorsDtype::F16);
+        let bytes_per = if info.shape.len() == 2 && half { 2 } else { 4 };
+        weights += numel * bytes_per;
     }
-    Ok(weights + weights / 10 + 512 * 1024 * 1024)
+    weights + weights / 10 + 512 * 1024 * 1024
 }
 
 /// Host RAM available for a new allocation, when the platform reports it
@@ -562,7 +558,7 @@ impl JevRuntime {
             .min(MAX_PROMPT_TOKENS);
         loader.config_mut().max_seq_len = max_seq_len;
         if !opts.use_gpu {
-            let required = estimate_cpu_footprint(dir, loader.architecture())?
+            let required = estimate_cpu_footprint(&loader)
                 + cpu_context_bytes(&loader)?
                 + cpu_prefill_bytes(loader.config());
             check_host_ram(required, available_host_ram())?;
@@ -590,7 +586,9 @@ impl JevRuntime {
         drop(merged);
         drop(loader);
 
-        let model_id = model_id_for(&dir.to_string_lossy());
+        // Canonical, so `--jev .` reports the directory's own name.
+        let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let model_id = model_id_for(&canonical.to_string_lossy());
         tracing::info!(
             dir = %dir.display(),
             lora_targets = lora.len(),
@@ -720,6 +718,7 @@ impl JevRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::safetensors::SafeTensorsFile;
 
     fn fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35/hf_reference")
@@ -859,7 +858,7 @@ mod tests {
         }
         assert!(want > 0);
         assert!(saw_head, "fixture has an untied LM head to exclude");
-        let got = estimate_cpu_footprint(&dir, arch).unwrap();
+        let got = estimate_cpu_footprint(&SafeTensorsLoader::load(&dir).unwrap());
         assert_eq!(got, want + want / 10 + 512 * 1024 * 1024);
     }
 

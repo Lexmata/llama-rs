@@ -3,7 +3,10 @@
 //! This module provides tokenizer implementations loaded from GGUF metadata.
 //! Supports BPE (Byte Pair Encoding) and SentencePiece tokenizers.
 
+mod control;
 pub mod tiktoken;
+
+use control::ControlTokens;
 
 use std::collections::HashMap;
 
@@ -73,7 +76,10 @@ pub enum Normalizer {
 }
 
 impl Normalizer {
-    fn apply(&self, text: &str) -> String {
+    /// `prefix`: whether a `Prepend` applies -- false only for text that
+    /// continues an earlier piece of the same prompt (see
+    /// [`Tokenizer::encode_continuation`]).
+    fn apply(&self, text: &str, prefix: bool) -> String {
         match self {
             Self::NFC => text.nfc().collect(),
             Self::NFKC => text.nfkc().collect(),
@@ -88,7 +94,8 @@ impl Normalizer {
                     s.to_string()
                 }
             }
-            Self::Prepend(prefix) => format!("{}{}", prefix, text),
+            Self::Prepend(p) if prefix => format!("{p}{text}"),
+            Self::Prepend(_) => text.to_string(),
             Self::Replace { pattern, content } => text.replace(pattern.as_str(), content.as_str()),
             Self::StripAccents => text
                 .nfkd()
@@ -97,7 +104,7 @@ impl Normalizer {
             Self::Sequence(normalizers) => {
                 let mut result = text.to_string();
                 for n in normalizers {
-                    result = n.apply(&result);
+                    result = n.apply(&result, prefix);
                 }
                 result
             }
@@ -126,10 +133,13 @@ pub enum PreTokenizer {
 }
 
 impl PreTokenizer {
-    fn apply(&self, text: &str) -> Vec<String> {
+    /// `prefix`: whether `add_prefix_space` applies -- false only for text
+    /// that continues an earlier piece of the same prompt (see
+    /// [`Tokenizer::encode_continuation`]).
+    fn apply(&self, text: &str, prefix: bool) -> Vec<String> {
         match self {
             Self::ByteLevel { add_prefix_space } => {
-                let text = if *add_prefix_space && !text.starts_with(' ') {
+                let text = if *add_prefix_space && prefix && !text.starts_with(' ') {
                     format!(" {}", text)
                 } else {
                     text.to_string()
@@ -152,7 +162,7 @@ impl PreTokenizer {
                 replacement,
                 add_prefix_space,
             } => {
-                let text = if *add_prefix_space && !text.starts_with(' ') {
+                let text = if *add_prefix_space && prefix && !text.starts_with(' ') {
                     format!(" {}", text)
                 } else {
                     text.to_string()
@@ -214,8 +224,10 @@ impl PreTokenizer {
                 let mut segments = vec![text.to_string()];
                 for pt in pre_tokenizers {
                     let mut next = Vec::new();
-                    for seg in &segments {
-                        next.extend(pt.apply(seg));
+                    // Only the text's own start continues an earlier
+                    // piece; a later split starts its own word as before.
+                    for (i, seg) in segments.iter().enumerate() {
+                        next.extend(pt.apply(seg, prefix || i > 0));
                     }
                     segments = next;
                 }
@@ -486,8 +498,8 @@ pub struct Tokenizer {
     /// TikToken vocabulary (only for tiktoken.model tokenizers); when set,
     /// encode/decode route through it entirely.
     tiktoken: Option<tiktoken::TikTokenVocab>,
-    /// Control token strings sorted by length (longest first) for greedy matching
-    control_token_strings: Vec<(String, u32)>,
+    /// Control/added token strings, indexed for longest-match splitting
+    control_token_strings: ControlTokens,
     /// End-of-generation ids beyond [`SpecialTokens::eos`] (e.g. the
     /// end-of-turn ids a `generation_config.json` array lists); see
     /// [`Tokenizer::is_eos`].
@@ -534,7 +546,7 @@ impl Tokenizer {
             post_processor: None,
             wordpiece_prefix: "##".to_string(),
             tiktoken: None,
-            control_token_strings: Vec::new(),
+            control_token_strings: ControlTokens::default(),
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
@@ -651,20 +663,14 @@ impl Tokenizer {
             .get_bool("tokenizer.ggml.add_space_prefix")
             .unwrap_or(tokenizer_type != TokenizerType::WordPiece);
 
-        let mut control_token_strings: Vec<(String, u32)> = token_types
-            .iter()
-            .enumerate()
-            .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
-            .filter_map(|(id, _)| {
-                let s = &id_to_token[id];
-                if !s.is_empty() {
-                    Some((s.clone(), id as u32))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        control_token_strings.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
+        let control_token_strings = ControlTokens::new(
+            token_types
+                .iter()
+                .enumerate()
+                .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
+                .map(|(id, _)| (id_to_token[id].clone(), id as u32))
+                .collect(),
+        );
 
         let max_piece_chars = longest_piece_chars(&token_to_id);
         Ok(Self {
@@ -930,41 +936,24 @@ impl Tokenizer {
             return vec![TextSegment::Text(text)];
         }
 
-        // One left-to-right pass: only a byte that starts some control string
-        // is tried, against the strings (sorted longest first, so the first
-        // hit is the longest match at the earliest position). Linear in the
-        // text times the candidates at a marker byte, never a rescan of the
-        // rest of the text per match.
-        let mut starts = [false; 256];
-        for (tok_str, _) in &self.control_token_strings {
-            if let Some(&b) = tok_str.as_bytes().first() {
-                starts[usize::from(b)] = true;
-            }
-        }
-
+        // One left-to-right pass: at each byte the trie walks only as far as
+        // the text matches a control string and yields the longest one, so
+        // the split is linear in the text (times the longest control
+        // string), never a rescan of the rest of the text per match.
         let bytes = text.as_bytes();
         let mut segments = Vec::new();
         let mut text_start = 0;
         let mut i = 0;
         while i < bytes.len() {
-            if !starts[usize::from(bytes[i])] {
-                i += 1;
-                continue;
-            }
-            let rest = &bytes[i..];
-            let hit = self
-                .control_token_strings
-                .iter()
-                .find(|(tok_str, _)| !tok_str.is_empty() && rest.starts_with(tok_str.as_bytes()));
-            match hit {
+            match self.control_token_strings.longest_prefix(&bytes[i..]) {
                 // A control string is valid UTF-8 starting with a
                 // non-continuation byte, so `i` is a char boundary.
-                Some((tok_str, tok_id)) => {
+                Some((len, tok_id)) => {
                     if i > text_start {
                         segments.push(TextSegment::Text(&text[text_start..i]));
                     }
-                    segments.push(TextSegment::SpecialToken(*tok_id));
-                    i += tok_str.len();
+                    segments.push(TextSegment::SpecialToken(tok_id));
+                    i += len;
                     text_start = i;
                 }
                 None => i += 1,
@@ -982,17 +971,27 @@ impl Tokenizer {
     /// first text segment only: an added/control token inside the text splits
     /// the string, but the prefix belongs to the start of the whole prompt,
     /// not to each fragment (HuggingFace's `prepend_scheme = "first"`).
-    fn encode_text_segment(&self, text: &str, space_prefix: bool) -> TokenizerResult<Vec<u32>> {
+    ///
+    /// `hf_prefix` gates a HuggingFace normalizer's `Prepend` and a
+    /// pre-tokenizer's `add_prefix_space`, which HF applies to every piece
+    /// between added tokens: false only for the first piece of a
+    /// continuation, which carries on text already encoded.
+    fn encode_text_segment(
+        &self,
+        text: &str,
+        space_prefix: bool,
+        hf_prefix: bool,
+    ) -> TokenizerResult<Vec<u32>> {
         if text.is_empty() {
             return Ok(vec![]);
         }
         if self.normalizer.is_some() || self.pre_tokenizer.is_some() {
             let normalized = match &self.normalizer {
-                Some(n) => n.apply(text),
+                Some(n) => n.apply(text, hf_prefix),
                 None => text.to_string(),
             };
             let pre_tokens = match &self.pre_tokenizer {
-                Some(pt) => pt.apply(&normalized),
+                Some(pt) => pt.apply(&normalized, hf_prefix),
                 None => vec![normalized],
             };
             let mut tokens = Vec::new();
@@ -1032,7 +1031,7 @@ impl Tokenizer {
         if add_bos && let Some(bos) = self.special_tokens.bos() {
             tokens.push(bos);
         }
-        self.encode_body(text, self.add_space_prefix, &mut tokens)?;
+        self.encode_body(text, self.add_space_prefix, false, &mut tokens)?;
         Ok(tokens)
     }
 
@@ -1107,23 +1106,26 @@ impl Tokenizer {
     /// `encode_continuation(rest)` therefore get the prefix exactly once.
     pub fn encode_continuation(&self, text: &str) -> TokenizerResult<Vec<u32>> {
         let mut tokens = Vec::new();
-        self.encode_body(text, false, &mut tokens)?;
+        self.encode_body(text, false, true, &mut tokens)?;
         Ok(tokens)
     }
 
     /// The text of `text` (no BOS, no template), appended to `tokens`:
     /// tiktoken's own encoder, or the segment encoder with `space_prefix`.
+    /// `continuation` marks text that carries on an earlier piece of the
+    /// same prompt: its first piece takes no HF prefix either.
     fn encode_body(
         &self,
         text: &str,
         space_prefix: bool,
+        continuation: bool,
         tokens: &mut Vec<u32>,
     ) -> TokenizerResult<()> {
         if let Some(ref tt) = self.tiktoken {
             tokens.extend(tt.encode_with_specials(text)?);
             return Ok(());
         }
-        self.encode_segments(text, space_prefix, tokens)
+        self.encode_segments(text, space_prefix, continuation, tokens)
     }
 
     /// Text and control-token segments of `text`, appended to `tokens`.
@@ -1133,6 +1135,7 @@ impl Tokenizer {
         &self,
         text: &str,
         space_prefix: bool,
+        continuation: bool,
         tokens: &mut Vec<u32>,
     ) -> TokenizerResult<()> {
         let segments = self.split_with_special_tokens(text);
@@ -1140,7 +1143,11 @@ impl Tokenizer {
         for segment in segments {
             match segment {
                 TextSegment::Text(t) => {
-                    tokens.extend(self.encode_text_segment(t, space_prefix && first_text)?);
+                    tokens.extend(self.encode_text_segment(
+                        t,
+                        space_prefix && first_text,
+                        !(continuation && first_text),
+                    )?);
                     first_text = false;
                 }
                 TextSegment::SpecialToken(id) => {
@@ -2267,7 +2274,7 @@ impl Tokenizer {
             byte_level_pre: None,
             tiktoken: Some(vocab),
             wordpiece_prefix: "##".to_string(),
-            control_token_strings: Vec::new(),
+            control_token_strings: ControlTokens::default(),
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
@@ -2647,20 +2654,14 @@ impl Tokenizer {
             }
         });
 
-        let mut control_token_strings: Vec<(String, u32)> = token_types
-            .iter()
-            .enumerate()
-            .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
-            .filter_map(|(id, _)| {
-                let s = &id_to_token[id];
-                if !s.is_empty() {
-                    Some((s.clone(), id as u32))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        control_token_strings.sort_by_key(|t| std::cmp::Reverse(t.0.len()));
+        let control_token_strings = ControlTokens::new(
+            token_types
+                .iter()
+                .enumerate()
+                .filter(|(_, tt)| matches!(tt, TokenType::Control | TokenType::UserDefined))
+                .map(|(id, _)| (id_to_token[id].clone(), id as u32))
+                .collect(),
+        );
 
         let max_piece_chars = longest_piece_chars(&token_to_id);
         Ok(Self {
@@ -3190,6 +3191,28 @@ mod tests {
         assert_eq!(flush_valid_utf8(&mut buf), "x\u{FFFD}\u{FFFD}User:");
     }
 
+    /// A continuation carries on text already encoded: an HF `Prepend`
+    /// normalizer or `add_prefix_space` pre-tokenizer adds no prefix to its
+    /// start (the whole-text encode has none there), while the prompt start
+    /// still takes it.
+    #[test]
+    fn continuation_takes_no_hf_prefix_at_its_start() {
+        let norm = Normalizer::Prepend("\u{2581}".to_string());
+        assert_eq!(norm.apply("a", true), "\u{2581}a");
+        assert_eq!(norm.apply("a", false), "a");
+        let pt = PreTokenizer::Metaspace {
+            replacement: '\u{2581}',
+            add_prefix_space: true,
+        };
+        assert!(pt.apply("a b", true)[0].starts_with('\u{2581}'));
+        assert_eq!(pt.apply("a b", false), vec!["a", "\u{2581}b"]);
+        let bl = PreTokenizer::ByteLevel {
+            add_prefix_space: true,
+        };
+        assert_eq!(bl.apply("a b", true), vec![" a", " b"]);
+        assert_eq!(bl.apply("a b", false), vec!["a", " b"]);
+    }
+
     /// The SentencePiece dummy prefix belongs to the start of the prompt, not
     /// to each fragment an added token splits it into. Prepending it per
     /// segment inserted spaces the model never saw in training.
@@ -3215,7 +3238,7 @@ mod tests {
                 .collect(),
             id_to_token: vocab.iter().map(|t| t.to_string()).collect(),
             token_types,
-            control_token_strings: vec![("<tool_call>".to_string(), 5u32)],
+            control_token_strings: ControlTokens::new(vec![("<tool_call>".to_string(), 5u32)]),
             extra_eos_ids: Vec::new(),
             plain_special_ids: Vec::new(),
             add_bos_hint: None,
@@ -3238,13 +3261,11 @@ mod tests {
     #[test]
     fn special_token_split_is_longest_earliest_match() {
         let mut tok = Tokenizer::empty_for_test();
-        tok.control_token_strings = vec![
+        tok.control_token_strings = ControlTokens::new(vec![
             ("<|im_start|>".to_string(), 7),
             ("<|im".to_string(), 8),
             ("</s>".to_string(), 2),
-        ];
-        tok.control_token_strings
-            .sort_by_key(|t| std::cmp::Reverse(t.0.len()));
+        ]);
         assert_eq!(
             tok.split_with_special_tokens("a<|im_start|>b<|imc</s>< d"),
             vec![
@@ -3775,27 +3796,27 @@ mod tests {
         let norm = Normalizer::NFC;
         // U+00E9 (é precomposed) vs U+0065 + U+0301 (e + combining acute)
         let decomposed = "e\u{0301}";
-        let result = norm.apply(decomposed);
+        let result = norm.apply(decomposed, true);
         assert_eq!(result, "\u{00E9}");
     }
 
     #[test]
     fn test_normalizer_lowercase() {
         let norm = Normalizer::Lowercase;
-        assert_eq!(norm.apply("HELLO World"), "hello world");
+        assert_eq!(norm.apply("HELLO World", true), "hello world");
     }
 
     #[test]
     fn test_normalizer_strip_accents() {
         let norm = Normalizer::StripAccents;
-        assert_eq!(norm.apply("café"), "cafe");
-        assert_eq!(norm.apply("naïve"), "naive");
+        assert_eq!(norm.apply("café", true), "cafe");
+        assert_eq!(norm.apply("naïve", true), "naive");
     }
 
     #[test]
     fn test_normalizer_sequence() {
         let norm = Normalizer::Sequence(vec![Normalizer::NFKC, Normalizer::Lowercase]);
-        assert_eq!(norm.apply("HÉLLO"), "héllo");
+        assert_eq!(norm.apply("HÉLLO", true), "héllo");
     }
 
     #[test]
@@ -3804,14 +3825,14 @@ mod tests {
             pattern: " ".to_string(),
             content: "▁".to_string(),
         };
-        assert_eq!(norm.apply("hello world"), "hello▁world");
+        assert_eq!(norm.apply("hello world", true), "hello▁world");
     }
 
     #[test]
     fn test_pre_tokenizer_whitespace() {
         let pt = PreTokenizer::Whitespace;
         assert_eq!(
-            pt.apply("Hello world  test"),
+            pt.apply("Hello world  test", true),
             vec!["Hello", "world", "test"]
         );
     }
@@ -3821,13 +3842,13 @@ mod tests {
         let pt = PreTokenizer::ByteLevel {
             add_prefix_space: true,
         };
-        let result = pt.apply("Hello world");
+        let result = pt.apply("Hello world", true);
         assert_eq!(result, vec![" Hello", " world"]);
 
         let pt_no_space = PreTokenizer::ByteLevel {
             add_prefix_space: false,
         };
-        let result = pt_no_space.apply("Hello world");
+        let result = pt_no_space.apply("Hello world", true);
         assert_eq!(result, vec!["Hello", " world"]);
     }
 
@@ -4162,7 +4183,7 @@ aGk= 5
     #[test]
     fn test_pre_tokenizer_punctuation() {
         let pt = PreTokenizer::Punctuation;
-        let result = pt.apply("Hello, world!");
+        let result = pt.apply("Hello, world!", true);
         assert_eq!(result, vec!["Hello", ",", " world", "!"]);
     }
 
@@ -4171,14 +4192,14 @@ aGk= 5
         let pt = PreTokenizer::Digits {
             individual_digits: true,
         };
-        let result = pt.apply("abc123def");
+        let result = pt.apply("abc123def", true);
         assert_eq!(result, vec!["abc", "1", "2", "3", "def"]);
     }
 
     #[test]
     fn test_pre_tokenizer_sequence() {
         let pt = PreTokenizer::Sequence(vec![PreTokenizer::Whitespace, PreTokenizer::Punctuation]);
-        let result = pt.apply("Hello, world!");
+        let result = pt.apply("Hello, world!", true);
         assert_eq!(result, vec!["Hello", ",", "world", "!"]);
     }
 

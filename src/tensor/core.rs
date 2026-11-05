@@ -115,16 +115,20 @@ impl Tensor {
         // tensor, so one after an odd-length tensor is misaligned. The typed
         // accessors refuse a misaligned slice (it would be undefined
         // behaviour), so such a view takes an owned, aligned copy of its
-        // span here instead -- correct on every target, a copy only for the
-        // misaligned case.
+        // span here instead -- a copy only for the misaligned case.
+        let align = element_align(dtype);
         let (storage, offset) = match storage {
             TensorStorage::View { data, .. }
-                if !(data as usize)
-                    .wrapping_add(offset)
-                    .is_multiple_of(element_align(dtype)) =>
+                if !(data as usize).wrapping_add(offset).is_multiple_of(align) =>
             {
                 let span = &storage.as_bytes()[offset..offset + required_size];
-                (TensorStorage::owned(span.to_vec()), 0)
+                // A `Vec<u8>` is only promised 1-byte alignment, so the copy
+                // is placed at the first aligned position inside a buffer
+                // `align - 1` bytes larger: aligned under any allocator.
+                let mut buf = vec![0u8; required_size + align - 1];
+                let start = buf.as_ptr().align_offset(align);
+                buf[start..start + required_size].copy_from_slice(span);
+                (TensorStorage::owned(buf), start)
             }
             other => (other, offset),
         };

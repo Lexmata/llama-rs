@@ -123,6 +123,64 @@ fn check_range(slots: &Value, kind: &str, want: [u64; 2]) -> Result<(), JevError
     Ok(())
 }
 
+/// The slot verbalizers this runtime's head layout assigns: `false`/`true`
+/// (noul), `0`..`5` (score), `A`..`P` (choice).
+fn expected_verbalizers() -> Vec<String> {
+    ["false", "true"]
+        .into_iter()
+        .map(str::to_string)
+        .chain((0..CHOICE_START - SCORE_START).map(|n| n.to_string()))
+        .chain((0..NUM_SLOTS - CHOICE_START).map(|n| char::from(b'A' + n as u8).to_string()))
+        .collect()
+}
+
+/// The `judge_config.json` fields that change the math or the file layout
+/// must say what this runtime implements, or the load is refused (never a
+/// silently different model): no logit softcap, an unmerged adapter in
+/// `adapter/`, and the slot verbalizers of [`expected_verbalizers`]. An
+/// absent field means the default this runtime implements.
+fn check_layout(cfg: &Value, slots: &Value) -> Result<(), JevError> {
+    match cfg.get("softcap") {
+        None | Some(Value::Null) => {}
+        Some(other) => {
+            return Err(load_err(format!(
+                "judge_config.json: softcap {other} is not supported (only null)"
+            )));
+        }
+    }
+    match cfg.get("weights_mode") {
+        None => {}
+        Some(Value::String(s)) if s == "unmerged" => {}
+        Some(other) => {
+            return Err(load_err(format!(
+                "judge_config.json: weights_mode {other} is not supported (only \"unmerged\": \
+                 the adapter is merged at load)"
+            )));
+        }
+    }
+    match cfg.get("adapter_subfolder") {
+        None => {}
+        Some(Value::String(s)) if s == "adapter" => {}
+        Some(other) => {
+            return Err(load_err(format!(
+                "judge_config.json: adapter_subfolder {other} is not supported (only \"adapter\")"
+            )));
+        }
+    }
+    if let Some(v) = slots.get("verbalizers") {
+        let got: Option<Vec<String>> = v
+            .as_array()
+            .and_then(|a| a.iter().map(|x| x.as_str().map(str::to_string)).collect());
+        if got.as_ref() != Some(&expected_verbalizers()) {
+            return Err(load_err(format!(
+                "judge_config.json: slots.verbalizers must be {:?}",
+                expected_verbalizers()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl DecisionHead {
     /// Load `head.safetensors`, `calibration.json` and `judge_config.json` from `dir`.
     pub fn load(dir: &Path) -> Result<Self, JevError> {
@@ -143,6 +201,7 @@ impl DecisionHead {
                 "judge_config.json: slots.template_version must be \"bare-v1\"",
             ));
         }
+        check_layout(&cfg, slots)?;
         let hidden = cfg
             .get("hidden_size")
             .and_then(Value::as_u64)
@@ -332,6 +391,26 @@ mod tests {
                 "hs",
                 "hidden_size",
                 Box::new(|c| c["hidden_size"] = 65.into()),
+            ),
+            (
+                "softcap",
+                "softcap",
+                Box::new(|c| c["softcap"] = 30.0.into()),
+            ),
+            (
+                "wm",
+                "weights_mode",
+                Box::new(|c| c["weights_mode"] = "merged".into()),
+            ),
+            (
+                "sub",
+                "adapter_subfolder",
+                Box::new(|c| c["adapter_subfolder"] = "lora".into()),
+            ),
+            (
+                "verb",
+                "verbalizers",
+                Box::new(|c| c["slots"]["verbalizers"][8] = "Z".into()),
             ),
         ];
         for (tag, field, edit) in cases {

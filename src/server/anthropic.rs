@@ -468,7 +468,7 @@ fn tokenize_prompt(
 /// hundreds of KB of JSON, and BPE over it is pure CPU for long enough to
 /// stall every reactor thread if done inline.
 // The `Err` is an already-rendered HTTP response; boxing it would only add an
-// allocation on the 400 path (same reasoning as `acquire_inference_slot`).
+// allocation on the 400 path (same reasoning as `acquire_inference_slot_owned`).
 #[allow(clippy::result_large_err)]
 async fn prompt_tokens(
     snap: &Snapshot,
