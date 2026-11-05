@@ -540,15 +540,9 @@ pub async fn embeddings(
     let joined = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
         // The admitted slot lives with the work it admitted.
         let _slot = (permit, guard);
-        // An input never runs past the model's context (the server's
-        // `--max-context-len` clamp included): it is truncated to fit, as
-        // to the extractor's own limit, instead of overrunning the KV cache.
-        let defaults = EmbeddingConfig::default();
-        let embed_config = EmbeddingConfig {
-            max_length: defaults.max_length.min(config.max_seq_len),
-            ..defaults
-        };
-        let extractor = EmbeddingExtractor::new(embed_config, &config);
+        // The extractor caps the input length to the model's context (the
+        // server's `--max-context-len` clamp included).
+        let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
         // One context for the whole batch (see `SequenceGuard::restart`),
         // created when the first input is embedded: an input refused at
         // tokenization never pays for a full-context KV allocation.
@@ -1498,10 +1492,11 @@ impl<'a> ServerDecoder<'a> {
         cancelled: &dyn Fn() -> bool,
     ) -> Option<StepEnd> {
         self.sampled = None;
-        // A prompt that already ends in EOS has nothing to generate: the
-        // engine's decode loop (a routed request) stops there too, so the
-        // direct and routed paths agree. (A sampled end id never reaches
-        // `all_tokens`, so this only ever fires on the prompt.)
+        // Tokens that already end in EOS have nothing more to generate, as in
+        // the engine's decode loop (a routed request), so the two paths
+        // agree. Checked every step, like the engine's: it is O(1) (the last
+        // token only), and besides the prompt it also ends a turn on a
+        // sampled EOS that the end-id set does not list.
         if crate::engine::ends_in_eos(self.tokenizer, &self.all_tokens) {
             return Some(StepEnd::Stop);
         }
@@ -2090,28 +2085,17 @@ pub(crate) fn send_or_abandon<T>(
 }
 
 /// A 400 for sampling parameters the sampler cannot use, checked before
-/// admission -- the same rules the cluster worker applies to a routed
-/// request (`validate_sampling_params`), so the direct and routed paths
-/// agree: `temperature` finite and >= 0 (0 = greedy), `top_p` finite and in
-/// (0, 1], the frequency and presence penalties in OpenAI's documented
-/// [-2, 2] ([`crate::sampling::PENALTY_RANGE`]).
+/// admission by the one shared rule set ([`crate::sampling::validate_sampling`]),
+/// which the cluster gateway and worker apply to a routed request too.
 fn invalid_sampling(
     temperature: f32,
     top_p: f32,
     frequency_penalty: f32,
     presence_penalty: f32,
 ) -> Option<Response> {
-    let message = if !temperature.is_finite() || temperature < 0.0 {
-        "temperature must be finite and >= 0"
-    } else if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
-        "top_p must be finite and in (0, 1]"
-    } else if !crate::sampling::PENALTY_RANGE.contains(&frequency_penalty)
-        || !crate::sampling::PENALTY_RANGE.contains(&presence_penalty)
-    {
-        "frequency_penalty and presence_penalty must be in [-2, 2]"
-    } else {
-        return None;
-    };
+    let message =
+        crate::sampling::validate_sampling(temperature, top_p, frequency_penalty, presence_penalty)
+            .err()?;
     let error = ErrorResponse::new(message, "invalid_request_error");
     Some((StatusCode::BAD_REQUEST, Json(error)).into_response())
 }

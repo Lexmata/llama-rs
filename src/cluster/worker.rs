@@ -192,22 +192,17 @@ fn validate_sampling_params(s: &proto::SamplingParams) -> Result<(), Status> {
             "SamplingParams.repetition_penalty must be finite and > 0 (1.0 = none)",
         ));
     }
-    if !s.temperature.is_finite() || s.temperature < 0.0 {
-        return Err(Status::invalid_argument(
-            "SamplingParams.temperature must be finite and >= 0",
-        ));
-    }
-    if !s.top_p.is_finite() || s.top_p <= 0.0 || s.top_p > 1.0 {
-        return Err(Status::invalid_argument(
-            "SamplingParams.top_p must be finite and in (0, 1]",
-        ));
-    }
-    if !crate::sampling::PENALTY_RANGE.contains(&s.frequency_penalty)
-        || !crate::sampling::PENALTY_RANGE.contains(&s.presence_penalty)
+    // The shared request rules (the gateway and the direct paths apply the
+    // same ones), as a coded client error the gateway maps to a 400.
+    if crate::sampling::validate_sampling(
+        s.temperature,
+        s.top_p,
+        s.frequency_penalty,
+        s.presence_penalty,
+    )
+    .is_err()
     {
-        return Err(Status::invalid_argument(
-            "SamplingParams.frequency_penalty and presence_penalty must be in [-2, 2]",
-        ));
+        return Err(crate::cluster::client_errors::Kind::InvalidSampling.status());
     }
     Ok(())
 }
@@ -300,6 +295,9 @@ impl Peer for WorkerService {
         {
             return Err(crate::cluster::client_errors::Kind::PromptTooLong.status());
         }
+        // A malformed request is refused as such before waiting for the
+        // single slot (a busy refusal would read as an outage).
+        let sampling = request_sampling_params(&req)?;
         // The previous generation may still be winding down (a client that
         // hung up is noticed at its next token, after the gateway already
         // released its slot): wait briefly for it before refusing.
@@ -319,7 +317,6 @@ impl Peer for WorkerService {
         let guard = InFlightGuard {
             counter: self.in_flight.clone(),
         };
-        let sampling = request_sampling_params(&req)?;
 
         let engine = self.engine.clone();
         let tokens_generated = self.tokens_generated.clone();

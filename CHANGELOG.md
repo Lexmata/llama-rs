@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A worker stream that ends without a `done` chunk is a gateway failure, not a normal finish with `finish_reason: "length"`.
 - `/v1/messages` refuses `top_p: 0`, as every other path does.
 - `flash_attention_rows` refuses a row count past CUDA's grid limit with its own geometry error.
+- One sampling validator (`sampling::validate_sampling`) for every path; the cluster gateway refuses an invalid request before taking a replica, and the worker before waiting for its slot, with a coded `invalid_sampling` client error (a 400, not a 502).
+- The embedding input length is capped to the model's context inside `EmbeddingExtractor::new`, for the server, `Engine::embed` and RAG ingestion alike.
+- A worker stream that ends without `done` keeps the replica's slot until the worker reports idle.
+- A Choice that a longer choice extends completes outright when no end ids are set (it could not otherwise be produced).
+- The served model name strips only a `.gguf` extension (an extensionless `qwen2.5-7b-instruct` keeps its full name).
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

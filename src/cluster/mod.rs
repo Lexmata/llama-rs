@@ -64,14 +64,17 @@ pub(crate) mod client_errors {
         GrammarDeadEnd,
         /// The prompt could not be tokenized.
         TokenizationFailed,
+        /// A sampling value is out of range (`crate::sampling::validate_sampling`).
+        InvalidSampling,
     }
 
-    const KINDS: [Kind; 5] = [
+    const KINDS: [Kind; 6] = [
         Kind::EmptyPrompt,
         Kind::PromptTooLong,
         Kind::GrammarInvalid,
         Kind::GrammarDeadEnd,
         Kind::TokenizationFailed,
+        Kind::InvalidSampling,
     ];
 
     /// Any other `InvalidArgument` (one without a known code).
@@ -86,6 +89,7 @@ pub(crate) mod client_errors {
                 Kind::GrammarInvalid => "grammar_invalid",
                 Kind::GrammarDeadEnd => "grammar_dead_end",
                 Kind::TokenizationFailed => "tokenization_failed",
+                Kind::InvalidSampling => "invalid_sampling",
             }
         }
 
@@ -101,6 +105,10 @@ pub(crate) mod client_errors {
                     "the grammar admits no next token; generation cannot continue"
                 }
                 Kind::TokenizationFailed => crate::server::PROMPT_NOT_TOKENIZABLE,
+                Kind::InvalidSampling => {
+                    "a sampling value is out of range: temperature must be finite and >= 0, \
+                     top_p in (0, 1], frequency and presence penalties in [-2, 2]"
+                }
             }
         }
 

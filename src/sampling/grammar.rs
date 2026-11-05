@@ -1939,14 +1939,17 @@ impl GrammarSampler {
         match &self.grammar {
             Grammar::None => false,
             Grammar::Json(_) => !self.json_tainted && self.json_state.is_complete(),
-            // Complete -- the decoders stop on their own -- only once no
-            // longer choice can still follow: at "yes" under ["yes",
-            // "yesterday"] the model may end (an end id) or go on.
+            // Complete -- the decoders stop on their own -- once no longer
+            // choice can still follow: at "yes" under ["yes", "yesterday"]
+            // the model may end (an end id) or go on. With no end ids to end
+            // on, the shorter choice completes outright (else it could never
+            // be produced).
             Grammar::Choice(choices) => {
                 self.is_accepting()
-                    && !choices
-                        .iter()
-                        .any(|c| c.len() > self.generated.len() && c.starts_with(&self.generated))
+                    && (self.end_ids.is_empty()
+                        || !choices.iter().any(|c| {
+                            c.len() > self.generated.len() && c.starts_with(&self.generated)
+                        }))
             }
             _ => false,
         }
@@ -2319,6 +2322,14 @@ mod tests {
         assert!(mask[1] && mask[2], "may continue or end");
         ch.record_token("terday");
         assert!(ch.is_complete());
+
+        // With no end ids nothing could end at "yes": it completes there.
+        let mut no_end = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "yesterday".to_string()]),
+            vec!["yes".to_string(), "terday".to_string()],
+        );
+        no_end.record_token("yes");
+        assert!(no_end.is_complete());
     }
 
     /// Logits past the grammar vocabulary (a padded head) are masked, and a

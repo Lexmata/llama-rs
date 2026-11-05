@@ -115,14 +115,27 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         .map_err(|e| -> Box<dyn std::error::Error> { e })
 }
 
-/// The served model's name for a checkpoint path (its file stem, `llama`
-/// when there is none): one rule for startup and the hot-swap alike.
+/// The served model's name for a checkpoint path: its file name less a
+/// `.gguf` extension (any case), `llama` when there is none -- one rule for
+/// startup and the hot-swap alike. Only that extension is stripped: a
+/// dotted version in an extensionless name (`qwen2.5-7b-instruct`) is kept
+/// whole, not cut at its last dot.
 pub(crate) fn model_name_for(model_path: &str) -> String {
-    std::path::Path::new(model_path)
-        .file_stem()
+    let file = std::path::Path::new(model_path)
+        .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("llama")
-        .to_string()
+        .unwrap_or_default();
+    let name = match file.len().checked_sub(".gguf".len()) {
+        Some(cut) if file.is_char_boundary(cut) && file[cut..].eq_ignore_ascii_case(".gguf") => {
+            &file[..cut]
+        }
+        _ => file,
+    };
+    if name.is_empty() {
+        "llama".to_string()
+    } else {
+        name.to_string()
+    }
 }
 
 /// Load `model_path` on this node: the one local loader, shared by startup
@@ -738,4 +751,24 @@ pub(crate) fn select_model_and_backend(
         Arc::new(model),
         Arc::new(crate::backend::cpu::CpuBackend::new()),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a `.gguf` extension is stripped from the served name.
+    #[test]
+    fn model_name_strips_only_a_gguf_extension() {
+        assert_eq!(
+            model_name_for("/m/Qwen2.5-7B.Q4_K_M.gguf"),
+            "Qwen2.5-7B.Q4_K_M"
+        );
+        assert_eq!(
+            model_name_for("/m/qwen2.5-7b-instruct"),
+            "qwen2.5-7b-instruct"
+        );
+        assert_eq!(model_name_for("/m/x.GGUF"), "x");
+        assert_eq!(model_name_for("/"), "llama");
+    }
 }

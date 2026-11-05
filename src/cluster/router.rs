@@ -364,6 +364,21 @@ impl Router {
                 .then(|| crate::engine::JSON_GRAMMAR_SENTINEL.to_string()),
             ..Default::default()
         };
+        // Refused before a replica is taken (the direct paths refuse these
+        // before admission too): the worker would only refuse them after
+        // holding the slot.
+        if crate::sampling::validate_sampling(
+            sampling.temperature,
+            sampling.top_p,
+            sampling.frequency_penalty,
+            sampling.presence_penalty,
+        )
+        .is_err()
+        {
+            return Err(ClusterError::Status(
+                crate::cluster::client_errors::Kind::InvalidSampling.status(),
+            ));
+        }
 
         // Chat-template patterns plus the caller's own stops; the same set the
         // direct server path scans.
@@ -438,21 +453,21 @@ impl Router {
             // One text buffer for the whole reply (cleared each token).
             let mut out = String::new();
             let mut hung_up = false;
-            // Whether the peer's generation is over (it sent `done`, an error
-            // or closed the stream); otherwise the router stopped reading it
-            // early (a stop sequence, an end id, an undecodable token, a hung
-            // up client) and the peer may still be decoding.
+            // Whether the peer's generation is known over (it sent `done`);
+            // otherwise (an error, a stream closed early, or the router
+            // stopped reading: a stop sequence, an end id, an undecodable
+            // token, a hung-up client) the peer may still be decoding.
             let mut peer_finished = false;
             let mut failure: Option<ClusterError> = None;
             loop {
                 let item = match stream.next().await {
                     Some(item) => item,
-                    // The stream ended without a `done` chunk: the worker's
-                    // task is gone (its sender dropped -- a panic or an early
-                    // exit), so the reply is cut off. A failure, never a
-                    // normal finish; the worker is idle, so its slot frees.
+                    // The stream ended without a `done` chunk, so the reply is
+                    // cut off: a failure, never a normal finish. The worker is
+                    // not known to be idle (a transport or graceful shutdown
+                    // can close the stream while its generation runs on), so
+                    // the slot waits for it to report idle.
                     None => {
-                        peer_finished = true;
                         failure = Some(ClusterError::Status(tonic::Status::unavailable(
                             "the peer's stream ended before the generation finished",
                         )));

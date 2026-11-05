@@ -596,12 +596,12 @@ pub async fn messages(
             "temperature: {temperature} is out of range; must be between 0 and 1"
         ));
     }
-    // (0, 1], as on every other path (the OpenAI handlers and a routed
-    // request): a nucleus of mass 0 holds no token.
+    // Beyond this API's own stricter temperature range (0..=1, above), the
+    // one shared rule set every path applies (`top_p` in (0, 1]).
     let top_p = req.top_p.unwrap_or(1.0);
-    if !(top_p > 0.0 && top_p <= 1.0) {
+    if let Err(rule) = crate::sampling::validate_sampling(temperature, top_p, 0.0, 0.0) {
         return invalid(format!(
-            "top_p: {top_p} is out of range; must be greater than 0 and at most 1"
+            "{rule} (top_p: {top_p}, temperature: {temperature})"
         ));
     }
 

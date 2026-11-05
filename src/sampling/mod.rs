@@ -174,6 +174,28 @@ pub fn argmax(values: &[f32]) -> Option<usize> {
 /// [-2, 2]): every request path refuses a value outside it.
 pub const PENALTY_RANGE: std::ops::RangeInclusive<f32> = -2.0..=2.0;
 
+/// The one set of request sampling rules, shared by every path (the OpenAI
+/// and Anthropic handlers, the cluster gateway and its worker): `temperature`
+/// finite and >= 0 (0 = greedy), `top_p` finite and in (0, 1], the frequency
+/// and presence penalties in [`PENALTY_RANGE`]. `Err` names the rule broken.
+pub fn validate_sampling(
+    temperature: f32,
+    top_p: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+) -> Result<(), &'static str> {
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err("temperature must be finite and >= 0");
+    }
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err("top_p must be finite and in (0, 1]");
+    }
+    if !PENALTY_RANGE.contains(&frequency_penalty) || !PENALTY_RANGE.contains(&presence_penalty) {
+        return Err("frequency_penalty and presence_penalty must be in [-2, 2]");
+    }
+    Ok(())
+}
+
 /// A penalized logit, kept finite: a huge penalty (or count) can overflow
 /// the arithmetic to +/-inf or NaN, after the sampler's +inf and all-masked
 /// checks have run, which would turn the softmax into NaN and the draw into a

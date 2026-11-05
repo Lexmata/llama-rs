@@ -93,7 +93,14 @@ pub struct EmbeddingExtractor {
 
 impl EmbeddingExtractor {
     /// Create a new embedding extractor
-    pub fn new(config: EmbeddingConfig, model_config: &ModelConfig) -> Self {
+    /// `config.max_length` is capped to the model's context
+    /// (`model_config.max_seq_len`) for every caller -- the server, the
+    /// engine and RAG ingestion alike -- so an input is truncated to fit and
+    /// never overruns the context's KV cache.
+    pub fn new(mut config: EmbeddingConfig, model_config: &ModelConfig) -> Self {
+        if model_config.max_seq_len > 0 {
+            config.max_length = config.max_length.min(model_config.max_seq_len);
+        }
         Self {
             config,
             hidden_dim: model_config.hidden_size,
@@ -485,6 +492,18 @@ mod tests {
             assert_eq!(ex.truncate_tokens(&tokens).len(), 5);
             assert_eq!(ex.truncate_tokens(&tokens[..3]).len(), 3);
         }
+    }
+
+    /// The input length is capped to the model's context for every caller.
+    #[test]
+    fn max_length_is_capped_to_the_model_context() {
+        let model = crate::model::ModelConfig {
+            max_seq_len: 4,
+            ..Default::default()
+        };
+        let ex = EmbeddingExtractor::new(EmbeddingConfig::default(), &model);
+        let tokens: Vec<u32> = (0..12).collect();
+        assert_eq!(ex.truncate_tokens(&tokens).len(), 4);
     }
 
     #[test]
