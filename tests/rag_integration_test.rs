@@ -18,8 +18,11 @@ use serde_json::json;
 
 /// Connection string for the test database.
 /// Falls back to a local pgvector Docker container if not set.
+/// `RAG_TEST_DATABASE_URL`, or `TEST_DATABASE_URL` (the name AGENTS.md's
+/// setup uses).
 fn test_db_url() -> String {
     std::env::var("RAG_TEST_DATABASE_URL")
+        .or_else(|_| std::env::var("TEST_DATABASE_URL"))
         .unwrap_or_else(|_| "postgres://postgres:testpass@localhost:5434/ragtest".to_string())
 }
 
@@ -1319,4 +1322,46 @@ async fn test_concurrent_ensure_table_both_succeed() {
 
     drop_table_direct(table).await;
     drop_table_direct(other).await;
+}
+
+/// While another session holds a table's index-build lock (a replica
+/// building it), `ensure_indexes` leaves the work alone -- never dropping an
+/// index under construction -- and builds once the lock is free.
+#[tokio::test]
+async fn test_index_build_defers_to_the_lock_holder() {
+    let table = "test_index_lock";
+    drop_table_direct(table).await;
+    let mut config = test_config(table);
+    config.embeddings.index_type = "ivfflat".to_string();
+    config.embeddings.ivfflat_lists = 1;
+    let store = RagStore::connect(config).await.expect("connect");
+    assert!(store.ensure_table().await.expect("ensure"));
+    for seed in 0..10 {
+        store
+            .insert(make_doc("row", seed, None))
+            .await
+            .expect("insert");
+    }
+
+    let (holder, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect holder");
+    tokio::spawn(connection);
+    let key = format!("llama-rs index build: {table}");
+    holder
+        .query_one("SELECT pg_advisory_lock(hashtext($1))", &[&key])
+        .await
+        .expect("take the lock");
+    assert!(
+        !store.ensure_indexes().await.expect("deferred"),
+        "the lock holder builds, not this session"
+    );
+    assert!(!relation_exists(&format!("{table}_embedding_idx")).await);
+    holder
+        .query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&key])
+        .await
+        .expect("release");
+    assert!(store.ensure_indexes().await.expect("build"));
+    assert!(relation_exists(&format!("{table}_embedding_idx")).await);
+    drop_table_direct(table).await;
 }

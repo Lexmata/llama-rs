@@ -724,11 +724,7 @@ impl RagStore {
     /// - The vector index type (HNSW or IVFFlat) is determined by
     ///   [`IndexType`](super::IndexType) from the config.
     pub async fn create_table(&self) -> RagResult<()> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let create_table = self.create_table_sql(true);
 
@@ -838,10 +834,53 @@ impl RagStore {
         if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
             return Ok(true);
         }
+        // One builder per table across every session (replicas, the CLI):
+        // a session-level advisory lock keyed by the table. Whoever does not
+        // get it leaves the work to the holder -- so an index another
+        // session is still building CONCURRENTLY (also `indisvalid = false`)
+        // is never mistaken for a failed one and dropped under it.
+        let lock_key = format!("llama-rs index build: {table}");
+        let locked: bool = client
+            .query_one("SELECT pg_try_advisory_lock(hashtext($1))", &[&lock_key])
+            .await
+            .map_err(q)?
+            .get(0);
+        if !locked {
+            return Ok(false);
+        }
+        // A build may take longer than the pool's statement timeout (a large
+        // table): it runs without one, and the pooled connection gets its
+        // timeout and the lock back whatever happens.
+        let built = async {
+            client
+                .batch_execute("SET statement_timeout = 0")
+                .await
+                .map_err(q)?;
+            self.build_missing_indexes(&client).await
+        }
+        .await;
+        let restored = client
+            .batch_execute("RESET statement_timeout")
+            .await
+            .map_err(q);
+        let _ = client
+            .query_one("SELECT pg_advisory_unlock(hashtext($1))", &[&lock_key])
+            .await;
+        let complete = built?;
+        restored?;
+        Ok(complete)
+    }
+
+    /// The body of [`Self::ensure_indexes`], under its lock: each missing
+    /// index built (an IVFFlat one only with rows enough), each invalid one
+    /// -- left by a failed concurrent build, since the lock rules out one in
+    /// progress -- dropped and rebuilt. Returns whether all now exist.
+    async fn build_missing_indexes(&self, client: &deadpool_postgres::Object) -> RagResult<bool> {
+        let table = self.config.table_name();
+        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
         let mut complete = true;
         for index in self.index_statements(true) {
-            // `None`: missing; `Some(false)`: left invalid by a failed
-            // concurrent build.
+            // `None`: missing; `Some(false)`: left invalid.
             let valid: Option<bool> = client
                 .query_opt(
                     "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
@@ -945,11 +984,7 @@ impl RagStore {
     /// This is useful after a large bulk insert where you want to drop
     /// and rebuild the index for optimal search performance.
     pub async fn create_index(&self) -> RagResult<()> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
         self.create_index_inner(&client).await
     }
 
@@ -977,11 +1012,7 @@ impl RagStore {
     /// Higher values yield more accurate results at the cost of latency.
     /// This is a session-level setting and does not persist across connections.
     pub async fn set_hnsw_ef_search(&self, ef_search: u16) -> RagResult<()> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let query = format!("SET hnsw.ef_search = {}", ef_search);
         client
@@ -1001,11 +1032,7 @@ impl RagStore {
             });
         }
 
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let embedding = Vector::from(doc.embedding);
 
@@ -1035,11 +1062,7 @@ impl RagStore {
             });
         }
 
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let embedding = Vector::from(doc.embedding);
 
@@ -1100,11 +1123,7 @@ impl RagStore {
         const BATCH_SIZE: usize = 100;
 
         for chunk in docs.chunks(BATCH_SIZE) {
-            let mut client = self
-                .pool
-                .get()
-                .await
-                .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+            let mut client = self.client().await?;
 
             let tx = client
                 .transaction()
@@ -1184,11 +1203,7 @@ impl RagStore {
             });
         }
 
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let embedding = Vector::from(query_embedding.to_vec());
         let limit = limit.unwrap_or(self.config.max_results()) as i64;
@@ -1265,11 +1280,7 @@ impl RagStore {
         limit: usize,
         filter: Option<MetadataFilter>,
     ) -> RagResult<Vec<(i64, f32)>> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let lang = self.config.text_search_language();
 
@@ -1367,11 +1378,7 @@ impl RagStore {
             .collect();
 
         if !missing_ids.is_empty() {
-            let client = self
-                .pool
-                .get()
-                .await
-                .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+            let client = self.client().await?;
 
             // Fetch missing docs by ID
             let placeholders: Vec<String> =
@@ -1420,11 +1427,7 @@ impl RagStore {
 
     /// Count documents matching a filter
     pub async fn count_with_filter(&self, filter: Option<MetadataFilter>) -> RagResult<i64> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let (filter_clause, filter_params) = if let Some(f) = filter {
             let (sql, params) = f.to_sql(0)?;
@@ -1456,11 +1459,7 @@ impl RagStore {
 
     /// Delete documents matching a filter
     pub async fn delete_with_filter(&self, filter: MetadataFilter) -> RagResult<u64> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let (filter_sql, filter_params) = filter.to_sql(0)?;
 
@@ -1491,11 +1490,7 @@ impl RagStore {
         field: &str,
         limit: Option<usize>,
     ) -> RagResult<Vec<String>> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let limit = limit.unwrap_or(100) as i64;
 
@@ -1523,11 +1518,7 @@ impl RagStore {
 
     /// Get a document by ID
     pub async fn get(&self, id: i64) -> RagResult<Option<Document>> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let query = format!(
             "SELECT id, content, metadata FROM {} WHERE id = $1",
@@ -1549,11 +1540,7 @@ impl RagStore {
 
     /// Delete a document by ID
     pub async fn delete(&self, id: i64) -> RagResult<bool> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let query = format!("DELETE FROM {} WHERE id = $1", self.config.table_name());
         let affected = client
@@ -1566,11 +1553,7 @@ impl RagStore {
 
     /// Count total documents
     pub async fn count(&self) -> RagResult<i64> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let query = format!("SELECT COUNT(*) FROM {}", self.config.table_name());
         let row = client
@@ -1583,11 +1566,7 @@ impl RagStore {
 
     /// Clear all documents from the table
     pub async fn clear(&self) -> RagResult<u64> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         let query = format!("DELETE FROM {}", self.config.table_name());
         let affected = client
@@ -1605,11 +1584,7 @@ impl RagStore {
 
     /// Verify the database connection is alive by executing `SELECT 1`.
     pub async fn health_check(&self) -> RagResult<()> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
 
         client
             .query_one("SELECT 1", &[])

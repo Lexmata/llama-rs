@@ -14,6 +14,32 @@ use std::path::Path;
 /// namespace: an id must not reproduce another one's.
 const RELATION_SUFFIXES: [&str; 4] = ["_id_seq", "_pkey", "_embedding_idx", "_content_tsv_idx"];
 
+/// The dotted path of a nested table (or an array of tables) that holds a
+/// `knowledge_bases` key, at any depth below the top level, if one does.
+fn misplaced_knowledge_bases(table: &toml::value::Table, prefix: &str) -> Option<String> {
+    for (name, value) in table {
+        let path = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}.{name}")
+        };
+        let nested: Vec<&toml::value::Table> = match value {
+            toml::Value::Table(t) => vec![t],
+            toml::Value::Array(items) => items.iter().filter_map(toml::Value::as_table).collect(),
+            _ => Vec::new(),
+        };
+        for t in nested {
+            if t.contains_key("knowledge_bases") {
+                return Some(path);
+            }
+            if let Some(deeper) = misplaced_knowledge_bases(t, &path) {
+                return Some(deeper);
+            }
+        }
+    }
+    None
+}
+
 /// The knowledge base a server serves when its config declares none.
 pub const DEFAULT_KNOWLEDGE_BASE: &str = "default";
 
@@ -381,14 +407,10 @@ impl RagConfig {
         // without a word -- leaving only `default` served. Refused instead.
         let raw: toml::Value = toml::from_str(&content)
             .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
-        if let Some(section) = raw.as_table().and_then(|top| {
-            top.iter()
-                .find(|(_, v)| {
-                    v.as_table()
-                        .is_some_and(|t| t.contains_key("knowledge_bases"))
-                })
-                .map(|(name, _)| name.clone())
-        }) {
+        if let Some(section) = raw
+            .as_table()
+            .and_then(|top| misplaced_knowledge_bases(top, ""))
+        {
             return Err(super::RagError::ConfigError(format!(
                 "knowledge_bases is under [{section}]; it must be a top-level key, \
                  before any [section] header"
@@ -403,6 +425,7 @@ impl RagConfig {
     /// the CLI and the server reach the same table for the same id, and an
     /// undeclared id is refused rather than given a table of its own.
     pub fn declared_knowledge_base(&self, id: &str) -> Result<Self, super::RagError> {
+        self.validate_knowledge_bases()?;
         let ids = self.knowledge_base_ids();
         if ids.iter().any(|known| known == id) {
             Ok(self.for_knowledge_base(id))
@@ -441,8 +464,9 @@ impl RagConfig {
     pub fn validate_knowledge_bases(&self) -> Result<(), super::RagError> {
         let mut seen = std::collections::HashSet::new();
         // The final id list: the implicit `default` too (its table name must
-        // fit as well).
-        for id in &self.knowledge_base_ids() {
+        // fit as well), built once.
+        let ids = self.knowledge_base_ids();
+        for id in &ids {
             if id.is_empty()
                 || !id
                     .bytes()
@@ -476,7 +500,7 @@ impl RagConfig {
             }
             for suffix in RELATION_SUFFIXES {
                 if let Some(base) = id.strip_suffix(suffix)
-                    && self.knowledge_base_ids().iter().any(|other| other == base)
+                    && ids.iter().any(|other| other == base)
                 {
                     return Err(super::RagError::ConfigError(format!(
                         "knowledge base id {id:?} names a relation of knowledge base {base:?}'s \
@@ -629,11 +653,12 @@ impl RagConfig {
             }
         }
 
-        // Override with environment variables
+        // Override with environment variables. Knowledge-base ids are not
+        // validated here -- the low-level raw-table tools load this too and
+        // never touch them -- but by every knowledge-base user, on its final
+        // settings: `load_explicit`, `declared_knowledge_base` and the
+        // server's registry.
         config.apply_env()?;
-        // Re-checked on the final settings: an environment override of the
-        // base table name can make a declared id's table name too long.
-        config.validate_knowledge_bases()?;
 
         Ok(config)
     }
@@ -951,7 +976,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rag.toml");
         std::fs::write(&path, "knowledge_bases = [\"ok\", \"Not-OK\"]\n").unwrap();
-        assert!(RagConfig::load(Some(&path)).is_err());
+        assert!(RagConfig::load_explicit(&path).is_err());
+        assert!(
+            RagConfig::load(Some(&path)).is_ok(),
+            "the raw-table tools' load does not judge knowledge bases"
+        );
         // Written under a section header, it is refused, not dropped.
         std::fs::write(
             &path,
@@ -960,6 +989,11 @@ mod tests {
         .unwrap();
         let err = RagConfig::load(Some(&path)).unwrap_err().to_string();
         assert!(err.contains("top-level"), "{err}");
+        // At any depth, and in an array of tables, too.
+        std::fs::write(&path, "[database.extra]\nknowledge_bases = [\"hr\"]\n").unwrap();
+        assert!(RagConfig::load(Some(&path)).is_err());
+        std::fs::write(&path, "[[x]]\nknowledge_bases = [\"hr\"]\n").unwrap();
+        assert!(RagConfig::load(Some(&path)).is_err());
         std::fs::write(&path, "knowledge_bases = [\"hr\"]\n").unwrap();
         let config = RagConfig::load(Some(&path)).unwrap();
         assert_eq!(config.knowledge_bases, vec!["hr".to_string()]);

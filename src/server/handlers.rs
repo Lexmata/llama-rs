@@ -2313,6 +2313,8 @@ struct KbEntry {
     config: crate::rag::KnowledgeBaseConfig,
     store: tokio::sync::OnceCell<crate::rag::RagStore>,
     indexing: Arc<std::sync::atomic::AtomicBool>,
+    /// Asks the running index build to look once more.
+    rerun: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(feature = "rag")]
@@ -2343,6 +2345,7 @@ impl RagState {
                     config,
                     store: tokio::sync::OnceCell::new(),
                     indexing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    rerun: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 };
                 (id, entry)
             })
@@ -2426,34 +2429,46 @@ impl RagState {
             .cloned()
     }
 
-    /// After an ingest that wrote rows: build any index missing on a table
-    /// the server created (an IVFFlat one once it has rows enough, or one
-    /// whose build failed before) -- decided from the database, so it holds
-    /// across restarts and replicas; an operator's own table is untouched.
-    /// In the background (the ingest's reply never waits on a build, and
-    /// the build is concurrent, so inserts continue), one build at a time
-    /// per knowledge base.
+    /// After an ingest that wrote rows (and at startup): build any index
+    /// missing on a table the server created (an IVFFlat one once it has
+    /// rows enough, or one whose build failed before) -- decided from the
+    /// database, so it holds across restarts and replicas; an operator's own
+    /// table is untouched. In the background (a reply never waits on a
+    /// build, and the build is concurrent, so inserts continue), one build
+    /// at a time per knowledge base: a call while one runs asks it to run
+    /// once more after (an ingest that crossed the IVFFlat row threshold
+    /// mid-build is never lost).
     fn after_ingest(&self, kb_id: &str, store: &crate::rag::RagStore) {
+        use std::sync::atomic::Ordering;
         let Some(entry) = self.entries.get(kb_id) else {
             return;
         };
-        if entry
-            .indexing
-            .swap(true, std::sync::atomic::Ordering::AcqRel)
-        {
-            return; // one already running
+        entry.rerun.store(true, Ordering::Release);
+        if entry.indexing.swap(true, Ordering::AcqRel) {
+            return; // the running build will look again
         }
-        let indexing = Arc::clone(&entry.indexing);
+        /// Clears the busy flag however the task ends (a panic included),
+        /// so a knowledge base never stops building indexes for good.
+        struct Busy(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let busy = Busy(Arc::clone(&entry.indexing));
+        let rerun = Arc::clone(&entry.rerun);
         let store = store.clone();
         let kb_id = kb_id.to_string();
         tokio::spawn(async move {
-            if let Err(e) = store.ensure_indexes().await {
-                tracing::warn!(
-                    knowledge_base = %kb_id,
-                    "building the knowledge base's indexes failed (retried after the next ingest): {e}"
-                );
+            let _busy = busy;
+            while rerun.swap(false, Ordering::AcqRel) {
+                if let Err(e) = store.ensure_indexes().await {
+                    tracing::warn!(
+                        knowledge_base = %kb_id,
+                        "building the knowledge base's indexes failed (retried after the next ingest): {e}"
+                    );
+                }
             }
-            indexing.store(false, std::sync::atomic::Ordering::Release);
         });
     }
 
@@ -2464,11 +2479,16 @@ impl RagState {
     pub async fn ensure_tables(&self) {
         for (id, entry) in &self.entries {
             match self.entry_store(entry).await {
-                Ok(_) => tracing::info!(
-                    knowledge_base = %id,
-                    table = entry.config.storage.table_name(),
-                    "RAG knowledge base ready"
-                ),
+                // Indexes too: a build that crashed mid-way, or a threshold
+                // crossed before a restart, is repaired at startup.
+                Ok(store) => {
+                    self.after_ingest(id, &store);
+                    tracing::info!(
+                        knowledge_base = %id,
+                        table = entry.config.storage.table_name(),
+                        "RAG knowledge base ready"
+                    );
+                }
                 Err(e) => {
                     tracing::warn!(knowledge_base = %id, "RAG knowledge base not ready yet: {e}");
                 }
@@ -3694,14 +3714,17 @@ pub(in crate::server) mod tests {
         assert_eq!(only, ["embeddings_default"]);
     }
 
-    /// Against a real store (when `RAG_TEST_DATABASE_URL` names one; skipped
+    /// Against a real store (when `RAG_TEST_DATABASE_URL` or
+    /// `TEST_DATABASE_URL` names one; skipped
     /// otherwise): startup creates each declared knowledge base's table
     /// through the one shared pool, and a document in one is never counted
     /// in another.
     #[cfg(feature = "rag")]
     #[tokio::test]
     async fn rag_state_against_a_store_keeps_knowledge_bases_apart() {
-        let Ok(url) = std::env::var("RAG_TEST_DATABASE_URL") else {
+        let Ok(url) =
+            std::env::var("RAG_TEST_DATABASE_URL").or_else(|_| std::env::var("TEST_DATABASE_URL"))
+        else {
             return;
         };
         let mut config = crate::rag::RagConfig::new(url);

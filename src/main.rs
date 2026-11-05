@@ -2582,6 +2582,13 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
                 println!("Ingesting from: {}", path);
                 let result = kb.ingest(source).await?;
+                // As the server does after an ingest: build any index the
+                // table still lacks (an IVFFlat one once it has rows enough).
+                if result.chunks_created > 0
+                    && let Err(e) = kb.ensure_indexes().await
+                {
+                    eprintln!("Warning: building the vector index failed: {e}");
+                }
 
                 println!("\nIngestion complete:");
                 println!("  Documents processed: {}", result.documents_processed);
