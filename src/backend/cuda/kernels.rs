@@ -2016,21 +2016,23 @@ __global__ void flash_attention_cached(
 // Row r's query sits at position first_kv_len - 1 + r and attends cache
 // positions 0..first_kv_len + r (its own K/V must already be in the cache).
 // Dispatch: grid(num_heads, n_rows), block(32 * n_warps), dynamic shared
-// memory n_warps * (head_dim + 2) floats. Each warp takes every n_warps-th
+// memory n_warps * (v_dim + 2) floats. Each warp takes every n_warps-th
 // position with a lane-split dot product and its own online softmax; the
-// warps' partial results are merged at the end. head_dim <= 32 * FA_ROWS_MAX_PER_LANE.
-// q: [n_rows, num_heads * head_dim], out: [n_rows, num_heads * head_dim],
-// k_cache, v_cache: [num_kv_heads, max_seq_len, head_dim].
+// warps' partial results are merged at the end. head_dim (the key width)
+// and v_dim (the value width) are each <= 32 * FA_ROWS_MAX_PER_LANE.
+// q: [n_rows, num_heads * head_dim], out: [n_rows, num_heads * v_dim],
+// k_cache: [num_kv_heads, max_seq_len, head_dim],
+// v_cache: [num_kv_heads, max_seq_len, v_dim].
 #define FA_ROWS_MAX_PER_LANE 16
 __global__ void flash_attention_rows(
     const float* q, const float* k_cache, const float* v_cache, float* out,
-    int num_heads, int num_kv_heads, int head_dim, int max_seq_len,
+    int num_heads, int num_kv_heads, int head_dim, int v_dim, int max_seq_len,
     int first_kv_len, float scale
 ) {
     extern __shared__ float smem[];
     int n_warps = blockDim.x / 32;
-    float* w_acc = smem;                        // [n_warps * head_dim]
-    float* w_max = smem + n_warps * head_dim;   // [n_warps]
+    float* w_acc = smem;                        // [n_warps * v_dim]
+    float* w_max = smem + n_warps * v_dim;      // [n_warps]
     float* w_sum = w_max + n_warps;             // [n_warps]
 
     int head = blockIdx.x;
@@ -2040,10 +2042,11 @@ __global__ void flash_attention_rows(
     int kv_len = first_kv_len + row;
     int kv_head = head / (num_heads / num_kv_heads);
     int per_lane = (head_dim + 31) / 32;
+    int per_lane_v = (v_dim + 31) / 32;
 
     const float* qh = q + ((size_t)row * num_heads + head) * head_dim;
     const float* kb = k_cache + (size_t)kv_head * max_seq_len * head_dim;
-    const float* vb = v_cache + (size_t)kv_head * max_seq_len * head_dim;
+    const float* vb = v_cache + (size_t)kv_head * max_seq_len * v_dim;
 
     float qr[FA_ROWS_MAX_PER_LANE];
     float acc[FA_ROWS_MAX_PER_LANE];
@@ -2074,11 +2077,11 @@ __global__ void flash_attention_rows(
         float corr = expf(m - m_new);
         float p = expf(score - m_new);
         l = l * corr + p;
-        const float* vr = vb + (size_t)pos * head_dim;
+        const float* vr = vb + (size_t)pos * v_dim;
         #pragma unroll
         for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
             int d = lane + 32 * j;
-            if (j < per_lane && d < head_dim) {
+            if (j < per_lane_v && d < v_dim) {
                 acc[j] = acc[j] * corr + p * vr[d];
             }
         }
@@ -2088,8 +2091,8 @@ __global__ void flash_attention_rows(
     #pragma unroll
     for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
         int d = lane + 32 * j;
-        if (j < per_lane && d < head_dim) {
-            w_acc[warp * head_dim + d] = acc[j];
+        if (j < per_lane_v && d < v_dim) {
+            w_acc[warp * v_dim + d] = acc[j];
         }
     }
     if (lane == 0) {
@@ -2102,15 +2105,15 @@ __global__ void flash_attention_rows(
     for (int w = 0; w < n_warps; w++) {
         gmax = fmaxf(gmax, w_max[w]);
     }
-    float* o = out + ((size_t)row * num_heads + head) * head_dim;
-    for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float* o = out + ((size_t)row * num_heads + head) * v_dim;
+    for (int d = threadIdx.x; d < v_dim; d += blockDim.x) {
         float total = 0.0f;
         float val = 0.0f;
         for (int w = 0; w < n_warps; w++) {
             if (w_sum[w] > 0.0f) {
                 float c = expf(w_max[w] - gmax);
                 total += w_sum[w] * c;
-                val += w_acc[w * head_dim + d] * c;
+                val += w_acc[w * v_dim + d] * c;
             }
         }
         o[d] = (total > 0.0f) ? val / total : 0.0f;
@@ -4554,9 +4557,11 @@ impl CudaKernels {
 
     /// Causal attention for `n_rows` query rows at consecutive positions:
     /// row `r` attends cache positions `0..first_kv_len + r` (its own K/V
-    /// already written). `q` and `out` are `[n_rows, num_heads * head_dim]`;
-    /// the caches are `[num_kv_heads, max_seq_len, head_dim]`. One block per
-    /// (head, row).
+    /// already written). `q` is `[n_rows, num_heads * head_dim]` and `out`
+    /// `[n_rows, num_heads * v_dim]`; the K cache is `[num_kv_heads,
+    /// max_seq_len, head_dim]` and the V cache `[num_kv_heads, max_seq_len,
+    /// v_dim]` (a key width different from the value width is served). One
+    /// block per (head, row).
     #[allow(clippy::too_many_arguments)]
     pub fn flash_attention_rows(
         &self,
@@ -4568,6 +4573,7 @@ impl CudaKernels {
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
+        v_dim: usize,
         max_seq_len: usize,
         first_kv_len: usize,
         n_rows: usize,
@@ -4575,6 +4581,8 @@ impl CudaKernels {
     ) -> BackendResult<()> {
         if head_dim == 0
             || head_dim > FLASH_ROWS_MAX_HEAD_DIM
+            || v_dim == 0
+            || v_dim > FLASH_ROWS_MAX_HEAD_DIM
             || num_kv_heads == 0
             || !num_heads.is_multiple_of(num_kv_heads)
             || first_kv_len == 0
@@ -4583,16 +4591,15 @@ impl CudaKernels {
         {
             return Err(BackendError::OperationFailed(format!(
                 "flash_attention_rows: bad geometry (heads {num_heads}, kv heads {num_kv_heads}, \
-                 head_dim {head_dim} (max {FLASH_ROWS_MAX_HEAD_DIM}), first kv_len {first_kv_len}, \
-                 rows {n_rows}, max_seq_len {max_seq_len})"
+                 head_dim {head_dim} / v_dim {v_dim} (max {FLASH_ROWS_MAX_HEAD_DIM}), \
+                 first kv_len {first_kv_len}, rows {n_rows}, max_seq_len {max_seq_len})"
             )));
         }
         let q_len = n_rows * num_heads * head_dim;
-        let cache_len = num_kv_heads * max_seq_len * head_dim;
-        if q.len() < q_len
-            || out.len() < q_len
-            || k_cache.len() < cache_len
-            || v_cache.len() < cache_len
+        let out_len = n_rows * num_heads * v_dim;
+        let k_len = num_kv_heads * max_seq_len * head_dim;
+        let v_len = num_kv_heads * max_seq_len * v_dim;
+        if q.len() < q_len || out.len() < out_len || k_cache.len() < k_len || v_cache.len() < v_len
         {
             return Err(BackendError::OperationFailed(format!(
                 "flash_attention_rows: short buffer (q {}, out {}, k {}, v {}; need {} / {} / {} / {})",
@@ -4601,12 +4608,12 @@ impl CudaKernels {
                 k_cache.len(),
                 v_cache.len(),
                 q_len,
-                q_len,
-                cache_len,
-                cache_len
+                out_len,
+                k_len,
+                v_len
             )));
         }
-        let shared = FLASH_ROWS_WARPS * (head_dim + 2) * std::mem::size_of::<f32>();
+        let shared = FLASH_ROWS_WARPS * (v_dim + 2) * std::mem::size_of::<f32>();
         crate::launch_kernel!(
             stream,
             self.flash_attention_rows,
@@ -4622,6 +4629,7 @@ impl CudaKernels {
             &(num_heads as i32),
             &(num_kv_heads as i32),
             &(head_dim as i32),
+            &(v_dim as i32),
             &(max_seq_len as i32),
             &(first_kv_len as i32),
             &scale
@@ -5137,13 +5145,14 @@ mod tests {
         num_heads: usize,
         num_kv_heads: usize,
         head_dim: usize,
+        v_dim: usize,
         max_seq_len: usize,
         first_kv_len: usize,
         n_rows: usize,
         scale: f32,
     ) -> Vec<f32> {
         let group = num_heads / num_kv_heads;
-        let mut out = vec![0.0f32; n_rows * num_heads * head_dim];
+        let mut out = vec![0.0f32; n_rows * num_heads * v_dim];
         for r in 0..n_rows {
             let kv_len = first_kv_len + r;
             for h in 0..num_heads {
@@ -5158,9 +5167,9 @@ mod tests {
                 let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 let w: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
                 let l: f32 = w.iter().sum();
-                let o = &mut out[(r * num_heads + h) * head_dim..][..head_dim];
+                let o = &mut out[(r * num_heads + h) * v_dim..][..v_dim];
                 for (p, wp) in w.iter().enumerate() {
-                    let vr = &v_cache[(kvh * max_seq_len + p) * head_dim..][..head_dim];
+                    let vr = &v_cache[(kvh * max_seq_len + p) * v_dim..][..v_dim];
                     for (od, vd) in o.iter_mut().zip(vr) {
                         *od += wp / l * vd;
                     }
@@ -5171,22 +5180,24 @@ mod tests {
     }
 
     /// `flash_attention_rows` (one block per head and query row) against
-    /// the host reference, at a head size that is not a multiple of 32 and
-    /// at the Qwen3.5 head size; plus its geometry guards.
+    /// the host reference, at a head size that is not a multiple of 32, at
+    /// the Qwen3.5 head size and with a value width unlike the key width;
+    /// plus its geometry guards.
     #[test]
     fn device_flash_attention_rows_matches_host() {
         let Some((_ctx, stream, kernels)) = cuda_or_skip("flash_attention_rows parity") else {
             return;
         };
-        for &(num_heads, num_kv_heads, head_dim, first_kv_len, n_rows) in &[
-            (4usize, 2usize, 72usize, 20usize, 5usize),
-            (16, 4, 256, 1, 16),
+        for &(num_heads, num_kv_heads, head_dim, v_dim, first_kv_len, n_rows) in &[
+            (4usize, 2usize, 72usize, 72usize, 20usize, 5usize),
+            (16, 4, 256, 256, 1, 16),
+            (4, 2, 96, 40, 7, 6),
         ] {
             let max_seq_len = 48usize;
             let scale = 1.0 / (head_dim as f32).sqrt();
             let q = rnd(n_rows * num_heads * head_dim, 41);
             let k_cache = rnd(num_kv_heads * max_seq_len * head_dim, 42);
-            let v_cache = rnd(num_kv_heads * max_seq_len * head_dim, 43);
+            let v_cache = rnd(num_kv_heads * max_seq_len * v_dim, 43);
             let want = host_attention_rows(
                 &q,
                 &k_cache,
@@ -5194,6 +5205,7 @@ mod tests {
                 num_heads,
                 num_kv_heads,
                 head_dim,
+                v_dim,
                 max_seq_len,
                 first_kv_len,
                 n_rows,
@@ -5213,6 +5225,7 @@ mod tests {
                     num_heads,
                     num_kv_heads,
                     head_dim,
+                    v_dim,
                     max_seq_len,
                     first_kv_len,
                     n_rows,
@@ -5221,7 +5234,7 @@ mod tests {
                 .expect("flash_attention_rows");
             let got = dtoh(&stream, &d_out.slice(..));
             let d = max_diff(&got, &want);
-            assert!(d < 1e-5, "head_dim {head_dim}: max diff {d}");
+            assert!(d < 1e-5, "head_dim {head_dim} v_dim {v_dim}: max diff {d}");
         }
 
         let d_q = alloc(&stream, 4 * 600);
@@ -5237,6 +5250,7 @@ mod tests {
                     &mut d_out.slice_mut(..),
                     nh,
                     nkv,
+                    hd,
                     hd,
                     1,
                     first,

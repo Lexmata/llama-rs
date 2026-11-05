@@ -1600,13 +1600,12 @@ impl GrammarSampler {
             Grammar::Gbnf(g) => g.token_viable(text) && (!need_more || g.can_continue_after(text)),
             Grammar::Choice(choices) => {
                 let would_be = format!("{}{}", self.generated, text);
-                choices.iter().any(|c| {
-                    if need_more {
-                        c.len() > would_be.len() && c.starts_with(&would_be)
-                    } else {
-                        c.starts_with(&would_be) || would_be.starts_with(c.as_str())
-                    }
-                })
+                // The output must stay a prefix of some choice: a token
+                // overshooting one ("yesterday" past "yes") matches nothing
+                // and could never complete.
+                choices
+                    .iter()
+                    .any(|c| c.starts_with(&would_be) && (!need_more || c.len() > would_be.len()))
             }
         }
     }
@@ -1803,10 +1802,9 @@ impl GrammarSampler {
         for (i, token) in self.vocab.iter().enumerate() {
             let would_be = format!("{}{}", self.generated, token);
 
-            // Check if this could lead to any choice
-            let could_match = choices
-                .iter()
-                .any(|choice| choice.starts_with(&would_be) || would_be.starts_with(choice));
+            // Only a prefix of some choice (a token overshooting a choice
+            // matches nothing and could never complete).
+            let could_match = choices.iter().any(|choice| choice.starts_with(&would_be));
 
             mask[i] = could_match;
         }
@@ -2265,6 +2263,28 @@ mod tests {
         let mask = js.get_token_mask();
         assert!(!mask[1], "inside the string the end id is blocked");
         assert!(mask[2]);
+    }
+
+    /// A token overshooting a choice ("yesterday" past "yes") is never
+    /// admissible: the output must stay a prefix of some choice, so it can
+    /// complete and the end ids open there.
+    #[test]
+    fn choice_refuses_a_token_that_overshoots_a_choice() {
+        let vocab = vec![
+            "yesterday".to_string(),
+            "yes".to_string(),
+            "</s>".to_string(),
+        ];
+        let mut ch = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "no".to_string()]),
+            vocab,
+        )
+        .with_end_ids([2]);
+        let mask = ch.get_token_mask();
+        assert!(!mask[0], "an overshooting token matches no choice");
+        assert!(mask[1]);
+        ch.record_token("yes");
+        assert!(ch.is_complete());
     }
 
     /// Logits past the grammar vocabulary (a padded head) are masked, and a

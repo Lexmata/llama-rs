@@ -115,6 +115,16 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         .map_err(|e| -> Box<dyn std::error::Error> { e })
 }
 
+/// The served model's name for a checkpoint path (its file stem, `llama`
+/// when there is none): one rule for startup and the hot-swap alike.
+pub(crate) fn model_name_for(model_path: &str) -> String {
+    std::path::Path::new(model_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("llama")
+        .to_string()
+}
+
 /// Load `model_path` on this node: the one local loader, shared by startup
 /// and the hot-swap (`reload_model_from_path`), so a swapped-in model gets
 /// the same `max_context_len` clamp (0 = the model's own), the qwen4exp
@@ -290,11 +300,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         None => load_local_model(config)?,
     };
 
-    let model_name = std::path::Path::new(&config.model_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("llama")
-        .to_string();
+    let model_name = model_name_for(&config.model_path);
 
     // `config.max_concurrent`/`max_queue_depth` arrive already resolved --
     // `resolve_max_concurrent`/`resolve_max_queue_depth` in `crate::config`
@@ -356,6 +362,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         backend: RwLock::new(loaded.backend),
         use_gpu: config.use_gpu,
         max_context_len: config.max_context_len,
+        reload_lock: tokio::sync::Mutex::new(()),
         distributed_cluster: config.distributed.as_ref().map(|d| d.cluster_path.clone()),
         inference_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         request_queue: RequestQueue::new(max_queue_depth, max_concurrent),

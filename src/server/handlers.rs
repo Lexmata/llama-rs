@@ -86,6 +86,8 @@ pub struct AppState {
     /// The server's `--max-context-len` (0 = each model's own context):
     /// kept so a hot-swapped model is clamped exactly as the first load was.
     pub max_context_len: usize,
+    /// Serializes model hot-swaps (see `reload_model_from_path`).
+    pub reload_lock: tokio::sync::Mutex<()>,
     /// The cluster TOML this server was started with, when its model runs
     /// across gRPC shards. `None` for a locally loaded model.
     ///
@@ -137,11 +139,11 @@ impl SequenceGuard {
 
     /// End this sequence and start a new one in the same context: the
     /// model's out-of-context state (a distributed model's shard KV) is
-    /// released and the context takes a new sequence id, so one allocation
-    /// of the context (and its KV cache) serves several independent
-    /// sequences in turn. The caller's next pass resets the context's own
-    /// state (`EmbeddingExtractor::embed_tokens` always starts from
-    /// position 0), so it is not reset twice here.
+    /// released, the context reset (position 0, empty KV and recurrent
+    /// state) and given a new sequence id, so one allocation of the context
+    /// serves several independent sequences in turn. Self-contained: the
+    /// guard never relies on a caller resetting the context (the reset is
+    /// cheap, and an embedding pass resetting again is harmless).
     fn restart(&mut self) {
         if let Err(e) = self.model.release_sequence(&self.ctx) {
             tracing::warn!(
@@ -149,6 +151,7 @@ impl SequenceGuard {
                 "releasing the sequence failed: {e}"
             );
         }
+        self.ctx.reset();
         self.ctx.sequence_id = crate::model::next_sequence_id();
     }
 }
@@ -508,9 +511,12 @@ pub async fn embeddings(
         Err(r) => return r,
     };
 
-    let texts = match request.input {
-        EmbeddingInput::Single(ref s) => vec![s.as_str()],
-        EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
+    // Taken by value: the strings move into the blocking work, never copied
+    // (only `encoding_format` is still needed from the request).
+    let base64 = request.encoding_format == "base64";
+    let texts: Vec<String> = match request.input {
+        EmbeddingInput::Single(s) => vec![s],
+        EmbeddingInput::Batch(v) => v,
     };
 
     // One consistent snapshot (the model and its own tokenizer, never a mix
@@ -526,7 +532,6 @@ pub async fn embeddings(
 
     // Tokenizing and the forward passes are CPU-bound: they run on the
     // blocking pool (holding the admitted slot), never on a reactor thread.
-    let texts: Vec<String> = texts.into_iter().map(str::to_owned).collect();
     // A client that disconnects drops this future; the flag stops the
     // blocking loop at the next input (one forward is not interruptible).
     let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -534,7 +539,15 @@ pub async fn embeddings(
     let joined = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
         // The admitted slot lives with the work it admitted.
         let _slot = (permit, guard);
-        let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
+        // An input never runs past the model's context (the server's
+        // `--max-context-len` clamp included): it is truncated to fit, as
+        // to the extractor's own limit, instead of overrunning the KV cache.
+        let defaults = EmbeddingConfig::default();
+        let embed_config = EmbeddingConfig {
+            max_length: defaults.max_length.min(config.max_seq_len),
+            ..defaults
+        };
+        let extractor = EmbeddingExtractor::new(embed_config, &config);
         // One context for the whole batch (see `SequenceGuard::restart`),
         // created when the first input is embedded: an input refused at
         // tokenization never pays for a full-context KV allocation.
@@ -628,7 +641,7 @@ pub async fn embeddings(
         }
     };
 
-    if request.encoding_format == "base64" {
+    if base64 {
         // base64 format: the `embedding` field becomes a base64 string of the
         // little-endian f32 bytes instead of a JSON number array. Built as a
         // serde_json::Value since EmbeddingData::embedding is typed Vec<f32>.
@@ -969,6 +982,11 @@ pub async fn reload_model_from_path(
         return Err(distributed_reload_refusal().into());
     }
 
+    // One reload at a time, for the whole load and swap: concurrent loads
+    // would hold several extra models at once, and the one that finished
+    // last (not the one requested last) would end up installed.
+    let _reloading = state.reload_lock.lock().await;
+
     // The startup loader itself (context clamp, qwen4exp engine route, GPU
     // tier choice), run on the blocking pool: opening and building a
     // multi-GB checkpoint never occupies a reactor thread.
@@ -981,11 +999,7 @@ pub async fn reload_model_from_path(
     let model_config = loaded.config;
     let chat_setup = loaded.chat_setup;
 
-    let name = std::path::Path::new(model_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("llama")
-        .to_string();
+    let name = super::api::model_name_for(model_path);
     let ctx_size = model_config.max_seq_len;
 
     // Swap atomically: every write lock is taken (in `snapshot`'s order)
@@ -3343,6 +3357,7 @@ pub(in crate::server) mod tests {
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
             use_gpu: false,
             max_context_len,
+            reload_lock: tokio::sync::Mutex::new(()),
             distributed_cluster: None,
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),

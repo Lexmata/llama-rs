@@ -171,22 +171,44 @@ fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr>
     }
 }
 
-/// Poll `peer` until it reports no generation in flight (or stops
-/// answering), bounded so a stuck peer cannot hold its slot forever.
+/// Poll `peer` until it reports no generation in flight, bounded so a stuck
+/// peer cannot hold its slot forever.
+///
+/// A failed or stalled `Status` call is not proof of idleness -- the link
+/// that broke a stream can fail the poll while the worker keeps decoding --
+/// so failures are retried for [`UNREACHABLE_GRACE`] before the slot is
+/// let go (a peer that stays unreachable that long is not serving anyone).
 async fn wait_until_idle(peer: &dyn PeerTransport) {
     const POLL: std::time::Duration = std::time::Duration::from_millis(50);
+    /// Between retries of a failed `Status` call.
+    const RETRY: std::time::Duration = std::time::Duration::from_millis(500);
     const LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
-    /// One unanswered `Status` call never holds the slot past this.
+    /// One unanswered `Status` call never blocks the poll past this.
     const CALL: std::time::Duration = std::time::Duration::from_secs(5);
     let deadline = tokio::time::Instant::now() + LIMIT;
+    let mut failing_since: Option<tokio::time::Instant> = None;
     while tokio::time::Instant::now() < deadline {
         match tokio::time::timeout(CALL, peer.status()).await {
-            Ok(Ok(status)) if status.in_flight > 0 => tokio::time::sleep(POLL).await,
-            // Idle, an error, or a stalled call: stop holding the slot.
-            _ => return,
+            Ok(Ok(status)) if status.in_flight > 0 => {
+                failing_since = None;
+                tokio::time::sleep(POLL).await;
+            }
+            Ok(Ok(_)) => return,
+            // An error or a stalled call: retry until the grace runs out.
+            _ => {
+                let since = *failing_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() >= UNREACHABLE_GRACE {
+                    return;
+                }
+                tokio::time::sleep(RETRY).await;
+            }
         }
     }
 }
+
+/// How long [`wait_until_idle`] keeps polling a peer whose `Status` calls
+/// fail before it releases the peer's slot.
+const UNREACHABLE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 
 impl Router {
     /// Build a gateway from a resolved config, a tokenizer and the

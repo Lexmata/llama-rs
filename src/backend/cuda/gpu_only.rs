@@ -1935,8 +1935,8 @@ impl GpuOnlyInference {
         self.layer_meta.iter().enumerate().all(|(i, m)| {
             let mixer_ok = if self.has_gpu_attention[i] {
                 m.attn.as_ref().is_some_and(|a| {
-                    a.key_length == a.value_length
-                        && a.key_length <= super::kernels::FLASH_ROWS_MAX_HEAD_DIM
+                    a.key_length <= super::kernels::FLASH_ROWS_MAX_HEAD_DIM
+                        && a.value_length <= super::kernels::FLASH_ROWS_MAX_HEAD_DIM
                 })
             } else {
                 self.is_deltanet[i] && dn_ok
@@ -2300,6 +2300,7 @@ impl GpuOnlyInference {
             attn.num_heads,
             attn.num_kv_heads,
             attn.key_length,
+            attn.value_length,
             max_seq_len,
             self.pos + 1,
             t_n,

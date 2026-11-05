@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The OpenAI and Anthropic streams share one abandon-on-stall send helper and message.
 - `/v1/systemone` uses the same fixed tokenization message as every other surface (`tokenizer::NOT_TOKENIZABLE`).
 - Grammar viability for a partial-byte token is one per-grammar check (`viable_in`).
+- A Choice grammar admits only tokens that keep the output a prefix of some choice (a token overshooting one, "yesterday" past "yes", could never complete and left the run unable to end).
+- `/v1/embeddings` truncates an input to the model's context (the `--max-context-len` clamp included), takes the request's strings by value, and its per-request context resets itself between inputs.
+- Model hot-swaps are serialized (one load and swap at a time), and the served model name has one rule for startup and the hot-swap.
+- The gateway keeps a replica's slot through failed `Status` polls for a 30 s grace before releasing it (a broken link can fail the poll while the worker still decodes).
+- The CUDA `flash_attention_rows` kernel takes a value width separate from the key width, so chunked prefill also serves attention with `key_length != value_length`.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.
