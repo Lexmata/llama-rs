@@ -17,6 +17,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `/v1/messages`: a tool-call marker is re-injected only for a token that decodes to nothing (a marker spelled differently once decoded is never doubled); on a mid-stream failure the decoder tail and the parser's held text go out before the error; a server shutting down is a `503 api_error` (not the retryable `overloaded_error`), decided from a typed admission result (`SlotError`), not a response's status code.
+- SentencePiece encoding: a character not fully covered by `<0xNN>` byte pieces becomes a single unk token (not one per byte); with no unk token either it is skipped and the skip is logged as a warning, never silent; the matcher's two candidate buffers are reused across the whole text.
+- The cluster end-to-end harness drains each child's stderr for its whole life (forwarding the lines), so a server's log write after startup never hits a closed pipe.
+- `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
+
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.
 - The cluster gateway ignores stop sequences on tools requests, matching the direct paths; its per-token loop reuses one text buffer and borrows the sender.
 - A prompt that cannot be tokenized gets the same fixed `400` text on every path (`PROMPT_NOT_TOKENIZABLE`).

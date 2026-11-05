@@ -67,10 +67,16 @@ fn spawn_role(args: &[&str], needle: &str) -> Role {
     // the child exits, `lines()` hits EOF and drops `tx`, so a crashed process
     // fails the recv immediately instead of hanging.
     std::thread::spawn(move || {
+        // The reader keeps draining for the child's whole life: closing the
+        // pipe once the listening line is seen would make the child's next
+        // log write fail (and the logger's own failure report panic), and
+        // each line is forwarded so a failing test shows the child's log.
+        let mut found = false;
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            if let Some(rest) = line.split(scan.as_str()).nth(1) {
+            eprintln!("[llama-rs-server] {line}");
+            if !found && let Some(rest) = line.split(scan.as_str()).nth(1) {
                 let _ = tx.send(rest.trim().to_string());
-                return;
+                found = true;
             }
         }
     });

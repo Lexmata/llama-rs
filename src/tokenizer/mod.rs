@@ -1152,6 +1152,9 @@ impl Tokenizer {
         // match is linear in the text (times the longest piece), not
         // quadratic in a long word.
         let max_piece = self.max_piece_chars;
+        let mut substr = String::new();
+        let mut spm_str = String::new();
+        let mut dropped_chars = 0usize;
 
         while pos < chars.len() {
             let mut best_len = 0;
@@ -1160,14 +1163,17 @@ impl Tokenizer {
             // Try to find the longest matching token starting at current position
             // Try lengths from longest to shortest for efficiency
             let last = chars.len().min(pos + max_piece);
-            // The longest candidate is built once per position, with and
-            // without the SentencePiece space marker, then shrunk one char
-            // at a time (no per-length allocation).
-            let mut substr: String = chars[pos..last].iter().collect();
-            let mut spm_str: String = chars[pos..last]
-                .iter()
-                .map(|&c| if c == ' ' { '▁' } else { c })
-                .collect();
+            // The longest candidate is refilled once per position (into two
+            // buffers reused across the whole text), with and without the
+            // SentencePiece space marker, then shrunk one char at a time.
+            substr.clear();
+            substr.extend(&chars[pos..last]);
+            spm_str.clear();
+            spm_str.extend(
+                chars[pos..last]
+                    .iter()
+                    .map(|&c| if c == ' ' { '▁' } else { c }),
+            );
             for end in (pos + 1..=last).rev() {
                 // Try with SentencePiece space marker
                 if let Some(&id) = self.token_to_id.get(&spm_str) {
@@ -1210,19 +1216,40 @@ impl Tokenizer {
                     continue;
                 }
 
-                // Byte-level fallback
+                // Byte-level fallback: every UTF-8 byte as its `<0xNN>` piece.
+                // A character whose bytes are not all covered is one unk
+                // token (as SentencePiece maps an unknown character), or,
+                // with no unk either, is skipped like an unk-less HF
+                // vocabulary: counted and logged below, never silently.
+                let start = result.len();
+                let mut all_bytes = true;
                 for byte in ch_str.as_bytes() {
                     let byte_token = format!("<0x{:02X}>", byte);
                     if let Some(&id) = self.token_to_id.get(&byte_token) {
                         result.push(id);
-                    } else if let Some(unk_id) = self.special_tokens.unk_token_id {
+                    } else {
+                        all_bytes = false;
+                        break;
+                    }
+                }
+                if !all_bytes {
+                    result.truncate(start);
+                    if let Some(unk_id) = self.special_tokens.unk_token_id {
                         result.push(unk_id);
+                    } else {
+                        dropped_chars += 1;
                     }
                 }
                 pos += 1;
             }
         }
 
+        if dropped_chars > 0 {
+            tracing::warn!(
+                dropped_chars,
+                "characters with no vocabulary piece, byte fallback or unk token were skipped"
+            );
+        }
         Ok(result)
     }
 
@@ -2032,6 +2059,12 @@ impl Tokenizer {
             .get(id as usize)
             .copied()
             .unwrap_or(TokenType::Normal)
+    }
+
+    /// Whether `id` decodes to no text at all (a special or control token):
+    /// what a caller re-injecting marker text keys on.
+    pub(crate) fn decodes_silently(&self, id: u32) -> bool {
+        self.decodes_as_special(id)
     }
 
     /// Whether decoding drops `id`'s text: a control token, or a special
@@ -3400,6 +3433,23 @@ mod tests {
         assert!(gs.get_token_mask()[4], "the continuation byte completes é");
         gs.record_token_id(4);
         assert!(gs.is_complete());
+    }
+
+    /// A character with no piece, no byte fallback and no unk token is
+    /// skipped (and logged), like an unk-less HF vocabulary; with an unk
+    /// token it maps to that instead.
+    #[test]
+    fn sentencepiece_unrepresentable_character_is_skipped_or_unk() {
+        let vocab = ["<unk>", "<s>", "</s>", "a"];
+        let mut tok = Tokenizer::for_test(&vocab, vec![TokenType::Normal; vocab.len()]);
+        tok.special_tokens.unk_token_id = None;
+        assert_eq!(tok.encode_sentencepiece("aéa", false).unwrap(), vec![3, 3]);
+        tok.special_tokens.unk_token_id = Some(0);
+        assert_eq!(
+            tok.encode_sentencepiece("aéa", false).unwrap(),
+            vec![3, 0, 3],
+            "an unrepresentable character maps to a single unk"
+        );
     }
 
     /// The greedy SentencePiece matcher never tries a substring longer than

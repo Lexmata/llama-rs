@@ -35,7 +35,7 @@ use crate::chat::{
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
 
-use super::handlers::{AppState, acquire_inference_slot_owned};
+use super::handlers::{AppState, SlotError, acquire_inference_slot_typed};
 
 // =============================================================================
 // Wire types
@@ -604,18 +604,19 @@ pub async fn messages(
     // Admission first: a request that is going to be turned away with 429
     // must not pay for a render and tokenise pass, and everything below reads
     // model state that a hot-swap could otherwise change under us.
-    let (permit, guard) = match acquire_inference_slot_owned(state.clone()).await {
+    let (permit, guard) = match acquire_inference_slot_typed(state.clone()).await {
         Ok(v) => v,
-        // A closed semaphore is a server shutting down (503), not a full
-        // queue: a client must not back off and retry a server going away.
-        Err(resp) if resp.status() == StatusCode::SERVICE_UNAVAILABLE => {
+        // A server shutting down (503) is not a full queue, and its type is
+        // not the retryable `overloaded_error`: a client must not back off
+        // and retry a server going away.
+        Err(SlotError::ShuttingDown) => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "overloaded_error",
+                "api_error",
                 "the server is shutting down",
             );
         }
-        Err(_) => {
+        Err(SlotError::QueueFull(_)) => {
             return api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -796,13 +797,13 @@ fn decoded_piece(mut piece: String, token_text: Option<&str>, parser: &ToolCallP
     piece
 }
 
-/// In place: a control token that decodes to nothing but is a marker the
-/// parser watches for comes back as its literal text, after whatever the
-/// token's decode did produce (a U+FFFD for bytes it flushed, say).
+/// In place: the literal text of a marker the parser watches for, appended
+/// after whatever the token's decode produced (a U+FFFD for bytes it
+/// flushed, say). The caller calls it only for a token that decodes to
+/// nothing (special/control), so a marker is never doubled.
 fn reinject_marker(piece: &mut String, token_text: Option<&str>, parser: &ToolCallParser) {
     if let Some(s) = token_text
         && parser.is_marker(s)
-        && !piece.ends_with(s)
     {
         piece.push_str(s);
     }
@@ -862,16 +863,16 @@ impl Worker {
         let mut raw = String::new();
 
         'generate: for _ in 0..self.max_tokens {
-            // Checked every step: a turn that is still buffering a tool call
-            // sends nothing, and must not decode on unobserved.
-            if gone() {
-                return;
-            }
+            // A client that went away ends the step (checked every step: a
+            // turn still buffering a tool call sends nothing).
             piece.clear();
-            let before = dec.completion_tokens;
             let end = dec.step(&mut piece, &gone);
-            if dec.completion_tokens > before
-                && let Some(next) = dec.last_token()
+            // A marker token that decodes to nothing (special/control) is
+            // re-injected as its literal text, after what the token did
+            // produce (a U+FFFD for bytes it flushed, say); one that decodes
+            // as text already reached the parser.
+            if let Some(next) = dec.sampled
+                && self.tokenizer.decodes_silently(next)
             {
                 reinject_marker(&mut piece, self.tokenizer.get_token(next), &self.parser);
             }
@@ -884,6 +885,22 @@ impl Worker {
                 }
                 Some(super::handlers::StepEnd::Cancelled) => return,
                 Some(super::handlers::StepEnd::Fail { message, .. }) => {
+                    // Held-back text is real output: the decoder tail and the
+                    // parser's held prefix go out before the error, as on
+                    // every other stream path.
+                    if let Some(tail) = dec.finish() {
+                        piece.push_str(&tail);
+                    }
+                    let mut events = self.parser.push(&piece);
+                    events.extend(self.parser.finish());
+                    for ev in events {
+                        if matches!(ev, ParserEvent::Stop(_)) {
+                            break;
+                        }
+                        if !send_bounded(&tx, WorkerMsg::Event(ev)) {
+                            return;
+                        }
+                    }
                     send_bounded(&tx, WorkerMsg::Error(message));
                     return;
                 }
@@ -1444,11 +1461,6 @@ mod tests {
         assert_eq!(
             decoded_piece("\u{FFFD}".into(), Some("<think>"), &p),
             "\u{FFFD}<think>"
-        );
-        // A marker that decodes as its own text is never doubled.
-        assert_eq!(
-            decoded_piece("<think>".into(), Some("<think>"), &p),
-            "<think>"
         );
     }
 

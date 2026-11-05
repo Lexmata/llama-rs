@@ -156,8 +156,11 @@ fn main() {
     // on the command line vs one filled from the environment).
     let matches = <Cli as clap::CommandFactory>::command().get_matches();
     #[allow(unused_mut)]
-    let mut cli =
-        <Cli as clap::FromArgMatches>::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        // Formatted against the command, as `Cli::parse()` does (usage
+        // line and colour), before exiting.
+        .map_err(|e| e.format(&mut <Cli as clap::CommandFactory>::command()))
+        .unwrap_or_else(|e| e.exit());
     #[cfg(feature = "rag")]
     {
         cli.rag_url_from_cli = matches.value_source("rag_database_url")

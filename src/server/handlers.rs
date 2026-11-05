@@ -117,7 +117,7 @@ pub struct AppState {
 /// that hangs up mid-stream drops the worker's channel and returns early, and
 /// a failed forward breaks out of the loop. `Drop` covers all of them,
 /// including a panic.
-pub(super) struct SequenceGuard {
+struct SequenceGuard {
     model: Arc<dyn Model>,
     ctx: crate::model::InferenceContext,
 }
@@ -375,10 +375,38 @@ impl Drop for OwnedQueueGuard {
 // failure path. Boxing it to satisfy the lint would add an allocation on
 // every rejected request -- the hot path for the 429 this exists to send --
 // and every caller would have to unbox before returning it to axum.
+/// Why an inference slot was not granted: each API surface renders its own
+/// envelope from this (the OpenAI one in [`acquire_inference_slot_owned`]).
+pub(super) enum SlotError {
+    /// The request queue is full (a retryable overload).
+    QueueFull(String),
+    /// The server is shutting down (the semaphore closed): not retryable.
+    ShuttingDown,
+}
+
 #[allow(clippy::result_large_err)]
 pub(super) async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
 ) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
+    acquire_inference_slot_typed(state)
+        .await
+        .map_err(|e| match e {
+            SlotError::QueueFull(why) => {
+                let error =
+                    ErrorResponse::new(format!("Server overloaded: {why}"), "rate_limit_exceeded");
+                (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+            }
+            SlotError::ShuttingDown => {
+                let error = ErrorResponse::new("Server shutting down", "server_error");
+                (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
+            }
+        })
+}
+
+/// [`acquire_inference_slot_owned`] with a typed refusal.
+pub(super) async fn acquire_inference_slot_typed(
+    state: Arc<AppState>,
+) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), SlotError> {
     // Enqueue (bounded by max_queue_depth). The guard is constructed from the
     // reservation IMMEDIATELY, before the `.await` below: axum drops the
     // handler future when a client disconnects, and a reservation that is not
@@ -388,8 +416,7 @@ pub(super) async fn acquire_inference_slot_owned(
     // restarted. This is why the borrowed sibling returns its `QueueGuard`
     // before awaiting, and the two paths must stay symmetric.
     if let Err(e) = state.request_queue.reserve_slot() {
-        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
-        return Err((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response());
+        return Err(SlotError::QueueFull(e.to_string()));
     }
     let mut guard = OwnedQueueGuard {
         state: Arc::clone(&state),
@@ -401,10 +428,7 @@ pub(super) async fn acquire_inference_slot_owned(
     // by hand here would double-release and steal another request's slot.
     let permit = match state.inference_semaphore.clone().acquire_owned().await {
         Ok(p) => p,
-        Err(_) => {
-            let error = ErrorResponse::new("Server shutting down", "server_error");
-            return Err((StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response());
-        }
+        Err(_) => return Err(SlotError::ShuttingDown),
     };
 
     guard.promote();
@@ -1321,6 +1345,9 @@ pub(crate) struct ServerDecoder<'a> {
     mask: Vec<bool>,
     /// Generated tokens so far (the one completing a stop sequence counts).
     pub(crate) completion_tokens: usize,
+    /// The token the last [`Self::step`] sampled and kept (`None` when the
+    /// step sampled nothing, or an end id that ends the reply).
+    pub(crate) sampled: Option<u32>,
 }
 
 impl<'a> ServerDecoder<'a> {
@@ -1348,6 +1375,7 @@ impl<'a> ServerDecoder<'a> {
             all_tokens: prompt_tokens,
             mask: Vec::new(),
             completion_tokens: 0,
+            sampled: None,
         }
     }
 
@@ -1359,6 +1387,7 @@ impl<'a> ServerDecoder<'a> {
         out: &mut String,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<StepEnd> {
+        self.sampled = None;
         let core = crate::engine::constrained_step(
             self.model.as_ref(),
             &mut self.ctx,
@@ -1390,6 +1419,7 @@ impl<'a> ServerDecoder<'a> {
         }
         self.all_tokens.push(next);
         self.completion_tokens += 1;
+        self.sampled = Some(next);
         // An undecodable token is an error, never silently dropped text.
         let stopped = match self.render.push(self.tokenizer, next, &self.stop_refs, out) {
             Ok(stopped) => stopped,
@@ -1403,12 +1433,6 @@ impl<'a> ServerDecoder<'a> {
             return Some(StepEnd::Stop);
         }
         None
-    }
-
-    /// The last token this decoder generated (or the last prompt token
-    /// before any).
-    pub(crate) fn last_token(&self) -> Option<u32> {
-        self.all_tokens.last().copied()
     }
 
     /// Held-back text and a character the generation ended inside (as
@@ -1448,10 +1472,7 @@ fn generate_blocking(
     // Defaults to "length": the loop exhausted `max_tokens` without an end.
     let mut finish_reason = "length";
     for _ in 0..max_tokens {
-        // The client went away: nobody will read the reply.
-        if is_cancelled() {
-            break;
-        }
+        // A client that went away ends the step (`StepEnd::Cancelled`).
         match dec.step(&mut response_text, &is_cancelled) {
             None => {}
             Some(StepEnd::Stop) => {
@@ -1791,12 +1812,10 @@ async fn stream_chat_completion(
         };
 
         for _ in 0..max_tokens {
-            // The client went away (the SSE stream dropped its receiver):
-            // checked every step, since a tools turn sends nothing until the
-            // end and would otherwise decode to max_tokens unobserved.
-            if gone() {
-                return;
-            }
+            // A client that went away (the SSE stream dropped its receiver)
+            // ends the step: checked every step inside `step`, since a tools
+            // turn sends nothing until the end and would otherwise decode to
+            // max_tokens unobserved.
             out.clear();
             let end = dec.step(&mut out, &gone);
             // Tool-call turns accumulate silently; the JSON is parsed and
