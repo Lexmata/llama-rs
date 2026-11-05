@@ -225,7 +225,7 @@ impl PeerSlot {
     /// Free the slot once the peer reports idle, in this task.
     async fn release_when_idle(mut self) {
         if let Some(permit) = self.permit.take() {
-            release_when_idle(Arc::clone(&self.peer), permit).await;
+            hold_until_idle(Arc::clone(&self.peer), permit).await;
         }
     }
 }
@@ -236,17 +236,14 @@ impl Drop for PeerSlot {
         if let Some(permit) = self.permit.take()
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            handle.spawn(release_when_idle(Arc::clone(&self.peer), permit));
+            handle.spawn(hold_until_idle(Arc::clone(&self.peer), permit));
         }
     }
 }
 
 /// The one "wait for idle, then free the slot" rule (see
 /// [`wait_until_idle`]), for an explicit release and a dropped slot alike.
-async fn release_when_idle(
-    peer: Arc<dyn PeerTransport>,
-    permit: tokio::sync::OwnedSemaphorePermit,
-) {
+async fn hold_until_idle(peer: Arc<dyn PeerTransport>, permit: tokio::sync::OwnedSemaphorePermit) {
     wait_until_idle(&*peer).await;
     drop(permit);
 }

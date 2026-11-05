@@ -1943,7 +1943,7 @@ impl GrammarSampler {
             // longer choice can still follow: at "yes" under ["yes",
             // "yesterday"] the model may end (an end id) or go on.
             Grammar::Choice(choices) => {
-                choices.iter().any(|c| c == &self.generated)
+                self.is_accepting()
                     && !choices
                         .iter()
                         .any(|c| c.len() > self.generated.len() && c.starts_with(&self.generated))

@@ -338,10 +338,18 @@ impl Sampler {
         // only push a logit toward -inf (probability 0), never overflow it
         // to +inf (which made the softmax NaN). Same distribution as scaling
         // first: softmax is shift-invariant.
+        // A masked (-inf) logit is probability 0 before any scaling: an
+        // infinite temperature (inv_temp 0) would otherwise make it
+        // `-inf * 0 = NaN`. That limit is uniform over the live candidates.
         let max_logit = probs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0f32;
         for p in &mut probs {
-            *p = ((*p - max_logit) * inv_temp).exp();
+            let shifted = *p - max_logit;
+            *p = if shifted == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (shifted * inv_temp).exp()
+            };
             sum += *p;
         }
         for p in &mut probs {
@@ -673,6 +681,27 @@ mod tests {
             for _ in 0..8 {
                 assert_eq!(s.sample(&logits, &[]), 1, "temperature {temperature}");
             }
+        }
+    }
+
+    /// An infinite temperature samples uniformly over the live candidates:
+    /// a masked (-inf) logit stays probability 0, never `-inf * 0 = NaN`.
+    #[test]
+    fn an_infinite_temperature_never_draws_a_masked_id() {
+        let mut s = Sampler::new(
+            SamplerConfig {
+                temperature: f32::INFINITY,
+                top_k: 0,
+                top_p: 1.0,
+                ..Default::default()
+            },
+            4,
+        );
+        let logits =
+            Tensor::from_f32(&[1.0, f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY], vec![4]).unwrap();
+        for _ in 0..64 {
+            let id = s.sample(&logits, &[]);
+            assert!(id == 0 || id == 2, "drew masked id {id}");
         }
     }
 

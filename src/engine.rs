@@ -175,6 +175,19 @@ pub(crate) fn constrained_step(
     Ok(CoreStep::Token(sampler.sample(&logits, tokens)))
 }
 
+/// Whether `tokens` already end in EOS, so there is nothing to generate --
+/// the one rule for the engine's decode loop and the server's decoder. A
+/// lone BOS is a sequence's start, not its end, even where the model's BOS
+/// and EOS are the same id (`<|endoftext|>`): an empty prompt that encodes
+/// to just BOS still generates.
+pub(crate) fn ends_in_eos(tokenizer: &Tokenizer, tokens: &[u32]) -> bool {
+    match tokens {
+        [only] if tokenizer.special_tokens.bos() == Some(*only) => false,
+        [.., last] => tokenizer.is_eos(*last),
+        [] => false,
+    }
+}
+
 /// [`forward_prefill`] that checks `cancelled` before each chunk and returns
 /// `Ok(None)` once it is set, so an abandoned long prefill ends at the next
 /// chunk boundary rather than running to completion.
@@ -3147,9 +3160,7 @@ impl Engine {
     ) -> Result<Option<StopReason>, EngineError> {
         // A prompt (or a previous step's token) that is already EOS has
         // nothing to generate.
-        if let Some(&last) = tokens.last()
-            && self.tokenizer.is_eos(last)
-        {
+        if ends_in_eos(&self.tokenizer, tokens) {
             return Ok(Some(StopReason::EndOfSequence));
         }
 
@@ -4494,6 +4505,21 @@ impl<'a> Iterator for ChatStream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt ending in EOS has nothing to generate, but a lone BOS that
+    /// shares its id with EOS (`<|endoftext|>`) is a start, not an end.
+    #[test]
+    fn ends_in_eos_exempts_a_lone_bos() {
+        use crate::tokenizer::TokenType;
+        let vocab = ["<|endoftext|>", "a"];
+        let mut tok = Tokenizer::for_test(&vocab, vec![TokenType::Normal; vocab.len()]);
+        tok.special_tokens.bos_token_id = 0;
+        tok.special_tokens.eos_token_id = 0;
+        assert!(!ends_in_eos(&tok, &[0]), "a lone BOS generates");
+        assert!(ends_in_eos(&tok, &[1, 0]));
+        assert!(!ends_in_eos(&tok, &[0, 1]));
+        assert!(!ends_in_eos(&tok, &[]));
+    }
 
     /// generation_config.json's EOS array: the tokenizer's own EOS stays
     /// primary when listed, and every listed id ends generation.

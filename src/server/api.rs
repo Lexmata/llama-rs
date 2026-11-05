@@ -135,21 +135,57 @@ pub(crate) fn load_local_checkpoint(
     use_gpu: bool,
 ) -> Result<LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
     let gguf = GgufFile::open(model_path)?;
+    let log_chat_setup = |chat_setup: &crate::chat::ChatSetup| {
+        tracing::info!(
+            "Jinja chat template: {}, tool-call format: {:?}",
+            if chat_setup.renderer.is_some() {
+                "yes"
+            } else {
+                "no (legacy formats)"
+            },
+            chat_setup.tool_format
+        );
+    };
+
+    // Architectures with their own builder and engine tiers (qwen4exp) have
+    // no `build_model` arm; route them through `Engine::load`, which
+    // dispatches to the arch's builder and picks fused/per-op/CPU exactly as
+    // the CLI does, instead of failing here with a generic tensor lookup.
+    // Decided from the header already open, before building a tokenizer:
+    // the engine builds (and returns) its own.
+    let arch = gguf
+        .data
+        .get_string("general.architecture")
+        .map(crate::model::Architecture::from_gguf_str);
+    if arch == Some(crate::model::Architecture::Qwen4Exp) {
+        let engine_config = EngineConfig {
+            model_path: model_path.to_string(),
+            use_gpu,
+            max_context_len: (max_context_len > 0).then_some(max_context_len),
+            ..EngineConfig::default()
+        };
+        let parts = Engine::load(engine_config)?.into_parts();
+        tracing::info!("Model loaded successfully (qwen4exp engine path)");
+        let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &parts.tokenizer);
+        log_chat_setup(&chat_setup);
+        return Ok(LoadedModel {
+            model: parts.model,
+            tokenizer: parts.tokenizer,
+            config: parts.config,
+            backend: parts.backend,
+            chat_template: parts.chat_template,
+            chat_setup,
+            max_sequences: parts.cluster_max_sequences,
+        });
+    }
+
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     tracing::info!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
 
     let chat_template = ChatTemplate::detect(&gguf);
     tracing::info!("Chat template: {:?}", chat_template);
     let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    tracing::info!(
-        "Jinja chat template: {}, tool-call format: {:?}",
-        if chat_setup.renderer.is_some() {
-            "yes"
-        } else {
-            "no (legacy formats)"
-        },
-        chat_setup.tool_format
-    );
+    log_chat_setup(&chat_setup);
 
     let mut loader = ModelLoader::load(model_path)?;
 
@@ -168,30 +204,6 @@ pub(crate) fn load_local_checkpoint(
         model_config.num_heads,
         model_config.hidden_size
     );
-
-    // Architectures with their own builder and engine tiers (qwen4exp) have
-    // no `build_model` arm; route them through `Engine::load`, which
-    // dispatches to the arch's builder and picks fused/per-op/CPU exactly as
-    // the CLI does, instead of failing here with a generic tensor lookup.
-    if loader.architecture() == crate::model::Architecture::Qwen4Exp {
-        let engine_config = EngineConfig {
-            model_path: model_path.to_string(),
-            use_gpu,
-            max_context_len: (max_context_len > 0).then_some(max_context_len),
-            ..EngineConfig::default()
-        };
-        let parts = Engine::load(engine_config)?.into_parts();
-        tracing::info!("Model loaded successfully (qwen4exp engine path)");
-        return Ok(LoadedModel {
-            model: parts.model,
-            tokenizer: parts.tokenizer,
-            config: parts.config,
-            backend: parts.backend,
-            chat_template: parts.chat_template,
-            chat_setup,
-            max_sequences: parts.cluster_max_sequences,
-        });
-    }
 
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");

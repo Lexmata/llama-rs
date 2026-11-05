@@ -722,6 +722,14 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Response {
+    if let Some(refusal) = invalid_sampling(
+        request.temperature,
+        request.top_p,
+        request.frequency_penalty,
+        request.presence_penalty,
+    ) {
+        return refusal;
+    }
     // Real per-token streaming lives on its own path: it acquires an *owned*
     // queue slot and drives generation inside a blocking task, emitting SSE
     // deltas as each token is produced (rather than generating to completion
@@ -851,6 +859,9 @@ pub async fn completions(
             "invalid_request_error",
         );
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    if let Some(refusal) = invalid_sampling(request.temperature, request.top_p, 0.0, 0.0) {
+        return refusal;
     }
 
     // The slot travels into the generation, which runs on the blocking pool:
@@ -1491,9 +1502,7 @@ impl<'a> ServerDecoder<'a> {
         // engine's decode loop (a routed request) stops there too, so the
         // direct and routed paths agree. (A sampled end id never reaches
         // `all_tokens`, so this only ever fires on the prompt.)
-        if let Some(&last) = self.all_tokens.last()
-            && self.tokenizer.is_eos(last)
-        {
+        if crate::engine::ends_in_eos(self.tokenizer, &self.all_tokens) {
             return Some(StepEnd::Stop);
         }
         let core = crate::engine::constrained_step(
@@ -2080,6 +2089,30 @@ pub(crate) fn send_or_abandon<T>(
     sent
 }
 
+/// A 400 for sampling parameters the sampler cannot use, checked before
+/// admission -- the same rules the cluster worker applies to a routed
+/// request (`validate_sampling_params`), so the direct and routed paths
+/// agree: `temperature` finite and >= 0 (0 = greedy), `top_p` finite and in
+/// (0, 1], the penalties finite.
+fn invalid_sampling(
+    temperature: f32,
+    top_p: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+) -> Option<Response> {
+    let message = if !temperature.is_finite() || temperature < 0.0 {
+        "temperature must be finite and >= 0"
+    } else if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        "top_p must be finite and in (0, 1]"
+    } else if !frequency_penalty.is_finite() || !presence_penalty.is_finite() {
+        "frequency_penalty and presence_penalty must be finite"
+    } else {
+        return None;
+    };
+    let error = ErrorResponse::new(message, "invalid_request_error");
+    Some((StatusCode::BAD_REQUEST, Json(error)).into_response())
+}
+
 /// SSE emission phases.
 enum SseStage {
     /// Leading `role: assistant` delta.
@@ -2459,6 +2492,9 @@ pub async fn retrieve_and_generate(
     } else {
         (0.7, 0.9, 256)
     };
+    if let Some(refusal) = invalid_sampling(temperature, top_p, 0.0, 0.0) {
+        return refusal;
+    }
 
     // The slot travels into the generation, which runs on the blocking pool:
     // it is released when the work ends, not when the client goes away.
@@ -3484,6 +3520,34 @@ pub(in crate::server) mod tests {
                 .contains("protobuf"),
             "error should name the bad format"
         );
+    }
+
+    /// Sampling values the sampler cannot use are a 400 before admission
+    /// on the direct paths, as the cluster worker refuses them when routed.
+    #[tokio::test]
+    async fn invalid_sampling_values_are_refused_before_admission() {
+        let (state, _dir) = build_state(2, None);
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "temperature": -0.5}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"prompt": "hi", "top_p": 5.0}),
+            ),
+        ] {
+            let resp = openai_router(Arc::clone(&state))
+                .oneshot(post_json(path, body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+        }
+        assert_eq!(state.request_queue.queued_count(), 0);
     }
 
     /// An empty batch is refused with a 400 before admission.

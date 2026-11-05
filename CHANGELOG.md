@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Choice grammar is accepting at any exact choice (the end ids open there) but complete only once no longer choice extends the output, so ["yes", "yesterday"] can produce either.
 - The direct server stops at once on a prompt that already ends in EOS, as the engine's decode loop does.
 - The gateway and direct-server stream sends share one async stall policy (`send_with_stall_timeout`), and the gateway's idle-release rule is one function.
+- A masked (-inf) logit stays probability 0 under any temperature: an infinite temperature samples uniformly over the live candidates (no `-inf * 0 = NaN` softmax).
+- The direct OpenAI chat, completions and RAG endpoints refuse a non-finite or negative `temperature`, a `top_p` outside (0, 1] and non-finite penalties with a 400 before admission -- the rules the cluster worker applies to a routed request.
+- A prompt that is a lone BOS sharing its id with EOS (`<|endoftext|>`) still generates; the "prompt ends in EOS" rule is one function for the engine and the server decoder.
+- A qwen4exp load (startup, hot-swap or SIGHUP) routes to the engine from the open GGUF header, before building a tokenizer it would discard.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.
