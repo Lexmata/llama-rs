@@ -321,9 +321,12 @@ enum Commands {
         #[arg(short, long, default_value = "50051")]
         port: u16,
 
-        /// Host address to bind to
-        #[arg(long, default_value = "0.0.0.0")]
-        host: String,
+        /// Host address to bind to (`::`: every IPv4 and IPv6 address;
+        /// `0.0.0.0`: every IPv4 one) [default: `::` for a shard that joins
+        /// (`--mdns`/`--root`; it then requires the cluster secret on every
+        /// state-changing call), `0.0.0.0` otherwise]
+        #[arg(long)]
+        host: Option<String>,
 
         /// Shard name (for identification in logs)
         #[arg(long, default_value = "shard")]
@@ -332,6 +335,56 @@ enum Commands {
         /// Use GPU acceleration if available
         #[arg(long)]
         gpu: bool,
+
+        /// Find the cluster's root node over mDNS and join it, instead of
+        /// waiting to be listed in a cluster TOML. The root is a node run with
+        /// `--distributed mdns[:CLUSTER[:N]][,OPTION...]` (or a TOML with
+        /// `[discovery]`).
+        #[arg(long)]
+        mdns: bool,
+
+        /// Join the root at this address by IP (`HOST`, `HOST:PORT`; the
+        /// root's join port defaults to 50050). With --mdns the shard also
+        /// joins here after --mdns-wait seconds (a no-op if it is the root
+        /// mDNS found; held off while another root holds the shard);
+        /// without it, the shard joins here directly.
+        #[arg(long, value_name = "HOST[:PORT]")]
+        root: Option<String>,
+
+        /// Seconds mDNS gets to find a root before falling back to --root
+        /// [default: 5]
+        #[arg(long)]
+        mdns_wait: Option<u64>,
+
+        /// Cluster name to join (with --mdns or --root) [default: default]
+        #[arg(long)]
+        cluster: Option<String>,
+
+        /// Pipeline-order hint when joining: shards are ordered by
+        /// (rank, name, address) [default: 0]
+        #[arg(long)]
+        rank: Option<u32>,
+
+        /// Host or IP the root should dial this shard at (default: the
+        /// `--host` this shard is bound to when that is one specific address,
+        /// else the address this shard's join arrived from)
+        #[arg(long)]
+        advertise_host: Option<String>,
+
+        /// The cluster's shared secret for joining (`env:VAR` or
+        /// `file:/path`, at least 32 bytes, the same as the root's)
+        /// [default: env:LLAMA_RS_CLUSTER_SECRET]
+        #[arg(long, value_name = "SPEC")]
+        secret: Option<String>,
+    },
+
+    /// List llama-rs cluster roots and gateways advertising on the local
+    /// network (mDNS)
+    #[cfg(feature = "distributed")]
+    Discover {
+        /// Seconds to listen for advertisements
+        #[arg(long, default_value = "3")]
+        timeout: u64,
     },
 
     /// Start a V41 expert-parallel worker serving one expert range
@@ -1001,8 +1054,101 @@ fn main() {
             host,
             name,
             gpu,
+            mdns,
+            root,
+            mdns_wait,
+            cluster,
+            rank,
+            advertise_host,
+            secret,
         } => {
-            run_shard_server(&host, port, &name, gpu);
+            // `--mdns-wait` is how long mDNS gets before the `--root`
+            // fallback: meaningless without mDNS.
+            if mdns_wait.is_some() && !mdns {
+                eprintln!(
+                    "Error: --mdns-wait only applies with --mdns (how long mDNS gets before \
+                     the --root fallback)"
+                );
+                std::process::exit(1);
+            }
+            // Joining requires the cluster secret; resolve it up front so a
+            // missing one is a clear startup error, not silent refusals.
+            let secret = if mdns || root.is_some() {
+                match llama_rs::distributed::discovery::resolve_secret(secret.as_deref()) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                // A listed shard has no root to prove itself to: a secret
+                // here would be silently unused, leaving the shard open
+                // while the operator believes it guarded.
+                if secret.is_some() {
+                    eprintln!(
+                        "Error: --secret is the cluster secret for JOINING (with --mdns or \
+                         --root); a shard listed in a cluster TOML takes none"
+                    );
+                    std::process::exit(1);
+                }
+                // Likewise every other join setting: given without a way to
+                // join, it would do nothing while the shard starts open.
+                let join_only: Vec<&str> = [
+                    ("--cluster", cluster.is_some()),
+                    ("--rank", rank.is_some()),
+                    ("--advertise-host", advertise_host.is_some()),
+                    // (`--mdns-wait` without `--mdns` was refused above.)
+                ]
+                .into_iter()
+                .filter_map(|(flag, given)| given.then_some(flag))
+                .collect();
+                if !join_only.is_empty() {
+                    eprintln!(
+                        "Error: {} only apply to a shard that joins (with --mdns or --root); \
+                         this shard would start as an open, listed shard",
+                        join_only.join(", ")
+                    );
+                    std::process::exit(1);
+                }
+                None
+            };
+            let join =
+                secret.map(|secret| {
+                    (
+                        llama_rs::distributed::ShardIdentity {
+                            secret,
+                            instance_id: None, // the server's, once it exists
+                            cluster: cluster.unwrap_or_else(|| {
+                                llama_rs::distributed::discovery::DEFAULT_CLUSTER.to_string()
+                            }),
+                            name: name.clone(),
+                            grpc_port: 0, // filled in once the port is bound
+                            rank: rank.unwrap_or(0),
+                            advertise_host,
+                            backend: if gpu { "gpu".into() } else { "cpu".into() },
+                        },
+                        llama_rs::distributed::JoinPlan {
+                            mdns,
+                            root,
+                            mdns_wait: std::time::Duration::from_secs(mdns_wait.unwrap_or(
+                                llama_rs::distributed::discovery::DEFAULT_MDNS_WAIT_SECS,
+                            )),
+                            root_watch: None,
+                        },
+                    )
+                });
+            // Dual-stack by default only for a joining shard: its service is
+            // guarded by the secret, and a root may dial it back over IPv6.
+            // A listed shard's service is open, so it stays IPv4-only
+            // unless the operator says otherwise.
+            let host =
+                host.unwrap_or_else(|| if join.is_some() { "::" } else { "0.0.0.0" }.to_string());
+            run_shard_server(&host, port, &name, gpu, join);
+        }
+        #[cfg(feature = "distributed")]
+        Commands::Discover { timeout } => {
+            run_discover(timeout);
         }
         #[cfg(feature = "distributed")]
         Commands::ExpertShard {
@@ -2796,23 +2942,119 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 // =============================================================================
 
 #[cfg(feature = "distributed")]
-fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
+fn run_shard_server(
+    host: &str,
+    port: u16,
+    name: &str,
+    gpu: bool,
+    join: Option<(
+        llama_rs::distributed::ShardIdentity,
+        llama_rs::distributed::JoinPlan,
+    )>,
+) {
     use llama_rs::distributed::ShardServer;
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {
-        let addr: std::net::SocketAddr = format!("{}:{}", host, port)
-            .parse()
-            .expect("Invalid host:port");
+        // Bind first so the port a join announces is the one actually held
+        // (and `--port 0` picks a free one). The default `::` listens
+        // dual-stack, so a root that dials the shard back over IPv6 (it
+        // joined over IPv6) reaches it too.
+        let listener = match llama_rs::distributed::transport::bind_listener(host, port).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Cannot bind {host}:{port}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let bound_addr = listener.local_addr().ok();
+        let bound = bound_addr.map(|a| a.port()).unwrap_or(port);
 
-        let server = ShardServer::new(name, gpu);
-        eprintln!("Starting shard server '{}' on {}", name, addr);
+        // A shard that joins holds the cluster secret, and serves only the
+        // root its joiner holds (published to `root`).
+        let mut join = join;
+        let server = match join.as_mut() {
+            Some((me, plan)) => {
+                let root = llama_rs::distributed::shard_auth::RootWatch::default();
+                plan.root_watch = Some(root.clone());
+                ShardServer::new(name, gpu)
+                    .with_secret(me.secret.clone())
+                    .with_cluster(me.cluster.clone())
+                    .with_root_watch(root)
+            }
+            None => ShardServer::new(name, gpu),
+        };
+        eprintln!(
+            "Starting shard server '{}' on {}",
+            name,
+            bound_addr.map_or_else(|| format!("{host}:{bound}"), |a| a.to_string())
+        );
+        let instance_id = server.instance_id().to_string();
+        let _joiner = match join {
+            Some((mut me, plan)) => {
+                me.grpc_port = bound;
+                me.instance_id = Some(instance_id);
+                // Bound to one specific interface: the root must dial that
+                // one, not whichever interface the Join happened to leave
+                // from (a multi-homed host -- interconnect plus LAN).
+                // (The same rule the cluster worker uses.)
+                if me.advertise_host.is_none() {
+                    me.advertise_host = bound_addr
+                        .and_then(|a| llama_rs::distributed::transport::advertisable_bind(a.ip()));
+                }
+                let how = match (plan.mdns, plan.root.as_deref()) {
+                    (true, Some(r)) => format!("over mDNS, falling back to {r}"),
+                    (true, None) => "over mDNS".to_string(),
+                    (false, Some(r)) => format!("at {r}"),
+                    (false, None) => unreachable!("join requires --mdns or --root"),
+                };
+                // `warn!` so it shows under the default filter, like the
+                // other startup lines.
+                tracing::warn!("Joining cluster '{}' {how}", me.cluster);
+                match llama_rs::distributed::discovery::spawn_shard_joiner(me, plan) {
+                    Ok(j) => Some(j),
+                    Err(e) => {
+                        tracing::error!("Cannot join the cluster: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            None => None,
+        };
 
-        if let Err(e) = server.serve(addr).await {
+        if let Err(e) = server.serve_on(listener).await {
             eprintln!("Shard server error: {}", e);
             std::process::exit(1);
         }
     });
+}
+
+#[cfg(feature = "distributed")]
+fn run_discover(timeout: u64) {
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    match rt.block_on(llama_rs::distributed::discovery::browse_roots(
+        std::time::Duration::from_secs(timeout),
+    )) {
+        Ok(roots) if roots.is_empty() => {
+            eprintln!("No llama-rs cluster roots or gateways found over mDNS in {timeout}s.");
+        }
+        Ok(roots) => {
+            for r in roots {
+                println!(
+                    "cluster '{}'  {} {}  join {}  protocol {}",
+                    r.cluster,
+                    r.role,
+                    r.instance,
+                    r.addresses.join(", "),
+                    r.protocol
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("mDNS discovery failed: {e}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(feature = "distributed")]
@@ -2858,7 +3100,8 @@ fn run_cluster_status(config_path: &str) {
     use llama_rs::distributed::proto::HealthRequest;
     use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 
-    let config = match ClusterConfig::from_file(config_path) {
+    // The same specs `--distributed` takes, `mdns[:CLUSTER[:N]]` included.
+    let config = match ClusterConfig::from_spec(config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error loading cluster config: {}", e);
@@ -2868,18 +3111,25 @@ fn run_cluster_status(config_path: &str) {
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {
-        eprintln!("Cluster status ({} shards):", config.shards.len());
+        eprintln!("Cluster status ({} listed shards):", config.shards.len());
         eprintln!("Model: {}", config.model_path);
+        if let Some(d) = &config.discovery {
+            eprintln!(
+                "Discovery: shards also join at runtime (cluster '{}', join port {}); \
+                 `llama-rs discover` lists running roots",
+                d.cluster, d.join_port
+            );
+        }
         eprintln!();
 
         for shard_spec in &config.shards {
             eprint!("  {} ({}) ... ", shard_spec.name, shard_spec.address);
 
-            let endpoint = match tonic::transport::Channel::from_shared(format!(
-                "http://{}",
-                shard_spec.address
-            )) {
-                Ok(e) => e.connect_timeout(config.connect_timeout()),
+            let endpoint = match llama_rs::distributed::transport::endpoint(
+                &shard_spec.address,
+                config.connect_timeout(),
+            ) {
+                Ok(e) => e,
                 Err(e) => {
                     eprintln!("INVALID ADDRESS: {}", e);
                     continue;
@@ -2889,7 +3139,7 @@ fn run_cluster_status(config_path: &str) {
             match endpoint.connect().await {
                 Ok(channel) => {
                     let mut client = ShardServiceClient::new(channel);
-                    match client.health(HealthRequest {}).await {
+                    match client.health(HealthRequest::default()).await {
                         Ok(resp) => {
                             let h = resp.into_inner();
                             if h.healthy {

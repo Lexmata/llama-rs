@@ -33,8 +33,8 @@ use super::proto::{
     HealthResponse, LayerData, LoadLocalRequest, LoadResponse, ResetRequest, ResetResponse,
 };
 use super::tensor_transfer::{
-    hidden_from_proto, selections_from_proto, selections_to_proto, tensor_from_proto,
-    tensor_to_proto, tensor_to_proto_as,
+    hidden_from_proto_owned, hidden_values_to_proto, selections_from_proto, selections_to_proto,
+    tensor_from_proto, tensor_to_proto, tensor_to_proto_as,
 };
 
 /// Refuse an architecture whose configuration the shard's loader can read
@@ -592,6 +592,12 @@ struct ShardState {
     architecture_code: u32,
     /// Whether configuration has been received
     configured: bool,
+    /// Bumped by every `Configure`: a `LoadLocal` running without the lock
+    /// installs its layers only under the Configure it started under -- not
+    /// under a later one for the same range (a recovery retry re-sends it),
+    /// whose own load would then be refused as in progress while this stale
+    /// one's layers are wiped by the next retry.
+    config_generation: u64,
     /// Precision hidden states take on the wire, negotiated at `Configure`.
     /// Incoming hidden states are decoded to F32 for compute; the response is
     /// re-encoded to this same precision. Default F32 = byte-identical wire.
@@ -603,12 +609,154 @@ struct ShardState {
     kv_cache_type: KVCacheType,
 }
 
+/// How much of a caller's deadline a guarded call leaves for its answer.
+const DEADLINE_MARGIN: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The caller's `grpc-timeout` (the gRPC wire format: digits and a unit).
+fn grpc_timeout<T>(request: &Request<T>) -> Option<std::time::Duration> {
+    let v = request.metadata().get("grpc-timeout")?.to_str().ok()?;
+    let (digits, unit) = v.split_at(v.len().checked_sub(1)?);
+    let n: u64 = digits.parse().ok()?;
+    Some(match unit {
+        "H" => std::time::Duration::from_secs(n.saturating_mul(3600)),
+        "M" => std::time::Duration::from_secs(n.saturating_mul(60)),
+        "S" => std::time::Duration::from_secs(n),
+        "m" => std::time::Duration::from_millis(n),
+        "u" => std::time::Duration::from_micros(n),
+        "n" => std::time::Duration::from_nanos(n),
+        _ => return None,
+    })
+}
+
 /// A gRPC shard server that participates in distributed pipeline-parallel inference.
 pub struct ShardServer {
     state: Arc<Mutex<ShardState>>,
     name: String,
     use_gpu: bool,
+    /// Random per process, reported in `Health` and announced in `Join`, so
+    /// the root can tell one shard reached under two addresses.
+    instance_id: String,
+    /// The cluster secret, for a shard that joined with it: state-changing
+    /// calls must then carry a session token (see [`super::shard_auth`]).
+    secret: Option<super::secret::Secret>,
+    /// The root that holds this shard (published by its joiner): only that
+    /// root's coordinator may drive it.
+    root: Option<super::shard_auth::RootWatch>,
+    /// The cluster this shard joins (its `Health` proof names it).
+    cluster: String,
+    /// The figures `Health` last read under the state lock, answered while
+    /// a forward holds that lock.
+    last_health: std::sync::Mutex<HealthResponse>,
+    /// When the current holder of the state lock took it (ms since
+    /// `epoch`), for `HealthResponse.busy_ms`.
+    busy: Arc<BusyClock>,
+    /// Loads running now (streamed or local, the latter possibly detached
+    /// from a cancelled call): `HealthResponse.loading`.
+    loads: Arc<std::sync::atomic::AtomicUsize>,
+    /// The session tag expected from the root last seen.
+    tags: super::shard_auth::TagCache,
+    /// Verified tensor-parallel peers' tags (`AllReduce`), per peer.
+    peer_tags: super::shard_auth::TagCache,
 }
+
+/// One running load, counted in `ShardServer::loads` while it lives.
+struct LoadInProgress(Arc<std::sync::atomic::AtomicUsize>);
+
+impl LoadInProgress {
+    fn start(loads: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        loads.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(Arc::clone(loads))
+    }
+}
+
+impl Drop for LoadInProgress {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// How long the shard's state lock has been held: set by each holder as it
+/// takes the lock and cleared as it releases it ([`Held`]), so a `Health`
+/// that finds the lock taken in the hand-over gap reads "just taken", never
+/// the time since some earlier holder.
+struct BusyClock {
+    /// When the current holder took the lock, in ms since `epoch`, plus 1;
+    /// 0 while nobody has marked it (idle, or just handed over).
+    since: std::sync::atomic::AtomicU64,
+    epoch: std::time::Instant,
+}
+
+impl BusyClock {
+    fn new() -> Self {
+        Self {
+            since: std::sync::atomic::AtomicU64::new(0),
+            epoch: std::time::Instant::now(),
+        }
+    }
+
+    fn mark(&self) {
+        let now = self.epoch.elapsed().as_millis() as u64;
+        self.since
+            .store(now.saturating_add(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn clear(&self) {
+        self.since.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How long the current holder has held the lock (0 when unmarked).
+    fn busy_ms(&self) -> u64 {
+        match self.since.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => 0,
+            since => (self.epoch.elapsed().as_millis() as u64).saturating_sub(since - 1),
+        }
+    }
+}
+
+/// A state-lock guard that marks the [`BusyClock`] while it is held.
+struct Held<G> {
+    guard: G,
+    busy: Arc<BusyClock>,
+}
+
+impl<G> Held<G> {
+    fn new(guard: G, busy: &Arc<BusyClock>) -> Self {
+        busy.mark();
+        Self {
+            guard,
+            busy: Arc::clone(busy),
+        }
+    }
+}
+
+impl<G: std::ops::Deref<Target = ShardState>> std::ops::Deref for Held<G> {
+    type Target = ShardState;
+    fn deref(&self) -> &ShardState {
+        &self.guard
+    }
+}
+
+impl<G: std::ops::DerefMut<Target = ShardState>> std::ops::DerefMut for Held<G> {
+    fn deref_mut(&mut self) -> &mut ShardState {
+        &mut self.guard
+    }
+}
+
+impl<G> Drop for Held<G> {
+    fn drop(&mut self) {
+        // Cleared BEFORE the guard (a field) releases the lock.
+        self.busy.clear();
+    }
+}
+
+/// The longest a `LoadLayers` stream may go between messages (the sender
+/// builds one layer at a time; even a large MoE layer takes far less).
+const LOAD_STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How a shard refuses a load while another (perhaps one whose call was
+/// cancelled) is still running: the start of the `Unavailable` message, so
+/// fault recovery waits it out instead of counting a failed attempt.
+pub const LOAD_IN_PROGRESS: &str = "a load is already in progress on this shard";
 
 /// Select the best available GPU backend for this shard node.
 ///
@@ -730,7 +878,7 @@ impl ShardServer {
     pub fn new(name: impl Into<String>, use_gpu: bool) -> Self {
         let backend: Arc<dyn Backend> = Arc::new(crate::backend::cpu::CpuBackend::new());
 
-        Self {
+        let server = Self {
             state: Arc::new(Mutex::new(ShardState {
                 layers: ShardLayers::none(),
                 max_sequences: 1,
@@ -743,12 +891,198 @@ impl ShardServer {
                 model_config: None,
                 architecture_code: super::arch_code::UNSPECIFIED,
                 configured: false,
+                config_generation: 0,
                 wire_dtype: super::tensor_transfer::WireDtype::F32,
                 kv_cache_type: KVCacheType::F32,
             })),
             name: name.into(),
             use_gpu,
+            instance_id: format!("{:016x}", rand::random::<u64>()),
+            secret: None,
+            root: None,
+            cluster: String::new(),
+            last_health: Default::default(),
+            busy: Arc::new(BusyClock::new()),
+            loads: Default::default(),
+            tags: Default::default(),
+            peer_tags: Default::default(),
+        };
+        // The initial figures, so a busy shard never reports empty ones.
+        if let Ok(state) = server.state.try_lock() {
+            server.remember_health(&state);
         }
+        server
+    }
+
+    /// Require a session token minted under `secret` on every call that
+    /// changes this shard (see [`super::shard_auth`]): for a shard that
+    /// joins a cluster, so only that cluster's coordinator can drive it.
+    pub fn with_secret(mut self, secret: super::secret::Secret) -> Self {
+        self.secret = Some(secret);
+        self
+    }
+
+    /// Take the state lock, noting how long it is held (`busy`).
+    async fn lock_state(&self) -> Held<tokio::sync::MutexGuard<'_, ShardState>> {
+        Held::new(self.state.lock().await, &self.busy)
+    }
+
+    /// [`Self::lock_state`] for a LOAD (a layer stream, minutes for a large
+    /// range): held without marking the busy clock, so `busy_ms` -- the
+    /// stuck-call signal -- measures forwards only, and a long reload is
+    /// never taken for a stuck shard.
+    async fn lock_state_for_load(&self) -> tokio::sync::MutexGuard<'_, ShardState> {
+        self.state.lock().await
+    }
+
+    /// [`Self::lock_state`], owned (to move onto a blocking thread).
+    async fn lock_state_owned(&self) -> Held<tokio::sync::OwnedMutexGuard<ShardState>> {
+        Held::new(Arc::clone(&self.state).lock_owned().await, &self.busy)
+    }
+
+    /// The figures `Health` reports for `state`, also kept as the answer
+    /// while a forward holds the state lock.
+    fn remember_health(&self, state: &ShardState) {
+        let fresh = self.health_figures(state);
+        *super::lock(&self.last_health) = fresh;
+    }
+
+    /// The figures `Health` reports for `state` (nothing cached).
+    fn health_figures(&self, state: &ShardState) -> HealthResponse {
+        HealthResponse {
+            healthy: true,
+            shard_name: self.name.clone(),
+            backend_name: state.backend.name().to_string(),
+            // An unconfigured shard (never, or a Configure refused after it
+            // dropped the old assignment) serves no range.
+            layer_start: if state.configured {
+                state.layer_range.start as u32
+            } else {
+                0
+            },
+            layer_end: if state.configured {
+                state.layer_range.end as u32
+            } else {
+                0
+            },
+            layers_loaded: state.layers.len() as u32,
+            memory_used: state.layers.memory_used(),
+            gpu_available: state.backend.name() != "cpu",
+            sequences_live: state.layers.sequences_live() as u32,
+            max_sequences: state.max_sequences as u32,
+            sequences_evicted: state.layers.sequences_evicted(),
+            ..HealthResponse::default()
+        }
+    }
+
+    /// The cluster this shard joins: its `Health` proof names it, so a root
+    /// of another cluster sharing the secret does not take it for its own.
+    pub fn with_cluster(mut self, cluster: impl Into<String>) -> Self {
+        self.cluster = cluster.into();
+        self
+    }
+
+    /// Accept guarded calls only from the root `root` names (the one this
+    /// shard's joiner holds). Without it, any root holding the secret may.
+    pub fn with_root_watch(mut self, root: super::shard_auth::RootWatch) -> Self {
+        self.root = Some(root);
+        self
+    }
+
+    /// For calls a PEER shard makes (`AllReduce`): a token minted under the
+    /// cluster secret by anyone, without the holding-root check.
+    fn authorize_peer<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        // Cached apart from the holding root's tags (`peer_tags`), per peer:
+        // each all-reduce of every layer would otherwise cost an HMAC.
+        super::shard_auth::authorize_cached(
+            self.secret.as_ref(),
+            &self.instance_id,
+            &self.cluster,
+            "AllReduce",
+            None,
+            Some(&self.peer_tags),
+            request,
+        )
+    }
+
+    /// See [`super::shard_auth::authorize`]. A call that finds no root
+    /// holding this shard may wait for one (see
+    /// [`super::shard_auth::RootWatch::wait_allowed`]): from the root being
+    /// joined right now, or while the shard has never been held; a shard
+    /// that was held and let go answers at once.
+    /// `method` is the gRPC method being served (the token must be minted
+    /// for it).
+    async fn authorize<T>(&self, method: &'static str, request: &Request<T>) -> Result<(), Status> {
+        let check = || {
+            super::shard_auth::authorize_cached(
+                self.secret.as_ref(),
+                &self.instance_id,
+                &self.cluster,
+                method,
+                self.root.as_ref(),
+                Some(&self.tags),
+                request,
+            )
+        };
+        let result = check();
+        let caller = request
+            .metadata()
+            .get(super::shard_auth::SHARD_ROOT_METADATA)
+            .and_then(|v| v.to_str().ok());
+        let wait = match (&result, &self.root, caller) {
+            (Err(e), Some(root), Some(caller)) if e.code() == tonic::Code::PermissionDenied => {
+                root.wait_allowed(caller).map(|limit| (root, caller, limit))
+            }
+            _ => None,
+        };
+        match wait {
+            Some((root, caller, limit)) => {
+                // Never past the caller's own deadline (less a margin): the
+                // refusal must arrive as itself, not as a client timeout.
+                let limit = match grpc_timeout(request) {
+                    Some(deadline) => limit.min(deadline.saturating_sub(DEADLINE_MARGIN)),
+                    None => limit,
+                };
+                root.wait_for(caller, limit).await;
+                check()
+            }
+            None => result,
+        }
+    }
+
+    /// The root a guarded call names (its session's root).
+    fn caller_root<T>(request: &Request<T>) -> Option<String> {
+        request
+            .metadata()
+            .get(super::shard_auth::SHARD_ROOT_METADATA)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    }
+
+    /// The holder check again, once a guarded call HOLDS the state lock (or
+    /// for each message of a stream): authorized while root A held the
+    /// shard, a call queued behind the lock must not run after the shard
+    /// moved to root B -- two coordinators never configure one shard.
+    fn still_held(&self, caller: Option<&str>) -> Result<(), Status> {
+        let (Some(root), Some(caller)) = (&self.root, caller) else {
+            return Ok(());
+        };
+        match root.held() {
+            Some(held) if held == caller => Ok(()),
+            Some(held) => Err(Status::permission_denied(format!(
+                "{} {held}, not {caller}",
+                super::shard_auth::HELD_ELSEWHERE
+            ))),
+            None => Err(Status::permission_denied(format!(
+                "{} (it let this root go while the call waited)",
+                super::shard_auth::NOT_HELD
+            ))),
+        }
+    }
+
+    /// This shard process's instance id (see [`ShardServer`]).
+    pub fn instance_id(&self) -> &str {
+        &self.instance_id
     }
 
     /// Convert into a tonic service for serving.
@@ -768,7 +1102,7 @@ impl ShardServer {
         let addr = addr.into();
         tracing::info!("Shard '{}' listening on {}", self.name, addr);
 
-        tonic::transport::Server::builder()
+        super::transport::server()
             .add_service(self.into_service())
             .serve(addr)
             .await
@@ -786,9 +1120,9 @@ impl ShardServer {
         if let Ok(addr) = listener.local_addr() {
             tracing::info!("Shard '{}' listening on {}", self.name, addr);
         }
-        tonic::transport::Server::builder()
+        super::transport::server()
             .add_service(self.into_service())
-            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+            .serve_with_incoming(super::transport::incoming(listener))
             .await
     }
 }
@@ -909,7 +1243,7 @@ type StageOutput = (Tensor, Vec<Option<Vec<u32>>>);
 
 /// The whole of a forward, run on a blocking thread with the state guard.
 fn forward_on(
-    mut state: tokio::sync::OwnedMutexGuard<ShardState>,
+    mut state: Held<tokio::sync::OwnedMutexGuard<ShardState>>,
     shard: &str,
     hidden: Tensor,
     req: &ForwardRequest,
@@ -1286,6 +1620,8 @@ impl ShardService for ShardServer {
         &self,
         request: Request<ConfigureRequest>,
     ) -> Result<Response<ConfigureResponse>, Status> {
+        self.authorize("Configure", &request).await?;
+        let caller = Self::caller_root(&request);
         let req = request.into_inner();
         // Refuse a coordinator speaking another protocol before touching any
         // state. proto3 would let it through with default-valued fields and
@@ -1304,8 +1640,18 @@ impl ShardService for ShardServer {
         // peer that does not set this field at all is already refused.
         let wire_dtype = super::tensor_transfer::WireDtype::from_u32(req.wire_dtype)
             .map_err(|e| Status::invalid_argument(e.to_string()))?;
-        let mut state = self.state.lock().await;
-        state.wire_dtype = wire_dtype;
+        let mut state = self.lock_state().await;
+        self.still_held(caller.as_deref())?;
+        // A `LoadLocal` whose call was cancelled may still be loading (off
+        // the lock). Re-configuring under it would wipe the shard -- and on
+        // a GPU shard set up a second backend while the load still uploads
+        // -- for a load that is stale anyway: refused like a second load,
+        // so fault recovery waits it out.
+        if state.loading {
+            return Err(Status::unavailable(format!(
+                "{LOAD_IN_PROGRESS}; configure it once that load ends"
+            )));
+        }
 
         let rope_config = RopeConfig {
             freq_base: req.rope_freq_base,
@@ -1349,22 +1695,8 @@ impl ShardService for ShardServer {
         let layer_count = (req.layer_end - req.layer_start) as usize;
         let max_seq = req.max_seq_len as usize;
 
-        // A re-Configure describes a NEW assignment. Anything loaded for the
-        // old one -- layers, caches, DSA state -- must go, or a failed follow-up
-        // load leaves stale layers bound to new absolute indices.
-        state.layers = ShardLayers::none();
-        state.max_sequences = (req.max_sequences as usize).max(1);
-        state.dsa_top_k = None;
-        // Remember the geometry; allocate when dense layers arrive. Allocating
-        // here sized a multi-GiB cache before the layer kind was known, and an
-        // MLA load never used it.
-        state.kv_geometry = Some((
-            layer_count,
-            req.num_kv_heads as usize,
-            max_seq,
-            req.head_dim as usize,
-        ));
-
+        // Everything that can refuse this Configure is decided BEFORE the
+        // shard is touched: a refused one leaves a working stage as it was.
         // Select backend: GPU if both the shard and the coordinator request it
         let backend: Arc<dyn Backend> = if self.use_gpu && req.use_gpu {
             select_shard_gpu_backend()
@@ -1393,7 +1725,34 @@ impl ShardService for ShardServer {
                 self.name
             )));
         }
+        // A re-Configure describes a NEW assignment. Anything loaded for the
+        // old one -- layers, caches, DSA state -- must go, or a failed follow-up
+        // load leaves stale layers bound to new absolute indices.
+        state.layers = ShardLayers::none();
+        state.config_generation = state.config_generation.wrapping_add(1);
+        // Unconfigured until this configure completes (below, nothing can
+        // refuse it any more). The cached Health figures say exactly that
+        // (nothing loaded) while the lock is held, never the replaced
+        // layers; the new range appears on success.
+        state.configured = false;
+        self.remember_health(&state);
+        state.max_sequences = (req.max_sequences as usize).max(1);
+        state.dsa_top_k = None;
+        // Remember the geometry; allocate when dense layers arrive. Allocating
+        // here sized a multi-GiB cache before the layer kind was known, and an
+        // MLA load never used it.
+        state.kv_geometry = Some((
+            layer_count,
+            req.num_kv_heads as usize,
+            max_seq,
+            req.head_dim as usize,
+        ));
+
         state.kv_cache_type = kv_cache_type;
+        // Only once nothing can refuse the call any more: a refused
+        // Configure must not change the reply precision of a shard that is
+        // still configured and loaded.
+        state.wire_dtype = wire_dtype;
 
         state.model_config = Some(model_config);
         state.architecture_code = req.architecture_code;
@@ -1408,6 +1767,7 @@ impl ShardService for ShardServer {
             req.layer_end,
             backend_name
         );
+        self.remember_health(&state);
 
         Ok(Response::new(ConfigureResponse {
             success: true,
@@ -1424,14 +1784,31 @@ impl ShardService for ShardServer {
         &self,
         request: Request<Streaming<LayerData>>,
     ) -> Result<Response<LoadResponse>, Status> {
+        self.authorize("LoadLayers", &request).await?;
+        // The root this stream comes from: should the shard let it go (or
+        // join another) mid-stream, the stream ends -- an old root must not
+        // keep the shard's lock, and its next holder waiting, after losing it.
+        let caller = Self::caller_root(&request);
         let mut stream = request.into_inner();
         let mut layers_loaded = 0u32;
 
-        let mut state = self.state.lock().await;
+        // Counted as loading only once it HOLDS the lock: one merely queued
+        // behind another holder is not running (and must not be waited out
+        // as a load in progress).
+        let mut state = self.lock_state_for_load().await;
+        let _counted = LoadInProgress::start(&self.loads);
         if !state.configured {
             return Err(Status::failed_precondition(
                 "shard must be configured before loading layers",
             ));
+        }
+        // A LoadLocal still running (off the lock, its call perhaps
+        // cancelled) would install its layers over these when it ends:
+        // refused like a second LoadLocal.
+        if state.loading {
+            return Err(Status::unavailable(format!(
+                "{LOAD_IN_PROGRESS}; stream the layers once it ends"
+            )));
         }
 
         // A `qwen4exp` shard is only ever built by `LoadLocal`, from its own
@@ -1452,12 +1829,32 @@ impl ShardService for ShardServer {
         // doubled computation and wrong output, with `layers_loaded`
         // reporting a plausible number.
         let mut built: Vec<TransformerLayer> = Vec::new();
+        // Each index once: a repeated one (with another missing) would still
+        // count as a full range, and `forward` would run one layer twice and
+        // skip the other -- silently wrong output.
+        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
 
-        while let Some(layer_data) = stream
-            .message()
+        // The load holds the state lock without marking the shard busy (a
+        // long reload is not a stuck call), so a stream that stalls -- its
+        // sender wedged while the connection stays up -- must not hold it
+        // forever: a gap of LOAD_STREAM_IDLE between messages ends the load.
+        // (No limit on the whole load: a large range legitimately streams for
+        // long. A stream still moving is bounded by its sender -- the holding
+        // root's own load timeout -- and one from a root that lost the shard
+        // ends at its next message; `Health` reports it as `loading`.)
+        while let Some(layer_data) = tokio::time::timeout(LOAD_STREAM_IDLE, stream.message())
             .await
+            .map_err(|_| {
+                Status::deadline_exceeded(format!(
+                    "the layer stream sent nothing for {} s; load abandoned",
+                    LOAD_STREAM_IDLE.as_secs()
+                ))
+            })?
             .map_err(|e| Status::internal(format!("stream error: {}", e)))?
         {
+            self.still_held(caller.as_deref()).map_err(|e| {
+                Status::permission_denied(format!("{}; load abandoned", e.message()))
+            })?;
             let layer_idx = layer_data.layer_index as usize;
 
             // A layer outside this shard's assigned range is a coordinator
@@ -1468,6 +1865,11 @@ impl ShardService for ShardServer {
                     "layer {layer_idx} is outside this shard's assigned range \
                      {}..{}",
                     state.layer_range.start, state.layer_range.end
+                )));
+            }
+            if !seen.insert(layer_idx) {
+                return Err(Status::invalid_argument(format!(
+                    "layer {layer_idx} was sent twice in one load"
                 )));
             }
 
@@ -1501,6 +1903,19 @@ impl ShardService for ShardServer {
             );
         }
 
+        // A stream that ENDED early (its sender stopped -- a layer it could
+        // not build) is not a load: installed, a partial range would run
+        // with layers silently missing. Every index, each once (see `seen`).
+        if seen.len() != state.layer_range.len() {
+            return Err(Status::failed_precondition(format!(
+                "the layer stream ended after {} of the {} layers of {}..{}; nothing installed",
+                seen.len(),
+                state.layer_range.len(),
+                state.layer_range.start,
+                state.layer_range.end
+            )));
+        }
+
         // Install atomically: a failure above leaves the previous layers in
         // place rather than a half-loaded set. Sort for execution order.
         built.sort_by_key(|l| l.layer_idx);
@@ -1517,6 +1932,7 @@ impl ShardService for ShardServer {
             state.layer_range.start,
             state.layer_range.end
         );
+        self.remember_health(&state);
 
         Ok(Response::new(LoadResponse {
             success: true,
@@ -1529,50 +1945,76 @@ impl ShardService for ShardServer {
         &self,
         request: Request<LoadLocalRequest>,
     ) -> Result<Response<LoadResponse>, Status> {
+        self.authorize("LoadLocal", &request).await?;
+        let caller = Self::caller_root(&request);
         let req = request.into_inner();
 
         // Snapshot what the load must agree with, then release the lock: a
         // 26-layer MoE range is minutes of I/O, and holding the state mutex
         // across it would stall health checks for the whole duration.
-        let (expected, range, cuda_selected) = {
-            let mut state = self.state.lock().await;
+        let (expected, range, cuda_selected, generation) = {
+            let mut state = self.lock_state().await;
+            self.still_held(caller.as_deref())?;
             if !state.configured {
                 return Err(Status::failed_precondition(
                     "shard must be configured before loading layers",
                 ));
             }
             if state.loading {
-                return Err(Status::unavailable(
-                    "a load is already in progress on this shard; a second one would run \
-                     concurrently and double peak memory",
-                ));
+                return Err(Status::unavailable(format!(
+                    "{LOAD_IN_PROGRESS}; a second one would run concurrently and double peak \
+                     memory"
+                )));
             }
-            state.loading = true;
             let cfg = state
                 .model_config
                 .clone()
                 .ok_or_else(|| Status::internal("model config not available"))?;
+            // Set only once nothing below can return before the guard that
+            // clears it exists.
+            state.loading = true;
             // CUDA-only: the fused device path (MLA) and the `qwen4exp` per-op
             // weight upload both need it. Every other GPU backend keeps driving
             // the layer code through the generic `Backend` trait.
             let cuda_selected = cfg!(feature = "cuda") && state.backend.name() == "cuda";
-            (cfg, state.layer_range.clone(), cuda_selected)
+            (
+                cfg,
+                state.layer_range.clone(),
+                cuda_selected,
+                state.config_generation,
+            )
         };
-        // Clear the in-progress flag on every exit path.
-        struct Done(Arc<Mutex<ShardState>>);
+        // Clear the in-progress flag on every exit path (holding the lock
+        // like every other holder: see `Held`).
+        // (`_load` counts it in `loads` until it ends.)
+        struct Done {
+            state: Arc<Mutex<ShardState>>,
+            busy: Arc<BusyClock>,
+            _load: LoadInProgress,
+        }
         impl Drop for Done {
             fn drop(&mut self) {
-                if let Ok(mut s) = self.0.try_lock() {
-                    s.loading = false;
+                if let Ok(s) = self.state.try_lock() {
+                    Held::new(s, &self.busy).loading = false;
                 } else if let Ok(h) = tokio::runtime::Handle::try_current() {
-                    let m = Arc::clone(&self.0);
+                    let m = Arc::clone(&self.state);
+                    let busy = Arc::clone(&self.busy);
                     h.spawn(async move {
-                        m.lock().await.loading = false;
+                        Held::new(m.lock().await, &busy).loading = false;
                     });
                 }
             }
         }
-        let _done = Done(Arc::clone(&self.state));
+        // Shared by this call and the load task: the flag clears when BOTH
+        // are done -- the load (not when this call is cancelled -- a client
+        // timeout, an aborted setup -- while the load goes on) AND the
+        // install of its layers below. Either way a second load of the same
+        // range never starts beside the first.
+        let done = Arc::new(Done {
+            state: Arc::clone(&self.state),
+            busy: Arc::clone(&self.busy),
+            _load: LoadInProgress::start(&self.loads),
+        });
 
         let path = std::path::PathBuf::from(&req.model_path);
         // The LRU expert cache requires a budget; the loader rejects `None`.
@@ -1633,7 +2075,9 @@ impl ShardService for ShardServer {
         let name = self.name.clone();
         let (dsa_enabled, dsa_top_k) = (req.dsa_enabled, req.dsa_top_k);
 
+        let done_in_task = Arc::clone(&done);
         let loaded = tokio::task::spawn_blocking(move || -> Result<Loaded, Status> {
+            let _done = done_in_task;
             let mut loader = ModelLoader::load(&path)
                 .map_err(|e| Status::not_found(format!("cannot open {}: {e}", path.display())))?;
 
@@ -1815,16 +2259,9 @@ impl ShardService for ShardServer {
         .await
         .map_err(|e| Status::internal(format!("load task failed: {e}")))??;
 
-        let mut state = self.state.lock().await;
-        // The load ran without the lock. If a Configure landed meanwhile, the
-        // layers just built belong to an assignment this shard no longer has.
-        if state.layer_range != range || !state.configured {
-            return Err(Status::aborted(format!(
-                "shard was re-configured during the load (now {}..{}, loaded {}..{}); \
-                 discarding the loaded layers",
-                state.layer_range.start, state.layer_range.end, range.start, range.end
-            )));
-        }
+        let mut state = self.lock_state().await;
+        self.still_held(caller.as_deref())?;
+        load_still_current(&state, generation, &range)?;
         // Replace, never append -- see `load_layers` for why. Caches are
         // per sequence and allocated when a sequence starts (a Configure or
         // load sized one eagerly before; on a real checkpoint that is tens of
@@ -1903,6 +2340,7 @@ impl ShardService for ShardServer {
                 n
             }
         };
+        self.remember_health(&state);
 
         Ok(Response::new(LoadResponse {
             success: true,
@@ -1915,6 +2353,8 @@ impl ShardService for ShardServer {
         &self,
         request: Request<ForwardRequest>,
     ) -> Result<Response<ForwardResponse>, Status> {
+        self.authorize("Forward", &request).await?;
+        let caller = Self::caller_root(&request);
         let start = std::time::Instant::now();
         let mut req = request.into_inner();
         let hidden_proto = req
@@ -1923,8 +2363,22 @@ impl ShardService for ShardServer {
             .ok_or_else(|| Status::invalid_argument("missing hidden_state"))?;
         // Decode to F32 on entry: hidden states may arrive at reduced wire
         // precision (F16/BF16), but the whole layer stack computes in F32.
-        let hidden = hidden_from_proto(&hidden_proto)
+        // Owned: an F32 payload's bytes become the tensor without a copy.
+        let hidden = hidden_from_proto_owned(hidden_proto)
             .map_err(|e| Status::invalid_argument(format!("hidden_state: {e}")))?;
+        let last_row_only = req.last_row_only;
+        // "The last row" is one sequence's: a hidden state holding several
+        // (a leading dimension past the rows, not 1) has no single last row
+        // -- trimming would silently drop every other sequence's.
+        if last_row_only && hidden.ndim() > 2 {
+            let shape = hidden.shape();
+            if shape[..shape.len() - 2].iter().product::<usize>() != 1 {
+                return Err(Status::invalid_argument(format!(
+                    "last_row_only on a hidden state of shape {shape:?}, which holds several \
+                     sequences"
+                )));
+            }
+        }
 
         // Take the lock here, then compute on a blocking thread with the
         // guard moved in. The layer loop is seconds to minutes of synchronous
@@ -1932,7 +2386,8 @@ impl ShardService for ShardServer {
         // the client's grpc-timeout deadline -- which tonic's server applies
         // when the handler yields -- could never fire, and every other
         // connection's RPCs would wait on that worker.
-        let state = Arc::clone(&self.state).lock_owned().await;
+        let state = self.lock_state_owned().await;
+        self.still_held(caller.as_deref())?;
         // The precision to re-encode the response at, negotiated at Configure.
         // Read under the guard so a concurrent re-Configure cannot race it.
         let wire_dtype = state.wire_dtype;
@@ -1944,8 +2399,24 @@ impl ShardService for ShardServer {
 
         // Re-encode the response at the negotiated wire precision (symmetric
         // with the incoming direction). F32 is the byte-identical default.
-        let hidden_state = tensor_to_proto_as(&hidden, wire_dtype)
-            .map_err(|e| Status::internal(format!("encode response hidden: {e}")))?;
+        let (hidden_state, carried) = if last_row_only && hidden.ndim() >= 2 {
+            // The coordinator reads only the last row of the final stage
+            // (`ForwardRequest.last_row_only`): send that row and its
+            // selection, not all T (one sequence: checked above).
+            let width = hidden.shape().last().copied().unwrap_or(0);
+            let all = hidden
+                .as_f32()
+                .map_err(|e| Status::internal(format!("response hidden: {e}")))?;
+            let last = &all[all.len().saturating_sub(width)..];
+            let carried: Vec<_> = carried.into_iter().last().into_iter().collect();
+            let proto = hidden_values_to_proto(last, &[width], wire_dtype)
+                .map_err(|e| Status::internal(format!("encode response hidden: {e}")))?;
+            (proto, carried)
+        } else {
+            let proto = tensor_to_proto_as(&hidden, wire_dtype)
+                .map_err(|e| Status::internal(format!("encode response hidden: {e}")))?;
+            (proto, carried)
+        };
         Ok(Response::new(ForwardResponse {
             row_selections: selections_to_proto(&carried),
             hidden_state: Some(hidden_state),
@@ -1959,8 +2430,11 @@ impl ShardService for ShardServer {
         &self,
         request: Request<ResetRequest>,
     ) -> Result<Response<ResetResponse>, Status> {
+        self.authorize("ResetKvCache", &request).await?;
+        let caller = Self::caller_root(&request);
         let seq_id = request.into_inner().sequence_id;
-        let mut state = self.state.lock().await;
+        let mut state = self.lock_state().await;
+        self.still_held(caller.as_deref())?;
         state.layers.forget(seq_id);
         tracing::debug!("Shard '{}': KV cache reset (sequence {seq_id})", self.name);
 
@@ -1969,31 +2443,77 @@ impl ShardService for ShardServer {
 
     async fn health(
         &self,
-        _request: Request<HealthRequest>,
+        request: Request<HealthRequest>,
     ) -> Result<Response<HealthResponse>, Status> {
-        let state = self.state.lock().await;
-
-        Ok(Response::new(HealthResponse {
-            healthy: true,
-            shard_name: self.name.clone(),
-            backend_name: state.backend.name().to_string(),
-            layer_start: state.layer_range.start as u32,
-            layer_end: state.layer_range.end as u32,
-            layers_loaded: state.layers.len() as u32,
-            memory_used: state.layers.memory_used(),
-            gpu_available: state.backend.name() != "cpu",
-            sequences_live: state.layers.sequences_live() as u32,
-            max_sequences: state.max_sequences as u32,
-            sequences_evicted: state.layers.sequences_evicted(),
-        }))
+        let bound_address = request
+            .local_addr()
+            .map(|a| super::transport::canonical_socket(a).to_string())
+            .unwrap_or_default();
+        let nonce = request.into_inner().nonce;
+        // A forward holds the state lock for its whole compute: rather than
+        // wait behind it (a probe would time out and a busy shard look
+        // gone), a busy shard answers with the figures it last reported --
+        // its identity and proof are always current.
+        let (figures, busy_ms) = match self.state.try_lock() {
+            Ok(state) => {
+                let figures = self.health_figures(&state);
+                // The counters forwards move are kept current in the cache
+                // in place (no allocation); the rest changes only at the
+                // configure and load that refresh it whole.
+                let mut cached = super::lock(&self.last_health);
+                cached.sequences_live = figures.sequences_live;
+                cached.sequences_evicted = figures.sequences_evicted;
+                cached.memory_used = figures.memory_used;
+                drop(cached);
+                (figures, 0)
+            }
+            // The cache was filled at construction and after every
+            // configure and load, so it is never empty and never older than
+            // the last change of layers. How long the holder has run is
+            // reported, so a stuck call does not pass for a busy one.
+            Err(_) => (super::lock(&self.last_health).clone(), self.busy.busy_ms()),
+        };
+        let mut response = HealthResponse {
+            instance_id: self.instance_id.clone(),
+            busy_ms,
+            bound_address,
+            loading: self.loads.load(std::sync::atomic::Ordering::Acquire) > 0,
+            // Who may drive this shard right now (see `authorize`).
+            holder_checked: self.root.is_some(),
+            holder_root: self
+                .root
+                .as_ref()
+                .and_then(super::shard_auth::RootWatch::held)
+                .unwrap_or_default(),
+            ..figures
+        };
+        // Over the answer as sent: the figures recovery and the monitor act
+        // on are covered too (see `HealthFigures`).
+        if let Some(secret) = &self.secret
+            && nonce.len() == super::secret::NONCE_LEN
+        {
+            response.proof = super::shard_auth::health_proof(
+                secret,
+                &nonce,
+                &self.instance_id,
+                &response.bound_address,
+                &self.cluster,
+                &super::shard_auth::HealthFigures::of(&response),
+            )
+            .to_vec();
+        }
+        Ok(Response::new(response))
     }
 
     async fn get_capabilities(
         &self,
         _request: Request<CapabilitiesRequest>,
     ) -> Result<Response<CapabilitiesResponse>, Status> {
-        let state = self.state.lock().await;
-        let backend_name = state.backend.name().to_string();
+        // Open like `Health` (it changes nothing; a planner reads it before
+        // any session exists), and never behind the state lock: the backend
+        // is read from the figures kept at every configure, so a probe during
+        // a long forward neither waits nor holds anything up.
+        let backend_name = super::lock(&self.last_health).backend_name.clone();
         // Only read under `cfg(feature = "cuda")` below.
         #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
         let gpu_available = backend_name != "cpu";
@@ -2045,6 +2565,9 @@ impl ShardService for ShardServer {
         &self,
         request: Request<AllReduceRequest>,
     ) -> Result<Response<AllReduceResponse>, Status> {
+        // Sent shard to shard by a tensor-parallel peer, which holds the
+        // cluster secret but is no root: any holder of the secret may.
+        self.authorize_peer(&request)?;
         let req = request.into_inner();
 
         let tensor_proto = req
@@ -2200,6 +2723,24 @@ mod sequence_table_tests {
     }
 }
 
+/// A `LoadLocal` ran without the lock. If a Configure landed meanwhile, the
+/// layers it built belong to an assignment this shard no longer has -- even
+/// one for the same range (see `ShardState::config_generation`).
+fn load_still_current(
+    state: &ShardState,
+    generation: u64,
+    range: &std::ops::Range<usize>,
+) -> Result<(), Status> {
+    if state.config_generation != generation || !state.configured {
+        return Err(Status::aborted(format!(
+            "shard was re-configured during the load (now {}..{}, loaded {}..{}); \
+             discarding the loaded layers",
+            state.layer_range.start, state.layer_range.end, range.start, range.end
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod unimplemented_forward_path_tests {
     use super::{
@@ -2341,5 +2882,240 @@ mod unimplemented_forward_path_tests {
         // Empty plan string: back-compat with coordinators older than the
         // identity fields.
         assert!(check_expected_architecture(Architecture::DeepSeekV41, "", false).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod grpc_timeout_tests {
+    use super::grpc_timeout;
+    use std::time::Duration;
+
+    #[test]
+    fn the_callers_deadline_is_read_from_its_header() {
+        let with = |v: &str| {
+            let mut r = tonic::Request::new(());
+            r.metadata_mut().insert("grpc-timeout", v.parse().unwrap());
+            grpc_timeout(&r)
+        };
+        assert_eq!(with("30000m"), Some(Duration::from_secs(30)));
+        assert_eq!(with("5S"), Some(Duration::from_secs(5)));
+        assert_eq!(with("2M"), Some(Duration::from_secs(120)));
+        assert_eq!(with("x"), None);
+        assert_eq!(grpc_timeout(&tonic::Request::new(())), None);
+    }
+}
+
+#[cfg(test)]
+mod busy_health_tests {
+    use super::*;
+
+    /// A busy shard answers `Health` at once from cached figures, and says
+    /// how long its current call has held it -- so a stuck call is told
+    /// from a long one. Idle, it reports 0.
+    #[tokio::test]
+    async fn a_busy_shard_reports_how_long_it_has_been_busy() {
+        let server = ShardServer::new("busy", false);
+        let idle = server
+            .health(Request::new(HealthRequest::default()))
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(idle.healthy);
+        assert_eq!(idle.busy_ms, 0);
+
+        let guard = server.lock_state().await;
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let busy = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            server.health(Request::new(HealthRequest::default())),
+        )
+        .await
+        .expect("answered without waiting for the lock")
+        .unwrap()
+        .into_inner();
+        assert!(busy.busy_ms >= 50, "{}", busy.busy_ms);
+        assert_eq!(busy.shard_name, "busy");
+        drop(guard);
+    }
+    /// A Configure while a (cancelled) LoadLocal still runs is refused as
+    /// a load in progress -- waited out by recovery -- not applied under it.
+    #[tokio::test]
+    async fn a_configure_during_a_load_is_refused() {
+        let server = ShardServer::new("loading", false);
+        server.state.lock().await.loading = true;
+        let refused = server
+            .configure(Request::new(ConfigureRequest {
+                layer_start: 0,
+                layer_end: 1,
+                max_seq_len: 16,
+                hidden_size: 8,
+                num_heads: 2,
+                num_kv_heads: 2,
+                head_dim: 4,
+                intermediate_size: 16,
+                norm_eps: 1e-5,
+                protocol_version: crate::distributed::PROTOCOL_VERSION,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unavailable);
+        assert!(refused.message().contains(LOAD_IN_PROGRESS), "{refused}");
+        assert!(!server.state.lock().await.configured);
+    }
+
+    /// `Health` says a load is running while one is (it never marks the
+    /// busy clock), so recovery waits for it instead of reconfiguring.
+    #[tokio::test]
+    async fn health_reports_a_running_load() {
+        let server = ShardServer::new("loading", false);
+        let health = || async {
+            server
+                .health(Request::new(HealthRequest::default()))
+                .await
+                .unwrap()
+                .into_inner()
+        };
+        assert!(!health().await.loading);
+        let load = LoadInProgress::start(&server.loads);
+        let during = health().await;
+        assert!(during.loading);
+        assert_eq!(during.busy_ms, 0, "a load is not a busy call");
+        drop(load);
+        assert!(!health().await.loading);
+    }
+
+    /// `last_row_only` on a hidden state holding several sequences is
+    /// refused (there is no single last row), before any work.
+    #[tokio::test]
+    async fn last_row_only_refuses_several_sequences() {
+        let server = ShardServer::new("rows", false);
+        let hidden = crate::tensor::Tensor::from_f32(&[0.0; 2 * 3 * 4], vec![2, 3, 4]).unwrap();
+        let refused = server
+            .forward(Request::new(ForwardRequest {
+                hidden_state: Some(super::super::tensor_transfer::tensor_to_proto(&hidden)),
+                last_row_only: true,
+                ..Default::default()
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        assert!(refused.message().contains("several"), "{refused}");
+    }
+
+    /// A Configure refused for what it asks (an unknown KV-cache type) leaves
+    /// the configured shard exactly as it was -- not wiped.
+    #[tokio::test]
+    async fn a_refused_configure_leaves_the_stage_alone() {
+        let server = ShardServer::new("keep", false);
+        let request = |kv_cache_type| ConfigureRequest {
+            layer_start: 0,
+            layer_end: 1,
+            max_seq_len: 16,
+            hidden_size: 8,
+            num_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 4,
+            intermediate_size: 16,
+            norm_eps: 1e-5,
+            protocol_version: crate::distributed::PROTOCOL_VERSION,
+            kv_cache_type,
+            ..Default::default()
+        };
+        server
+            .configure(Request::new(request(0)))
+            .await
+            .expect("configure");
+        let generation = server.state.lock().await.config_generation;
+        let refused = server
+            .configure(Request::new(request(9_999)))
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        let state = server.state.lock().await;
+        assert!(state.configured, "still configured");
+        assert_eq!(state.config_generation, generation, "not re-configured");
+    }
+
+    /// A guarded call authorized while root A held the shard, but queued
+    /// behind the state lock while the shard moved to root B, is refused
+    /// once it gets the lock -- it never runs for A.
+    #[tokio::test]
+    async fn a_call_queued_across_a_change_of_holder_is_refused() {
+        let secret = crate::distributed::secret::Secret::from_bytes(
+            b"alpha-alpha-alpha-alpha-alpha-alpha".to_vec(),
+        );
+        let root = super::super::shard_auth::RootWatch::default();
+        root.set_held(Some("root-a".into()));
+        let server = std::sync::Arc::new(
+            ShardServer::new("moving", false)
+                .with_secret(secret.clone())
+                .with_root_watch(root.clone()),
+        );
+        let mut request = Request::new(super::super::proto::ResetRequest { sequence_id: 0 });
+        request.metadata_mut().insert(
+            super::super::shard_auth::SHARD_SESSION_METADATA,
+            super::super::shard_auth::shard_token(
+                &secret,
+                server.instance_id(),
+                "root-a",
+                "",
+                "ResetKvCache",
+            )
+            .parse()
+            .unwrap(),
+        );
+        request.metadata_mut().insert(
+            super::super::shard_auth::SHARD_ROOT_METADATA,
+            "root-a".parse().unwrap(),
+        );
+        // A long call holds the lock; root A's reset is authorized and waits.
+        let held = server.state.lock().await;
+        let call = {
+            let server = std::sync::Arc::clone(&server);
+            tokio::spawn(async move { server.reset_kv_cache(request).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        root.set_held(Some("root-b".into()));
+        drop(held);
+        let refused = call.await.unwrap().unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused}");
+    }
+
+    /// A load started under one Configure is not installed under a later
+    /// one -- even for the SAME range (a recovery retry re-sends it).
+    #[tokio::test]
+    async fn a_load_is_stale_after_any_reconfigure() {
+        let server = ShardServer::new("gen", false);
+        let configure = || ConfigureRequest {
+            layer_start: 0,
+            layer_end: 1,
+            max_seq_len: 16,
+            hidden_size: 8,
+            num_heads: 2,
+            num_kv_heads: 2,
+            head_dim: 4,
+            intermediate_size: 16,
+            norm_eps: 1e-5,
+            protocol_version: crate::distributed::PROTOCOL_VERSION,
+            ..Default::default()
+        };
+        server
+            .configure(Request::new(configure()))
+            .await
+            .expect("configure");
+        let (generation, range) = {
+            let state = server.state.lock().await;
+            (state.config_generation, state.layer_range.clone())
+        };
+        assert!(load_still_current(&*server.state.lock().await, generation, &range).is_ok());
+        server
+            .configure(Request::new(configure()))
+            .await
+            .expect("configure again");
+        let state = server.state.lock().await;
+        assert_eq!(state.layer_range, range, "the same range");
+        let stale = load_still_current(&state, generation, &range).unwrap_err();
+        assert_eq!(stale.code(), tonic::Code::Aborted);
     }
 }

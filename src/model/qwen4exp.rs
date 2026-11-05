@@ -6348,6 +6348,9 @@ pub(crate) mod tests {
     /// and the special-token metadata a Jinja-rendering caller needs. Separate
     /// from the ID-parity fixture so nothing that loads the plain checkpoint
     /// changes shape.
+    // Only the `cluster` router tests read it; without that feature it is
+    // unused, which `clippy --all-targets -D warnings` would otherwise reject.
+    #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
     pub(crate) fn write_qwen4exp_model_gguf_with_chat_template(
         path: &std::path::Path,
         ple_rows: u64,

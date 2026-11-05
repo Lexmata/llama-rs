@@ -67,6 +67,16 @@ pub struct DistributedModel {
     config: ModelConfig,
     /// Model architecture
     architecture: Architecture,
+    /// The Join service and mDNS advertisement of a cluster whose shards
+    /// joined this root, held so the root stays discoverable (and withdraws
+    /// cleanly) for the model's lifetime.
+    discovery: Option<super::discovery::RootAdvertisement>,
+    /// This root's proof to the shards that joined it (with discovery): what
+    /// fault recovery or a tensor-parallel client needs to reach them.
+    shard_credentials: Option<super::shard_auth::ShardCredentials>,
+    /// The health monitor started for a cluster with `[fault_tolerance]`
+    /// (stopped when the model is dropped).
+    health: Option<super::fault::HealthMonitor>,
 }
 
 impl DistributedModel {
@@ -105,7 +115,79 @@ impl DistributedModel {
             pipeline,
             config,
             architecture,
+            discovery: None,
+            shard_credentials: None,
+            health: None,
         }
+    }
+
+    /// Keep `ad` alive as long as this model.
+    pub fn with_discovery(mut self, ad: Option<super::discovery::RootAdvertisement>) -> Self {
+        self.discovery = ad;
+        self
+    }
+
+    /// Keep `monitor` (already started) for the model's lifetime.
+    pub fn with_health_monitor(mut self, monitor: super::fault::HealthMonitor) -> Self {
+        self.health = Some(monitor);
+        self
+    }
+
+    /// The health monitor watching this cluster's shards, when the cluster
+    /// config has a `[fault_tolerance]` table: its
+    /// [`super::fault::HealthMonitor::cluster_health`] reports each shard
+    /// (a restarted shard reads as failed until it is recovered).
+    pub fn health_monitor(&self) -> Option<&super::fault::HealthMonitor> {
+        self.health.as_ref()
+    }
+
+    /// Record the root's proof to its shards (see [`Self::shard_credentials`]).
+    pub fn with_shard_credentials(
+        mut self,
+        credentials: Option<super::shard_auth::ShardCredentials>,
+    ) -> Self {
+        self.shard_credentials = credentials;
+        self
+    }
+
+    /// Re-admit joined shards that restart after the cluster formed, so they
+    /// stay held by this root for a recovery to reach (see
+    /// [`super::discovery::RootAdvertisement::readmit_restarted_shards`]).
+    /// A no-op when every shard is listed.
+    pub fn readmit_restarted_shards(&self) {
+        if let Some(ad) = &self.discovery {
+            ad.readmit_restarted_shards();
+        }
+    }
+
+    /// Where joined shards that moved after the cluster formed are reached
+    /// now (see [`super::shard_auth::MovedShards`]); empty when every shard
+    /// is listed.
+    pub fn moved_shards(&self) -> super::shard_auth::MovedShards {
+        self.discovery
+            .as_ref()
+            .map(|ad| ad.moved_shards())
+            .unwrap_or_default()
+    }
+
+    /// The root's proof to the shards that joined this cluster, `None` when
+    /// every shard is listed. A shard that joined accepts state-changing
+    /// calls only with it: pass it to [`super::fault::RecoveryManager::new`]
+    /// (and to a tensor-parallel client) to reach these shards.
+    pub fn shard_credentials(&self) -> Option<&super::shard_auth::ShardCredentials> {
+        self.shard_credentials.as_ref()
+    }
+
+    /// Number of pipeline stages.
+    pub fn num_shards(&self) -> usize {
+        self.pipeline.num_shards()
+    }
+
+    /// Each stage's `(name, instance id)` as loaded: seed a
+    /// [`super::fault::HealthMonitor`] with it
+    /// ([`super::fault::HealthMonitor::with_loaded_instances`]).
+    pub fn shard_instance_ids(&self) -> Vec<(String, String)> {
+        self.pipeline.shard_instance_ids()
     }
 
     /// Cap the rows in a single pipeline message, overriding the
@@ -130,6 +212,13 @@ impl DistributedModel {
     /// split, which the logit equality alone cannot establish.
     pub fn sub_chunk_count(&self) -> usize {
         self.pipeline.sub_chunk_count()
+    }
+
+    /// The pipeline this model drives, for callers that run hidden states
+    /// through the shards directly (e.g. to read every row of a prefill
+    /// with [`PipelineExecutor::forward_tokens`]).
+    pub fn pipeline(&self) -> &PipelineExecutor {
+        &self.pipeline
     }
 
     /// The stage-boundary element width for this model: `hidden_size` for
@@ -373,12 +462,12 @@ impl Model for DistributedModel {
 }
 
 impl DistributedModel {
-    /// Feed `tokens` through the pipeline and return the last stage's output.
-    ///
-    /// For every architecture but `qwen4exp` that is the `[hidden_size]` (or
-    /// `[T, hidden_size]`) output before the final norm. For `qwen4exp` it is
-    /// the widened `[hc*hidden_size]` (or `[T, hc*hidden_size]`)
-    /// hyper-connection residual, before `hc_head`.
+    /// Feed `tokens` through the pipeline and return the last stage's output
+    /// for the LAST position only (the stage trims it; only its logits are
+    /// needed): `[hidden_size]` before the final norm for every architecture
+    /// but `qwen4exp`, whose output is the widened `[hc*hidden_size]`
+    /// hyper-connection residual, before `hc_head`. For every row, use
+    /// [`PipelineExecutor::forward_tokens`] through [`Self::pipeline`].
     fn run_pipeline(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
         let backend = ctx.backend.as_ref();
 
@@ -449,10 +538,18 @@ impl DistributedModel {
         // `ctx.reset()` and a fresh context both begin clean without a
         // separate reset round-trip.
         let start_pos = ctx.position;
+        // Only the last row is ever read here (logits, or the final-norm
+        // hidden state), so the final stage is asked for just that row.
         let output = tokio::task::block_in_place(|| {
-            handle.block_on(self.pipeline.forward_tokens(
+            handle.block_on(self.pipeline.forward_last_row(
                 &hidden,
-                tokens,
+                // Only qwen4exp's PLE layers read the token ids: every other
+                // architecture sends none (no copy, nothing on the wire).
+                if matches!(self.head, CoordinatorHead::Qwen4Exp { .. }) {
+                    tokens
+                } else {
+                    &[]
+                },
                 start_pos,
                 ctx.sequence_id,
             ))
@@ -464,15 +561,13 @@ impl DistributedModel {
             other => ModelError::Distributed(other.to_string()),
         })?;
 
-        // The wire decides the shape; validate it before indexing by ours.
-        let expected: &[usize] = if tokens.len() == 1 {
-            &[width]
-        } else {
-            &[tokens.len(), width]
-        };
-        if output.shape() != expected {
+        // The wire decides the shape; validate it before handing it on. Row
+        // major `[width]`: deliberately NOT `Qwen4ExpModel::last_column`,
+        // which indexes a column-major `[n_embd, T]` tensor.
+        if output.shape() != [width] {
             return Err(ModelError::Distributed(format!(
-                "pipeline returned a {:?} hidden state for {} token(s) of width {width}",
+                "pipeline returned a {:?} hidden state for the last of {} token(s) of width \
+                 {width}",
                 output.shape(),
                 tokens.len()
             )));
@@ -480,18 +575,7 @@ impl DistributedModel {
 
         ctx.position = new_pos;
         ctx.kv_cache.seq_len = new_pos;
-
-        // Last row only. Deliberately NOT `Qwen4ExpModel::last_column`: that
-        // helper indexes a column-major `[n_embd, T]` tensor and returns the
-        // last token's whole column, whereas the pipeline's output here is
-        // row-major `[T, width]`, so the last token is the last *row*.
-        if output.ndim() == 2 {
-            let all = output.as_f32()?;
-            let last = &all[all.len() - width..];
-            Ok(Tensor::from_f32(last, vec![width])?)
-        } else {
-            Ok(output)
-        }
+        Ok(output)
     }
 }
 

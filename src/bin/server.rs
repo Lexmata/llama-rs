@@ -13,7 +13,8 @@ use llama_rs::config::{
 
 #[cfg(feature = "cluster")]
 use llama_rs::cluster::{
-    ALLOW_LITERAL_SECRET_ENV, ClusterSection, DEFAULT_PEER_PORT, Mode, Role, RoleOptions, Secret,
+    ClusterSection, DEFAULT_CLUSTER_BIND, DEFAULT_PEER_PORT, MIN_SECRET_BYTES, Mode, PeerDiscovery,
+    Role, RoleOptions, Secret,
 };
 
 /// Which side of the cluster this process runs.
@@ -99,12 +100,85 @@ struct Cli {
     #[arg(long = "cluster-seed", value_name = "ADDR")]
     cluster_seed: Vec<String>,
 
-    /// Cluster shared-secret spec: `env:VAR`, `file:/path`, or a literal (a
-    /// literal is accepted only when `LLAMA_CLUSTER_ALLOW_LITERAL_SECRET` is
-    /// set). Omitted for the M1 roles, which do not authenticate peers yet.
+    /// Cluster shared-secret spec: `env:VAR`, `file:/path` (at least 32
+    /// bytes), or a literal (accepted only when
+    /// `LLAMA_CLUSTER_ALLOW_LITERAL_SECRET` is set). Required for a cluster
+    /// role unless `[cluster].secret` is set: gateways and workers prove it to
+    /// each other before any request is routed.
     #[cfg(feature = "cluster")]
     #[arg(long, value_name = "SPEC")]
     cluster_secret: Option<String>,
+
+    /// Do not use mDNS: a gateway does not advertise itself, a worker does
+    /// not look for one (it joins `--cluster-gateway`, or waits to be seeded).
+    #[cfg(feature = "cluster")]
+    #[arg(long, overrides_with = "cluster_mdns")]
+    no_cluster_mdns: bool,
+
+    /// Use mDNS even if the config file turns it off.
+    #[cfg(feature = "cluster")]
+    #[arg(long, overrides_with = "no_cluster_mdns")]
+    cluster_mdns: bool,
+
+    /// Discovery name: workers join only gateways of the same name
+    /// [default: default].
+    #[cfg(feature = "cluster")]
+    #[arg(long, value_name = "NAME")]
+    cluster_name: Option<String>,
+
+    /// Gateway: port of the worker Join service [default: 50061]; `0` binds
+    /// an ephemeral port. Worker: the port `--cluster-gateway HOST` assumes.
+    #[cfg(feature = "cluster")]
+    #[arg(long, value_name = "PORT")]
+    cluster_join_port: Option<u16>,
+
+    /// Worker: join the gateway at `HOST[:PORT]` by IP -- at once without
+    /// mDNS, or when mDNS finds no gateway within `--cluster-mdns-wait`.
+    #[cfg(feature = "cluster")]
+    #[arg(long, value_name = "HOST[:PORT]")]
+    cluster_gateway: Option<String>,
+
+    /// Worker: the host the gateway should dial back (default: the address
+    /// the worker's Join arrives from).
+    #[cfg(feature = "cluster")]
+    #[arg(long, value_name = "HOST")]
+    cluster_advertise_host: Option<String>,
+
+    /// Worker: seconds to look for a gateway over mDNS before falling back to
+    /// `--cluster-gateway` [default: 5].
+    #[cfg(feature = "cluster")]
+    #[arg(long, value_name = "SECS")]
+    cluster_mdns_wait: Option<u64>,
+
+    /// Interface the cluster gRPC services (a worker's Peer service, a
+    /// gateway's Join service) listen on [default: ::, every IPv4 and
+    /// IPv6 address]. Separate from `--host`, which stays the HTTP interface.
+    #[cfg(feature = "cluster")]
+    #[arg(long, value_name = "HOST")]
+    cluster_bind: Option<String>,
+
+    /// Gateway: accept a worker whose Hello names a bound address other than
+    /// the one dialed. Needed only with NAT or container port mapping between
+    /// gateway and workers; it disables the relay check.
+    #[cfg(feature = "cluster")]
+    #[arg(long, overrides_with = "verify_peer_address")]
+    no_verify_peer_address: bool,
+
+    /// Check workers' bound addresses even if the config file turns it off.
+    #[cfg(feature = "cluster")]
+    #[arg(long, overrides_with = "no_verify_peer_address")]
+    verify_peer_address: bool,
+
+    /// Gateway: run no worker Join service (no extra port, no mDNS record);
+    /// workers are then seeds only.
+    #[cfg(feature = "cluster")]
+    #[arg(long, overrides_with = "cluster_join")]
+    no_cluster_join: bool,
+
+    /// Gateway: require the worker Join service (a bind failure is an error).
+    #[cfg(feature = "cluster")]
+    #[arg(long, overrides_with = "no_cluster_join")]
+    cluster_join: bool,
 
     /// Enable RAG with PostgreSQL/pgvector database URL.
     /// Format: postgres://user:pass@host:port/database.
@@ -120,6 +194,15 @@ struct Cli {
     rag_config: Option<String>,
 }
 
+/// Whether the config file at `path` sets `[server] host` itself (rather
+/// than leaving the built-in default).
+#[cfg(feature = "cluster")]
+fn config_sets_host(path: Option<&std::path::Path>) -> bool {
+    path.and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| text.parse::<toml::Table>().ok())
+        .is_some_and(|t| t.get("server").and_then(|s| s.get("host")).is_some())
+}
+
 fn main() {
     llama_rs::logging::install_tracing();
     let cli = Cli::parse();
@@ -127,14 +210,16 @@ fn main() {
     // Config layering: an explicit --config/LLAMA_CONFIG that fails to load is
     // fatal; without an explicit path, fall back to built-in defaults exactly
     // like the old `llama-rs serve` subcommand did.
-    let cfg = match Config::load(cli.config.as_deref()) {
-        Ok(cfg) => cfg,
+    // (Whether a config file was really loaded: one that failed to load
+    // set nothing, its `[server] host` included.)
+    let (cfg, config_loaded) = match Config::load(cli.config.as_deref()) {
+        Ok(cfg) => (cfg, true),
         Err(e) => {
             if cli.config.is_some() {
                 eprintln!("Error loading config: {}", e);
                 std::process::exit(1);
             }
-            Config::default()
+            (Config::default(), false)
         }
     };
 
@@ -156,6 +241,13 @@ fn main() {
         (None, Some(path)) => eprintln!("Using discovered config file: {}", path.display()),
         (None, None) => eprintln!("No config file found; using built-in defaults"),
     }
+    // A discovered file that did not load set nothing: said, so its settings
+    // (a host, say) are not taken to be in effect.
+    if !config_loaded && discovered_config.is_some() {
+        eprintln!(
+            "Warning: the discovered config file could not be loaded; using built-in defaults"
+        );
+    }
     let host_from_discovered_config =
         !cli_host_given && std::env::var_os("LLAMA_HOST").is_none() && discovered_config.is_some();
     let host_source = if cli_host_given {
@@ -169,6 +261,17 @@ fn main() {
     } else {
         "built-in default"
     };
+    // Set by the operator (rather than the built-in default) by any route.
+    #[cfg(feature = "cluster")]
+    let host_explicit = cli_host_given
+        || std::env::var_os("LLAMA_HOST").is_some()
+        || (config_loaded
+            && config_sets_host(
+                cli.config
+                    .as_deref()
+                    .map(std::path::Path::new)
+                    .or(discovered_config.as_deref()),
+            ));
     eprintln!("Binding {host}:{port} (host from {host_source})");
     if host != "127.0.0.1" && host_from_discovered_config {
         eprintln!(
@@ -264,7 +367,32 @@ fn main() {
             .config
             .clone()
             .or_else(|| discovered_config.as_ref().map(|p| p.display().to_string()));
-        let file_section = match read_cluster_section(cluster_path.as_deref()) {
+        // An explicit `--cluster-secret` replaces the file's, so the file's is
+        // not even resolved (its source may not exist on this node).
+        // Not under `--role standalone`, which never uses it (and a one-shot
+        // source like `file:/dev/stdin` must not be consumed for nothing).
+        let flag_secret = match cli
+            .cluster_secret
+            .as_deref()
+            .filter(|_| !matches!(cli.role, Some(RoleArg::Standalone)))
+            .map(|spec| Secret::parse(spec, Secret::literal_allowed_by_env()))
+            .transpose()
+        {
+            Ok(secret) => secret,
+            Err(e) => {
+                eprintln!("Error: {e}");
+                std::process::exit(1);
+            }
+        };
+        // An explicit `--role standalone` never enters the cluster code, so a
+        // `[cluster]` table it suppresses is not even read (its secret may be
+        // absent on this node).
+        let standalone = matches!(cli.role, Some(RoleArg::Standalone));
+        let file_section = match if standalone {
+            Ok(None)
+        } else {
+            read_cluster_section(cluster_path.as_deref(), flag_secret.clone())
+        } {
             Ok(section) => section,
             Err(e) => {
                 eprintln!("Error: {e}");
@@ -275,13 +403,26 @@ fn main() {
         // the process is `standalone` and never enters the cluster code.
         let role = resolve_role(cli.role, file_section.as_ref());
         if let Some(role) = role {
-            let section = match build_cluster_section(
-                role,
-                &cli.cluster_seed,
-                cli.cluster_peer_port,
-                cli.cluster_secret.as_deref(),
-                file_section,
-            ) {
+            let flags = ClusterFlags {
+                seeds: cli.cluster_seed.clone(),
+                peer_port: cli.cluster_peer_port,
+                secret: flag_secret.clone(),
+                mdns: flag_pair(cli.cluster_mdns, cli.no_cluster_mdns),
+                name: cli.cluster_name.clone(),
+                join_port: cli.cluster_join_port,
+                gateway: cli.cluster_gateway.clone(),
+                advertise_host: cli.cluster_advertise_host.clone(),
+                mdns_wait_secs: cli.cluster_mdns_wait,
+                verify_peer_address: flag_pair(cli.verify_peer_address, cli.no_verify_peer_address),
+                bind: cli.cluster_bind.clone(),
+                accept_joins: flag_pair(cli.cluster_join, cli.no_cluster_join),
+                // A worker serves no HTTP: a host the operator set (flag,
+                // LLAMA_HOST or `[server] host`) is where its Peer service
+                // listens, unless --cluster-bind / `[cluster] bind` says
+                // otherwise.
+                http_host: host_explicit.then(|| host.clone()),
+            };
+            let section = match build_cluster_section(role, &flags, file_section) {
                 Ok(section) => section,
                 Err(e) => {
                     eprintln!("Error: {e}");
@@ -523,6 +664,7 @@ fn run_cluster_role(
 #[cfg(feature = "cluster")]
 fn read_cluster_section(
     config_path: Option<&str>,
+    flag_secret: Option<Secret>,
 ) -> Result<Option<ClusterSection>, Box<dyn std::error::Error>> {
     let Some(path) = config_path else {
         return Ok(None);
@@ -537,9 +679,11 @@ fn read_cluster_section(
     if value.get("cluster").is_none() {
         return Ok(None);
     }
-    Ok(Some(ClusterSection::from_toml_str(
+    // Discovery is validated by `build_cluster_section`, after the flags.
+    Ok(Some(ClusterSection::from_toml_str_with_secret(
         &text,
-        literal_secret_allowed(),
+        Secret::literal_allowed_by_env(),
+        flag_secret,
     )?))
 }
 
@@ -556,113 +700,352 @@ fn resolve_role(flag: Option<RoleArg>, file: Option<&ClusterSection>) -> Option<
     }
 }
 
+/// A `--x` / `--no-x` flag pair as an override: `None` when neither is
+/// given (clap's `overrides_with` keeps only the last one given).
+#[cfg(feature = "cluster")]
+fn flag_pair(on: bool, off: bool) -> Option<bool> {
+    if on {
+        Some(true)
+    } else if off {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The `--cluster-*` flags; `None` (or empty `seeds`) leaves the config
+/// file's value.
+#[cfg(feature = "cluster")]
+#[derive(Debug, Default)]
+struct ClusterFlags {
+    seeds: Vec<String>,
+    peer_port: Option<u16>,
+    /// Already resolved, once: a one-shot source (`file:/dev/stdin`, a
+    /// process substitution) cannot be read twice.
+    secret: Option<Secret>,
+    mdns: Option<bool>,
+    name: Option<String>,
+    join_port: Option<u16>,
+    gateway: Option<String>,
+    advertise_host: Option<String>,
+    mdns_wait_secs: Option<u64>,
+    verify_peer_address: Option<bool>,
+    bind: Option<String>,
+    accept_joins: Option<bool>,
+    /// `--host`, when given explicitly.
+    http_host: Option<String>,
+}
+
 /// Assemble the effective `[cluster]` section: the config-file section (when
 /// present) with the flags layered on top, flags winning.
 ///
 /// An explicit flag is the user's most recent word, so it beats the file:
 /// `--cluster-seed` replaces the file's seed list (an empty flag leaves the
-/// file's), `--cluster-peer-port` replaces the port, and `--cluster-secret`
-/// replaces the secret. The role is resolved by the caller (flag then file) and
-/// passed in. The secret is the one security-shaped field, so a supplied spec is
-/// resolved through [`Secret::parse`] (which holds `env:`/`file:` to the length
-/// floor and refuses a literal outside the dev flag); an omitted secret becomes
-/// an inert per-process placeholder because M1 does not authenticate peers yet.
+/// file's), and every other flag replaces its one field. The role is
+/// resolved by the caller (flag then file) and passed in. The secret is
+/// required -- peers authenticate with it -- and a supplied spec is resolved
+/// through [`Secret::parse`] (which holds `env:`/`file:` to the length floor
+/// and refuses a literal outside the dev flag).
 #[cfg(feature = "cluster")]
 fn build_cluster_section(
     role: Role,
-    seeds: &[String],
-    peer_port: Option<u16>,
-    secret_spec: Option<&str>,
+    flags: &ClusterFlags,
     file_section: Option<ClusterSection>,
 ) -> Result<ClusterSection, Box<dyn std::error::Error>> {
-    let secret = match secret_spec {
-        Some(spec) => Secret::parse(spec, literal_secret_allowed())?,
+    let secret = match flags.secret.clone() {
+        Some(secret) => secret,
         None => match file_section.as_ref() {
             Some(section) => section.secret.clone(),
             None => {
-                eprintln!(
-                    "Warning: no --cluster-secret and no [cluster].secret; M1 peers are \
-                     not authenticated (the challenge-response handshake is M2). Using an \
-                     ephemeral per-process placeholder."
-                );
-                Secret::from_bytes(ephemeral_secret())
+                return Err(format!(
+                    "a cluster role needs a shared secret: pass --cluster-secret \
+                     env:VAR|file:/path (at least {MIN_SECRET_BYTES} bytes, the same on \
+                     every gateway and worker) or set [cluster].secret"
+                )
+                .into());
             }
         },
     };
-    let (mode, file_seeds, file_peer_port) = match file_section {
-        Some(section) => (section.mode, section.seeds, section.peer_port),
-        // M1 routes replica peers only; pipeline mode is M4.
-        None => (Mode::Replica, Vec::new(), DEFAULT_PEER_PORT),
+    let (mode, file_seeds, file_peer_port, mut discovery, file_verify, file_bind, file_bind_set) =
+        match file_section {
+            Some(section) => (
+                section.mode,
+                section.seeds,
+                section.peer_port,
+                section.discovery,
+                section.verify_peer_address,
+                section.bind,
+                section.bind_set,
+            ),
+            // Pipeline mode is M4; flags alone build a replica cluster.
+            None => (
+                Mode::Replica,
+                Vec::new(),
+                DEFAULT_PEER_PORT,
+                PeerDiscovery::default(),
+                true,
+                DEFAULT_CLUSTER_BIND.to_string(),
+                false,
+            ),
+        };
+    if let Some(mdns) = flags.mdns {
+        discovery.mdns = mdns;
+    }
+    if let Some(name) = &flags.name {
+        discovery.name = name.clone();
+    }
+    if let Some(port) = flags.join_port {
+        discovery.join_port = port;
+    }
+    if let Some(gateway) = &flags.gateway {
+        discovery.gateway = Some(gateway.clone());
+    }
+    if let Some(host) = &flags.advertise_host {
+        discovery.advertise_host = Some(host.clone());
+    }
+    if let Some(wait) = flags.mdns_wait_secs {
+        discovery.mdns_wait_secs = wait;
+    }
+    if let Some(accept) = flags.accept_joins {
+        discovery.accept_joins = Some(accept);
+    }
+    discovery.validate()?;
+    // A worker's only listener is its Peer service, so an explicit --host
+    // (without --cluster-bind) is honoured there rather than silently
+    // widened to every interface.
+    let bind = match (&flags.bind, &flags.http_host) {
+        (Some(bind), _) => bind.clone(),
+        (None, _) if file_bind_set => file_bind,
+        (None, Some(host)) if role == Role::Worker => host.clone(),
+        (None, _) => file_bind,
     };
+    // Set by the operator: a flag, the file, or a worker's own --host.
+    let bind_set = flags.bind.is_some()
+        || file_bind_set
+        || (role == Role::Worker && flags.http_host.is_some());
     Ok(ClusterSection {
         role,
         mode,
         secret,
-        seeds: if seeds.is_empty() {
+        seeds: if flags.seeds.is_empty() {
             file_seeds
         } else {
-            seeds.to_vec()
+            flags.seeds.clone()
         },
-        peer_port: peer_port.unwrap_or(file_peer_port),
+        peer_port: flags.peer_port.unwrap_or(file_peer_port),
+        discovery,
+        verify_peer_address: flags.verify_peer_address.unwrap_or(file_verify),
+        bind,
+        bind_set,
     })
-}
-
-/// Whether `LLAMA_CLUSTER_ALLOW_LITERAL_SECRET` turns on literal-secret
-/// acceptance. Only an explicit truthy value enables it, so a stray
-/// `LLAMA_CLUSTER_ALLOW_LITERAL_SECRET=0` in an environment cannot silently
-/// weaken the policy.
-#[cfg(feature = "cluster")]
-fn literal_secret_allowed() -> bool {
-    std::env::var(ALLOW_LITERAL_SECRET_ENV)
-        .map(|v| matches!(v.to_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false)
-}
-
-/// A per-process placeholder secret for M1.
-///
-/// M1 does not authenticate peers, so the value is never compared and is
-/// inert. It is deliberately not a real secret: it is assembled from the
-/// clock, the pid and a stack address, so it is below the 32-byte floor that
-/// `Secret::parse` holds `env:`/`file:` sources to and would be refused as a
-/// real one. M2 must make a real secret mandatory (or read it from the config)
-/// and delete this placeholder path.
-#[cfg(feature = "cluster")]
-fn ephemeral_secret() -> Vec<u8> {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let probe = 0u8;
-    let addr = std::ptr::addr_of!(probe) as usize;
-    format!("llama-rs cluster placeholder {nanos} {pid} {addr}").into_bytes()
 }
 
 #[cfg(all(test, feature = "cluster"))]
 mod cluster_role_tests {
     use super::{
-        DEFAULT_PEER_PORT, RoleArg, build_cluster_section, read_cluster_section, resolve_role,
+        ClusterFlags, DEFAULT_PEER_PORT, RoleArg, build_cluster_section, read_cluster_section,
+        resolve_role,
     };
-    use llama_rs::cluster::{ClusterSection, Mode, Role, Secret};
+    use llama_rs::cluster::{
+        ClusterSection, DEFAULT_GATEWAY_JOIN_PORT, Mode, PeerDiscovery, Role, Secret,
+    };
 
-    /// The flags map onto the section with the M1 defaults: replica mode and,
-    /// when `--cluster-peer-port` is omitted, the spec's peer port.
+    /// Flags win over the file even for what the file got wrong: an explicit
+    /// secret means the file's (here, a missing file) is never resolved, and
+    /// `--cluster-name` fixes a bad name in the file.
+    #[test]
+    fn flags_override_a_broken_file_secret_and_name() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("llama-rs.toml");
+        std::fs::write(
+            &path,
+            "[cluster]\nrole = \"worker\"\nsecret = \"file:/no/such/secret\"\n\
+             [cluster.discovery]\nname = \"has space\"\n",
+        )
+        .unwrap();
+        assert!(read_cluster_section(Some(path.to_str().unwrap()), None).is_err());
+        let flag_secret = Secret::from_bytes(b"0123456789abcdef0123456789abcdef".to_vec());
+        let file = read_cluster_section(Some(path.to_str().unwrap()), Some(flag_secret))
+            .unwrap()
+            .expect("[cluster] table");
+        let (_secret_dir, spec) = secret_file();
+        let flags = ClusterFlags {
+            secret: Some(Secret::parse(&spec, false).unwrap()),
+            name: Some("lab".into()),
+            ..Default::default()
+        };
+        let section = build_cluster_section(Role::Worker, &flags, Some(file)).unwrap();
+        assert_eq!(section.discovery.name, "lab");
+    }
+
+    /// A worker honours an explicit --host for its Peer listener unless
+    /// --cluster-bind says otherwise; a gateway keeps the cluster bind.
+    #[test]
+    fn a_workers_explicit_host_is_its_peer_bind() {
+        let (_dir, spec) = secret_file();
+        let host = |bind: Option<&str>| ClusterFlags {
+            http_host: Some("10.0.0.4".into()),
+            bind: bind.map(str::to_string),
+            ..flags_with_secret(&spec)
+        };
+        let worker = build_cluster_section(Role::Worker, &host(None), None).unwrap();
+        assert_eq!(worker.bind, "10.0.0.4");
+        assert!(
+            worker.bind_set,
+            "a worker's --host is the operator's choice"
+        );
+        let pinned = build_cluster_section(Role::Worker, &host(Some("0.0.0.0")), None).unwrap();
+        assert_eq!(pinned.bind, "0.0.0.0");
+        let gateway = build_cluster_section(Role::Gateway, &host(None), None).unwrap();
+        assert_eq!(gateway.bind, super::DEFAULT_CLUSTER_BIND);
+        let off = ClusterFlags {
+            accept_joins: Some(false),
+            ..flags_with_secret(&spec)
+        };
+        let gateway = build_cluster_section(Role::Gateway, &off, None).unwrap();
+        assert_eq!(gateway.discovery.accept_joins, Some(false));
+    }
+
+    #[test]
+    fn a_flag_pair_overrides_only_when_given() {
+        assert_eq!(super::flag_pair(false, false), None);
+        assert_eq!(super::flag_pair(true, false), Some(true));
+        assert_eq!(super::flag_pair(false, true), Some(false));
+    }
+
+    /// A 32-byte secret file and the `file:` spec naming it.
+    fn secret_file() -> (tempfile::TempDir, String) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("cluster.secret");
+        std::fs::write(&path, b"0123456789abcdef0123456789abcdef").unwrap();
+        let spec = format!("file:{}", path.display());
+        (dir, spec)
+    }
+
+    fn flags_with_secret(spec: &str) -> ClusterFlags {
+        ClusterFlags {
+            secret: Some(Secret::parse(spec, false).unwrap()),
+            ..Default::default()
+        }
+    }
+
+    /// The flags map onto the section with the defaults: replica mode, the
+    /// spec's peer port, and mDNS discovery on the default join port.
     #[test]
     fn builds_a_replica_section_with_the_default_peer_port() {
-        let section = build_cluster_section(Role::Worker, &[], None, None, None).unwrap();
+        let (_dir, spec) = secret_file();
+        let section = build_cluster_section(Role::Worker, &flags_with_secret(&spec), None).unwrap();
         assert_eq!(section.role, Role::Worker);
         assert_eq!(section.mode, Mode::Replica);
         assert_eq!(section.peer_port, DEFAULT_PEER_PORT);
         assert!(section.seeds.is_empty());
+        assert_eq!(section.discovery, PeerDiscovery::default());
+        assert_eq!(section.discovery.join_port, DEFAULT_GATEWAY_JOIN_PORT);
+        assert!(section.verify_peer_address);
+    }
+
+    /// Peers authenticate with the secret, so a role without one is refused
+    /// instead of running with a value nobody else shares.
+    #[test]
+    fn a_role_without_a_secret_is_refused() {
+        let err = build_cluster_section(Role::Gateway, &ClusterFlags::default(), None)
+            .expect_err("a secretless role must be refused");
+        assert!(err.to_string().contains("--cluster-secret"), "{err}");
     }
 
     #[test]
     fn seeds_and_the_peer_port_flag_are_carried_through() {
+        let (_dir, spec) = secret_file();
         let seeds = vec!["10.0.0.2:50060".to_string()];
-        let section = build_cluster_section(Role::Gateway, &seeds, Some(6000), None, None).unwrap();
+        let flags = ClusterFlags {
+            seeds: seeds.clone(),
+            peer_port: Some(6000),
+            ..flags_with_secret(&spec)
+        };
+        let section = build_cluster_section(Role::Gateway, &flags, None).unwrap();
         assert_eq!(section.seeds, seeds);
         assert_eq!(section.peer_port, 6000);
+    }
+
+    /// Every discovery flag replaces its one field of the file's table.
+    #[test]
+    fn discovery_flags_override_the_file() {
+        let file = ClusterSection {
+            role: Role::Worker,
+            mode: Mode::Replica,
+            secret: Secret::from_bytes(b"file-secret-from-config"),
+            seeds: Vec::new(),
+            peer_port: 5555,
+            discovery: PeerDiscovery {
+                gateway: Some("10.0.0.1".into()),
+                ..Default::default()
+            },
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
+        };
+        let flags = ClusterFlags {
+            mdns: Some(false),
+            name: Some("lab".into()),
+            join_port: Some(7000),
+            advertise_host: Some("10.0.0.7".into()),
+            mdns_wait_secs: Some(1),
+            verify_peer_address: Some(false),
+            ..Default::default()
+        };
+        let section = build_cluster_section(Role::Worker, &flags, Some(file)).unwrap();
+        assert_eq!(
+            section.discovery,
+            PeerDiscovery {
+                mdns: false,
+                name: "lab".into(),
+                join_port: 7000,
+                gateway: Some("10.0.0.1".into()),
+                advertise_host: Some("10.0.0.7".into()),
+                mdns_wait_secs: 1,
+                accept_joins: None,
+            }
+        );
+        assert!(!section.verify_peer_address);
+    }
+
+    /// A worker's host from any source is its Peer bind -- unless the file
+    /// sets `[cluster] bind`, which an operator wrote for exactly this.
+    #[test]
+    fn a_files_cluster_bind_beats_the_workers_host() {
+        let (_dir, spec) = secret_file();
+        let file = |bind: &str, bind_set: bool| ClusterSection {
+            role: Role::Worker,
+            mode: Mode::Replica,
+            secret: Secret::from_bytes(b"file-secret-from-config"),
+            seeds: Vec::new(),
+            peer_port: 5555,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: bind.into(),
+            bind_set,
+        };
+        let flags = ClusterFlags {
+            http_host: Some("10.0.0.4".into()),
+            ..flags_with_secret(&spec)
+        };
+        let set =
+            build_cluster_section(Role::Worker, &flags, Some(file("10.1.1.1", true))).unwrap();
+        assert_eq!(set.bind, "10.1.1.1");
+        let unset =
+            build_cluster_section(Role::Worker, &flags, Some(file("0.0.0.0", false))).unwrap();
+        assert_eq!(unset.bind, "10.0.0.4");
+        assert!(!super::config_sets_host(None));
+    }
+
+    #[test]
+    fn an_invalid_discovery_name_is_refused() {
+        let (_dir, spec) = secret_file();
+        let flags = ClusterFlags {
+            name: Some("has space".into()),
+            ..flags_with_secret(&spec)
+        };
+        assert!(build_cluster_section(Role::Worker, &flags, None).is_err());
     }
 
     /// An explicit `--role standalone` must beat a config file's
@@ -677,6 +1060,10 @@ mod cluster_role_tests {
             secret: Secret::from_bytes(b"file-secret-from-config"),
             seeds: vec!["10.9.9.9:50060".to_string()],
             peer_port: 5555,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
         };
         assert_eq!(
             resolve_role(Some(RoleArg::Standalone), Some(&file)),
@@ -706,8 +1093,13 @@ mod cluster_role_tests {
             secret: Secret::from_bytes(b"file-secret-from-config"),
             seeds: vec!["10.9.9.9:50060".to_string()],
             peer_port: 5555,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
         };
-        let section = build_cluster_section(Role::Gateway, &[], None, None, Some(file)).unwrap();
+        let section =
+            build_cluster_section(Role::Gateway, &ClusterFlags::default(), Some(file)).unwrap();
         assert_eq!(section.seeds, vec!["10.9.9.9:50060".to_string()]);
         assert_eq!(section.peer_port, 5555);
         assert_eq!(section.mode, Mode::Replica);
@@ -723,11 +1115,19 @@ mod cluster_role_tests {
             secret: Secret::from_bytes(b"file-secret-from-config"),
             seeds: vec!["10.9.9.9:50060".to_string()],
             peer_port: 5555,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
         };
-        let flags = vec!["10.0.0.2:50060".to_string()];
-        let section =
-            build_cluster_section(Role::Gateway, &flags, Some(6000), None, Some(file)).unwrap();
-        assert_eq!(section.seeds, flags, "the flag's seed list must win");
+        let seeds = vec!["10.0.0.2:50060".to_string()];
+        let flags = ClusterFlags {
+            seeds: seeds.clone(),
+            peer_port: Some(6000),
+            ..Default::default()
+        };
+        let section = build_cluster_section(Role::Gateway, &flags, Some(file)).unwrap();
+        assert_eq!(section.seeds, seeds, "the flag's seed list must win");
         assert_eq!(section.peer_port, 6000, "the flag's port must win");
     }
 
@@ -738,7 +1138,7 @@ mod cluster_role_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("llama-rs.toml");
         std::fs::write(&path, "[server]\nport = 8080\n").unwrap();
-        let section = read_cluster_section(Some(path.to_str().unwrap())).unwrap();
+        let section = read_cluster_section(Some(path.to_str().unwrap()), None).unwrap();
         assert!(section.is_none());
     }
 
@@ -765,7 +1165,7 @@ mod cluster_role_tests {
             ),
         )
         .unwrap();
-        let section = read_cluster_section(Some(path.to_str().unwrap()))
+        let section = read_cluster_section(Some(path.to_str().unwrap()), None)
             .unwrap()
             .expect("[cluster] table must be read");
         assert_eq!(section.role, Role::Worker);
@@ -776,16 +1176,9 @@ mod cluster_role_tests {
     /// to an empty secret.
     #[test]
     fn an_unresolvable_secret_spec_is_a_startup_error() {
-        assert!(
-            build_cluster_section(
-                Role::Gateway,
-                &[],
-                None,
-                Some("env:LLAMA_RS_CLUSTER_DEFINITELY_UNSET_2026"),
-                None,
-            )
-            .is_err()
-        );
+        // The binary resolves `--cluster-secret` once, up front, and exits
+        // on this error.
+        assert!(Secret::parse("env:LLAMA_RS_CLUSTER_DEFINITELY_UNSET_2026", false).is_err());
     }
 }
 

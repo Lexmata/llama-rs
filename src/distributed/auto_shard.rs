@@ -45,12 +45,7 @@ pub async fn probe_shard(
     name: &str,
     timeout: std::time::Duration,
 ) -> DistributedResult<ShardCapabilities> {
-    let endpoint = tonic::transport::Channel::from_shared(format!("http://{}", address))
-        .map_err(|e| {
-            DistributedError::Config(format!("invalid shard address '{}': {}", address, e))
-        })?
-        .connect_timeout(timeout)
-        .timeout(timeout);
+    let endpoint = super::transport::endpoint(address, timeout)?.timeout(timeout);
 
     let channel = endpoint.connect().await.map_err(|e| {
         DistributedError::Shard(format!(

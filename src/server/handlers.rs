@@ -218,7 +218,7 @@ impl RequestQueue {
     fn release_slot(&self) {
         let _ = self
             .queue_depth
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
     }
 
     fn promote_to_active(&self) {
@@ -228,7 +228,7 @@ impl RequestQueue {
     fn release_active(&self) {
         let _ = self
             .active
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
     }
 
     /// Try to enqueue a request, returning the guard that owns the slot.
@@ -1439,9 +1439,11 @@ async fn stream_chat_completion(
         let mut first_emit = true;
 
         // Send a content delta, returning false if the client has gone away.
+        // Leading whitespace is trimmed until the FIRST visible text: a
+        // first piece that is only whitespace sends nothing, and the next is
+        // trimmed too (the gateway streams the same way).
         let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
             let out = if first_emit {
-                first_emit = false;
                 text.trim_start().to_string()
             } else {
                 text
@@ -1449,6 +1451,7 @@ async fn stream_chat_completion(
             if out.is_empty() {
                 return true;
             }
+            first_emit = false;
             tx.blocking_send(StreamMsg::Delta(out)).is_ok()
         };
 

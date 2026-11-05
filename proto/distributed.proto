@@ -36,6 +36,69 @@ service ShardService {
     rpc AllReduce(AllReduceRequest) returns (AllReduceResponse);
 }
 
+// Runs on the ROOT (coordinator) node while it forms a cluster from shards
+// that join it. The root advertises `_llama-rs._tcp.local.` over mDNS; a shard
+// started with `--mdns` browses for it, or one started with `--root ADDR`
+// dials it by IP, and calls Join with the port its own ShardService listens
+// on. The root dials the shard back at the address the Join arrived from, so
+// a multi-homed shard never has to guess which interface the root can reach.
+service ClusterService {
+    rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+message JoinRequest {
+    // The cluster the shard wants to be part of; must match the root's.
+    string cluster = 1;
+    // Shard name, for logs and for a deterministic pipeline order.
+    string shard_name = 2;
+    // Port the shard's ShardService listens on.
+    uint32 grpc_port = 3;
+    // Explicit host to dial back instead of the Join's peer address
+    // (empty = use the peer address).
+    string advertise_host = 4;
+    // Optional pipeline-order hint: shards sort by (rank, name, address).
+    uint32 rank = 5;
+    uint32 protocol_version = 6;
+    string backend_name = 7;
+    // Random per shard process. The root keys membership by it, so the same
+    // shard joining twice (over mDNS and by IP, from two interfaces) is one
+    // member. A root that verifies new members (every root does) refuses a
+    // join without one: it has nothing to check at the dial-back address.
+    string instance_id = 8;
+    // Ask only for the root's id (JoinResponse.root_id); nothing is joined.
+    bool probe = 9;
+    // A fresh random nonce the root proves the secret over (JoinResponse.proof).
+    bytes nonce = 10;
+    // HMAC(secret, "shard-join-claim" || every other field of this message):
+    // the root checks it before doing anything else.
+    bytes claim = 11;
+    // The literal ip:port the shard dialed, covered by `claim`: the root
+    // checks it is its own side of the connection, so a claim collected by a
+    // fake root cannot be replayed to the real one.
+    string root_address = 12;
+    // When the shard made this claim (ms since the Unix epoch), covered by
+    // `claim`. The root accepts a claim once (it remembers the nonce) and
+    // only within a few minutes of its own clock, so a captured claim cannot
+    // be replayed.
+    uint64 issued_at_ms = 13;
+}
+
+message JoinResponse {
+    bool accepted = 1;
+    string message = 2;
+    // The address the root will dial for this shard.
+    string assigned_address = 3;
+    // The root's random per-run id -- the same `id` it advertises over
+    // mDNS -- so a shard knows which root holds it however it was reached.
+    string root_id = 4;
+    // HMAC(secret, "root-join-proof" || cluster || nonce || root_id ||
+    // accepted || message || assigned_address), every field length-prefixed,
+    // on every reply to a verified claim: the shard trusts (and records)
+    // only what a root holding the secret said, and none of it can be
+    // rewritten on the way.
+    bytes proof = 5;
+}
+
 // ---------------------------------------------------------------------------
 // Tensor serialization
 // ---------------------------------------------------------------------------
@@ -154,6 +217,14 @@ message ForwardRequest {
     // current chunk, never the accumulated history. Empty (and ignored) for
     // every other architecture.
     repeated uint32 tokens = 8;
+    // Reply with only the LAST row of the output hidden state (and that row's
+    // selection). The coordinator sets it on the final stage only: every
+    // intermediate stage must hand all T rows on, but the coordinator reads
+    // just the last row for logits, so the final hop of a T-row prefill
+    // carries one row instead of T. A shard that predates the field ignores
+    // it and answers all T rows, which the coordinator also accepts -- so
+    // this is a bandwidth hint, not a protocol change.
+    bool last_row_only = 9;
 }
 
 // One row's DSA selection in force. `present = false` means none.
@@ -193,7 +264,11 @@ message ResetResponse {
 // Health and status
 // ---------------------------------------------------------------------------
 
-message HealthRequest {}
+message HealthRequest {
+    // A fresh random nonce from the caller; a shard holding the cluster
+    // secret answers `HealthResponse.proof` over it.
+    bytes nonce = 1;
+}
 
 message HealthResponse {
     bool healthy = 1;
@@ -214,6 +289,39 @@ message HealthResponse {
     uint32 sequences_live = 9;
     uint32 max_sequences = 10;
     uint64 sequences_evicted = 11;
+    // Random per shard process; the root uses it to recognise one shard
+    // reached under two addresses (listed and joined). Empty from older shards.
+    string instance_id = 12;
+    // From a shard holding the cluster secret (one that joined), and only for
+    // a request carrying a 32-byte nonce: HMAC(secret, "shard-health" ||
+    // nonce || instance_id || bound_address || cluster || healthy ||
+    // layer_start || layer_end || layers_loaded || busy_ms || holder_checked
+    // || holder_root || loading), `cluster` being
+    // the one the shard joined (and the root forms): the figures recovery and
+    // the health monitor act on are covered too. The coordinator trusts -- and
+    // mints a session token for -- only an instance id proven this way at the
+    // address it dialed, so neither an endpoint repeating another shard's id
+    // nor a relay forwarding the nonce to a real shard gets anything.
+    bytes proof = 13;
+    // The shard's local address on this connection (what the caller dialed,
+    // as the shard sees it), covered by `proof`.
+    string bound_address = 14;
+    // How long (ms) the forward (or other short call) now holding the shard
+    // has been running; 0 when idle -- and while a layer load streams (a
+    // reload may take minutes and is not a stuck call). A busy shard answers
+    // from cached figures, so this is what tells a long call from a stuck one.
+    uint64 busy_ms = 15;
+    // Whether this shard accepts state-changing calls only from the root
+    // that holds it (it joined a cluster), and that root's id (empty: none
+    // right now -- it let its root go, or is re-joining). Covered by
+    // `proof`, so the health monitor can tell a shard that stopped accepting
+    // this root's calls from a healthy one.
+    bool holder_checked = 16;
+    string holder_root = 17;
+    // A load (streamed or local) is running on this shard: it may hold the
+    // state lock for minutes without counting as busy (`busy_ms`), so calls
+    // queued behind it are slow, not refused. Covered by `proof`.
+    bool loading = 18;
 }
 
 // ---------------------------------------------------------------------------

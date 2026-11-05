@@ -2,9 +2,10 @@
 //!
 //! `standalone` never reaches this module: the binary keeps its existing
 //! local-model path untouched. A gateway holds the checkpoint's tokenizer and
-//! chat metadata but **no weights**, serves the OpenAI HTTP surface, and routes
-//! each request to a seed worker over `Peer.Generate`. A worker loads the
-//! checkpoint, serves `Peer.Generate` over gRPC, and serves no HTTP at all.
+//! chat metadata but **no weights**, serves the OpenAI HTTP surface and the
+//! `Gateway.Join` service, and routes each request to a verified worker over
+//! `Peer.Generate`. A worker loads the checkpoint, serves `Peer.Generate` over
+//! gRPC, joins its gateway(s) per `[cluster.discovery]`, and serves no HTTP.
 //!
 //! Both entry points are async and leave the runtime to the binary, matching
 //! [`crate::server::run_server`].
@@ -53,8 +54,9 @@ pub struct RoleOptions<'a> {
     /// points only consume it.
     pub cfg: ClusterSection,
     pub model_path: &'a Path,
-    /// Interface to bind. A gateway binds its HTTP listener here; a worker
-    /// binds its peer gRPC listener here.
+    /// Interface a gateway binds its HTTP listener to. The cluster's gRPC
+    /// listeners (a worker's Peer service, a gateway's Join service) bind
+    /// [`ClusterSection::bind`] instead.
     pub host: &'a str,
     /// HTTP port for a gateway. Ignored by a worker, which uses
     /// [`ClusterSection::peer_port`].
@@ -79,9 +81,66 @@ fn model_id_of(path: &Path) -> String {
         .to_string()
 }
 
-/// Run the gateway role: bind the OpenAI HTTP surface and route to seeds.
+/// Run the gateway role: bind the OpenAI HTTP surface, accept worker joins
+/// (advertised over mDNS unless disabled), and route to verified workers.
 pub async fn run_gateway(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    // However the section was built (a constructor that leaves validation
+    // to its caller included): never advertise or join with a bad name.
+    opts.cfg.discovery.validate()?;
+    let discovery_cfg = opts.cfg.discovery.clone();
+    let cluster_bind = opts.cfg.bind.clone();
+    // A gateway needs SOME way to get a worker: seeds, or workers joining.
+    let no_seeds = opts.cfg.seeds.is_empty();
+    let unreachable = || -> Box<dyn std::error::Error> {
+        "this gateway has no seed workers and no worker Join service, so no worker could \
+         ever reach it: list workers with --cluster-seed, or let them join (drop \
+         --no-cluster-join / accept_joins = false, or free --cluster-join-port)"
+            .into()
+    };
+    if no_seeds && discovery_cfg.accept_joins == Some(false) {
+        return Err(unreachable());
+    }
     let gateway = Arc::new(Gateway::load(opts.cfg, opts.model_path)?);
+    let discovery = match discovery_cfg.accept_joins {
+        Some(false) => {
+            tracing::info!("cluster: worker joins are off (accept_joins = false); seeds only");
+            None
+        }
+        required => match super::discovery::start_gateway(
+            gateway.router.membership().clone(),
+            &discovery_cfg,
+            &cluster_bind,
+        )
+        .await
+        {
+            Ok(d) => {
+                // Same channel as the listening lines below, so a supervisor
+                // (and the e2e test) can learn the port when 0 was asked for.
+                tracing::warn!(
+                    "llama-rs-server: gateway join service on {} (cluster '{}', mDNS {})",
+                    d.join_address,
+                    discovery_cfg.name,
+                    if discovery_cfg.mdns { "on" } else { "off" }
+                );
+                Some(d)
+            }
+            // Not asked for explicitly: a busy port (a second gateway on the
+            // host) must not stop a gateway that may only use seeds.
+            Err(e) if required.is_none() && no_seeds => {
+                tracing::error!("cluster: worker Join service not started: {e}");
+                return Err(unreachable());
+            }
+            Err(e) if required.is_none() => {
+                tracing::warn!(
+                    "cluster: worker Join service not started ({e}); serving seeded workers \
+                     only. Set [cluster.discovery] accept_joins = false (or \
+                     --no-cluster-join) to skip it, or another --cluster-join-port"
+                );
+                None
+            }
+            Err(e) => return Err(e.into()),
+        },
+    };
     let app = gateway_app(gateway);
 
     let listener = tokio::net::TcpListener::bind((opts.host, opts.http_port)).await?;
@@ -92,6 +151,7 @@ pub async fn run_gateway(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error
     // when `--port 0` was requested.
     tracing::warn!("llama-rs-server: gateway listening on http://{}", bound);
     axum::serve(listener, app).await?;
+    drop(discovery);
     Ok(())
 }
 
@@ -130,19 +190,74 @@ fn models_response(model_id: &str) -> ModelsResponse {
 
 /// Run the worker role: load the checkpoint and serve `Peer.Generate`.
 pub async fn run_worker(opts: RoleOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    // See `run_gateway`.
+    opts.cfg.discovery.validate()?;
     let model_id = model_id_of(opts.model_path);
     let context_window = worker_context_window(opts.context_window);
-    let service = WorkerService::load(opts.model_path, context_window, &model_id, opts.use_gpu)?;
+    let service = WorkerService::load(
+        opts.model_path,
+        context_window,
+        &model_id,
+        opts.use_gpu,
+        opts.cfg.secret.clone(),
+    )?
+    .in_cluster(&opts.cfg.discovery.name);
 
-    let listener = tokio::net::TcpListener::bind((opts.host, opts.cfg.peer_port)).await?;
+    // The cluster bind, not the HTTP host: the gateway dials this back.
+    let listener =
+        crate::distributed::transport::bind_listener(&opts.cfg.bind, opts.cfg.peer_port).await?;
     let bound = listener.local_addr()?;
     // The worker serves no HTTP; this is its only startup line. `warn!` for the
     // same reason as the gateway's: visible past the default `warn` filter.
     tracing::warn!("llama-rs-server: worker peer listening on {}", bound);
-    tonic::transport::Server::builder()
+    if bound.ip().is_unspecified() && !opts.cfg.bind_set {
+        // The zero-config default (gateways on other hosts must reach this
+        // port), said out loud: every call but `Hello` needs the cluster
+        // secret, but the port is open on every interface.
+        tracing::warn!(
+            "worker: the Peer service listens on every interface (the default); set \
+             --cluster-bind / [cluster] bind (or --host) to the interconnect's address to \
+             keep it off other networks"
+        );
+    }
+    // Bound to loopback (an operator-set host -- say a shared config's
+    // `[server] host = "127.0.0.1"` meant for a gateway's HTTP side): no
+    // gateway on another host can dial it back, and every Join would only
+    // be refused. Said here, where the cause is.
+    if bound.ip().is_loopback() {
+        tracing::warn!(
+            "worker: the Peer service listens on loopback ({bound}), so only a gateway on this \
+             host can reach it -- every remote gateway's dial-back will fail; set \
+             --cluster-bind / [cluster] bind to the interconnect's address (a worker's --host or \
+             config host is used when no cluster bind is set)"
+        );
+    }
+    // Join after binding, so the gateway's dial-back finds the port open.
+    let joiner = super::discovery::spawn_worker_joiner(
+        super::discovery::WorkerIdentity {
+            cluster: opts.cfg.discovery.name.clone(),
+            peer_port: bound.port(),
+            // Bound to one specific interface: the gateway must dial that one,
+            // not whichever interface the Join left from (multi-homed host).
+            advertise_host: opts
+                .cfg
+                .discovery
+                .advertise_host
+                .clone()
+                .or_else(|| crate::distributed::transport::advertisable_bind(bound.ip())),
+            instance_uuid: service.instance_uuid().to_string(),
+            secret: opts.cfg.secret.clone(),
+        },
+        &opts.cfg.discovery,
+    )?;
+    if joiner.is_none() {
+        tracing::info!("worker: no mDNS and no gateway address; serving seed-listed gateways only");
+    }
+    crate::distributed::transport::server()
         .add_service(proto::peer_server::PeerServer::new(service))
-        .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+        .serve_with_incoming(crate::distributed::transport::incoming(listener))
         .await?;
+    drop(joiner);
     Ok(())
 }
 
@@ -162,9 +277,9 @@ impl Gateway {
         let tokenizer = Tokenizer::from_gguf(&gguf)?;
         let template = ChatTemplate::detect(&gguf);
         let chat = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-        // `Router::new` refuses a non-gateway role, pipeline mode, and an empty
-        // seed list, so the role's preconditions are enforced at the library
-        // edge rather than duplicated here.
+        // `Router::new` refuses a non-gateway role and pipeline mode, so the
+        // role's preconditions are enforced at the library edge rather than
+        // duplicated here.
         let router = Router::new(cfg, tokenizer, template, chat)?;
         Ok(Self {
             router,
@@ -564,9 +679,42 @@ async fn collect(mut stream: ChatStream) -> Result<Completion, ClusterError> {
 /// which could carry another request's output.
 fn gateway_error(e: ClusterError) -> Response {
     match &e {
+        ClusterError::NoPeers(_) => {
+            let mut body = ErrorResponse::new("no worker is available", "server_error");
+            body.error.code = Some("no_workers".to_string());
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        }
+        // Every worker failed its Hello challenge (or backs off from one):
+        // no request reached any of them, so this is capacity, not a peer
+        // that broke mid-request. The reason stays in the gateway log.
+        ClusterError::Unauthenticated { .. } => {
+            let mut body = ErrorResponse::new(
+                "no worker could be verified; see the gateway log",
+                "server_error",
+            );
+            body.error.code = Some("no_verified_workers".to_string());
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        }
+        // Workers refused the request's session as not current: their and
+        // this gateway's clocks disagree. A configuration condition with a
+        // fix (resync the clocks), not a broken peer -- said with its own code.
+        ClusterError::Status(s) if crate::distributed::shard_auth::is_stale(s) => {
+            let mut body = ErrorResponse::new(
+                "the workers refused this gateway's session as not current: their clocks and \
+                 this gateway's disagree; resync them (NTP)",
+                "server_error",
+            );
+            body.error.code = Some("clock_drift".to_string());
+            (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(body)).into_response()
+        }
+        // Only the message: a peer's status Display also carries its details
+        // and metadata, which must not reach the HTTP client.
         ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => (
             axum::http::StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(e.to_string(), "invalid_request_error")),
+            Json(ErrorResponse::new(
+                s.message().to_string(),
+                "invalid_request_error",
+            )),
         )
             .into_response(),
         _ => {
@@ -600,7 +748,7 @@ mod tests {
     use tokio::net::TcpListener;
     use tower::ServiceExt;
 
-    use crate::cluster::config::{ClusterSection, Mode, Role, Secret};
+    use crate::cluster::config::{ClusterSection, Mode, Role, test_secret};
     use crate::cluster::proto::peer_server::PeerServer;
     use crate::cluster::{ChatEvent, ChatStream, ClusterError, Router, WorkerService};
 
@@ -615,13 +763,14 @@ mod tests {
     }
 
     async fn spawn_in_process_worker(path: &Path) -> String {
-        let svc = WorkerService::load(path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
-            tonic::transport::Server::builder()
+            crate::distributed::transport::server()
                 .add_service(PeerServer::new(svc))
-                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .serve_with_incoming(crate::distributed::transport::incoming(listener))
                 .await
                 .unwrap();
         });
@@ -634,9 +783,13 @@ mod tests {
         let section = ClusterSection {
             role: Role::Gateway,
             mode: Mode::Replica,
-            secret: Secret::from_bytes(b"in-process-test-secret"),
+            secret: test_secret(),
             seeds: vec![addr.to_string()],
             peer_port: 0,
+            discovery: Default::default(),
+            verify_peer_address: true,
+            bind: "127.0.0.1".into(),
+            bind_set: true,
         };
         let gguf = crate::gguf::GgufFile::open(path).expect("fixture must open");
         let tokenizer = crate::tokenizer::Tokenizer::from_gguf(&gguf).expect("must tokenize");
@@ -787,6 +940,22 @@ mod tests {
                 reason: "bad".to_string(),
             }),
             StatusCode::BAD_GATEWAY,
+        );
+        // Clock drift: its own code, a 503 (configuration, not a peer fault).
+        let drift = super::gateway_error(ClusterError::Status(
+            crate::distributed::shard_auth::session_refusal(
+                crate::distributed::shard_auth::SessionError::Stale,
+                "not current".into(),
+            ),
+        ));
+        assert_eq!(drift.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // No worker could be verified: capacity, like having none.
+        assert_eq!(
+            status(ClusterError::Unauthenticated {
+                addr: "10.0.0.2:50060".to_string(),
+                reason: "another secret".to_string(),
+            }),
+            StatusCode::SERVICE_UNAVAILABLE,
         );
     }
 

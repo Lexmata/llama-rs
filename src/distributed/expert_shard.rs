@@ -357,7 +357,7 @@ impl ExpertShardServer {
             self.data.num_layers,
             addr
         );
-        tonic::transport::Server::builder()
+        super::transport::server()
             .add_service(self.into_service())
             .serve(addr)
             .await
@@ -379,9 +379,9 @@ impl ExpertShardServer {
                 addr
             );
         }
-        tonic::transport::Server::builder()
+        super::transport::server()
             .add_service(self.into_service())
-            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+            .serve_with_incoming(super::transport::incoming(listener))
             .await
     }
 

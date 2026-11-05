@@ -144,7 +144,8 @@ server = ["dep:axum", "dep:tokio", "dep:tower-http", "dep:futures"]
 rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob"]
 huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
 onnx = ["dep:prost"]
-distributed = ["dep:tonic", "dep:tokio", "dep:prost", "dep:futures"]
+distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures", "dep:mdns-sd", "dep:socket2", "dep:hmac", "dep:subtle"]  # mDNS discovery + secret auth
+cluster = ["distributed", "server"]  # gateway/worker router
 ```
 
 All platform-specific backends (`metal`, `dx12`) must be gated with `#[cfg(feature = "...")]`.
