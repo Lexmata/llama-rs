@@ -2303,15 +2303,16 @@ pub struct RagState {
     store: tokio::sync::OnceCell<crate::rag::RagStore>,
 }
 
-/// One declared knowledge base: its config, its store on its own table
-/// (built once from the shared pool), and whether its table has been
-/// checked in this process (behind a lock, so concurrent requests and the
-/// startup task never race on the CREATE).
+/// One declared knowledge base: its config; its store on its own table,
+/// built once from the shared pool with the table checked (a `OnceCell`:
+/// concurrent first requests and the startup task wait for the one check,
+/// and every later request takes the uncontended fast path); and whether
+/// an index build is running for it (one at a time, in the background).
 #[cfg(feature = "rag")]
 struct KbEntry {
     config: crate::rag::KnowledgeBaseConfig,
     store: tokio::sync::OnceCell<crate::rag::RagStore>,
-    checked: tokio::sync::Mutex<bool>,
+    indexing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(feature = "rag")]
@@ -2341,7 +2342,7 @@ impl RagState {
                 let entry = KbEntry {
                     config,
                     store: tokio::sync::OnceCell::new(),
-                    checked: tokio::sync::Mutex::new(false),
+                    indexing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 };
                 (id, entry)
             })
@@ -2407,33 +2408,53 @@ impl RagState {
         Ok((entry.config.clone(), store))
     }
 
-    /// `entry`'s store (built once from the shared pool), with its table
-    /// checked in this process.
+    /// `entry`'s store (built once from the shared pool), its table checked
+    /// once in this process. A failed check leaves the cell empty, so the
+    /// next request retries it.
     async fn entry_store(&self, entry: &KbEntry) -> crate::rag::RagResult<crate::rag::RagStore> {
-        let shared = self.shared_store().await?;
-        let store = entry
+        entry
             .store
-            .get_or_init(|| async { shared.for_table_config(entry.config.storage.clone()) })
+            .get_or_try_init(|| async {
+                let store = self
+                    .shared_store()
+                    .await?
+                    .for_table_config(entry.config.storage.clone());
+                store.ensure_table().await?;
+                Ok(store)
+            })
             .await
-            .clone();
-        let mut checked = entry.checked.lock().await;
-        if !*checked {
-            store.ensure_table().await?;
-            *checked = true;
-        }
-        Ok(store)
+            .cloned()
     }
 
     /// After an ingest that wrote rows: build any index missing on a table
-    /// the server created (an IVFFlat one once it has rows, or one whose
-    /// build failed before) -- decided from the database, so it holds
-    /// across restarts and replicas. An operator's own table is untouched.
-    async fn after_ingest(store: &crate::rag::RagStore) {
-        if let Err(e) = store.ensure_indexes().await {
-            tracing::warn!(
-                "building the knowledge base's indexes failed (retried next ingest): {e}"
-            );
+    /// the server created (an IVFFlat one once it has rows enough, or one
+    /// whose build failed before) -- decided from the database, so it holds
+    /// across restarts and replicas; an operator's own table is untouched.
+    /// In the background (the ingest's reply never waits on a build, and
+    /// the build is concurrent, so inserts continue), one build at a time
+    /// per knowledge base.
+    fn after_ingest(&self, kb_id: &str, store: &crate::rag::RagStore) {
+        let Some(entry) = self.entries.get(kb_id) else {
+            return;
+        };
+        if entry
+            .indexing
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return; // one already running
         }
+        let indexing = Arc::clone(&entry.indexing);
+        let store = store.clone();
+        let kb_id = kb_id.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = store.ensure_indexes().await {
+                tracing::warn!(
+                    knowledge_base = %kb_id,
+                    "building the knowledge base's indexes failed (retried after the next ingest): {e}"
+                );
+            }
+            indexing.store(false, std::sync::atomic::Ordering::Release);
+        });
     }
 
     /// Check every declared knowledge base's table at startup (in the
@@ -2674,7 +2695,8 @@ pub async fn ingest(
     // `open` creates the knowledge base's table if it is missing (a store
     // that was down at startup), once per process: an existing table gets
     // no DDL, so a role that may only read and write rows works.
-    let (kb_config, store) = match rag_state.open(&request.knowledge_base_id).await {
+    let request_kb_id = request.knowledge_base_id.clone();
+    let (kb_config, store) = match rag_state.open(&request_kb_id).await {
         Ok(opened) => opened,
         Err(response) => return response,
     };
@@ -2717,7 +2739,7 @@ pub async fn ingest(
     // An IVFFlat index this server deferred on a table it created is built
     // once the table has rows.
     if total_chunks > 0 {
-        RagState::after_ingest(&store).await;
+        rag_state.after_ingest(&request_kb_id, &store);
     }
 
     Json(IngestResponse {

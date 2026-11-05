@@ -591,6 +591,22 @@ pub struct NewDocument {
 /// repair ([`RagStore::ensure_indexes`]) only touches a table carrying it.
 const OWNED_TABLE_MARKER: &str = "llama-rs: table created by the server";
 
+/// Rows per IVFFlat list a table must hold before
+/// [`RagStore::ensure_indexes`] builds its IVFFlat index: each centroid is
+/// then trained on several real points (an index trained on a handful of
+/// rows keeps poor centroids, and so poor recall, for good).
+const IVFFLAT_ROWS_PER_LIST: i64 = 10;
+
+/// One index of a store's table (see [`RagStore::index_statements`]).
+struct IndexStatement {
+    /// The `CREATE INDEX ... IF NOT EXISTS` statement.
+    sql: String,
+    /// The index's name, schema-qualified like its table (for lookups).
+    qualified_name: String,
+    /// The IVFFlat list count, for an IVFFlat vector index.
+    ivfflat_lists: Option<u16>,
+}
+
 /// RAG vector store backed by PostgreSQL + pgvector. Cloning shares the
 /// connection pool (see [`Self::for_table_config`]).
 #[derive(Clone)]
@@ -672,8 +688,9 @@ impl RagStore {
         Self::connect(config).await
     }
 
-    /// The `CREATE TABLE IF NOT EXISTS` statement for this store's table.
-    fn create_table_sql(&self) -> String {
+    /// The `CREATE TABLE` statement for this store's table, with or without
+    /// `IF NOT EXISTS`.
+    fn create_table_sql(&self, if_not_exists: bool) -> String {
         let tsv_column = if self.config.search_type() == super::SearchType::Hybrid {
             format!(
                 ", content_tsv tsvector GENERATED ALWAYS AS (to_tsvector('{}', content)) STORED",
@@ -684,7 +701,7 @@ impl RagStore {
         };
         format!(
             r#"
-            CREATE TABLE IF NOT EXISTS {} (
+            CREATE TABLE {}{} (
                 id BIGSERIAL PRIMARY KEY,
                 content TEXT NOT NULL,
                 embedding vector({}) NOT NULL,
@@ -692,6 +709,7 @@ impl RagStore {
                 created_at TIMESTAMPTZ DEFAULT NOW(){}
             )
             "#,
+            if if_not_exists { "IF NOT EXISTS " } else { "" },
             self.config.table_name(),
             self.config.embedding_dim(),
             tsv_column,
@@ -712,7 +730,7 @@ impl RagStore {
             .await
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
 
-        let create_table = self.create_table_sql();
+        let create_table = self.create_table_sql(true);
 
         client
             .execute(&create_table, &[])
@@ -742,45 +760,41 @@ impl RagStore {
     /// created here is marked as the store's own and gets its indexes (an
     /// IVFFlat one once it has rows) through [`Self::ensure_indexes`].
     pub async fn ensure_table(&self) -> RagResult<bool> {
-        let client = self.client().await?;
+        let mut client = self.client().await?;
         if Self::relation_exists(&client, self.config.table_name()).await? {
             return Ok(false);
         }
-        // A plain CREATE TABLE (not IF NOT EXISTS): when two sessions race
-        // to create it, exactly one succeeds -- the other gets an error,
-        // finds the table and reports it as not its own -- so only the
-        // session that really created a table ever runs DDL on it.
-        let sql = self
-            .create_table_sql()
-            .replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
-        if let Err(e) = client.execute(&sql, &[]).await {
-            if Self::relation_exists(&client, self.config.table_name()).await? {
-                tracing::debug!("table created concurrently: {e}");
-                return Ok(false);
-            }
-            return Err(RagError::QueryFailed(format!("{}", e)));
-        }
-        // Marked as this store's own, in the database itself: index repair
-        // (`ensure_indexes`) only ever touches a marked table, across
-        // restarts and replicas alike.
-        client
-            .execute(
+        // A plain CREATE TABLE (not IF NOT EXISTS) and the marker that makes
+        // it this store's own, committed together: when two sessions race,
+        // exactly one creates (the other gets an error, finds the table and
+        // reports it as not its own), and a created table is never left
+        // unmarked (which would leave it without indexes for good).
+        let created = async {
+            let tx = client.transaction().await?;
+            tx.execute(&self.create_table_sql(false), &[]).await?;
+            tx.execute(
                 &format!(
                     "COMMENT ON TABLE {} IS '{OWNED_TABLE_MARKER}'",
                     self.config.table_name()
                 ),
                 &[],
             )
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+            .await?;
+            tx.commit().await
+        }
+        .await;
+        if let Err(e) = created {
+            if Self::relation_exists(&client, self.config.table_name()).await? {
+                tracing::debug!("table created concurrently: {e}");
+                return Ok(false);
+            }
+            return Err(RagError::QueryFailed(format!("{}", e)));
+        }
         drop(client);
-        // The indexes now, except an IVFFlat one (trained on no rows it
-        // would have poor recall): `ensure_indexes` builds or repairs them
-        // once the table has rows. A failed build is logged and retried
-        // there, never reported as done.
-        if !matches!(self.config.index_type(), super::IndexType::IvfFlat { .. })
-            && let Err(e) = self.ensure_indexes().await
-        {
+        // The indexes now, except an IVFFlat one (it waits for enough rows
+        // to train on): `ensure_indexes` builds or repairs them later. A
+        // failed build is logged and retried there, never reported done.
+        if let Err(e) = self.ensure_indexes().await {
             tracing::warn!(
                 table = self.config.table_name(),
                 "building the table's indexes failed (retried after the next ingest): {e}"
@@ -797,65 +811,123 @@ impl RagStore {
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))
     }
 
-    /// Build any missing index of a table this store created (one carrying
-    /// its marker; see [`Self::ensure_table`]): the vector index (an IVFFlat
-    /// one only once the table has rows to train on) and, for hybrid search,
-    /// the GIN index. Decided from the database itself, so it survives a
-    /// restart and works across replicas. Returns whether every index now
-    /// exists; a failed build is an error (and is retried next time). A
-    /// table without the marker -- an operator's own -- is never altered
-    /// (`Ok(true)`). Catalog lookups only when nothing is missing.
+    /// Build any missing (or invalid) index of a table this store created
+    /// (one carrying its marker; see [`Self::ensure_table`]): the vector
+    /// index -- an IVFFlat one only once the table holds at least
+    /// [`IVFFLAT_ROWS_PER_LIST`] rows per list, so its centroids are trained
+    /// on real data -- and, for hybrid search, the GIN index. Decided from
+    /// the database itself (survives restarts, works across replicas), and
+    /// built `CONCURRENTLY` so ingests keep inserting meanwhile; an index a
+    /// failed concurrent build left invalid is dropped and rebuilt. Returns
+    /// whether every index now exists; a failed build is an error (retried
+    /// next time). A table without the marker -- an operator's own -- is
+    /// never altered (`Ok(true)`). Catalog lookups only when nothing is
+    /// missing.
     pub async fn ensure_indexes(&self) -> RagResult<bool> {
         let client = self.client().await?;
         let table = self.config.table_name();
+        let q = |e: tokio_postgres::Error| RagError::QueryFailed(format!("{}", e));
         let marked: Option<String> = client
             .query_one(
                 "SELECT obj_description(to_regclass($1), 'pg_class')",
                 &[&table],
             )
             .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?
+            .map_err(q)?
             .get(0);
         if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
             return Ok(true);
         }
-        let ops = self.config.distance_metric().index_ops();
-        let (method, ops_class, with_clause) = self.config.index_type().index_sql(ops);
-        let mut statements = Vec::new();
-        if !method.is_empty() {
-            let index_name = format!("{table}_embedding_idx");
-            if !Self::relation_exists(&client, &index_name).await? {
-                if matches!(self.config.index_type(), super::IndexType::IvfFlat { .. }) {
-                    let has_rows: bool = client
-                        .query_one(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), &[])
-                        .await
-                        .map_err(|e| RagError::QueryFailed(format!("{}", e)))?
-                        .get(0);
-                    if !has_rows {
-                        return Ok(false);
-                    }
-                }
-                statements.push(format!(
-                    "CREATE INDEX IF NOT EXISTS {index_name} ON {table} \
-                     USING {method} (embedding {ops_class}) {with_clause}"
-                ));
+        let mut complete = true;
+        for index in self.index_statements(true) {
+            // `None`: missing; `Some(false)`: left invalid by a failed
+            // concurrent build.
+            let valid: Option<bool> = client
+                .query_opt(
+                    "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+                    &[&index.qualified_name],
+                )
+                .await
+                .map_err(q)?
+                .map(|row| row.get(0));
+            if valid == Some(true) {
+                continue;
             }
+            if let Some(lists) = index.ivfflat_lists {
+                let needed = i64::from(lists) * IVFFLAT_ROWS_PER_LIST;
+                let rows: i64 = client
+                    .query_one(
+                        &format!("SELECT count(*) FROM (SELECT 1 FROM {table} LIMIT {needed}) s"),
+                        &[],
+                    )
+                    .await
+                    .map_err(q)?
+                    .get(0);
+                if rows < needed {
+                    complete = false;
+                    continue;
+                }
+            }
+            if valid == Some(false) {
+                client
+                    .execute(
+                        &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.qualified_name),
+                        &[],
+                    )
+                    .await
+                    .map_err(q)?;
+            }
+            client.execute(&index.sql, &[]).await.map_err(q)?;
+        }
+        Ok(complete)
+    }
+
+    /// The table's index statements -- the vector index (unless the index
+    /// type is `none`) and, for hybrid search, the GIN index -- the one
+    /// source for [`Self::create_index`] and [`Self::ensure_indexes`]. Index
+    /// names are unqualified (Postgres puts an index in its table's schema
+    /// and refuses a schema on the name); the qualified name is for lookups.
+    fn index_statements(&self, concurrently: bool) -> Vec<IndexStatement> {
+        let table = self.config.table_name();
+        let (schema, bare) = match table.rsplit_once('.') {
+            Some((schema, bare)) => (Some(schema), bare),
+            None => (None, table),
+        };
+        let qualify = |name: &str| match schema {
+            Some(schema) => format!("{schema}.{name}"),
+            None => name.to_string(),
+        };
+        let how = if concurrently {
+            "CONCURRENTLY IF NOT EXISTS"
+        } else {
+            "IF NOT EXISTS"
+        };
+        let mut statements = Vec::new();
+        let index_type = self.config.index_type();
+        let ops = self.config.distance_metric().index_ops();
+        let (method, ops_class, with_clause) = index_type.index_sql(ops);
+        if !method.is_empty() {
+            let name = format!("{bare}_embedding_idx");
+            statements.push(IndexStatement {
+                sql: format!(
+                    "CREATE INDEX {how} {name} ON {table} USING {method} (embedding {ops_class}) {with_clause}"
+                ),
+                qualified_name: qualify(&name),
+                ivfflat_lists: match index_type {
+                    super::IndexType::IvfFlat { lists } => Some(lists),
+                    _ => None,
+                },
+            });
         }
         if self.config.search_type() == super::SearchType::Hybrid {
-            let index_name = format!("{table}_content_tsv_idx");
-            if !Self::relation_exists(&client, &index_name).await? {
-                statements.push(format!(
-                    "CREATE INDEX IF NOT EXISTS {index_name} ON {table} USING gin (content_tsv)"
-                ));
-            }
+            let name = format!("{bare}_content_tsv_idx");
+            statements.push(IndexStatement {
+                sql: format!("CREATE INDEX {how} {name} ON {table} USING gin (content_tsv)"),
+                qualified_name: qualify(&name),
+                ivfflat_lists: None,
+            });
         }
-        for sql in statements {
-            client
-                .execute(&sql, &[])
-                .await
-                .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
-        }
-        Ok(true)
+        statements
     }
 
     /// The same database through this store's connection pool, for another
@@ -884,49 +956,18 @@ impl RagStore {
     /// Shared helper that creates vector and GIN indexes using an
     /// already-acquired pool client.
     async fn create_index_inner(&self, client: &deadpool_postgres::Object) -> RagResult<()> {
-        let index_type = self.config.index_type();
-        let ops = self.config.distance_metric().index_ops();
-        let (method, ops_class, with_clause) = index_type.index_sql(ops);
-
-        if !method.is_empty() {
-            let index_name = format!("{}_embedding_idx", self.config.table_name());
-            let create_vec_idx = format!(
-                "CREATE INDEX IF NOT EXISTS {index_name} ON {table} USING {method} (embedding {ops_class}) {with_clause}",
-                table = self.config.table_name(),
-                method = method,
-                ops_class = ops_class,
-                with_clause = with_clause,
-            );
-
-            // Index creation may fail legitimately (e.g. IVFFlat on an empty
-            // table), so don't propagate the error — but warn so silent
-            // seq-scan degradation is visible.
-            if let Err(e) = client.execute(&create_vec_idx, &[]).await {
+        // Index creation may fail legitimately (e.g. IVFFlat on an empty
+        // table), so don't propagate the error -- but warn so silent
+        // seq-scan degradation is visible.
+        for index in self.index_statements(false) {
+            if let Err(e) = client.execute(&index.sql, &[]).await {
                 tracing::warn!(
-                    index = %index_name,
+                    index = %index.qualified_name,
                     error = %e,
-                    "failed to create vector index; searches will fall back to a sequential scan"
+                    "failed to create an index; searches will fall back to a sequential scan"
                 );
             }
         }
-
-        // GIN index for hybrid text search
-        if self.config.search_type() == super::SearchType::Hybrid {
-            let index_name = format!("{}_content_tsv_idx", self.config.table_name());
-            let create_gin_idx = format!(
-                "CREATE INDEX IF NOT EXISTS {} ON {} USING gin (content_tsv)",
-                index_name,
-                self.config.table_name(),
-            );
-            if let Err(e) = client.execute(&create_gin_idx, &[]).await {
-                tracing::warn!(
-                    index = %index_name,
-                    error = %e,
-                    "failed to create GIN index; hybrid keyword search will fall back to a sequential scan"
-                );
-            }
-        }
-
         Ok(())
     }
 
@@ -1690,6 +1731,39 @@ pub(crate) fn rrf_fuse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A schema-qualified table gets unqualified index names in its CREATE
+    /// INDEX (Postgres refuses a schema there) and qualified ones for
+    /// lookups.
+    #[tokio::test]
+    async fn index_names_are_unqualified_for_a_schema_qualified_table() {
+        let mut config = RagConfig::new("postgres://u:p@localhost:1/db");
+        config.embeddings.table_name = "rag.embeddings_hr".to_string();
+        config.search.search_type = super::super::SearchType::Hybrid;
+        // A pool that is never connected (pools connect lazily): only the
+        // statement building is under test.
+        let mut pg = deadpool_postgres::Config::new();
+        pg.dbname = Some("db".to_string());
+        pg.host = Some("localhost".to_string());
+        let pool = pg.create_pool(Some(Runtime::Tokio1), NoTls).unwrap();
+        let store = RagStore {
+            pool,
+            config: std::sync::Arc::new(config),
+        };
+        let statements = store.index_statements(true);
+        assert_eq!(statements.len(), 2);
+        assert!(statements[0]
+            .sql
+            .starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS embeddings_hr_embedding_idx ON rag.embeddings_hr"));
+        assert_eq!(
+            statements[0].qualified_name,
+            "rag.embeddings_hr_embedding_idx"
+        );
+        assert_eq!(
+            statements[1].qualified_name,
+            "rag.embeddings_hr_content_tsv_idx"
+        );
+    }
 
     #[test]
     fn test_validate_field_name_valid() {

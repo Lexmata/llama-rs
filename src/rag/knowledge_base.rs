@@ -420,10 +420,13 @@ pub struct KnowledgeBase {
 }
 
 impl KnowledgeBase {
-    /// Create a new knowledge base
+    /// Create a new knowledge base: its table only if missing
+    /// (`RagStore::ensure_table`, the server's own rule: an existing table
+    /// gets no DDL, a created one is marked and indexed -- an IVFFlat index
+    /// once it has rows to train on).
     pub async fn create(config: KnowledgeBaseConfig) -> RagResult<Self> {
         let store = RagStore::connect(config.storage.clone()).await?;
-        store.create_table().await?;
+        store.ensure_table().await?;
 
         Ok(Self {
             config,

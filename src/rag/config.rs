@@ -376,7 +376,25 @@ impl RagConfig {
             super::RagError::ConfigError(format!("Failed to read config file: {}", e))
         })?;
 
-        toml::from_str(&content)
+        // `knowledge_bases` is a top-level key: written under a [section]
+        // header TOML files it into that section, where it would be dropped
+        // without a word -- leaving only `default` served. Refused instead.
+        let raw: toml::Value = toml::from_str(&content)
+            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
+        if let Some(section) = raw.as_table().and_then(|top| {
+            top.iter()
+                .find(|(_, v)| {
+                    v.as_table()
+                        .is_some_and(|t| t.contains_key("knowledge_bases"))
+                })
+                .map(|(name, _)| name.clone())
+        }) {
+            return Err(super::RagError::ConfigError(format!(
+                "knowledge_bases is under [{section}]; it must be a top-level key, \
+                 before any [section] header"
+            )));
+        }
+        raw.try_into()
             .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))
     }
 
@@ -553,10 +571,6 @@ impl RagConfig {
         Ok(config)
     }
 
-    /// Load configuration with precedence: file -> env -> defaults
-    ///
-    /// If a config file path is provided and exists, it's loaded first.
-    /// Environment variables override file settings.
     /// Load an explicitly named settings file: a path that does not exist
     /// is an error (never a quiet fall back to defaults, which would serve
     /// the wrong tables), the file is read once, and the URL it states
@@ -590,6 +604,10 @@ impl RagConfig {
         }
     }
 
+    /// Load configuration with precedence: file -> env -> defaults
+    ///
+    /// If a config file path is provided and exists, it's loaded first.
+    /// Environment variables override file settings.
     pub fn load(config_path: Option<impl AsRef<Path>>) -> Result<Self, super::RagError> {
         // Start with defaults
         let mut config = Self::default();
@@ -934,6 +952,14 @@ mod tests {
         let path = dir.path().join("rag.toml");
         std::fs::write(&path, "knowledge_bases = [\"ok\", \"Not-OK\"]\n").unwrap();
         assert!(RagConfig::load(Some(&path)).is_err());
+        // Written under a section header, it is refused, not dropped.
+        std::fs::write(
+            &path,
+            "[database]\nconnection_string = \"x\"\nknowledge_bases = [\"hr\"]\n",
+        )
+        .unwrap();
+        let err = RagConfig::load(Some(&path)).unwrap_err().to_string();
+        assert!(err.contains("top-level"), "{err}");
         std::fs::write(&path, "knowledge_bases = [\"hr\"]\n").unwrap();
         let config = RagConfig::load(Some(&path)).unwrap();
         assert_eq!(config.knowledge_bases, vec!["hr".to_string()]);

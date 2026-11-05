@@ -1231,6 +1231,7 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
     drop_table_direct(table).await;
     let mut config = test_config(table);
     config.embeddings.index_type = "ivfflat".to_string();
+    config.embeddings.ivfflat_lists = 1; // built at 10 rows (10 per list)
     let store = RagStore::connect(config.clone()).await.expect("connect");
 
     assert!(store.ensure_table().await.expect("ensure"), "created");
@@ -1245,8 +1246,19 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
     );
     assert!(!store.ensure_indexes().await.expect("still empty"));
 
+    for seed in 0..9 {
+        store
+            .insert(make_doc("row", seed, None))
+            .await
+            .expect("insert");
+    }
+    assert!(
+        !store.ensure_indexes().await.expect("too few rows"),
+        "nine rows do not train one list's worth"
+    );
+    assert!(!relation_exists(&index).await);
     store
-        .insert(make_doc("one", 1, None))
+        .insert(make_doc("tenth", 9, None))
         .await
         .expect("insert");
     // A fresh store (no process state, as after a restart) builds it.

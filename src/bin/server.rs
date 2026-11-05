@@ -274,21 +274,38 @@ fn main() {
             }
         }
 
-        // An explicit --rag-config that fails to load is fatal — silently
-        // degrading to a lower-precedence source would hide a broken setup.
-        // A path that does not exist is as fatal as one that does not parse
-        // (`RagConfig::load` would quietly fall back to defaults, serving
-        // only `default` instead of the declared knowledge bases).
-        // The explicit settings file: `--rag-config`, else config.toml's
-        // `[server] rag_config`.
-        let explicit_path = cli
-            .rag_config
-            .clone()
-            .or_else(|| cfg.server.rag_config.clone());
-        // Read once (`load_explicit`): a missing path is fatal, and the URL
-        // is the one the file states itself -- never an unrelated
-        // `DATABASE_URL` -- and only when it states one: a file that only
-        // declares knowledge bases leaves the URL to the next source.
+        // The settings file: `--rag-config`, else config.toml's
+        // `[server] rag_config` -- a relative path there resolved against
+        // config.toml's own directory, not the working directory. Read once
+        // (`load_explicit`), its URL the one the file states itself (never
+        // an unrelated `DATABASE_URL`), and only when it states one: a file
+        // that only declares knowledge bases leaves the URL to the next
+        // source. `--rag-config` is a deliberate request, so a missing or
+        // broken file is fatal (never a quiet fall back to `default`); the
+        // config.toml key (which the generated template suggests) is only
+        // warned about when its file is missing.
+        let toml_rag_path = cfg.server.rag_config.as_ref().map(|path| {
+            let path = std::path::Path::new(path);
+            let base = cli
+                .config
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| discovered_config.clone())
+                .and_then(|file| file.parent().map(std::path::Path::to_path_buf));
+            match base {
+                Some(dir) if path.is_relative() => dir.join(path).to_string_lossy().into_owned(),
+                _ => path.to_string_lossy().into_owned(),
+            }
+        });
+        let explicit_path = match (&cli.rag_config, toml_rag_path) {
+            (Some(path), _) => Some(path.clone()),
+            (None, Some(path)) if !std::path::Path::new(&path).exists() => {
+                tracing::warn!("ignoring config.toml's rag_config: {path} does not exist");
+                None
+            }
+            (None, toml) => toml,
+        };
+        let from_flag = cli.rag_config.is_some();
         let (rag_file, rag_config_url) = match &explicit_path {
             Some(config_path) => match llama_rs::rag::RagConfig::load_explicit(config_path) {
                 Ok((config, own_url)) => (Some(config), own_url),
@@ -336,10 +353,19 @@ fn main() {
             cfg.server.rag_database_url.clone(),
             discovered_url,
         );
-        // An explicit settings file means RAG is wanted: with no database
-        // URL from any source its knowledge bases would be dropped without
-        // a word (the RAG routes never mounted), so that is fatal too.
+        // `--rag-config` means RAG is wanted: with no database URL from
+        // any source its knowledge bases would be dropped without a word
+        // (the RAG routes never mounted), so that is fatal. The config.toml
+        // key alone (perhaps only the template's suggestion) is a warning.
         if url.is_none()
+            && let Some(path) = &explicit_path
+            && !from_flag
+        {
+            tracing::warn!(
+                "config.toml names RAG config file {path} but no RAG database URL was given; \
+                 RAG is off"
+            );
+        } else if url.is_none()
             && let Some(path) = &explicit_path
         {
             tracing::error!(
