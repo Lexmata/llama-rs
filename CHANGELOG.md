@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `/v1/messages`: a tool-call marker is re-injected only for a token that decodes to nothing (a marker spelled differently once decoded is never doubled); on a mid-stream failure the decoder tail and the parser's held text go out before the error; a server shutting down is a `503 api_error` (not the retryable `overloaded_error`), decided from a typed admission result (`SlotError`), not a response's status code.
 - SentencePiece encoding: a character not fully covered by `<0xNN>` byte pieces becomes a single unk token (not one per byte); with no unk token either it is skipped and the skip is logged as a warning, never silent; the matcher's two candidate buffers are reused across the whole text.
 - The cluster end-to-end harness drains each child's stderr for its whole life (forwarding the lines), so a server's log write after startup never hits a closed pipe.
+- Every streaming worker (OpenAI SSE, Anthropic, cluster gRPC) sends through one bounded helper that waits for channel room without polling and abandons a client that stops reading after 120 s, freeing the inference slot.
+- `/v1/embeddings` tokenizes and runs its forwards on the blocking pool, and reports failures with fixed texts (`PROMPT_NOT_TOKENIZABLE`, `embedding failed`), logging the detail.
+- Special-token splitting is one left-to-right pass over borrowed text (no rescan of the rest of the text per match, no per-segment copy).
+- On a tiktoken vocabulary, "decodes silently" follows the tiktoken decoder's own rule, so a marker decoded as text is never re-injected twice and its bytes reach the grammar view.
+- The Anthropic worker pushes every step's text to the parser before acting on how the step ended, and a failed step goes through the shared tail flush before its error event.
+- A zero-copy tensor view not aligned for its element type takes an aligned owned copy instead of failing the typed accessors.
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::State;
@@ -518,60 +518,84 @@ pub async fn embeddings(
         ..
     } = snapshot(&state).await;
 
-    let embed_config = EmbeddingConfig::default();
-    let extractor = EmbeddingExtractor::new(embed_config, &config);
+    // Tokenizing and the forward passes are CPU-bound: they run on the
+    // blocking pool (holding the admitted slot), never on a reactor thread.
+    let texts: Vec<String> = texts.into_iter().map(str::to_owned).collect();
+    let joined = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
+        let mut results = Vec::with_capacity(texts.len());
+        let mut total_prompt_tokens = 0usize;
+        for (i, text) in texts.iter().enumerate() {
+            // The exact tokens embedded, so usage matches the work done.
+            let tokens = match extractor.tokenize(&tokenizer, text) {
+                Ok(t) => t,
+                // A max_length the template alone fills is the server's
+                // configuration, not the client's input.
+                Err(e @ crate::model::embeddings::EmbeddingError::MaxLengthTooSmall { .. }) => {
+                    tracing::error!("embedding configuration error: {e}");
+                    let error = ErrorResponse::new(
+                        "the server's embedding configuration cannot embed any input".to_string(),
+                        "server_error",
+                    );
+                    return Err(Box::new(
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+                    ));
+                }
+                // The fixed text every path uses; the detail is logged.
+                Err(e) => {
+                    tracing::debug!("embedding input[{i}] could not be tokenized: {e}");
+                    let error = ErrorResponse::new(PROMPT_NOT_TOKENIZABLE, "invalid_request_error");
+                    return Err(Box::new(
+                        (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+                    ));
+                }
+            };
+            total_prompt_tokens += tokens.len();
 
-    let mut results = Vec::with_capacity(texts.len());
-    let mut total_prompt_tokens = 0usize;
-
-    for (i, text) in texts.iter().enumerate() {
-        // The exact tokens embedded, so usage matches the work done.
-        let tokens = match extractor.tokenize(&tokenizer, text) {
-            Ok(t) => t,
-            // A max_length the template alone fills is the server's
-            // configuration, not the client's input.
-            Err(e @ crate::model::embeddings::EmbeddingError::MaxLengthTooSmall { .. }) => {
-                tracing::error!("embedding configuration error: {e}");
-                let error = ErrorResponse::new(
-                    "the server's embedding configuration cannot embed any input".to_string(),
-                    "server_error",
-                );
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-            }
-            Err(e) => {
-                let error = ErrorResponse::new(
-                    format!("Tokenization failed: {}", e),
-                    "invalid_request_error",
-                );
-                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-            }
-        };
-        total_prompt_tokens += tokens.len();
-
-        // One sequence per text, released as soon as its embedding is out.
-        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-        match extractor.embed_tokens(model.as_ref(), &mut ctx, &tokens) {
-            Ok(embedding) => {
-                results.push(EmbeddingData {
-                    object: "embedding".to_string(),
-                    embedding,
-                    index: i,
-                });
-            }
-            // An input with no tokens is the client's mistake, not ours.
-            Err(crate::model::embeddings::EmbeddingError::EmptyInput) => {
-                let error = ErrorResponse::new(
-                    format!("input[{i}] tokenizes to no tokens; embeddings need non-empty input"),
-                    "invalid_request_error",
-                );
-                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-            }
-            Err(e) => {
-                let error = ErrorResponse::new(format!("Embedding failed: {}", e), "server_error");
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+            // One sequence per text, released as soon as its embedding is out.
+            let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
+            match extractor.embed_tokens(model.as_ref(), &mut ctx, &tokens) {
+                Ok(embedding) => {
+                    results.push(EmbeddingData {
+                        object: "embedding".to_string(),
+                        embedding,
+                        index: i,
+                    });
+                }
+                // An input with no tokens is the client's mistake, not ours.
+                Err(crate::model::embeddings::EmbeddingError::EmptyInput) => {
+                    let error = ErrorResponse::new(
+                        format!(
+                            "input[{i}] tokenizes to no tokens; embeddings need non-empty input"
+                        ),
+                        "invalid_request_error",
+                    );
+                    return Err(Box::new(
+                        (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+                    ));
+                }
+                // A server fault: logged in full, a fixed text to the client.
+                Err(e) => {
+                    tracing::error!("embedding failed: {e}");
+                    let error = ErrorResponse::new("embedding failed", "server_error");
+                    return Err(Box::new(
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+                    ));
+                }
             }
         }
-    }
+        Ok((results, total_prompt_tokens))
+    })
+    .await;
+    let (results, total_prompt_tokens) = match joined {
+        Ok(Ok(v)) => v,
+        Ok(Err(response)) => return *response,
+        Err(e) => {
+            tracing::error!("embedding task failed: {e}");
+            let error = ErrorResponse::new("embedding failed", "server_error");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+        }
+    };
 
     if request.encoding_format == "base64" {
         // base64 format: the `embedding` field becomes a base64 string of the
@@ -1761,8 +1785,9 @@ async fn stream_chat_completion(
         None
     };
 
-    // Bounded channel applies backpressure: the worker's `blocking_send` parks
-    // when the client is slow, so generation cannot outrun consumption.
+    // Bounded channel applies backpressure: the worker's send waits when the
+    // client is slow, so generation cannot outrun consumption, and gives up
+    // (freeing the slot) on a client that stops reading entirely.
     let (tx, rx) = mpsc::channel::<StreamMsg>(32);
     let dec_prompt_len = prompt_tokens.len();
 
@@ -1808,7 +1833,7 @@ async fn stream_chat_completion(
             if out.is_empty() {
                 return true;
             }
-            tx.blocking_send(StreamMsg::Delta(out)).is_ok()
+            send_bounded(tx, StreamMsg::Delta(out))
         };
 
         for _ in 0..max_tokens {
@@ -1856,10 +1881,13 @@ async fn stream_chat_completion(
         if let Some(message) = failure {
             // The text produced so far is real output; a tool-call body is
             // incomplete by definition, so it is not resolved.
-            let _ = tx.blocking_send(StreamMsg::Error {
-                message: message.0,
-                client: message.1,
-            });
+            send_bounded(
+                &tx,
+                StreamMsg::Error {
+                    message: message.0,
+                    client: message.1,
+                },
+            );
             return;
         }
 
@@ -1881,16 +1909,48 @@ async fn stream_chat_completion(
             (None, finish_reason.to_string())
         };
 
-        let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
-            finish_reason: final_reason,
-            tool_calls,
-            prompt_tokens: prompt_len,
-            completion_tokens,
-        }));
+        send_bounded(
+            &tx,
+            StreamMsg::Final(StreamFinal {
+                finish_reason: final_reason,
+                tool_calls,
+                prompt_tokens: prompt_len,
+                completion_tokens,
+            }),
+        );
     });
 
     let stream = build_sse_stream(request_id, model_name, created, include_usage, rx);
     Ok(Sse::new(stream).into_response())
+}
+
+/// A client that keeps its connection open but stops reading fills a
+/// streaming worker's channel and would park the worker's blocking thread --
+/// holding an inference slot -- for as long as the socket lives. A send that
+/// stalls this long abandons the generation.
+pub(crate) const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A streaming worker's send: waits for channel room (waking as soon as the
+/// consumer drains it, no polling) for at most [`SEND_STALL_TIMEOUT`].
+/// Returns false when the receiver is gone or has stopped consuming, which is
+/// the worker's cue to stop.
+///
+/// Called from the blocking pool (every streaming worker runs under
+/// `spawn_blocking`), where blocking on the runtime handle is allowed; with
+/// no runtime at all it falls back to an unbounded `blocking_send`.
+pub(crate) fn send_bounded<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            match handle.block_on(tokio::time::timeout(SEND_STALL_TIMEOUT, tx.send(msg))) {
+                Ok(sent) => sent.is_ok(),
+                Err(_) => {
+                    tracing::warn!("client stopped reading; abandoning generation");
+                    false
+                }
+            }
+        }
+        Err(_) => tx.blocking_send(msg).is_ok(),
+    }
 }
 
 /// SSE emission phases.

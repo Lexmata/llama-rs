@@ -53,7 +53,9 @@ pub use types::*;
 #[cfg(all(feature = "cluster", test))]
 pub(crate) use handlers::chat_completions as handlers_chat_completions;
 #[cfg(feature = "cluster")]
-pub(crate) use handlers::{chunk_event, forced_function, parse_tool_calls, render_chat_prompt};
+pub(crate) use handlers::{
+    chunk_event, forced_function, parse_tool_calls, render_chat_prompt, send_bounded,
+};
 
 #[cfg(feature = "rag")]
 pub use handlers::RagState;

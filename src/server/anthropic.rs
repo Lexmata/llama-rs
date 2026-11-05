@@ -35,7 +35,7 @@ use crate::chat::{
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
 
-use super::handlers::{AppState, SlotError, acquire_inference_slot_typed};
+use super::handlers::{AppState, SlotError, acquire_inference_slot_typed, send_bounded};
 
 // =============================================================================
 // Wire types
@@ -761,33 +761,6 @@ enum WorkerMsg {
     Error(String),
 }
 
-/// A client that keeps its connection open but stops reading fills the
-/// channel and would park this blocking thread -- holding an inference slot --
-/// for as long as the socket lives. Give up on a send that stalls this long.
-const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// `blocking_send` with [`SEND_STALL_TIMEOUT`]. Returns false when the client
-/// is gone or has stopped consuming, which is the worker's cue to stop.
-fn send_bounded(tx: &mpsc::Sender<WorkerMsg>, msg: WorkerMsg) -> bool {
-    use tokio::sync::mpsc::error::TrySendError;
-    let deadline = std::time::Instant::now() + SEND_STALL_TIMEOUT;
-    let mut msg = msg;
-    loop {
-        match tx.try_send(msg) {
-            Ok(()) => return true,
-            Err(TrySendError::Closed(_)) => return false,
-            Err(TrySendError::Full(returned)) => {
-                if std::time::Instant::now() >= deadline {
-                    tracing::warn!("client stopped reading; abandoning generation");
-                    return false;
-                }
-                msg = returned;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-}
-
 /// Decoded text for one token. Control tokens decode to `""`; when one spells
 /// a marker the parser cares about (Kimi/DeepSeek call delimiters, `<think>`)
 /// the marker text is substituted so the state machine still sees it.
@@ -856,6 +829,9 @@ impl Worker {
         let mut stop_reason = "max_tokens";
         let mut stop_sequence = None;
         let mut stopped_by_marker = false;
+        // Set when a step fails: the held-back text still goes out, then an
+        // error event instead of `message_stop`.
+        let mut failure: Option<String> = None;
         // Raw decoded output, kept for the opt-in debug log below: the parsed
         // events are what the client sees, and when a model's tool-call
         // markup does not parse this is the only way to see what it wrote.
@@ -876,35 +852,9 @@ impl Worker {
             {
                 reinject_marker(&mut piece, self.tokenizer.get_token(next), &self.parser);
             }
-            match end {
-                None => {}
-                // No stop patterns here: a stop is the model's end id.
-                Some(super::handlers::StepEnd::Stop) => {
-                    stop_reason = "end_turn";
-                    break;
-                }
-                Some(super::handlers::StepEnd::Cancelled) => return,
-                Some(super::handlers::StepEnd::Fail { message, .. }) => {
-                    // Held-back text is real output: the decoder tail and the
-                    // parser's held prefix go out before the error, as on
-                    // every other stream path.
-                    if let Some(tail) = dec.finish() {
-                        piece.push_str(&tail);
-                    }
-                    let mut events = self.parser.push(&piece);
-                    events.extend(self.parser.finish());
-                    for ev in events {
-                        if matches!(ev, ParserEvent::Stop(_)) {
-                            break;
-                        }
-                        if !send_bounded(&tx, WorkerMsg::Event(ev)) {
-                            return;
-                        }
-                    }
-                    send_bounded(&tx, WorkerMsg::Error(message));
-                    return;
-                }
-            }
+            // The step's text reaches the parser before its end is acted on,
+            // whatever the end (as in the OpenAI loop): text a stopping or
+            // failing step produced is real output.
             if dump_raw {
                 raw.push_str(&piece);
             }
@@ -919,6 +869,22 @@ impl Worker {
                 if is_stop {
                     stopped_by_marker = true;
                     break 'generate;
+                }
+            }
+            match end {
+                None => {}
+                // No stop patterns here: a stop is the model's end id.
+                Some(super::handlers::StepEnd::Stop) => {
+                    stop_reason = "end_turn";
+                    break;
+                }
+                // The client went away: nobody reads the reply.
+                Some(super::handlers::StepEnd::Cancelled) => return,
+                // The shared epilogue below flushes the held-back text, then
+                // an error goes out instead of the finish.
+                Some(super::handlers::StepEnd::Fail { message, .. }) => {
+                    failure = Some(message);
+                    break;
                 }
             }
         }
@@ -951,6 +917,10 @@ impl Worker {
             tracing::debug!(
                 "[anthropic raw] stop={stop_reason} tokens={output_tokens} output={raw:?}"
             );
+        }
+        if let Some(message) = failure {
+            send_bounded(&tx, WorkerMsg::Error(message));
+            return;
         }
         send_bounded(
             &tx,

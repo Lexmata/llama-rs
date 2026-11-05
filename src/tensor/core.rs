@@ -46,6 +46,18 @@ pub struct Tensor {
     name: Option<String>,
 }
 
+/// The alignment a typed slice of `dtype`'s elements needs: the element
+/// type's own alignment for the plain numeric types the accessors cast to,
+/// and 1 for block-quantized types (read as bytes).
+fn element_align(dtype: DType) -> usize {
+    match dtype {
+        DType::F64 | DType::I64 => 8,
+        DType::F32 | DType::I32 => 4,
+        DType::F16 | DType::BF16 | DType::I16 => 2,
+        _ => 1,
+    }
+}
+
 impl Tensor {
     /// Create a new tensor from raw data bytes with the given shape and dtype
     pub fn new(data: Vec<u8>, shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
@@ -97,6 +109,25 @@ impl Tensor {
                 got: storage.len(),
             });
         }
+
+        // A zero-copy view (into a mmap, say) can start at an offset that is
+        // not aligned for the element type: safetensors does not align each
+        // tensor, so one after an odd-length tensor is misaligned. The typed
+        // accessors refuse a misaligned slice (it would be undefined
+        // behaviour), so such a view takes an owned, aligned copy of its
+        // span here instead -- correct on every target, a copy only for the
+        // misaligned case.
+        let (storage, offset) = match storage {
+            TensorStorage::View { data, .. }
+                if !(data as usize)
+                    .wrapping_add(offset)
+                    .is_multiple_of(element_align(dtype)) =>
+            {
+                let span = &storage.as_bytes()[offset..offset + required_size];
+                (TensorStorage::owned(span.to_vec()), 0)
+            }
+            other => (other, offset),
+        };
 
         let strides = compute_strides(&shape);
 
@@ -406,6 +437,24 @@ mod tests {
             t.as_f32_mut(),
             Err(TensorError::Misaligned { align: 4 }) | Err(TensorError::NotContiguous)
         ));
+    }
+
+    /// A zero-copy view whose start is not aligned for its element type
+    /// (a safetensors tensor after an odd-length one) takes an aligned
+    /// owned copy, so the typed accessors read it instead of refusing.
+    #[test]
+    fn misaligned_view_takes_an_aligned_copy() {
+        let mut bytes = [0u8; 12];
+        // A misaligned start inside the buffer, whatever its own alignment.
+        let start = (0..4)
+            .find(|&o| !(bytes.as_ptr() as usize + o).is_multiple_of(4))
+            .unwrap();
+        bytes[start..start + 4].copy_from_slice(&1.5f32.to_le_bytes());
+        bytes[start + 4..start + 8].copy_from_slice(&(-2.0f32).to_le_bytes());
+        // SAFETY: `bytes` outlives the tensor (dropped at the end of the test).
+        let storage = unsafe { TensorStorage::view(bytes.as_ptr().add(start), 8) };
+        let t = unsafe { Tensor::from_storage(storage, vec![2], DType::F32, 0) }.unwrap();
+        assert_eq!(t.as_f32().unwrap(), &[1.5, -2.0]);
     }
 
     #[test]

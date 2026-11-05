@@ -437,10 +437,11 @@ fn build_gpt2_mappings() -> (HashMap<char, u8>, [char; 256]) {
 }
 
 /// A segment of text that has been split around special/control tokens.
-#[derive(Debug, Clone)]
-enum TextSegment {
-    /// Regular text to be encoded with BPE/SentencePiece
-    Text(String),
+#[derive(Debug, Clone, PartialEq)]
+enum TextSegment<'a> {
+    /// Regular text to be encoded with BPE/SentencePiece (borrowed from the
+    /// input, never copied)
+    Text(&'a str),
     /// A control/special token that maps directly to a token ID
     SpecialToken(u32),
 }
@@ -924,39 +925,53 @@ impl Tokenizer {
     /// Scans `text` for any control token literal (e.g. `<|im_start|>`) and
     /// splits it into alternating Text / SpecialToken segments. Uses greedy
     /// longest-match so longer control tokens take priority.
-    fn split_with_special_tokens(&self, text: &str) -> Vec<TextSegment> {
+    fn split_with_special_tokens<'a>(&self, text: &'a str) -> Vec<TextSegment<'a>> {
         if self.control_token_strings.is_empty() {
-            return vec![TextSegment::Text(text.to_string())];
+            return vec![TextSegment::Text(text)];
         }
 
+        // One left-to-right pass: only a byte that starts some control string
+        // is tried, against the strings (sorted longest first, so the first
+        // hit is the longest match at the earliest position). Linear in the
+        // text times the candidates at a marker byte, never a rescan of the
+        // rest of the text per match.
+        let mut starts = [false; 256];
+        for (tok_str, _) in &self.control_token_strings {
+            if let Some(&b) = tok_str.as_bytes().first() {
+                starts[usize::from(b)] = true;
+            }
+        }
+
+        let bytes = text.as_bytes();
         let mut segments = Vec::new();
-        let mut remaining = text;
-
-        while !remaining.is_empty() {
-            let mut earliest_pos = remaining.len();
-            let mut matched_len = 0;
-            let mut matched_id = 0u32;
-
-            for (tok_str, tok_id) in &self.control_token_strings {
-                if let Some(pos) = remaining.find(tok_str.as_str())
-                    && (pos < earliest_pos || (pos == earliest_pos && tok_str.len() > matched_len))
-                {
-                    earliest_pos = pos;
-                    matched_len = tok_str.len();
-                    matched_id = *tok_id;
+        let mut text_start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            if !starts[usize::from(bytes[i])] {
+                i += 1;
+                continue;
+            }
+            let rest = &bytes[i..];
+            let hit = self
+                .control_token_strings
+                .iter()
+                .find(|(tok_str, _)| !tok_str.is_empty() && rest.starts_with(tok_str.as_bytes()));
+            match hit {
+                // A control string is valid UTF-8 starting with a
+                // non-continuation byte, so `i` is a char boundary.
+                Some((tok_str, tok_id)) => {
+                    if i > text_start {
+                        segments.push(TextSegment::Text(&text[text_start..i]));
+                    }
+                    segments.push(TextSegment::SpecialToken(*tok_id));
+                    i += tok_str.len();
+                    text_start = i;
                 }
+                None => i += 1,
             }
-
-            if matched_len == 0 {
-                segments.push(TextSegment::Text(remaining.to_string()));
-                break;
-            }
-
-            if earliest_pos > 0 {
-                segments.push(TextSegment::Text(remaining[..earliest_pos].to_string()));
-            }
-            segments.push(TextSegment::SpecialToken(matched_id));
-            remaining = &remaining[earliest_pos + matched_len..];
+        }
+        if text_start < bytes.len() {
+            segments.push(TextSegment::Text(&text[text_start..]));
         }
 
         segments
@@ -1125,7 +1140,7 @@ impl Tokenizer {
         for segment in segments {
             match segment {
                 TextSegment::Text(t) => {
-                    tokens.extend(self.encode_text_segment(&t, space_prefix && first_text)?);
+                    tokens.extend(self.encode_text_segment(t, space_prefix && first_text)?);
                     first_text = false;
                 }
                 TextSegment::SpecialToken(id) => {
@@ -2037,10 +2052,7 @@ impl Tokenizer {
             return None;
         }
         if let Some(ref tt) = self.tiktoken {
-            return tt
-                .bytes_of(id)
-                .filter(|_| !tt.id_to_special.contains_key(&id))
-                .map(<[u8]>::to_vec);
+            return tt.bytes_of(id).map(<[u8]>::to_vec);
         }
         // The decoder's own rule (`raw_piece`), never a second copy of it.
         let mut bytes = Vec::new();
@@ -2069,8 +2081,14 @@ impl Tokenizer {
 
     /// Whether decoding drops `id`'s text: a control token, or a special
     /// token that is not one of [`Self::plain_special_ids`] (an ordinary
-    /// piece named BOS/EOS decodes as text, so text round-trips).
+    /// piece named BOS/EOS decodes as text, so text round-trips). A tiktoken
+    /// vocabulary decodes by its own rule (silent only for its registered
+    /// specials, whatever the GGUF token types say), so it answers by that
+    /// rule: this predicate always agrees with what the decoder emits.
     fn decodes_as_special(&self, id: u32) -> bool {
+        if let Some(ref tt) = self.tiktoken {
+            return tt.id_to_special.contains_key(&id);
+        }
         self.get_token_type(id) == TokenType::Control
             || (self.is_special_token(id) && !self.plain_special_ids.contains(&id))
     }
@@ -3214,6 +3232,38 @@ mod tests {
         assert_eq!(tok.encode("a<tool_call>b", false).unwrap(), vec![6, 5, 4]);
     }
 
+    /// The single-pass splitter takes the longest control string at the
+    /// earliest position, keeps the text between markers borrowed, and
+    /// leaves a lone marker byte that starts no control string as text.
+    #[test]
+    fn special_token_split_is_longest_earliest_match() {
+        let mut tok = Tokenizer::empty_for_test();
+        tok.control_token_strings = vec![
+            ("<|im_start|>".to_string(), 7),
+            ("<|im".to_string(), 8),
+            ("</s>".to_string(), 2),
+        ];
+        tok.control_token_strings
+            .sort_by_key(|t| std::cmp::Reverse(t.0.len()));
+        assert_eq!(
+            tok.split_with_special_tokens("a<|im_start|>b<|imc</s>< d"),
+            vec![
+                TextSegment::Text("a"),
+                TextSegment::SpecialToken(7),
+                TextSegment::Text("b"),
+                TextSegment::SpecialToken(8),
+                TextSegment::Text("c"),
+                TextSegment::SpecialToken(2),
+                TextSegment::Text("< d"),
+            ]
+        );
+        assert_eq!(
+            tok.split_with_special_tokens("</s>"),
+            vec![TextSegment::SpecialToken(2)]
+        );
+        assert_eq!(tok.split_with_special_tokens(""), Vec::<TextSegment>::new());
+    }
+
     /// The byte-level split must match the checkpoint's `tokenizer.json`
     /// pattern: the GPT-4 alternation groups `"(n"` and `"):"`, so
     /// `def fibonacci(n):` is four chunks. The word/digit heuristic this
@@ -3842,6 +3892,37 @@ mod tests {
         // The gap id is unknown on both paths.
         assert!(tok.decode(&[5, 2]).is_err());
         assert!(tok.decode_token_streaming(2, &mut Vec::new()).is_err());
+    }
+
+    /// On a tiktoken vocabulary "decodes silently" follows the tiktoken
+    /// decoder (silent only for its registered specials), even for an id the
+    /// GGUF token types call Control: a marker it decodes as text is never
+    /// re-injected (doubled), and its bytes reach the grammar view.
+    #[test]
+    fn tiktoken_silence_follows_the_tiktoken_decoder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::write(
+            dir.path().join("tiktoken.model"),
+            "aA== 0
+aQ== 1
+aGk= 5
+",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"added_tokens_decoder": {"100": {"content": "[EOS]", "special": true}},
+                "eos_token": "[EOS]"}"#,
+        )
+        .unwrap();
+        let mut tok = Tokenizer::from_tiktoken(dir.path().join("tiktoken.model")).unwrap();
+        tok.token_types = vec![TokenType::Normal; 101];
+        tok.token_types[5] = TokenType::Control;
+        assert!(!tok.decodes_silently(5));
+        assert_eq!(tok.decode(&[5]).unwrap(), "hi");
+        assert_eq!(tok.token_raw_bytes(5), Some(b"hi".to_vec()));
+        assert!(tok.decodes_silently(100));
+        assert_eq!(tok.token_raw_bytes(100), None);
     }
 
     /// TikToken loading: tiktoken.model + tokenizer_config.json specials.

@@ -99,12 +99,12 @@ pub struct Router {
     tokenizer: Arc<Tokenizer>,
     template: ChatTemplate,
     eog_ids: Vec<u32>,
-    peers: Arc<Vec<Arc<dyn PeerTransport>>>,
+    peers: Vec<Arc<dyn PeerTransport>>,
     rr: AtomicUsize,
     /// One permit per peer (`slots[i]` guards `peers[i]`): a replica's fused
     /// KV is single-sequence, so overlapping `Generate`s on one peer would
     /// corrupt each other, while different peers run in parallel.
-    slots: Arc<Vec<Arc<Semaphore>>>,
+    slots: Vec<Arc<Semaphore>>,
 }
 
 /// The first peer from `start` (round-robin order) whose slot is free,
@@ -243,9 +243,9 @@ impl Router {
             tokenizer: Arc::new(tokenizer),
             template,
             eog_ids: chat.eog_ids,
-            peers: Arc::new(peers),
+            peers,
             rr: AtomicUsize::new(0),
-            slots: Arc::new(slots),
+            slots,
         })
     }
 

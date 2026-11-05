@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tonic::{Request, Response, Status};
 
 use crate::engine::{Engine, EngineConfig, SamplingParams};
+use crate::server::send_bounded;
 
 use super::proto;
 use super::proto::peer_server::Peer;
@@ -327,12 +328,14 @@ impl Peer for WorkerService {
             let guard = guard;
             let mut emit = |id: u32| -> bool {
                 tokens_generated.fetch_add(1, Ordering::Relaxed);
-                tx.blocking_send(Ok(proto::TokenChunk {
-                    token_id: id,
-                    done: false,
-                    stop_reason: String::new(),
-                }))
-                .is_ok()
+                send_bounded(
+                    &tx,
+                    Ok(proto::TokenChunk {
+                        token_id: id,
+                        done: false,
+                        stop_reason: String::new(),
+                    }),
+                )
             };
 
             // A gateway that dropped the stream (a stop it found, a hung-up
@@ -349,19 +352,23 @@ impl Peer for WorkerService {
             drop(guard);
             match result {
                 Ok(reason) => {
-                    let _ = tx.blocking_send(Ok(proto::TokenChunk {
-                        token_id: 0,
-                        done: true,
-                        stop_reason: reason.finish_reason().to_string(),
-                    }));
+                    send_bounded(
+                        &tx,
+                        Ok(proto::TokenChunk {
+                            token_id: 0,
+                            done: true,
+                            stop_reason: reason.finish_reason().to_string(),
+                        }),
+                    );
                 }
                 // A grammar the request supplied that cannot be served is
                 // the client's problem (a 400 at the gateway), not a peer
                 // outage to retry or eject the peer for.
                 Err(crate::engine::EngineError::PromptTooLong { .. }) => {
-                    let _ = tx.blocking_send(Err(
-                        crate::cluster::client_errors::Kind::PromptTooLong.status(),
-                    ));
+                    send_bounded(
+                        &tx,
+                        Err(crate::cluster::client_errors::Kind::PromptTooLong.status()),
+                    );
                 }
                 Err(crate::engine::EngineError::Grammar(kind)) => {
                     use crate::cluster::client_errors::Kind;
@@ -369,11 +376,13 @@ impl Peer for WorkerService {
                         crate::engine::GrammarError::DeadEnd => Kind::GrammarDeadEnd,
                         crate::engine::GrammarError::Invalid(_) => Kind::GrammarInvalid,
                     };
-                    let _ = tx.blocking_send(Err(kind.status()));
+                    send_bounded(&tx, Err(kind.status()));
                 }
                 Err(e) => {
-                    let _ =
-                        tx.blocking_send(Err(Status::internal(format!("generation failed: {e}"))));
+                    send_bounded(
+                        &tx,
+                        Err(Status::internal(format!("generation failed: {e}"))),
+                    );
                 }
             }
         });
