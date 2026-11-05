@@ -1582,44 +1582,31 @@ impl GrammarSampler {
         s
     }
 
-    /// Whether appending `text` keeps the grammar viable. `scratch` is a
-    /// caller-held JSON state (reset from the current state here), so a
-    /// pass over the vocabulary does not allocate per token.
-    fn text_viable_in(&self, text: &str, scratch: &mut JsonPrefixState) -> bool {
+    /// Whether appending `text` keeps the grammar viable and, when
+    /// `need_more` (a token leaving an incomplete character pending), the
+    /// grammar can still take at least one more character after it
+    /// (otherwise the pending bytes could only end as U+FFFD). One walk per
+    /// grammar answers both. `scratch` is a caller-held JSON state (reset
+    /// from the current state here), so a pass over the vocabulary does not
+    /// allocate per token.
+    fn viable_in(&self, text: &str, need_more: bool, scratch: &mut JsonPrefixState) -> bool {
         match &self.grammar {
             Grammar::None => true,
             Grammar::Json(_) => {
                 scratch.clone_from(&self.json_state);
-                text.chars().all(|c| scratch.feed(c))
+                text.chars().all(|c| scratch.feed(c)) && !(need_more && scratch.is_complete())
             }
-            Grammar::Regex(r) => r.token_viable(text),
-            Grammar::Gbnf(g) => g.token_viable(text),
+            Grammar::Regex(r) => r.token_viable(text) && (!need_more || r.can_continue_after(text)),
+            Grammar::Gbnf(g) => g.token_viable(text) && (!need_more || g.can_continue_after(text)),
             Grammar::Choice(choices) => {
                 let would_be = format!("{}{}", self.generated, text);
-                choices
-                    .iter()
-                    .any(|c| c.starts_with(&would_be) || would_be.starts_with(c.as_str()))
-            }
-        }
-    }
-
-    /// Whether, after `text`, the grammar can take at least one more
-    /// character: a token that leaves an incomplete character pending is
-    /// admissible only then (otherwise it could only end as U+FFFD).
-    fn can_continue_after_in(&self, text: &str, scratch: &mut JsonPrefixState) -> bool {
-        match &self.grammar {
-            Grammar::None => true,
-            Grammar::Json(_) => {
-                scratch.clone_from(&self.json_state);
-                text.chars().all(|c| scratch.feed(c)) && !scratch.is_complete()
-            }
-            Grammar::Regex(r) => r.can_continue_after(text),
-            Grammar::Gbnf(g) => g.can_continue_after(text),
-            Grammar::Choice(choices) => {
-                let would_be = format!("{}{}", self.generated, text);
-                choices
-                    .iter()
-                    .any(|c| c.len() > would_be.len() && c.starts_with(&would_be))
+                choices.iter().any(|c| {
+                    if need_more {
+                        c.len() > would_be.len() && c.starts_with(&would_be)
+                    } else {
+                        c.starts_with(&would_be) || would_be.starts_with(c.as_str())
+                    }
+                })
             }
         }
     }
@@ -1695,16 +1682,7 @@ impl GrammarSampler {
         scratch.extend_from_slice(&self.pending);
         scratch.extend_from_slice(own);
         match split_utf8(scratch) {
-            // JSON: one walk answers both questions (viable, and not yet
-            // complete when a character is left half written).
-            Some((text, tail)) if matches!(self.grammar, Grammar::Json(_)) => {
-                st.clone_from(&self.json_state);
-                text.chars().all(|c| st.feed(c)) && (tail.is_empty() || !st.is_complete())
-            }
-            Some((text, tail)) => {
-                self.text_viable_in(text, st)
-                    && (tail.is_empty() || self.can_continue_after_in(text, st))
-            }
+            Some((text, tail)) => self.viable_in(text, !tail.is_empty(), st),
             None => false,
         }
     }

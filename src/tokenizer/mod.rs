@@ -6,6 +6,11 @@
 mod control;
 pub mod tiktoken;
 
+/// The fixed client-facing text for input the tokenizer cannot encode: the
+/// one refusal every API surface answers with (the tokenizer's own error
+/// detail is logged, never returned).
+pub const NOT_TOKENIZABLE: &str = "the prompt could not be tokenized";
+
 use control::ControlTokens;
 
 use std::collections::HashMap;

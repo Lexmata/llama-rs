@@ -49,7 +49,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `/v1/messages` stream whose worker abandoned a stalled client ends with an "abandoned" error event, not "generation ended unexpectedly".
 - `/v1/systemone` reports an untokenizable state or question with a fixed message (the tokenizer detail is logged).
 - A partial-byte token under a JSON grammar is checked in one walk.
-- `/v1/embeddings` reuses one inference context per request, releasing and resetting the sequence between inputs.
+- `/v1/embeddings` reuses one inference context per request (created at the first embedded input), releasing the sequence between inputs, and refuses an empty batch before admission.
+- Model hot-swap (`/v1/models/load`) loads through the startup loader on the blocking pool: the server's `--max-context-len` clamp, the qwen4exp engine route and the GPU tier choice apply to a swapped-in model as to the first one, and a failure answers with a fixed message (the detail is logged).
+- The OpenAI and Anthropic streams share one abandon-on-stall send helper and message.
+- `/v1/systemone` uses the same fixed tokenization message as every other surface (`tokenizer::NOT_TOKENIZABLE`).
+- Grammar viability for a partial-byte token is one per-grammar check (`viable_in`).
 - `ServerDecoder` reports the token each step sampled (`sampled`); the server loops rely on the step's own cancel check; clap parse errors keep their usage line and colour.
 
 - `/v1/messages` (Anthropic) generates through the OpenAI server's `ServerDecoder`, whose sequence guard releases a distributed model's shard sequence on every exit (the Anthropic worker never released it); a control-token marker is passed to the tool parser even when its token also flushed pending bytes; a closed inference semaphore is a `503`, not a `429`.

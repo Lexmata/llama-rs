@@ -93,25 +93,38 @@ pub struct DistributedServing {
 }
 
 /// The model-side state of a server, however it was loaded.
-struct LoadedModel {
-    model: Arc<dyn Model>,
-    tokenizer: Tokenizer,
-    config: ModelConfig,
-    backend: Arc<dyn Backend>,
-    chat_template: ChatTemplate,
+pub(crate) struct LoadedModel {
+    pub(crate) model: Arc<dyn Model>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) config: ModelConfig,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) chat_template: ChatTemplate,
     /// Jinja renderer, tool-call format and end-of-turn ids from the
     /// checkpoint. Carried here rather than rebuilt in `build_app_state`
     /// because only the load paths hold the `GgufFile` it comes from.
-    chat_setup: crate::chat::ChatSetup,
+    pub(crate) chat_setup: crate::chat::ChatSetup,
     /// The shards' per-sequence KV cap, when this is a distributed model:
     /// the server must not admit more concurrent requests than the cluster
     /// can hold sequences for, or the extra ones evict each other mid-answer.
-    max_sequences: Option<usize>,
+    pub(crate) max_sequences: Option<usize>,
 }
 
 /// Load the checkpoint on this node, exactly as the server always has.
 fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::error::Error>> {
-    let gguf = GgufFile::open(&config.model_path)?;
+    load_local_checkpoint(&config.model_path, config.max_context_len, config.use_gpu)
+        .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
+
+/// Load `model_path` on this node: the one local loader, shared by startup
+/// and the hot-swap (`reload_model_from_path`), so a swapped-in model gets
+/// the same `max_context_len` clamp (0 = the model's own), the qwen4exp
+/// engine route and the same GPU tier choice as the first load.
+pub(crate) fn load_local_checkpoint(
+    model_path: &str,
+    max_context_len: usize,
+    use_gpu: bool,
+) -> Result<LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
+    let gguf = GgufFile::open(model_path)?;
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     tracing::info!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
 
@@ -128,10 +141,10 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         chat_setup.tool_format
     );
 
-    let mut loader = ModelLoader::load(&config.model_path)?;
+    let mut loader = ModelLoader::load(model_path)?;
 
-    if config.max_context_len > 0 {
-        let ctx_len = config.max_context_len;
+    if max_context_len > 0 {
+        let ctx_len = max_context_len;
         let native = loader.config().max_seq_len;
         let clamped = ctx_len.min(native);
         loader.config_mut().max_seq_len = clamped;
@@ -152,9 +165,9 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     // the CLI does, instead of failing here with a generic tensor lookup.
     if loader.architecture() == crate::model::Architecture::Qwen4Exp {
         let engine_config = EngineConfig {
-            model_path: config.model_path.clone(),
-            use_gpu: config.use_gpu,
-            max_context_len: (config.max_context_len > 0).then_some(config.max_context_len),
+            model_path: model_path.to_string(),
+            use_gpu,
+            max_context_len: (max_context_len > 0).then_some(max_context_len),
             ..EngineConfig::default()
         };
         let parts = Engine::load(engine_config)?.into_parts();
@@ -173,7 +186,7 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu);
+    let (model, backend) = select_model_and_backend(model, &model_config, use_gpu);
     Ok(LoadedModel {
         model,
         tokenizer,
@@ -342,6 +355,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         chat_template: RwLock::new(loaded.chat_template),
         backend: RwLock::new(loaded.backend),
         use_gpu: config.use_gpu,
+        max_context_len: config.max_context_len,
         distributed_cluster: config.distributed.as_ref().map(|d| d.cluster_path.clone()),
         inference_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         request_queue: RequestQueue::new(max_queue_depth, max_concurrent),

@@ -35,7 +35,9 @@ use crate::chat::{
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
 
-use super::handlers::{AppState, SlotError, acquire_inference_slot_typed, send_bounded};
+use super::handlers::{
+    ABANDONED_STREAM, AppState, SlotError, acquire_inference_slot_typed, send_or_abandon,
+};
 
 // =============================================================================
 // Wire types
@@ -814,13 +816,7 @@ impl Worker {
     fn run(mut self, tx: mpsc::Sender<WorkerMsg>, abandoned: &std::sync::atomic::AtomicBool) {
         // Every message goes out through this: false (and the abandoned flag
         // set for the stream) when the client is gone or stopped reading.
-        let send = |msg: WorkerMsg| -> bool {
-            let sent = send_bounded(&tx, msg);
-            if !sent {
-                abandoned.store(true, Ordering::Release);
-            }
-            sent
-        };
+        let send = |msg: WorkerMsg| send_or_abandon(&tx, msg, abandoned);
         // The OpenAI server's decode step, with no stop patterns (the tool
         // parser owns this path's stops): the same forward (chunked and
         // cancellable first step), end-id handling, byte-safe decode into a
@@ -1283,10 +1279,7 @@ fn apply_worker_msg(
             // client that stopped reading (already logged), or it failed.
             // Never leave the client waiting on a half-open stream.
             if abandoned {
-                emitter.error(
-                    "generation was abandoned because the client stopped reading".into(),
-                    queue,
-                );
+                emitter.error(ABANDONED_STREAM.into(), queue);
             } else {
                 tracing::error!("anthropic generation worker ended without finishing");
                 emitter.error("generation ended unexpectedly".into(), queue);

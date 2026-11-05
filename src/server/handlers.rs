@@ -83,6 +83,9 @@ pub struct AppState {
     /// just at startup) because a hot-swap rebuilds the model and must make
     /// the same choice the first load did.
     pub use_gpu: bool,
+    /// The server's `--max-context-len` (0 = each model's own context):
+    /// kept so a hot-swapped model is clamped exactly as the first load was.
+    pub max_context_len: usize,
     /// The cluster TOML this server was started with, when its model runs
     /// across gRPC shards. `None` for a locally loaded model.
     ///
@@ -132,11 +135,13 @@ impl SequenceGuard {
         Self { model, ctx }
     }
 
-    /// End this sequence and start a fresh one in the same context: the
+    /// End this sequence and start a new one in the same context: the
     /// model's out-of-context state (a distributed model's shard KV) is
-    /// released, the context reset and given a new sequence id. One
-    /// allocation of the context (and its KV cache) then serves several
-    /// independent sequences in turn.
+    /// released and the context takes a new sequence id, so one allocation
+    /// of the context (and its KV cache) serves several independent
+    /// sequences in turn. The caller's next pass resets the context's own
+    /// state (`EmbeddingExtractor::embed_tokens` always starts from
+    /// position 0), so it is not reset twice here.
     fn restart(&mut self) {
         if let Err(e) = self.model.release_sequence(&self.ctx) {
             tracing::warn!(
@@ -144,7 +149,6 @@ impl SequenceGuard {
                 "releasing the sequence failed: {e}"
             );
         }
-        self.ctx.reset();
         self.ctx.sequence_id = crate::model::next_sequence_id();
     }
 }
@@ -474,6 +478,14 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     Json(request): Json<EmbeddingRequest>,
 ) -> Response {
+    // An empty batch has nothing to embed: refused before admission.
+    if matches!(&request.input, EmbeddingInput::Batch(v) if v.is_empty()) {
+        let error = ErrorResponse::new(
+            "input must contain at least one string",
+            "invalid_request_error",
+        );
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
     // encoding_format is checked before admission (a request-only check: a
     // malformed request never takes queue depth or waits for a permit).
     // "float" (default) returns raw arrays, "base64" returns little-endian
@@ -523,8 +535,10 @@ pub async fn embeddings(
         // The admitted slot lives with the work it admitted.
         let _slot = (permit, guard);
         let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
-        // One context for the whole batch (see `SequenceGuard::restart`).
-        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
+        // One context for the whole batch (see `SequenceGuard::restart`),
+        // created when the first input is embedded: an input refused at
+        // tokenization never pays for a full-context KV allocation.
+        let mut ctx: Option<SequenceGuard> = None;
         let mut results = Vec::with_capacity(texts.len());
         let mut total_prompt_tokens = 0usize;
         for (i, text) in texts.iter().enumerate() {
@@ -564,10 +578,14 @@ pub async fn embeddings(
             // One sequence per text, in the request's one context: the
             // previous text's sequence is released and the context reset
             // (never a fresh KV cache allocation per input).
-            if i > 0 {
-                ctx.restart();
-            }
-            match extractor.embed_tokens(model.as_ref(), &mut ctx, &tokens) {
+            let ctx = match ctx.as_mut() {
+                Some(c) => {
+                    c.restart();
+                    c
+                }
+                None => ctx.insert(SequenceGuard::new(model.clone(), backend.clone())),
+            };
+            match extractor.embed_tokens(model.as_ref(), ctx, &tokens) {
                 Ok(embedding) => {
                     results.push(EmbeddingData {
                         object: "embedding".to_string(),
@@ -919,8 +937,11 @@ pub async fn load_model(
             context_size: ctx_size,
         })
         .into_response(),
+        // The detail (paths, OS and parser errors) is logged; this
+        // unauthenticated endpoint answers with a fixed text, as everywhere.
         Err(e) => {
-            let error = ErrorResponse::new(format!("Model load failed: {}", e), "server_error");
+            tracing::error!(model_path = %request.model_path, "model load failed: {e}");
+            let error = ErrorResponse::new("model load failed", "server_error");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
         }
     }
@@ -940,10 +961,6 @@ pub async fn reload_model_from_path(
     state: &AppState,
     model_path: &str,
 ) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::engine::ChatTemplate;
-    use crate::gguf::GgufFile;
-    use crate::model::ModelLoader;
-
     if let Some(cluster) = &state.distributed_cluster {
         tracing::warn!(
             cluster = %cluster,
@@ -952,16 +969,17 @@ pub async fn reload_model_from_path(
         return Err(distributed_reload_refusal().into());
     }
 
-    let gguf = GgufFile::open(model_path)?;
-    let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    let chat_template = ChatTemplate::detect(&gguf);
-    let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    let loader = ModelLoader::load(model_path)?;
-    let model_config = loader.config().clone();
-    let model = loader.build_model()?;
-
-    let (gpu_model, backend) =
-        super::api::select_model_and_backend(model, &model_config, state.use_gpu);
+    // The startup loader itself (context clamp, qwen4exp engine route, GPU
+    // tier choice), run on the blocking pool: opening and building a
+    // multi-GB checkpoint never occupies a reactor thread.
+    let (path, max_context_len, use_gpu) =
+        (model_path.to_string(), state.max_context_len, state.use_gpu);
+    let loaded = tokio::task::spawn_blocking(move || {
+        super::api::load_local_checkpoint(&path, max_context_len, use_gpu)
+    })
+    .await??;
+    let model_config = loaded.config;
+    let chat_setup = loaded.chat_setup;
 
     let name = std::path::Path::new(model_path)
         .file_stem()
@@ -986,13 +1004,13 @@ pub async fn reload_model_from_path(
         let mut tool_format_w = state.tool_format.write().await;
         let mut eog_ids_w = state.eog_ids.write().await;
         let mut add_bos_w = state.add_bos.write().await;
-        *model_w = gpu_model;
-        *tokenizer_w = Arc::new(tokenizer);
+        *model_w = loaded.model;
+        *tokenizer_w = Arc::new(loaded.tokenizer);
         *config_w = model_config;
         *model_name_w = name.clone();
         *model_path_w = model_path.to_string();
-        *chat_template_w = chat_template;
-        *backend_w = backend;
+        *chat_template_w = loaded.chat_template;
+        *backend_w = loaded.backend;
         *renderer_w = chat_setup.renderer;
         *tool_format_w = chat_setup.tool_format;
         *eog_ids_w = chat_setup.eog_ids;
@@ -1612,8 +1630,9 @@ fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)
 pub(crate) const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
 
 /// The refusal for a prompt that cannot be tokenized: the one text every
-/// path (OpenAI, Anthropic, the cluster gateway) answers with.
-pub(crate) const PROMPT_NOT_TOKENIZABLE: &str = "the prompt could not be tokenized";
+/// path (OpenAI, Anthropic, the cluster gateway, `/v1/systemone`) answers
+/// with ([`crate::tokenizer::NOT_TOKENIZABLE`]).
+pub(crate) const PROMPT_NOT_TOKENIZABLE: &str = crate::tokenizer::NOT_TOKENIZABLE;
 
 /// A server fault whose detail was already logged where it happened; its
 /// message is the fixed client-facing one.
@@ -1842,13 +1861,7 @@ async fn stream_chat_completion(
 
         // Every message goes out through this: false (and the abandoned flag
         // set for the stream) when the client is gone or stopped reading.
-        let send = |msg: StreamMsg| -> bool {
-            let sent = send_bounded(&tx, msg);
-            if !sent {
-                worker_abandoned.store(true, std::sync::atomic::Ordering::Release);
-            }
-            sent
-        };
+        let send = |msg: StreamMsg| send_or_abandon(&tx, msg, &worker_abandoned);
         // Send a content delta, returning false if the client has gone away.
         // Trimmed as the non-streaming reply is (`trim()`): leading
         // whitespace dropped, trailing whitespace held until more text
@@ -1986,6 +1999,26 @@ pub(crate) fn send_bounded<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
         }
         Err(_) => tx.blocking_send(msg).is_ok(),
     }
+}
+
+/// What a stream tells its client when the worker gave up on it (see
+/// [`send_or_abandon`]): one text for every streaming surface.
+pub(crate) const ABANDONED_STREAM: &str =
+    "generation was abandoned because the client stopped reading";
+
+/// [`send_bounded`], recording a failed send in `abandoned`: the stream that
+/// later finds the channel closed without a final message then reports the
+/// abandonment ([`ABANDONED_STREAM`]) rather than a worker failure.
+pub(crate) fn send_or_abandon<T>(
+    tx: &mpsc::Sender<T>,
+    msg: T,
+    abandoned: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let sent = send_bounded(tx, msg);
+    if !sent {
+        abandoned.store(true, Ordering::Release);
+    }
+    sent
 }
 
 /// SSE emission phases.
@@ -2142,7 +2175,7 @@ fn build_sse_stream(
                         // off, so say so rather than make it look complete.
                         st.stage = SseStage::Sentinel;
                         let message = if st.abandoned.load(std::sync::atomic::Ordering::Acquire) {
-                            "generation was abandoned because the client stopped reading"
+                            ABANDONED_STREAM
                         } else {
                             tracing::error!("streaming generation worker ended without finishing");
                             "generation ended unexpectedly"
@@ -3276,6 +3309,16 @@ pub(in crate::server) mod tests {
         eos_id: u32,
         dominant: Option<(usize, f32)>,
     ) -> (Arc<AppState>, tempfile::TempDir) {
+        build_state_with_ctx(eos_id, dominant, 0)
+    }
+
+    /// [`build_state`] for a server started with `--max-context-len
+    /// max_context_len` (0 = the model's own).
+    fn build_state_with_ctx(
+        eos_id: u32,
+        dominant: Option<(usize, f32)>,
+        max_context_len: usize,
+    ) -> (Arc<AppState>, tempfile::TempDir) {
         use crate::gguf::GgufFile;
         use crate::model::ModelLoader;
 
@@ -3299,6 +3342,7 @@ pub(in crate::server) mod tests {
             chat_template: RwLock::new(chat_template),
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
             use_gpu: false,
+            max_context_len,
             distributed_cluster: None,
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),
@@ -3380,6 +3424,49 @@ pub(in crate::server) mod tests {
                 .contains("protobuf"),
             "error should name the bad format"
         );
+    }
+
+    /// An empty batch is refused with a 400 before admission.
+    #[tokio::test]
+    async fn embeddings_refuses_an_empty_batch() {
+        let (state, _dir) = build_state(2, None);
+        let app = openai_router(Arc::clone(&state));
+        let resp = app
+            .oneshot(post_json(
+                "/v1/embeddings",
+                serde_json::json!({ "input": [] }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.request_queue.queued_count(), 0);
+    }
+
+    /// A hot-swap loads through the startup loader: the server's
+    /// `--max-context-len` clamps the swapped-in model as it did the first,
+    /// and a failed load answers with a fixed message.
+    #[tokio::test]
+    async fn hot_swap_applies_the_context_clamp_and_hides_load_errors() {
+        let (state, dir) = build_state_with_ctx(2, None, 8);
+        let path = state.model_path.read().await.clone();
+        let (_, ctx) = reload_model_from_path(&state, &path).await.unwrap();
+        assert_eq!(ctx, 8);
+        assert_eq!(state.config.read().await.max_seq_len, 8);
+
+        let app = Router::new()
+            .route("/v1/models/load", post(load_model))
+            .with_state(Arc::clone(&state));
+        let missing = dir.path().join("missing.gguf");
+        let resp = app
+            .oneshot(post_json(
+                "/v1/models/load",
+                serde_json::json!({ "model_path": missing.to_string_lossy() }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"]["message"], "model load failed");
     }
 
     /// A streaming chat completion emits real SSE: a leading role chunk, at
