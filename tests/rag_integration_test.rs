@@ -1208,51 +1208,75 @@ async fn test_knowledge_bases_are_isolated() {
     drop_table_direct(public_config.table_name()).await;
 }
 
+/// Whether relation `name` exists (a test-side catalog check).
+async fn relation_exists(name: &str) -> bool {
+    let (client, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect for check");
+    tokio::spawn(connection);
+    client
+        .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
+        .await
+        .expect("query")
+        .get::<_, bool>(0)
+}
+
 /// `ensure_table` creates only a missing table (an existing one is left
-/// alone), and an IVFFlat index is deferred until the table has rows.
+/// alone), and the IVFFlat index of a table it created is built from the
+/// database's own state once there are rows -- by a fresh store too (a
+/// restarted server) -- while an operator's own table is never indexed.
 #[tokio::test]
 async fn test_ensure_table_and_deferred_ivfflat_index() {
     let table = "test_ensure_ivfflat";
     drop_table_direct(table).await;
     let mut config = test_config(table);
     config.embeddings.index_type = "ivfflat".to_string();
-    let store = RagStore::connect(config).await.expect("connect");
+    let store = RagStore::connect(config.clone()).await.expect("connect");
 
     assert!(store.ensure_table().await.expect("ensure"), "created");
     assert!(
         !store.ensure_table().await.expect("ensure again"),
         "left alone"
     );
-
-    let index_exists = || async {
-        let (client, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
-            .await
-            .expect("connect for check");
-        tokio::spawn(connection);
-        let row = client
-            .query_one(
-                "SELECT to_regclass($1) IS NOT NULL",
-                &[&format!("{table}_embedding_idx")],
-            )
-            .await
-            .expect("query");
-        row.get::<_, bool>(0)
-    };
-    assert!(!index_exists().await, "no IVFFlat index on an empty table");
-    store
-        .ensure_vector_index()
-        .await
-        .expect("no-op while empty");
-    assert!(!index_exists().await);
+    let index = format!("{table}_embedding_idx");
+    assert!(
+        !relation_exists(&index).await,
+        "no IVFFlat index on an empty table"
+    );
+    assert!(!store.ensure_indexes().await.expect("still empty"));
 
     store
         .insert(make_doc("one", 1, None))
         .await
         .expect("insert");
-    store.ensure_vector_index().await.expect("build");
-    assert!(index_exists().await, "built once the table has rows");
-
+    // A fresh store (no process state, as after a restart) builds it.
+    let restarted = RagStore::connect(config.clone()).await.expect("reconnect");
+    assert!(restarted.ensure_indexes().await.expect("build"));
+    assert!(
+        relation_exists(&index).await,
+        "built once the table has rows"
+    );
     drop_table_direct(table).await;
+
+    // An operator's table (created outside `ensure_table`, unmarked) is
+    // never altered, even with the index missing.
+    let own = "test_operator_owned";
+    drop_table_direct(own).await;
+    let mut own_config = test_config(own);
+    own_config.embeddings.index_type = "none".to_string();
+    let creator = RagStore::connect(own_config).await.expect("connect");
+    creator.create_table().await.expect("operator creates");
+    let mut ivf = test_config(own);
+    ivf.embeddings.index_type = "ivfflat".to_string();
+    let server = RagStore::connect(ivf).await.expect("connect");
+    assert!(!server.ensure_table().await.expect("exists"));
+    server
+        .insert(make_doc("two", 2, None))
+        .await
+        .expect("insert");
+    assert!(server.ensure_indexes().await.expect("untouched"));
+    assert!(!relation_exists(&format!("{own}_embedding_idx")).await);
+    drop_table_direct(own).await;
 }
 
 /// Two stores creating one missing table at the same time both succeed

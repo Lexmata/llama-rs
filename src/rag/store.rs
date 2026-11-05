@@ -587,12 +587,16 @@ pub struct NewDocument {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// The comment [`RagStore::ensure_table`] puts on a table it created: index
+/// repair ([`RagStore::ensure_indexes`]) only touches a table carrying it.
+const OWNED_TABLE_MARKER: &str = "llama-rs: table created by the server";
+
 /// RAG vector store backed by PostgreSQL + pgvector. Cloning shares the
 /// connection pool (see [`Self::for_table_config`]).
 #[derive(Clone)]
 pub struct RagStore {
     pool: Pool,
-    config: RagConfig,
+    config: std::sync::Arc<RagConfig>,
 }
 
 impl RagStore {
@@ -656,7 +660,10 @@ impl RagStore {
                 )
             })?;
 
-        Ok(Self { pool, config })
+        Ok(Self {
+            pool,
+            config: std::sync::Arc::new(config),
+        })
     }
 
     /// Connect using configuration loaded from file and/or environment
@@ -718,20 +725,6 @@ impl RagStore {
         Ok(())
     }
 
-    /// [`Self::create_table`] without its indexes (see [`Self::ensure_table`]).
-    async fn create_table_only(&self) -> RagResult<()> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
-        client
-            .execute(&self.create_table_sql(), &[])
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
-        Ok(())
-    }
-
     /// Whether the relation `name` exists (`to_regclass`): a catalog
     /// lookup, no DDL, so it needs no CREATE privilege and takes no lock.
     async fn relation_exists(client: &deadpool_postgres::Object, name: &str) -> RagResult<bool> {
@@ -743,50 +736,126 @@ impl RagStore {
     }
 
     /// Create this store's table only if it does not exist yet, and report
-    /// whether it was created. An existing table is left alone -- no
-    /// `CREATE ... IF NOT EXISTS` is run, so a role that may only read and
-    /// write rows (a table the operator created in advance) works, and no
-    /// DDL lock is taken. An IVFFlat vector index is not built on the new,
-    /// empty table (it would be trained on no rows, with poor recall that a
-    /// later `IF NOT EXISTS` never repairs): [`Self::ensure_vector_index`]
-    /// builds it once the table has data.
+    /// whether this call created it. An existing table is left alone -- no
+    /// DDL at all, so a role that may only read and write rows (a table the
+    /// operator created in advance) works, and no DDL lock is taken. A table
+    /// created here is marked as the store's own and gets its indexes (an
+    /// IVFFlat one once it has rows) through [`Self::ensure_indexes`].
     pub async fn ensure_table(&self) -> RagResult<bool> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
+        let client = self.client().await?;
         if Self::relation_exists(&client, self.config.table_name()).await? {
             return Ok(false);
         }
-        // Released before the CREATE takes its own client (a pool of one
-        // would otherwise wait on itself).
+        // A plain CREATE TABLE (not IF NOT EXISTS): when two sessions race
+        // to create it, exactly one succeeds -- the other gets an error,
+        // finds the table and reports it as not its own -- so only the
+        // session that really created a table ever runs DDL on it.
+        let sql = self
+            .create_table_sql()
+            .replacen("CREATE TABLE IF NOT EXISTS", "CREATE TABLE", 1);
+        if let Err(e) = client.execute(&sql, &[]).await {
+            if Self::relation_exists(&client, self.config.table_name()).await? {
+                tracing::debug!("table created concurrently: {e}");
+                return Ok(false);
+            }
+            return Err(RagError::QueryFailed(format!("{}", e)));
+        }
+        // Marked as this store's own, in the database itself: index repair
+        // (`ensure_indexes`) only ever touches a marked table, across
+        // restarts and replicas alike.
+        client
+            .execute(
+                &format!(
+                    "COMMENT ON TABLE {} IS '{OWNED_TABLE_MARKER}'",
+                    self.config.table_name()
+                ),
+                &[],
+            )
+            .await
+            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
         drop(client);
-        let created = if matches!(self.config.index_type(), super::IndexType::IvfFlat { .. }) {
-            self.create_table_only().await
-        } else {
-            self.create_table().await
-        };
-        match created {
-            Ok(()) => Ok(true),
-            // Another session (a second server, another process) created it
-            // between the lookup and the CREATE: Postgres can then fail the
-            // loser on its catalog's unique index. The table exists, which
-            // is all this asked for.
-            Err(e) => {
-                let client = self
-                    .pool
-                    .get()
-                    .await
-                    .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
-                if Self::relation_exists(&client, self.config.table_name()).await? {
-                    tracing::debug!("table created concurrently: {e}");
-                    Ok(false)
-                } else {
-                    Err(e)
+        // The indexes now, except an IVFFlat one (trained on no rows it
+        // would have poor recall): `ensure_indexes` builds or repairs them
+        // once the table has rows. A failed build is logged and retried
+        // there, never reported as done.
+        if !matches!(self.config.index_type(), super::IndexType::IvfFlat { .. })
+            && let Err(e) = self.ensure_indexes().await
+        {
+            tracing::warn!(
+                table = self.config.table_name(),
+                "building the table's indexes failed (retried after the next ingest): {e}"
+            );
+        }
+        Ok(true)
+    }
+
+    /// A pooled client.
+    async fn client(&self) -> RagResult<deadpool_postgres::Object> {
+        self.pool
+            .get()
+            .await
+            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))
+    }
+
+    /// Build any missing index of a table this store created (one carrying
+    /// its marker; see [`Self::ensure_table`]): the vector index (an IVFFlat
+    /// one only once the table has rows to train on) and, for hybrid search,
+    /// the GIN index. Decided from the database itself, so it survives a
+    /// restart and works across replicas. Returns whether every index now
+    /// exists; a failed build is an error (and is retried next time). A
+    /// table without the marker -- an operator's own -- is never altered
+    /// (`Ok(true)`). Catalog lookups only when nothing is missing.
+    pub async fn ensure_indexes(&self) -> RagResult<bool> {
+        let client = self.client().await?;
+        let table = self.config.table_name();
+        let marked: Option<String> = client
+            .query_one(
+                "SELECT obj_description(to_regclass($1), 'pg_class')",
+                &[&table],
+            )
+            .await
+            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?
+            .get(0);
+        if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
+            return Ok(true);
+        }
+        let ops = self.config.distance_metric().index_ops();
+        let (method, ops_class, with_clause) = self.config.index_type().index_sql(ops);
+        let mut statements = Vec::new();
+        if !method.is_empty() {
+            let index_name = format!("{table}_embedding_idx");
+            if !Self::relation_exists(&client, &index_name).await? {
+                if matches!(self.config.index_type(), super::IndexType::IvfFlat { .. }) {
+                    let has_rows: bool = client
+                        .query_one(&format!("SELECT EXISTS (SELECT 1 FROM {table})"), &[])
+                        .await
+                        .map_err(|e| RagError::QueryFailed(format!("{}", e)))?
+                        .get(0);
+                    if !has_rows {
+                        return Ok(false);
+                    }
                 }
+                statements.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {index_name} ON {table} \
+                     USING {method} (embedding {ops_class}) {with_clause}"
+                ));
             }
         }
+        if self.config.search_type() == super::SearchType::Hybrid {
+            let index_name = format!("{table}_content_tsv_idx");
+            if !Self::relation_exists(&client, &index_name).await? {
+                statements.push(format!(
+                    "CREATE INDEX IF NOT EXISTS {index_name} ON {table} USING gin (content_tsv)"
+                ));
+            }
+        }
+        for sql in statements {
+            client
+                .execute(&sql, &[])
+                .await
+                .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
+        }
+        Ok(true)
     }
 
     /// The same database through this store's connection pool, for another
@@ -795,53 +864,8 @@ impl RagStore {
     pub fn for_table_config(&self, config: RagConfig) -> Self {
         Self {
             pool: self.pool.clone(),
-            config,
+            config: std::sync::Arc::new(config),
         }
-    }
-
-    /// Whether the table holds at least one row (`EXISTS`: stops at the
-    /// first row, never a full count).
-    async fn has_rows(&self) -> RagResult<bool> {
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
-        let row = client
-            .query_one(
-                &format!("SELECT EXISTS (SELECT 1 FROM {})", self.config.table_name()),
-                &[],
-            )
-            .await
-            .map_err(|e| RagError::QueryFailed(format!("{}", e)))?;
-        Ok(row.get(0))
-    }
-
-    /// Build the vector (and GIN) indexes if the vector index is missing and
-    /// the table has rows: the IVFFlat index [`Self::ensure_table`] deferred
-    /// on a table it created. Returns whether the index now exists. Meant
-    /// only for such a table (an operator's own table, with its own indexes,
-    /// is never altered): the caller tracks that. A catalog lookup when the
-    /// index exists; nothing for other index types.
-    pub async fn ensure_vector_index(&self) -> RagResult<bool> {
-        if !matches!(self.config.index_type(), super::IndexType::IvfFlat { .. }) {
-            return Ok(true);
-        }
-        let client = self
-            .pool
-            .get()
-            .await
-            .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
-        let index_name = format!("{}_embedding_idx", self.config.table_name());
-        if Self::relation_exists(&client, &index_name).await? {
-            return Ok(true);
-        }
-        drop(client);
-        if self.has_rows().await? {
-            self.create_index().await?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     /// Recreate the vector (and optional GIN) indexes.

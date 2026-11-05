@@ -285,29 +285,20 @@ fn main() {
             .rag_config
             .clone()
             .or_else(|| cfg.server.rag_config.clone());
-        let rag_file = match &explicit_path {
-            Some(config_path) if !std::path::Path::new(config_path).exists() => {
-                tracing::error!("RAG config file {config_path} does not exist");
-                std::process::exit(1);
-            }
-            Some(config_path) => match llama_rs::rag::RagConfig::load(Some(config_path)) {
-                Ok(config) => Some(config),
+        // Read once (`load_explicit`): a missing path is fatal, and the URL
+        // is the one the file states itself -- never an unrelated
+        // `DATABASE_URL` -- and only when it states one: a file that only
+        // declares knowledge bases leaves the URL to the next source.
+        let (rag_file, rag_config_url) = match &explicit_path {
+            Some(config_path) => match llama_rs::rag::RagConfig::load_explicit(config_path) {
+                Ok((config, own_url)) => (Some(config), own_url),
                 Err(e) => {
                     tracing::error!("Error loading RAG config from {config_path}: {e}");
                     std::process::exit(1);
                 }
             },
-            None => None,
+            None => (None, None),
         };
-        // The URL the file itself states -- read without the environment
-        // overrides `load` applies, so an unrelated `DATABASE_URL` never
-        // poses as the file's -- and only when it states one: a file that
-        // only declares knowledge bases leaves the URL to the next source.
-        let rag_config_url = explicit_path
-            .as_deref()
-            .and_then(|path| llama_rs::rag::RagConfig::from_file(path).ok())
-            .map(|config| config.connection_string().to_string())
-            .filter(|url| !url.is_empty());
 
         // A discovered rag.toml (working directory) is the settings source
         // when no --rag-config was given: its knowledge bases apply even

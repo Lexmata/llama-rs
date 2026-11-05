@@ -443,6 +443,19 @@ impl RagConfig {
             // and each table brings implicit relations named after it: an id
             // that spells another one's (`hr_id_seq` beside `hr`) would land
             // on that relation instead of a table of its own.
+            // Nor may it spell one of the base table's own (`pkey` would be
+            // `<table>_pkey`): an upgraded deployment still has the old
+            // single table, with those relations, beside the new ones.
+            if RELATION_SUFFIXES
+                .iter()
+                .any(|suffix| suffix.strip_prefix('_') == Some(id.as_str()))
+            {
+                return Err(super::RagError::ConfigError(format!(
+                    "knowledge base id {id:?} names a relation of the base table \
+                     ({}_{id}); choose another id",
+                    self.embeddings.table_name
+                )));
+            }
             for suffix in RELATION_SUFFIXES {
                 if let Some(base) = id.strip_suffix(suffix)
                     && self.knowledge_base_ids().iter().any(|other| other == base)
@@ -544,6 +557,39 @@ impl RagConfig {
     ///
     /// If a config file path is provided and exists, it's loaded first.
     /// Environment variables override file settings.
+    /// Load an explicitly named settings file: a path that does not exist
+    /// is an error (never a quiet fall back to defaults, which would serve
+    /// the wrong tables), the file is read once, and the URL it states
+    /// itself -- before environment overrides, so an unrelated
+    /// `DATABASE_URL` never poses as it -- is returned beside the final
+    /// settings (environment overrides applied, knowledge bases validated).
+    pub fn load_explicit(
+        path: impl AsRef<Path>,
+    ) -> Result<(Self, Option<String>), super::RagError> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Err(super::RagError::ConfigError(format!(
+                "RAG config file {} does not exist",
+                path.display()
+            )));
+        }
+        let mut config = Self::from_file(path)?;
+        let own_url = Some(config.connection_string().to_string()).filter(|u| !u.is_empty());
+        config.apply_env()?;
+        config.validate_knowledge_bases()?;
+        Ok((config, own_url))
+    }
+
+    /// `--config` for the CLI: an explicit path through
+    /// [`Self::load_explicit`] (a missing one is an error), else the usual
+    /// discovery ([`Self::load`]).
+    pub fn load_cli(path: Option<&str>) -> Result<Self, super::RagError> {
+        match path {
+            Some(path) => Ok(Self::load_explicit(path)?.0),
+            None => Self::load(None::<&str>),
+        }
+    }
+
     pub fn load(config_path: Option<impl AsRef<Path>>) -> Result<Self, super::RagError> {
         // Start with defaults
         let mut config = Self::default();
@@ -868,6 +914,8 @@ mod tests {
             vec!["k".repeat(50)],
             vec!["hr".to_string(), "hr_id_seq".to_string()],
             vec!["hr".to_string(), "hr_embedding_idx".to_string()],
+            vec!["pkey".to_string()],
+            vec!["id_seq".to_string()],
         ] {
             config.knowledge_bases = bad.clone();
             assert!(config.validate_knowledge_bases().is_err(), "{bad:?}");
