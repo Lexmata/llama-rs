@@ -1586,7 +1586,7 @@ impl RagStore {
         }
         // A temporary name that could not be dropped blocks its index's
         // rebuild (the staging build or the swap would collide with it):
-        // that index is skipped, reported, rather than rebuilt only to fail.
+        // that rebuild is skipped, reported, rather than run only to fail.
         let mut blocked = std::collections::HashSet::new();
         for name in drops {
             if let Err(e) = client
@@ -1598,14 +1598,6 @@ impl RagStore {
             }
         }
         for index in self.buildable_index_statements(client).await? {
-            if blocked.contains(&index.staged.0) || blocked.contains(&index.retired.0) {
-                failures.push(format!(
-                    "{}: not rebuilt (a temporary index of an earlier rebuild could not be \
-                     dropped)",
-                    index.qualified_name
-                ));
-                continue;
-            }
             let action = match self.index_action(client, &index, force).await? {
                 IndexAction::Present => continue,
                 IndexAction::Wait => {
@@ -1614,6 +1606,19 @@ impl RagStore {
                 }
                 action => action,
             };
+            // Only a rebuild uses the temporary names (the staging build,
+            // the swap); a plain build of a missing or invalid index goes
+            // ahead whatever leftover could not be dropped.
+            if matches!(action, IndexAction::Rebuild)
+                && (blocked.contains(&index.staged.0) || blocked.contains(&index.retired.0))
+            {
+                failures.push(format!(
+                    "{}: not rebuilt (a temporary index of an earlier rebuild could not be \
+                     dropped)",
+                    index.qualified_name
+                ));
+                continue;
+            }
             let built = async {
                 match action {
                     IndexAction::Rebuild => {
