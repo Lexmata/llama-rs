@@ -20,6 +20,31 @@ pub struct BertModel {
     embed_norm: Option<NormLayer>,
     layers: Vec<BertLayer>,
     architecture: Architecture,
+    /// The embedding tables as f32, for those stored quantized (F16, Q8_0,
+    /// ...): dequantized once, on the first encode, and kept -- never per
+    /// call. An f32 table is read in place and leaves its cell empty.
+    token_f32: std::sync::OnceLock<Vec<f32>>,
+    position_f32: std::sync::OnceLock<Vec<f32>>,
+    token_type_f32: std::sync::OnceLock<Vec<f32>>,
+}
+
+/// `table` as f32 values: in place when it is f32, else dequantized into
+/// `cell` once (a race dequantizes twice and keeps one; both are equal).
+fn f32_table<'a>(
+    table: &'a Tensor,
+    cell: &'a std::sync::OnceLock<Vec<f32>>,
+    backend: &dyn Backend,
+) -> ModelResult<&'a [f32]> {
+    if table.dtype() == DType::F32 {
+        return Ok(table.as_f32()?);
+    }
+    if let Some(values) = cell.get() {
+        return Ok(values);
+    }
+    let mut dequant = Tensor::zeros(vec![table.numel()], DType::F32);
+    backend.dequantize(table, &mut dequant)?;
+    let _ = cell.set(dequant.as_f32()?.to_vec());
+    Ok(cell.get().map(Vec::as_slice).unwrap_or_default())
 }
 
 /// A single BERT encoder layer
@@ -179,6 +204,9 @@ impl BertModel {
             embed_norm,
             layers,
             architecture,
+            token_f32: std::sync::OnceLock::new(),
+            position_f32: std::sync::OnceLock::new(),
+            token_type_f32: std::sync::OnceLock::new(),
         })
     }
 
@@ -188,25 +216,17 @@ impl BertModel {
         let hidden_size = self.config.hidden_size;
         let vocab_size = self.config.vocab_size;
 
-        // Build embeddings
-        let emb_data = if self.token_embedding.dtype() == DType::F32 {
-            std::borrow::Cow::Borrowed(self.token_embedding.as_f32()?)
-        } else {
-            let numel = self.token_embedding.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            backend.dequantize(&self.token_embedding, &mut dequant)?;
-            std::borrow::Cow::Owned(dequant.as_f32()?.to_vec())
-        };
-
+        // The embedding tables as f32 (a quantized one dequantized once).
+        let emb_data = f32_table(&self.token_embedding, &self.token_f32, backend)?;
         let pos_data = self
             .position_embedding
             .as_ref()
-            .map(|p| p.as_f32())
+            .map(|p| f32_table(p, &self.position_f32, backend))
             .transpose()?;
         let type_data = self
             .token_type_embedding
             .as_ref()
-            .map(|t| t.as_f32())
+            .map(|t| f32_table(t, &self.token_type_f32, backend))
             .transpose()?;
 
         let mut hiddens: Vec<Tensor> = Vec::with_capacity(tokens.len());

@@ -555,7 +555,8 @@ impl RagConfig {
     /// Load configuration from environment variables
     ///
     /// Supported variables:
-    /// - RAG_DATABASE_URL / DATABASE_URL - Connection string
+    /// - RAG_DATABASE_URL - Connection string (`DATABASE_URL` only when no
+    ///   connection string is set otherwise, see [`Self::apply_env`])
     /// - RAG_POOL_SIZE - Connection pool size
     /// - RAG_STATEMENT_TIMEOUT - Statement timeout in seconds (0 disables)
     /// - RAG_TABLE_NAME - Embeddings table name
@@ -658,9 +659,15 @@ impl RagConfig {
     }
 
     /// Apply environment variable overrides to existing config
+    ///
+    /// `RAG_DATABASE_URL` always sets the connection string. A generic
+    /// `DATABASE_URL` -- often another application's -- only fills one no
+    /// settings file gave: it never redirects a file's own database.
     pub fn apply_env(&mut self) -> Result<(), super::RagError> {
-        if let Ok(url) =
-            std::env::var("RAG_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
+        if let Ok(url) = std::env::var("RAG_DATABASE_URL") {
+            self.database.connection_string = url;
+        } else if self.database.connection_string.is_empty()
+            && let Ok(url) = std::env::var("DATABASE_URL")
         {
             self.database.connection_string = url;
         }

@@ -2429,6 +2429,36 @@ impl RagState {
         self.entries.contains_key(kb_id)
     }
 
+    /// A retrieval request's settings for knowledge base `kb_id`, checked
+    /// before any work -- no store, no embedding: the knowledge base's own
+    /// search settings with the request's overrides (`vs_config`), refused
+    /// as a 404 (undeclared id) or 400 (bad overrides or filter, an empty
+    /// query, too many results, hybrid on a semantic store).
+    // `Response` is axum's own (large) type and IS the error: the rendered
+    // 404/400 the handler returns as is; boxing it would only add an
+    // allocation on every refused request and an unbox at every caller.
+    #[allow(clippy::result_large_err)]
+    fn retrieval_request(
+        &self,
+        kb_id: &str,
+        query: &str,
+        vs_config: Option<&VectorSearchConfiguration>,
+    ) -> Result<crate::rag::RetrievalConfig, Response> {
+        let entry = self
+            .entries
+            .get(kb_id)
+            .ok_or_else(|| Self::not_found(kb_id))?;
+        let storage = &entry.config.storage;
+        let mut retrieval_config = crate::rag::RetrievalConfig::for_store(storage);
+        if let Some(vs_config) = vs_config {
+            apply_vector_search(&mut retrieval_config, vs_config)?;
+        }
+        if let Err(e) = crate::rag::validate_retrieval(storage, query, &retrieval_config) {
+            return Err(rag_error_response(e, "retrieval failed", "retrieval_error"));
+        }
+        Ok(retrieval_config)
+    }
+
     /// The 404 for an undeclared knowledge base.
     fn not_found(kb_id: &str) -> Response {
         let error = ErrorResponse::new(format!("knowledge base '{kb_id}' not found"), "not_found");
@@ -2640,22 +2670,23 @@ pub async fn retrieve(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<RetrieveRequest>,
 ) -> Response {
-    use crate::rag::RetrievalConfig;
+    // The store's own search settings (its max_results, min_similarity and
+    // search type) with the request's overrides, all checked before the
+    // store is opened.
+    let vs_config = request
+        .retrieval_configuration
+        .as_ref()
+        .and_then(|config| config.vector_search_configuration.as_ref());
+    let retrieval_config =
+        match rag_state.retrieval_request(&request.knowledge_base_id, &request.query, vs_config) {
+            Ok(config) => config,
+            Err(refusal) => return refusal,
+        };
 
     let kb = match rag_state.open(&request.knowledge_base_id).await {
         Ok((config, store)) => rag_state.knowledge_base(config, store),
         Err(response) => return response,
     };
-
-    // The store's own search settings (its max_results, min_similarity and
-    // search type), which the request may override.
-    let mut retrieval_config = RetrievalConfig::for_store(&kb.config().storage);
-    if let Some(ref config) = request.retrieval_configuration
-        && let Some(ref vs_config) = config.vector_search_configuration
-        && let Err(refusal) = apply_vector_search(&mut retrieval_config, vs_config)
-    {
-        return refusal;
-    }
 
     match kb.retrieve(&request.query, Some(retrieval_config)).await {
         Ok(response) => {
@@ -2693,8 +2724,6 @@ pub async fn retrieve_and_generate(
     State((app_state, rag_state)): State<(Arc<AppState>, Arc<RagState>)>,
     Json(request): Json<RetrieveAndGenerateRequest>,
 ) -> Response {
-    use crate::rag::RetrievalConfig;
-
     // The sampling values come from the request alone: checked first, so a
     // request refused for them never connects to the store or retrieves.
     // The request's text inference settings, or the one set of defaults
@@ -2716,38 +2745,25 @@ pub async fn retrieve_and_generate(
         .knowledge_base_configuration
         .knowledge_base_id;
 
-    // An undeclared knowledge base is a 404 before admission.
-    if !rag_state.is_declared(kb_id) {
-        return RagState::not_found(kb_id);
-    }
-
-    // Admission before any store or retrieval work, as on the chat paths:
-    // a request the queue turns away never connects, embeds or searches.
-    // The slot then travels into the generation, which runs on the blocking
-    // pool: it is released when the work ends, not when the client goes away.
-    let slot = match acquire_inference_slot_owned(app_state.clone()).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
+    // The knowledge base's search settings with the same overrides as
+    // `/retrieve` (result count, search type, filter), all checked -- an
+    // undeclared id a 404, a bad request a 400 -- before any work.
+    let vs_config = request
+        .retrieve_and_generate_configuration
+        .knowledge_base_configuration
+        .retrieval_configuration
+        .as_ref()
+        .and_then(|config| config.vector_search_configuration.as_ref());
+    let mut retrieval_config =
+        match rag_state.retrieval_request(kb_id, &request.input.text, vs_config) {
+            Ok(config) => config,
+            Err(refusal) => return refusal,
+        };
 
     let kb = match rag_state.open(kb_id).await {
         Ok((config, store)) => rag_state.knowledge_base(config, store),
         Err(response) => return response,
     };
-
-    // The store's own search settings, which the request may override.
-    let mut retrieval_config = RetrievalConfig::for_store(&kb.config().storage);
-
-    // The same overrides as `/retrieve` (result count, search type, filter).
-    if let Some(ref config) = request
-        .retrieve_and_generate_configuration
-        .knowledge_base_configuration
-        .retrieval_configuration
-        && let Some(ref vs_config) = config.vector_search_configuration
-        && let Err(refusal) = apply_vector_search(&mut retrieval_config, vs_config)
-    {
-        return refusal;
-    }
 
     if let Some(ref gen_config) = request
         .retrieve_and_generate_configuration
@@ -2762,12 +2778,23 @@ pub async fn retrieve_and_generate(
         retrieval_config.prompt_template = Some(converted);
     }
 
+    // Retrieval (embedding the query, searching) runs under the embedding
+    // limit, not an inference slot: chat requests are not held up while it
+    // waits for an embedding permit.
     let rag_response = match kb
         .retrieve_and_generate(&request.input.text, Some(retrieval_config))
         .await
     {
         Ok(resp) => resp,
         Err(e) => return rag_error_response(e, "retrieval failed", "rag_error"),
+    };
+
+    // Admission for the generation, as on the chat paths. The slot travels
+    // into the generation, which runs on the blocking pool: it is released
+    // when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(app_state.clone()).await {
+        Ok(v) => v,
+        Err(r) => return r,
     };
 
     let sampler_config = SamplerConfig {
@@ -2971,8 +2998,11 @@ pub async fn delete_knowledge_base(
 /// `numberOfResults` (omitted, the store's own), `overrideSearchType`
 /// (`semantic`/`vector` or `hybrid`; anything else is a 400) and the
 /// metadata filter. Whether the knowledge base supports the search asked
-/// for is `KnowledgeBase::retrieve`'s to judge (see [`rag_error_response`]).
+/// for is `crate::rag::validate_retrieval`'s to judge (see
+/// [`RagState::retrieval_request`]).
 #[cfg(feature = "rag")]
+// `Response` is axum's own (large) type and IS the error: the rendered 400
+// returned as is; boxing it would only add an allocation per refusal.
 #[allow(clippy::result_large_err)]
 fn apply_vector_search(
     retrieval_config: &mut crate::rag::RetrievalConfig,

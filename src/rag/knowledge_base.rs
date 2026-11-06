@@ -588,6 +588,7 @@ impl KnowledgeBase {
             } => {
                 self.ingest_text(&content, &source_id, metadata, &mut result)
                     .await?;
+                result.documents_processed += 1;
             }
             DataSource::Url { url, depth: _ } => {
                 result
@@ -620,27 +621,14 @@ impl KnowledgeBase {
         config: Option<RetrievalConfig>,
     ) -> RagResult<RetrievalResponse> {
         let config = config.unwrap_or_else(|| self.config.retrieval.clone());
-        if query.trim().is_empty() {
-            return Err(RagError::Unsupported("the query is empty".into()));
-        }
-        if !(1..=MAX_RETRIEVAL_RESULTS).contains(&config.max_results) {
-            return Err(RagError::Unsupported(format!(
-                "the number of results must be between 1 and {MAX_RETRIEVAL_RESULTS}"
-            )));
-        }
-
-        // Dispatch to hybrid or semantic search: the request's override, else
-        // the store's own type. Hybrid needs the keyword column only a
-        // hybrid store's table has, so an unservable request is refused
-        // before the query is embedded.
-        let search_type = config
-            .search_type
-            .unwrap_or_else(|| self.config.storage.search_type());
-        if search_type == SearchType::Hybrid
-            && self.config.storage.search_type() != SearchType::Hybrid
-        {
+        // Everything about the request itself first, then whether the table
+        // can serve a hybrid search (one created as semantic has no keyword
+        // column): an unservable request is refused before the query is
+        // embedded.
+        let search_type = validate_retrieval(&self.config.storage, query, &config)?;
+        if search_type == SearchType::Hybrid && !self.store.supports_keyword_search().await? {
             return Err(RagError::Unsupported(
-                "this knowledge base is not configured for hybrid search".into(),
+                super::store::NO_KEYWORD_COLUMN.into(),
             ));
         }
 
@@ -1035,24 +1023,33 @@ impl KnowledgeBase {
     /// vectors; each vector must be the table's dimension.
     async fn embed_texts(&self, texts: Vec<String>) -> RagResult<(Vec<String>, Vec<Vec<f32>>)> {
         let embedder = self.embedder()?;
-        let permit =
-            match &self.embed_permits {
+        let total = texts.len();
+        let mut done_texts = Vec::with_capacity(total);
+        let mut vectors = Vec::with_capacity(total);
+        let mut pending = texts.into_iter().peekable();
+        while pending.peek().is_some() {
+            let job: Vec<String> = pending.by_ref().take(EMBED_JOB_TEXTS).collect();
+            let permit = match &self.embed_permits {
                 Some(permits) => Some(Arc::clone(permits).acquire_owned().await.map_err(|_| {
                     RagError::EmbeddingError("the embedding limit was closed".into())
                 })?),
                 None => None,
             };
-        let (texts, vectors) = tokio::task::spawn_blocking(move || {
-            // Held by the job itself: a caller that gives up (a dropped
-            // request) does not free the slot while the job still runs.
-            let _permit = permit;
-            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-            let vectors = embedder.embed_batch(&refs);
-            (texts, vectors)
-        })
-        .await
-        .map_err(|e| RagError::EmbeddingError(format!("embedding task failed: {e}")))?;
-        let vectors = vectors?;
+            let embedder = Arc::clone(&embedder);
+            let (job, embedded) = tokio::task::spawn_blocking(move || {
+                // Held by the job itself: a caller that gives up (a dropped
+                // request) does not free the slot while the job still runs.
+                let _permit = permit;
+                let refs: Vec<&str> = job.iter().map(String::as_str).collect();
+                let embedded = embedder.embed_batch(&refs);
+                (job, embedded)
+            })
+            .await
+            .map_err(|e| RagError::EmbeddingError(format!("embedding task failed: {e}")))?;
+            vectors.extend(embedded?);
+            done_texts.extend(job);
+        }
+        let texts = done_texts;
         if vectors.len() != texts.len() {
             return Err(RagError::EmbeddingError(format!(
                 "the embedder returned {} vectors for {} texts",
@@ -1282,6 +1279,38 @@ impl KnowledgeBaseBuilder {
 // Tests
 // =============================================================================
 
+/// How many texts one embedding job embeds: a long document's chunks are
+/// embedded in jobs of this size, each taking its own embedding permit, so
+/// a large ingest never holds a permit for minutes while queries wait.
+const EMBED_JOB_TEXTS: usize = 16;
+
+/// Check a retrieval request against the knowledge base's `storage`
+/// before any work (no database, no embedding): a non-empty query,
+/// `max_results` within `1..=`[`MAX_RETRIEVAL_RESULTS`], and a search type
+/// the store is configured for. Returns the search type to run.
+pub fn validate_retrieval(
+    storage: &RagConfig,
+    query: &str,
+    config: &RetrievalConfig,
+) -> RagResult<SearchType> {
+    if query.trim().is_empty() {
+        return Err(RagError::Unsupported("the query is empty".into()));
+    }
+    if !(1..=MAX_RETRIEVAL_RESULTS).contains(&config.max_results) {
+        return Err(RagError::Unsupported(format!(
+            "the number of results must be between 1 and {MAX_RETRIEVAL_RESULTS}"
+        )));
+    }
+    // The request's override, else the store's own type.
+    let search_type = config.search_type.unwrap_or_else(|| storage.search_type());
+    if search_type == SearchType::Hybrid && storage.search_type() != SearchType::Hybrid {
+        return Err(RagError::Unsupported(
+            "this knowledge base is not configured for hybrid search".into(),
+        ));
+    }
+    Ok(search_type)
+}
+
 /// The most results one retrieval may ask for: each is a row read, scored
 /// and returned whole, so a request is bounded rather than reading a table.
 pub const MAX_RETRIEVAL_RESULTS: usize = 1000;
@@ -1299,6 +1328,32 @@ fn passes_min_score(search_type: SearchType, score: Option<f32>, min_score: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retrieval request is checked before any work: a query, a bounded
+    /// result count, and a search type the store is configured for.
+    #[test]
+    fn validate_retrieval_refuses_unservable_requests() {
+        let semantic = RagConfig::default();
+        let ok = RetrievalConfig::for_store(&semantic);
+        assert_eq!(
+            validate_retrieval(&semantic, "q", &ok).unwrap(),
+            SearchType::Semantic
+        );
+        assert!(validate_retrieval(&semantic, "  ", &ok).is_err());
+        let too_many = RetrievalConfig {
+            max_results: MAX_RETRIEVAL_RESULTS + 1,
+            ..ok.clone()
+        };
+        assert!(validate_retrieval(&semantic, "q", &too_many).is_err());
+        let hybrid = RetrievalConfig {
+            search_type: Some(SearchType::Hybrid),
+            ..ok
+        };
+        assert!(matches!(
+            validate_retrieval(&semantic, "q", &hybrid),
+            Err(RagError::Unsupported(_))
+        ));
+    }
 
     #[test]
     fn min_score_filters_semantic_but_not_hybrid_scores() {

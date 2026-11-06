@@ -70,6 +70,28 @@ fn make_doc(content: &str, seed: u32, metadata: Option<serde_json::Value>) -> Ne
     }
 }
 
+/// Allow (`true`, the default) or steer away from (`false`) sequential
+/// scans for new connections to the test database.
+async fn set_database_seqscan(allowed: bool) {
+    let (client, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect for settings");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let db: String = client
+        .query_one("SELECT current_database()", &[])
+        .await
+        .expect("current_database")
+        .get(0);
+    let sql = if allowed {
+        format!("ALTER DATABASE \"{db}\" RESET enable_seqscan")
+    } else {
+        format!("ALTER DATABASE \"{db}\" SET enable_seqscan = off")
+    };
+    client.execute(&sql, &[]).await.expect("alter database");
+}
+
 /// Drop a table if it exists — cleanup helper.
 async fn drop_table(store: &RagStore, table_name: &str) {
     // We access the underlying pool through a raw query via the store's own
@@ -1635,5 +1657,60 @@ async fn filters_see_ingested_metadata_literally() {
         kb.retrieve("   ", None).await,
         Err(llama_rs::rag::RagError::Unsupported(_))
     ));
+    drop_table_direct(table).await;
+}
+
+/// An HNSW index scan is not capped at pgvector's default 40 candidates:
+/// a limit above it returns that many rows, and a selective filter finds
+/// its rows even when none is among the nearest candidates.
+#[tokio::test]
+async fn indexed_search_is_not_capped_by_the_candidate_list() {
+    let table = "test_hnsw_candidates";
+    drop_table_direct(table).await;
+    // On a table this small the planner prefers an exact sequential scan
+    // for a selective filter, which would hide the index's behaviour: new
+    // connections (this store's) are steered to the index. Reset before
+    // any assertion, so a failure never leaves the database altered.
+    set_database_seqscan(false).await;
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store
+        .create_table()
+        .await
+        .expect("create_table with its HNSW index");
+    // Many rows near the query, a few matching the filter far from it.
+    let mut docs: Vec<NewDocument> = (0..3000u32)
+        .map(|i| {
+            let mut doc = make_doc(&format!("common {i}"), 1, Some(json!({"tenant": "common"})));
+            doc.embedding[(i as usize) % DIM] += 0.001 * (i % 97) as f32;
+            doc
+        })
+        .collect();
+    docs.extend((0..3u32).map(|i| {
+        make_doc(
+            &format!("rare {i}"),
+            700 + i,
+            Some(json!({"tenant": "rare"})),
+        )
+    }));
+    for batch in docs.chunks(500) {
+        store.insert_batch(batch.to_vec()).await.expect("insert");
+    }
+
+    let query = make_embedding(1);
+    let all = store.search(&query, Some(100)).await;
+    let rare = store
+        .search_with_filter(&query, Some(10), Some(MetadataFilter::eq("tenant", "rare")))
+        .await;
+    set_database_seqscan(true).await;
+    let all = all.expect("search");
+    let rare = rare.expect("filtered search");
+    assert_eq!(all.len(), 100, "a limit above 40 is honoured");
+    assert_eq!(rare.len(), 3, "a selective filter finds its rows");
+    assert!(
+        rare.windows(2).all(|w| w[0].score >= w[1].score),
+        "nearest first"
+    );
     drop_table_direct(table).await;
 }

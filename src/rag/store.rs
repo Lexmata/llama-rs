@@ -273,12 +273,12 @@ impl MetadataFilter {
         match self {
             Self::Eq { field, value } => {
                 let text = field_text(field)?;
-                Ok(format!("{text} = {}", bind(json_value_to_string(value))))
+                Ok(format!("{text} = {}", bind(scalar_text(field, value)?)))
             }
 
             Self::Ne { field, value } => {
                 let text = field_text(field)?;
-                Ok(format!("{text} != {}", bind(json_value_to_string(value))))
+                Ok(format!("{text} != {}", bind(scalar_text(field, value)?)))
             }
 
             Self::Gt { field, value } => numeric_comparison(field, ">", value, &mut bind),
@@ -318,10 +318,10 @@ impl MetadataFilter {
                 if values.is_empty() {
                     return Ok("FALSE".to_string());
                 }
-                let placeholders: Vec<String> = values
+                let placeholders = values
                     .iter()
-                    .map(|v| bind(json_value_to_string(v)))
-                    .collect();
+                    .map(|v| Ok(bind(scalar_text(field, v)?)))
+                    .collect::<RagResult<Vec<String>>>()?;
                 Ok(format!("{text} IN ({})", placeholders.join(", ")))
             }
 
@@ -330,10 +330,10 @@ impl MetadataFilter {
                 if values.is_empty() {
                     return Ok("TRUE".to_string());
                 }
-                let placeholders: Vec<String> = values
+                let placeholders = values
                     .iter()
-                    .map(|v| bind(json_value_to_string(v)))
-                    .collect();
+                    .map(|v| Ok(bind(scalar_text(field, v)?)))
+                    .collect::<RagResult<Vec<String>>>()?;
                 Ok(format!("{text} NOT IN ({})", placeholders.join(", ")))
             }
 
@@ -541,6 +541,21 @@ fn numeric_comparison(
     ))
 }
 
+/// An equality value as the text `->>` yields for it: a string, number or
+/// boolean. `null`, an object or an array is refused -- `->>` renders them
+/// in ways (SQL `NULL`; jsonb's own spacing) no bound text can equal, so
+/// the comparison would silently match the wrong rows (use `exists` /
+/// `notExists` for presence).
+fn scalar_text(field: &str, value: &serde_json::Value) -> RagResult<String> {
+    match value {
+        serde_json::Value::String(s) => Ok(s.clone()),
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => Ok(value.to_string()),
+        _ => Err(RagError::Unsupported(format!(
+            "an equality filter on '{field}' needs a string, number or boolean, not {value}"
+        ))),
+    }
+}
+
 /// `value` as a literal inside a `LIKE` pattern (with `ESCAPE '\'`): its
 /// `%`, `_` and `\` match only themselves, so a filter never matches more
 /// than it states.
@@ -553,17 +568,6 @@ fn escape_like(value: &str) -> String {
         escaped.push(c);
     }
     escaped
-}
-
-/// Convert a JSON value to a string for use as a SQL parameter
-fn json_value_to_string(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        serde_json::Value::Number(n) => n.to_string(),
-        serde_json::Value::Bool(b) => b.to_string(),
-        serde_json::Value::Null => String::new(),
-        _ => value.to_string(),
-    }
 }
 
 /// A document with its embedding stored in the vector database
@@ -620,7 +624,7 @@ fn query_failed(e: tokio_postgres::Error) -> RagError {
 
 /// Why a hybrid search or keyword index is refused on a table without the
 /// `content_tsv` column (one created while the store was semantic).
-const NO_KEYWORD_COLUMN: &str = "this knowledge base's table was created for semantic search and \
+pub(super) const NO_KEYWORD_COLUMN: &str = "this knowledge base's table was created for semantic search and \
      has no keyword column; hybrid search needs the table created as hybrid";
 
 /// Whether `table` has the generated `content_tsv` column hybrid search
@@ -669,6 +673,25 @@ pub struct RagStore {
     /// timeout, options), for the one-off connection an index build uses:
     /// it reaches the database exactly as a pooled connection does.
     pg: std::sync::Arc<tokio_postgres::Config>,
+    /// Whether the server's pgvector has iterative index scans (0.8+):
+    /// an index scan that keeps going until enough rows pass the query's
+    /// filters, instead of filtering one fixed-size candidate list.
+    iterative_scans: bool,
+    /// Whether this table is known to have the keyword column (cached once
+    /// seen; a table never loses it while in use).
+    keyword_column: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// pgvector's largest `hnsw.ef_search`.
+const MAX_EF_SEARCH: usize = 1000;
+
+/// Whether pgvector `version` (`major.minor[.patch]`) has iterative index
+/// scans (`hnsw.iterative_scan`, `ivfflat.iterative_scan`), added in 0.8.
+fn has_iterative_scans(version: &str) -> bool {
+    let mut parts = version.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+    let major = parts.next().unwrap_or(0);
+    let minor = parts.next().unwrap_or(0);
+    (major, minor) >= (0, 8)
 }
 
 impl RagStore {
@@ -725,7 +748,7 @@ impl RagStore {
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
 
         // Verify pgvector extension is available
-        client
+        let version: String = client
             .query_one(
                 "SELECT extversion FROM pg_extension WHERE extname = 'vector'",
                 &[],
@@ -735,12 +758,15 @@ impl RagStore {
                 RagError::ConnectionFailed(
                     "pgvector extension not installed. Run: CREATE EXTENSION vector;".into(),
                 )
-            })?;
+            })?
+            .get(0);
 
         Ok(Self {
             pool,
             config: std::sync::Arc::new(config),
             pg,
+            iterative_scans: has_iterative_scans(&version),
+            keyword_column: Default::default(),
         })
     }
 
@@ -1131,7 +1157,83 @@ impl RagStore {
             pool: self.pool.clone(),
             config: std::sync::Arc::new(config),
             pg: std::sync::Arc::clone(&self.pg),
+            iterative_scans: self.iterative_scans,
+            keyword_column: Default::default(),
         }
+    }
+
+    /// Whether this store can run a hybrid search: a hybrid store whose
+    /// table has the keyword column (one created as semantic does not, see
+    /// [`has_keyword_column`]). A catalog lookup until it is seen once.
+    pub async fn supports_keyword_search(&self) -> RagResult<bool> {
+        use std::sync::atomic::Ordering;
+        if self.config.search_type() != super::SearchType::Hybrid {
+            return Ok(false);
+        }
+        if self.keyword_column.load(Ordering::Relaxed) {
+            return Ok(true);
+        }
+        let client = self.client().await?;
+        let present = has_keyword_column(&client, self.config.table_name()).await?;
+        if present {
+            self.keyword_column.store(true, Ordering::Relaxed);
+        }
+        Ok(present)
+    }
+
+    /// The index-scan settings one search needs, applied to its own
+    /// transaction (`set_config(.., true)`, so a pooled connection goes back
+    /// unchanged). Without them an index scan yields a fixed number of
+    /// candidates (HNSW's `ef_search` is 40 by default; IVFFlat probes one
+    /// list) and the threshold and metadata filters run on those alone: a
+    /// limit above the candidate count, or a selective filter, silently
+    /// returns fewer rows than exist. HNSW's candidate list is made at least
+    /// the limit; with iterative scans (pgvector 0.8+) the scan continues
+    /// until enough rows pass the filters; without them a filtered search
+    /// takes the largest candidate list (HNSW) or probes every list (an
+    /// exact IVFFlat search).
+    async fn apply_scan_settings(
+        &self,
+        tx: &deadpool_postgres::Transaction<'_>,
+        limit: usize,
+        filtered: bool,
+    ) -> RagResult<()> {
+        let mut settings: Vec<(&str, String)> = Vec::new();
+        match self.config.index_type() {
+            super::IndexType::Hnsw { .. } => {
+                let ef = if filtered && !self.iterative_scans {
+                    MAX_EF_SEARCH
+                } else {
+                    limit.clamp(40, MAX_EF_SEARCH)
+                };
+                settings.push(("hnsw.ef_search", ef.to_string()));
+                if self.iterative_scans {
+                    settings.push(("hnsw.iterative_scan", "strict_order".into()));
+                }
+            }
+            super::IndexType::IvfFlat { lists } => {
+                let lists = usize::from(lists.max(1));
+                let probes = if filtered && !self.iterative_scans {
+                    lists
+                } else {
+                    // The usual starting point: the square root of the lists.
+                    (lists as f64).sqrt().ceil() as usize
+                };
+                settings.push(("ivfflat.probes", probes.max(1).to_string()));
+                if self.iterative_scans {
+                    // IVFFlat's only iterative mode; rows are re-sorted by
+                    // score after the query.
+                    settings.push(("ivfflat.iterative_scan", "relaxed_order".into()));
+                }
+            }
+            _ => {}
+        }
+        for (name, value) in &settings {
+            tx.execute("SELECT set_config($1, $2, true)", &[name, value])
+                .await
+                .map_err(query_failed)?;
+        }
+        Ok(())
     }
 
     /// Recreate the vector (and optional GIN) indexes.
@@ -1370,10 +1472,12 @@ impl RagStore {
             });
         }
 
-        let client = self.client().await?;
+        let mut client = self.client().await?;
 
         let embedding = Vector::from(query_embedding.to_vec());
-        let limit = i64::try_from(limit.unwrap_or(self.config.max_results())).unwrap_or(i64::MAX);
+        let limit_rows = limit.unwrap_or(self.config.max_results());
+        let filtered = filter.is_some();
+        let limit = i64::try_from(limit_rows).unwrap_or(i64::MAX);
         let operator = self.config.distance_metric().operator();
 
         // For cosine distance, convert to similarity (1 - distance)
@@ -1418,9 +1522,34 @@ impl RagStore {
             params.push(p);
         }
 
-        let rows = client.query(&query, &params).await.map_err(query_failed)?;
+        // The scan settings and the query in one transaction, so the
+        // settings end with it.
+        let tx = client.transaction().await.map_err(query_failed)?;
+        self.apply_scan_settings(&tx, limit_rows, filtered).await?;
+        let mut rows = tx.query(&query, &params).await.map_err(query_failed)?;
+        // An approximate index scan can come back short under a selective
+        // metadata filter: its candidates are the nearest vectors, and few
+        // or none of them may match (iterative scans narrow this, but do
+        // not close it). A filtered search with fewer rows than asked for
+        // is run again exactly -- the index off for this query -- so it
+        // returns every matching row there is, nearest first.
+        let indexed = !matches!(self.config.index_type(), super::IndexType::None);
+        if filtered && indexed && rows.len() < limit_rows {
+            // Both stated for this query: with sequential scans also
+            // disabled (an operator's setting), the planner would still
+            // pick the disabled index scan as the cheaper of two.
+            tx.execute(
+                "SELECT set_config('enable_indexscan', 'off', true), \
+                        set_config('enable_seqscan', 'on', true)",
+                &[],
+            )
+            .await
+            .map_err(query_failed)?;
+            rows = tx.query(&query, &params).await.map_err(query_failed)?;
+        }
+        tx.commit().await.map_err(query_failed)?;
 
-        let docs = rows
+        let mut docs: Vec<Document> = rows
             .iter()
             .map(|row| Document {
                 id: row.get(0),
@@ -1429,6 +1558,14 @@ impl RagStore {
                 score: Some(row.get(3)),
             })
             .collect();
+        // Best first, whatever order the scan produced (an IVFFlat
+        // iterative scan's is only approximately sorted). Every score
+        // expression grows as the distance shrinks.
+        docs.sort_by(|a, b| {
+            b.score
+                .unwrap_or(f32::NEG_INFINITY)
+                .total_cmp(&a.score.unwrap_or(f32::NEG_INFINITY))
+        });
 
         Ok(docs)
     }
@@ -1515,22 +1652,21 @@ impl RagStore {
         let limit = limit.unwrap_or(self.config.max_results());
         let oversampled = limit.saturating_mul(self.config.hybrid_oversampling() as usize);
 
-        // Run vector search (oversampled)
-        let vec_docs = self
-            .search_vector_inner(
+        // The vector and keyword searches (both oversampled) are
+        // independent: run at once, each on its own pooled connection.
+        let (vec_docs, keyword_results) = tokio::try_join!(
+            self.search_vector_inner(
                 query_embedding,
                 Some(oversampled),
                 filter.clone(),
                 self.config.min_similarity(),
-            )
-            .await?;
+            ),
+            self.search_keyword(query_text, oversampled, filter),
+        )?;
         let vector_results: Vec<(i64, f32)> = vec_docs
             .iter()
             .map(|d| (d.id, d.score.unwrap_or(0.0)))
             .collect();
-
-        // Run keyword search (oversampled)
-        let keyword_results = self.search_keyword(query_text, oversampled, filter).await?;
 
         // Fuse with RRF
         let fused = rrf_fuse(
@@ -1869,6 +2005,44 @@ pub(crate) fn rrf_fuse(
 mod tests {
     use super::*;
 
+    #[test]
+    fn iterative_scans_need_pgvector_0_8() {
+        assert!(has_iterative_scans("0.8.0"));
+        assert!(has_iterative_scans("0.10.1"));
+        assert!(has_iterative_scans("1.0"));
+        assert!(!has_iterative_scans("0.7.4"));
+        assert!(!has_iterative_scans("garbage"));
+    }
+
+    /// Equality values are scalars; `LIKE` text is literal; comparisons
+    /// need numbers and are guarded per row.
+    #[test]
+    fn filter_values_are_checked_and_escaped() {
+        assert!(
+            MetadataFilter::eq("owner", serde_json::Value::Null)
+                .to_sql(0)
+                .is_err()
+        );
+        assert!(
+            MetadataFilter::in_values("tag", vec![serde_json::json!({"x": 1})])
+                .to_sql(0)
+                .is_err()
+        );
+        let (sql, params) = MetadataFilter::eq("flag", true).to_sql(0).unwrap();
+        assert_eq!(sql, "metadata->>'flag' = $1");
+        assert_eq!(params, ["true"]);
+        let (sql, params) = MetadataFilter::starts_with("t", "a_%").to_sql(2).unwrap();
+        assert!(sql.contains("ESCAPE"), "{sql}");
+        assert_eq!(params, ["a\\_\\%%"]);
+        let (sql, _) = MetadataFilter::gt("org.year", 3).to_sql(0).unwrap();
+        assert!(
+            sql.starts_with("CASE WHEN jsonb_typeof(metadata#>'{org,year}') = 'number'"),
+            "{sql}"
+        );
+        assert!(MetadataFilter::gt("year", "abc").to_sql(0).is_err());
+        assert!(MetadataFilter::eq("a..b", 1).to_sql(0).is_err());
+    }
+
     /// A schema-qualified table gets unqualified index names in its CREATE
     /// INDEX (Postgres refuses a schema there) and qualified ones for
     /// lookups.
@@ -1888,6 +2062,8 @@ mod tests {
             pool,
             config: std::sync::Arc::new(config),
             pg: pg_config,
+            iterative_scans: true,
+            keyword_column: Default::default(),
         };
         let statements = store.index_statements(true);
         assert_eq!(statements.len(), 2);
