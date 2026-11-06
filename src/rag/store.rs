@@ -1395,7 +1395,7 @@ impl RagStore {
         // switch to `none`, the GIN index once the store is not hybrid)
         // only cost writes: reported, and dropped by `reindex`. Temporary
         // indexes a cut-off rebuild left are dropped by the next build.
-        let stray = self.stray_indexes(&client).await?;
+        let stray = self.stray_indexes(&client, false).await?;
         if !stray.leftovers.is_empty() {
             needed = true;
         }
@@ -1576,20 +1576,36 @@ impl RagStore {
         // in progress) -- the staged copy before the swap, the retired old
         // index after it -- and, for `reindex`, indexes the configuration
         // no longer has. Only the ones that exist: no statement otherwise.
-        let stray = self.stray_indexes(client).await?;
+        // Under the build lock no llama-rs build of this table can be
+        // running: every temporary index is a leftover, whatever other
+        // build (an operator's) runs.
+        let stray = self.stray_indexes(client, true).await?;
         let mut drops = stray.leftovers;
         if force {
             drops.extend(stray.obsolete);
         }
+        // A temporary name that could not be dropped blocks its index's
+        // rebuild (the staging build or the swap would collide with it):
+        // that index is skipped, reported, rather than rebuilt only to fail.
+        let mut blocked = std::collections::HashSet::new();
         for name in drops {
             if let Err(e) = client
                 .execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"), &[])
                 .await
             {
                 failures.push(format!("{name}: {e}"));
+                blocked.insert(name);
             }
         }
         for index in self.buildable_index_statements(client).await? {
+            if blocked.contains(&index.staged.0) || blocked.contains(&index.retired.0) {
+                failures.push(format!(
+                    "{}: not rebuilt (a temporary index of an earlier rebuild could not be \
+                     dropped)",
+                    index.qualified_name
+                ));
+                continue;
+            }
             let action = match self.index_action(client, &index, force).await? {
                 IndexAction::Present => continue,
                 IndexAction::Wait => {
@@ -1662,10 +1678,15 @@ impl RagStore {
     /// call for: of every index the store ever builds (the vector, source
     /// and GIN indexes, whatever the configuration), those that exist but
     /// are not among the configured ones (`obsolete`), and every temporary
-    /// index a cut-off rebuild left (`leftovers`) -- none while an index
-    /// build runs on the table, whose temporary index it would be. One
-    /// catalog query.
-    async fn stray_indexes(&self, client: &tokio_postgres::Client) -> RagResult<StrayIndexes> {
+    /// index a cut-off rebuild left (`leftovers`). Outside the build lock
+    /// (`under_lock` false), none while an index build runs on the table,
+    /// whose temporary index it may be; under it, every temporary index is
+    /// a leftover (no llama-rs build can be running). One catalog query.
+    async fn stray_indexes(
+        &self,
+        client: &tokio_postgres::Client,
+        under_lock: bool,
+    ) -> RagResult<StrayIndexes> {
         let configured: std::collections::HashSet<String> = self
             .index_statements(true)
             .into_iter()
@@ -1705,7 +1726,9 @@ impl RagStore {
                 continue;
             };
             if temporary {
-                if !building {
+                // Outside the build lock, a temporary index while some build
+                // runs may be that build's; under it, none of ours can be.
+                if under_lock || !building {
                     stray.leftovers.push(name.clone());
                 }
             } else {
