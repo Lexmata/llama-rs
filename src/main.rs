@@ -665,10 +665,16 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Delete only the chunks of this source (the `Source:` kb-ingest
-        /// printed, or a document id) instead of the whole knowledge base
-        #[arg(long)]
+        /// Delete only the chunks stored under this source, exactly as
+        /// stored (a document id, or the `Source:` kb-ingest printed),
+        /// instead of the whole knowledge base
+        #[arg(long, conflicts_with = "path")]
         source: Option<String>,
+
+        /// Delete only the chunks ingested from this file or directory,
+        /// resolved the way kb-ingest stored it (it need not still exist)
+        #[arg(long)]
+        path: Option<String>,
 
         /// Skip confirmation
         #[arg(long)]
@@ -2596,10 +2602,10 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 }
 
                 println!("\nIngestion complete:");
-                // What the chunks are stored under (a file's canonical path;
+                // What the chunks are stored under (a file's absolute path;
                 // a directory's files under this prefix): the `source` to
-                // filter by, or delete with `kb-delete --source`, whatever
-                // path was typed.
+                // filter by, or delete with `kb-delete --source` (or
+                // `kb-delete --path` with the path as typed).
                 println!("  Source: {}", result.metadata.source_id);
                 println!("  Documents processed: {}", result.documents_processed);
                 println!("  Chunks created: {}", result.chunks_created);
@@ -2753,6 +2759,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             name,
             config,
             source,
+            path,
             force,
         } => {
             rt.block_on(async {
@@ -2761,9 +2768,16 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
-                if let Some(source) = source {
+                // One source (`--source`, as stored) or one ingested path
+                // (`--path`, resolved as kb-ingest stored it).
+                let target = match (&source, &path) {
+                    (Some(source), _) => Some((format!("source {source:?}"), true)),
+                    (None, Some(path)) => Some((format!("path {path:?}"), false)),
+                    (None, None) => None,
+                };
+                if let Some((what, by_source)) = target {
                     if !force {
-                        print!("Delete the chunks of source {source:?} from '{name}'? [y/N] ");
+                        print!("Delete the chunks of {what} from '{name}'? [y/N] ");
                         use std::io::{self, Write};
                         io::stdout().flush()?;
                         let mut input = String::new();
@@ -2773,8 +2787,15 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                             return Ok(());
                         }
                     }
-                    let removed = kb.delete_source(&source).await?;
-                    println!("Deleted {removed} chunks of source {source:?} from '{name}'.");
+                    // An empty value is refused (never "everything").
+                    let removed = if by_source {
+                        kb.delete_source(source.as_deref().unwrap_or_default())
+                            .await?
+                    } else {
+                        let path = path.as_deref().unwrap_or_default();
+                        kb.delete_path(std::path::Path::new(path)).await?
+                    };
+                    println!("Deleted {removed} chunks of {what} from '{name}'.");
                     return Ok(());
                 }
 

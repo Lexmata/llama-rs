@@ -2184,10 +2184,18 @@ async fn file_reingest_replaces_originless_rows() {
         "{contents:?}"
     );
 
-    // The existing file's path means the file's chunks; the client's
-    // document of the same name is another namespace and stays.
-    assert_eq!(kb.delete_source(&source).await.unwrap(), 1);
+    // The file's path means the file's chunks; the client's document of
+    // the same name is another namespace and stays -- and is deleted by
+    // its source, exactly as stored.
+    assert_eq!(kb.delete_path(&file).await.unwrap(), 1);
     assert_eq!(store.count().await.unwrap(), 1);
+    assert_eq!(kb.delete_source(&source).await.unwrap(), 1);
+    assert_eq!(store.count().await.unwrap(), 0);
+    assert!(
+        kb.delete_source("").await.is_err(),
+        "an empty source is refused"
+    );
+    assert!(kb.delete_path(std::path::Path::new("")).await.is_err());
     std::fs::remove_dir_all(&dir).unwrap();
     drop_table_direct(table).await;
 }
@@ -2221,15 +2229,8 @@ async fn delete_source_resolves_paths_like_ingest() {
     assert_eq!(kb.stats().await.unwrap().document_count, 3);
 
     let dotted = dir.join(".").join("sub").join("..").join("a.md");
-    assert_eq!(
-        kb.delete_source(&dotted.to_string_lossy()).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        kb.delete_source(&dir.to_string_lossy()).await.unwrap(),
-        1,
-        "sub/b.md"
-    );
+    assert_eq!(kb.delete_path(&dotted).await.unwrap(), 1);
+    assert_eq!(kb.delete_path(&dir).await.unwrap(), 1, "sub/b.md");
     assert_eq!(
         kb.stats().await.unwrap().document_count,
         1,
@@ -2353,5 +2354,50 @@ async fn directory_sources_follow_the_directory() {
         "a vanished directory's chunks (the symlinked one included)"
     );
     assert_eq!(kb.stats().await.unwrap().document_count, 0);
+    drop_table_direct(table).await;
+}
+
+/// One file is one source by every route: a symlinked directory member
+/// and the same path ingested alone agree, a deleted file's relative path
+/// still resolves, and a symlink loop in a recursive walk is skipped.
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_and_deleted_paths_resolve_like_ingest() {
+    let table = "test_kb_symlink_routes";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-routes-{}", std::process::id()));
+    let real = base.join("real");
+    let dir = base.join("docs");
+    std::fs::create_dir_all(&real).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(real.join("a.txt"), "linked text").unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("sub")).unwrap();
+    // A cycle: `real/loop` is `real` itself (reached as `docs/sub/loop`).
+    std::os::unix::fs::symlink(".", real.join("loop")).unwrap();
+    kb.ingest(llama_rs::rag::DataSource::Directory {
+        path: dir.clone(),
+        pattern: None,
+        recursive: true,
+    })
+    .await
+    .expect("a symlink loop never recurses forever");
+    let member = dir.join("sub").join("a.txt");
+    kb.ingest(llama_rs::rag::DataSource::File {
+        path: member.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        1,
+        "the member and the file ingested alone are one source"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(
+        kb.delete_path(&member).await.unwrap(),
+        1,
+        "a deleted file still resolves"
+    );
     drop_table_direct(table).await;
 }

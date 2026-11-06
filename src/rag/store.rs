@@ -474,10 +474,13 @@ impl MetadataFilter {
         Ok(match *op {
             "=" => text_equality(field, json_value, value),
             "!=" => Self::not(text_equality(field, json_value, value)),
-            ">" => Self::gt(field, json_value),
-            ">=" => Self::gte(field, json_value),
-            "<" => Self::lt(field, json_value),
-            "<=" => Self::lte(field, json_value),
+            // A comparison bound is the text as typed when it is a decimal
+            // literal (compared exactly, see `numeric_comparison`), never
+            // the f64 it parsed to.
+            ">" => Self::gt(field, numeric_bound(json_value, value)),
+            ">=" => Self::gte(field, numeric_bound(json_value, value)),
+            "<" => Self::lt(field, numeric_bound(json_value, value)),
+            "<=" => Self::lte(field, numeric_bound(json_value, value)),
             "~" => Self::contains(field, value),
             "^" => Self::starts_with(field, value),
             "$" => Self::ends_with(field, value),
@@ -715,6 +718,17 @@ fn numeric_comparison(
     ))
 }
 
+/// A filter-text comparison bound: the text as typed when it is a decimal
+/// literal (exact, beyond f64), else what it parsed to (refused later if
+/// not a number).
+fn numeric_bound(parsed: serde_json::Value, text: &str) -> serde_json::Value {
+    if is_decimal_literal(text) {
+        serde_json::Value::String(text.to_string())
+    } else {
+        parsed
+    }
+}
+
 /// The most digits, and the largest exponent, a numeric filter bound may
 /// have (see [`is_decimal_literal`]).
 const MAX_LITERAL_DIGITS: u32 = 1000;
@@ -761,6 +775,11 @@ fn is_decimal_literal(text: &str) -> bool {
 /// likewise mean the JSON boolean or the stored text "true" / "false".
 fn text_equality(field: &str, parsed: serde_json::Value, text: &str) -> MetadataFilter {
     match &parsed {
+        // A number too long or too large to compare exactly (see
+        // `is_decimal_literal`) keeps only the text reading.
+        serde_json::Value::Number(n) if n.to_string() != text && !is_decimal_literal(text) => {
+            MetadataFilter::eq(field, text)
+        }
         serde_json::Value::Number(n) if n.to_string() != text => MetadataFilter::or(vec![
             MetadataFilter::and(vec![
                 MetadataFilter::gte(field, text),
@@ -1144,7 +1163,8 @@ impl RagStore {
                 tracing::warn!(
                     table = self.config.table_name(),
                     "this table has no index on (metadata->>'source'): every re-ingest scans \
-                     it; create one, e.g. CREATE INDEX ON {} ((metadata->>'source'))",
+                     it; create one, e.g. CREATE INDEX ON {} ((metadata->>'source') \
+                     text_pattern_ops)",
                     self.config.table_name()
                 );
             }
@@ -1435,7 +1455,12 @@ impl RagStore {
         // (`replace_source`): without it every ingest scans the table.
         let name = format!("{bare}_source_idx");
         statements.push(IndexStatement {
-            sql: format!("CREATE INDEX {how} {name} ON {table} ((metadata->>'source'))"),
+            // `text_pattern_ops`: byte-order, so it serves the prefix range
+            // of `sources_with_prefix` (whatever the database's collation)
+            // as well as the equality a replacement deletes by.
+            sql: format!(
+                "CREATE INDEX {how} {name} ON {table} ((metadata->>'source') text_pattern_ops)"
+            ),
             qualified_name: qualify(&name),
             keyword: false,
             ivfflat_lists: None,
@@ -1745,18 +1770,31 @@ impl RagStore {
     }
 
     /// The sources stored under `prefix` (a directory's files), from the
-    /// file origin or none.
+    /// file origin or none. `prefix` ends in an ASCII path separator: the
+    /// lookup is the byte range `[prefix, prefix with that byte + 1)`, which
+    /// the source index (`text_pattern_ops`) serves -- a `LIKE` would scan
+    /// the table under any collation but C.
     pub async fn sources_with_prefix(&self, prefix: &str) -> RagResult<Vec<String>> {
+        let Some(last) = prefix.chars().last().filter(char::is_ascii) else {
+            return Err(RagError::Unsupported(format!(
+                "a source prefix must end in an ASCII separator: {prefix:?}"
+            )));
+        };
+        let upper = format!(
+            "{}{}",
+            &prefix[..prefix.len() - 1],
+            char::from(last as u8 + 1)
+        );
         let client = self.client().await?;
         let rows = client
             .query(
                 &format!(
                     "SELECT DISTINCT metadata->>'source' FROM {} \
-                     WHERE metadata->>'source' LIKE $1 {LIKE_ESCAPE} \
-                     AND (metadata->>'origin' = $2 OR NOT (metadata ? 'origin'))",
+                     WHERE (metadata->>'source') ~>=~ $1 AND (metadata->>'source') ~<~ $2 \
+                     AND (metadata->>'origin' = $3 OR NOT (metadata ? 'origin'))",
                     self.config.table_name()
                 ),
-                &[&format!("{}%", escape_like(prefix)), &ORIGIN_FILE],
+                &[&prefix, &upper, &ORIGIN_FILE],
             )
             .await
             .map_err(query_failed)?;
@@ -2582,6 +2620,18 @@ mod tests {
         assert!(matches!(
             MetadataFilter::parse("published=true").unwrap(),
             MetadataFilter::Or { .. }
+        ));
+        // Filter-text comparisons keep the bound as typed (exact).
+        let MetadataFilter::Gt { value, .. } =
+            MetadataFilter::parse("id>12345678901234567890123").unwrap()
+        else {
+            panic!("gt expected");
+        };
+        assert_eq!(value, serde_json::json!("12345678901234567890123"));
+        // A number beyond the exact bounds keeps only its text reading.
+        assert!(matches!(
+            MetadataFilter::parse("v=1e-5000").unwrap(),
+            MetadataFilter::Eq { .. }
         ));
     }
 

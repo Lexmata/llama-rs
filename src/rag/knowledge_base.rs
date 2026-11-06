@@ -757,50 +757,57 @@ impl KnowledgeBase {
         Ok(())
     }
 
-    /// Delete the chunks of one source, each under the lock a re-ingest
-    /// takes (so a removal and a concurrent re-ingest never interleave):
-    ///
-    /// - an existing file is resolved as ingest stores it (its canonical
-    ///   path, see `file_source_id`);
-    /// - a directory, existing or not, means every file ingested from
-    ///   under it (its prefix, see `directory_prefix`), as `kb-ingest` of a
-    ///   directory stored them;
-    /// - a path that does not exist is also a source as stored: a document
-    ///   id, or a deleted file's path, from both origins.
-    ///
-    /// Each source is removed in its own transaction; a failure part-way
-    /// reports how much was already removed.
-    ///
-    /// Returns how many chunks were removed.
+    /// Delete the chunks stored under `source` exactly as stored -- a
+    /// client's document id, or the `Source:` `kb-ingest` printed -- from
+    /// either origin, and, when it names a directory ingest, every file
+    /// stored under it. The filesystem is not consulted (a source is a
+    /// name, whether or not a file of that name exists here); for a path
+    /// to resolve the way ingest does, see [`Self::delete_path`]. Each
+    /// source is removed under the lock a re-ingest takes, in its own
+    /// transaction; a failure part-way reports how much was already
+    /// removed. An empty source is refused. Returns how many chunks were
+    /// removed.
     pub async fn delete_source(&self, source: &str) -> RagResult<u64> {
-        let path = std::path::Path::new(source);
-        // (source, origin) pairs to remove, each under its own lock.
-        let mut targets: Vec<(String, &str)> = Vec::new();
-        if path.exists() && !path.is_dir() {
-            targets.push((file_source_id(path), ORIGIN_FILE));
-        } else {
-            if !path.exists() {
-                // A document id, or a file or directory deleted from disk
-                // since: its exact source from either origin, and every
-                // file once ingested from under it.
-                targets.push((source.to_string(), ORIGIN_FILE));
-                targets.push((source.to_string(), ORIGIN_DOCUMENT));
-            }
-            for file in self
-                .store
-                .sources_with_prefix(&directory_prefix(path))
-                .await?
-            {
-                targets.push((file, ORIGIN_FILE));
-            }
+        if source.trim().is_empty() {
+            return Err(RagError::Unsupported(
+                "the source to delete is empty".into(),
+            ));
         }
+        let mut targets = vec![
+            (source.to_string(), ORIGIN_FILE),
+            (source.to_string(), ORIGIN_DOCUMENT),
+        ];
+        for file in self.store.sources_with_prefix(&under(source)).await? {
+            targets.push((file, ORIGIN_FILE));
+        }
+        self.remove_targets(targets).await
+    }
+
+    /// Delete the chunks ingested from the file or directory at `path`,
+    /// resolved as ingest stores it (see `file_source_id`; it need not
+    /// exist any more): the file's chunks, or every file's under the
+    /// directory. Files only -- a client document is never matched. An
+    /// empty path is refused. Returns how many chunks were removed.
+    pub async fn delete_path(&self, path: &std::path::Path) -> RagResult<u64> {
+        if path.as_os_str().is_empty() {
+            return Err(RagError::Unsupported("the path to delete is empty".into()));
+        }
+        let source = file_source_id(path);
+        let mut targets = vec![(source.clone(), ORIGIN_FILE)];
+        for file in self.store.sources_with_prefix(&under(&source)).await? {
+            targets.push((file, ORIGIN_FILE));
+        }
+        self.remove_targets(targets).await
+    }
+
+    /// Remove each (source, origin), in order; on a failure, say what was
+    /// already removed, so a partial delete is never silent.
+    async fn remove_targets(&self, targets: Vec<(String, &str)>) -> RagResult<u64> {
         let total = targets.len();
         let mut removed = 0;
         for (done, (target, origin)) in targets.iter().enumerate() {
             match self.store.remove_source(target, origin).await {
                 Ok(count) => removed += count,
-                // Each source is its own transaction: on a failure, say what
-                // was already removed, so a partial delete is never silent.
                 Err(e) => {
                     return Err(RagError::QueryFailed(format!(
                         "removing source {target:?} failed after {removed} chunks of {done} of \
@@ -884,15 +891,14 @@ impl KnowledgeBase {
             self.walk_directory_flat(path, pattern)?
         };
 
-        // Each file under the directory's canonical path plus its path in
-        // the walk -- not its own canonical path, which for a symlink is
-        // the target, outside the directory -- so everything a directory
-        // ingest stores lives under the directory's prefix, where a
-        // re-ingest and `delete_source` of the directory find it.
-        let prefix = directory_prefix(path);
+        // Each file under its path in the walk (see `file_source_id`: never
+        // a symlink's target, outside the directory), so everything a
+        // directory ingest stores lives under the directory's prefix, where
+        // a re-ingest and a delete of the directory find it.
+        let prefix = under(&file_source_id(path));
         let mut ingested = std::collections::HashSet::new();
         for entry in entries {
-            let source = member_source_id(&prefix, path, &entry);
+            let source = file_source_id(&entry);
             ingested.insert(source.clone());
             self.ingest_file(&entry, source, result).await?;
         }
@@ -917,12 +923,22 @@ impl KnowledgeBase {
     ) -> RagResult<Vec<PathBuf>> {
         let mut files = Vec::new();
 
-        fn visit_dir(dir: &std::path::Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        // A directory is entered once, by its real identity (`seen` holds
+        // canonical paths): a symlink back to an ancestor (`loop -> ..`)
+        // is skipped instead of recursing until the stack overflows.
+        fn visit_dir(
+            dir: &std::path::Path,
+            files: &mut Vec<PathBuf>,
+            seen: &mut std::collections::HashSet<PathBuf>,
+        ) -> std::io::Result<()> {
+            if !seen.insert(std::fs::canonicalize(dir)?) {
+                return Ok(());
+            }
             for entry in std::fs::read_dir(dir)? {
                 let entry = entry?;
                 let path = entry.path();
                 if path.is_dir() {
-                    visit_dir(&path, files)?;
+                    visit_dir(&path, files, seen)?;
                 } else if path.is_file() {
                     files.push(path);
                 }
@@ -930,7 +946,7 @@ impl KnowledgeBase {
             Ok(())
         }
 
-        visit_dir(path, &mut files)
+        visit_dir(path, &mut files, &mut std::collections::HashSet::new())
             .map_err(|e| RagError::ConfigError(format!("Failed to read directory: {}", e)))?;
 
         if let Some(pattern) = pattern {
@@ -1430,16 +1446,35 @@ use super::store::ORIGIN_FILE;
 /// happens to name an ingested file never replaces (or deletes) its chunks.
 const ORIGIN_DOCUMENT: &str = "document";
 
-/// The source a file's chunks are stored under: its canonical path, so one
-/// file is one source however it was named (`./docs/a.md`, `docs/a.md`,
-/// `/abs/docs/a.md`) and a re-ingest replaces its chunks instead of adding
-/// a copy. Windows' verbatim prefix (`\\?\C:\...`, which `canonicalize`
-/// returns there) is dropped from a drive path, so the stored source and
-/// its citations read as the path a user would write. A path that cannot
-/// be resolved is kept as given.
+/// The source a file's chunks are stored under: its absolute path, made
+/// lexically normal (`.` dropped, `..` removing the component before it)
+/// but with symlinks left as written -- so one file is one source however
+/// it was typed (`./docs/a.md`, `docs/a.md`, `/abs/docs/a.md`, also a
+/// relative path to a file deleted since), a directory ingest and an
+/// ingest of one of its files name a file the same, and a re-ingest
+/// replaces its chunks instead of adding a copy. (A file reached through a
+/// symlink is the source the symlinked path names.) Windows' verbatim
+/// prefix is dropped (see [`displayed_path`]).
 fn file_source_id(path: &std::path::Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    displayed_path(&resolved)
+    displayed_path(&lexical_absolute(path).unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// `path` made absolute against the working directory and lexically
+/// normal, without touching the filesystem (no symlink resolution; works
+/// for a path that no longer exists). An empty path is an error.
+fn lexical_absolute(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut normal = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    Ok(normal)
 }
 
 /// `path` as a user would write it: Windows' verbatim prefix dropped from
@@ -1453,28 +1488,14 @@ fn displayed_path(path: &std::path::Path) -> String {
     }
 }
 
-/// The prefix every source a directory ingest stores starts with: the
-/// directory's canonical path (or, when it no longer exists, its absolute
-/// path) and a separator.
-fn directory_prefix(dir: &std::path::Path) -> String {
-    let resolved = std::fs::canonicalize(dir)
-        .or_else(|_| std::path::absolute(dir))
-        .unwrap_or_else(|_| dir.to_path_buf());
-    let mut prefix = displayed_path(&resolved);
+/// `source` followed by a separator: the prefix every source stored for
+/// files under the directory `source` names.
+fn under(source: &str) -> String {
+    let mut prefix = source.to_string();
     if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
         prefix.push(std::path::MAIN_SEPARATOR);
     }
     prefix
-}
-
-/// The source of `file`, found under `dir` by a directory walk: the
-/// directory's prefix plus the file's path below it (see
-/// [`KnowledgeBase::ingest_directory`]).
-fn member_source_id(prefix: &str, dir: &std::path::Path, file: &std::path::Path) -> String {
-    match file.strip_prefix(dir) {
-        Ok(relative) => format!("{prefix}{}", relative.to_string_lossy()),
-        Err(_) => file_source_id(file),
-    }
 }
 
 /// How many texts one embedding job embeds: a long document's chunks are

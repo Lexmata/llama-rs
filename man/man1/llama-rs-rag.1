@@ -154,8 +154,13 @@ Delete a knowledge base's documents.
 .RS
 .TP
 .BR \-\-source " " \fISOURCE\fR
-Delete only the chunks of one source: the path \fBkb-ingest\fR printed as
-\fBSource:\fR, or a document id.
+Delete only the chunks stored under one source, exactly as stored: the
+path \fBkb-ingest\fR printed as \fBSource:\fR (with every file under it,
+for a directory), or a document id.
+.TP
+.BR \-\-path " " \fIPATH\fR
+Delete only the chunks ingested from a file or directory, resolved the way
+\fBkb-ingest\fR stored it; the path need not still exist.
 .RE
 .SH FILTER SYNTAX
 Metadata filters support the following operators:
