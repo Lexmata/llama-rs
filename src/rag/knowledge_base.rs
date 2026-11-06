@@ -769,14 +769,12 @@ impl KnowledgeBase {
     }
 
     /// Delete the chunks stored under `source` exactly as stored -- a
-    /// client's document id, or the `Source:` `kb-ingest` printed -- from
-    /// either origin, and, when it names a directory ingest, every file
-    /// stored under it. The filesystem is not consulted (a source is a
-    /// name, whether or not a file of that name exists here); for a path
-    /// to resolve the way ingest does, see [`Self::delete_path`]. Each
-    /// source is removed under the lock a re-ingest takes, in its own
-    /// transaction; a failure part-way reports how much was already
-    /// removed. An empty source is refused. Returns how many chunks were
+    /// client's document id, or one file's source (as `kb-ingest` printed
+    /// it) -- from either origin. Exact only: a source is a name, never a
+    /// prefix (a document id that reads like a directory removes nothing
+    /// else) and never resolved on the filesystem; for a file or directory
+    /// path, see [`Self::delete_path`]. Removed under the lock a re-ingest
+    /// takes. An empty source is refused. Returns how many chunks were
     /// removed.
     pub async fn delete_source(&self, source: &str) -> RagResult<u64> {
         if source.trim().is_empty() {
@@ -784,14 +782,11 @@ impl KnowledgeBase {
                 "the source to delete is empty".into(),
             ));
         }
-        let mut targets = vec![
+        self.remove_targets(vec![
             (source.to_string(), ORIGIN_FILE),
             (source.to_string(), ORIGIN_DOCUMENT),
-        ];
-        for file in self.store.sources_with_prefix(&under(source)).await? {
-            targets.push((file, ORIGIN_FILE));
-        }
-        self.remove_targets(targets).await
+        ])
+        .await
     }
 
     /// Delete the chunks ingested from the file or directory at `path`,
@@ -868,7 +863,7 @@ impl KnowledgeBase {
         source_id: String,
         result: &mut IngestionResult,
     ) -> RagResult<()> {
-        match std::fs::read_to_string(path) {
+        match tokio::fs::read_to_string(path).await {
             Ok(content) => {
                 let metadata = serde_json::json!({
                     "source": source_id,
@@ -897,10 +892,16 @@ impl KnowledgeBase {
         prune: bool,
         result: &mut IngestionResult,
     ) -> RagResult<()> {
-        let entries = if recursive {
-            self.walk_directory_recursive(path, pattern)?
-        } else {
-            self.walk_directory_flat(path, pattern)?
+        // The walk is blocking filesystem work (a large or network-mounted
+        // tree can take long): the blocking pool, never a runtime worker.
+        let entries = {
+            let path = path.to_path_buf();
+            let pattern = pattern.map(str::to_string);
+            tokio::task::spawn_blocking(move || {
+                walk_directory(&path, pattern.as_deref(), recursive)
+            })
+            .await
+            .map_err(|e| RagError::ConfigError(format!("directory walk failed: {e}")))??
         };
 
         // Each file under its path in the walk (see `file_source_id`: never
@@ -921,93 +922,32 @@ impl KnowledgeBase {
         // but this walk skipped -- another pattern, not recursive -- is
         // kept: it was ingested on purpose by another ingest; and rows of
         // no origin are another loader's, never pruned.)
+        //
+        // "Gone" means the filesystem said so (`try_exists` is `Ok(false)`):
+        // a path it could not check (a permission error, a stale network
+        // handle) is kept -- never pruned because it was unreadable.
         if prune {
-            for stale in self.store.file_sources_with_prefix(&prefix).await? {
-                if !ingested.contains(&stale) && !std::path::Path::new(&stale).exists() {
-                    self.store.remove_source(&stale, ORIGIN_FILE).await?;
-                }
+            let candidates: Vec<String> = self
+                .store
+                .file_sources_with_prefix(&prefix)
+                .await?
+                .into_iter()
+                .filter(|source| !ingested.contains(source))
+                .collect();
+            let gone = tokio::task::spawn_blocking(move || {
+                candidates
+                    .into_iter()
+                    .filter(|source| matches!(std::path::Path::new(source).try_exists(), Ok(false)))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| RagError::ConfigError(format!("prune check failed: {e}")))?;
+            for stale in gone {
+                self.store.remove_source(&stale, ORIGIN_FILE).await?;
             }
         }
 
         Ok(())
-    }
-
-    fn walk_directory_recursive(
-        &self,
-        path: &std::path::Path,
-        pattern: Option<&str>,
-    ) -> RagResult<Vec<PathBuf>> {
-        let mut files = Vec::new();
-
-        // A directory is entered once, by its real identity (`seen` holds
-        // canonical paths): a symlink back to an ancestor (`loop -> ..`)
-        // is skipped instead of recursing until the stack overflows.
-        fn visit_dir(
-            dir: &std::path::Path,
-            files: &mut Vec<PathBuf>,
-            seen: &mut std::collections::HashSet<PathBuf>,
-        ) -> std::io::Result<()> {
-            if !seen.insert(std::fs::canonicalize(dir)?) {
-                return Ok(());
-            }
-            // Sorted, and real entries before symlinked ones: a file
-            // reachable by two routes (a real directory and a symlink to
-            // it) is always stored under the same one -- the real route --
-            // whatever order the filesystem lists entries in, so a
-            // re-ingest never stores it under another name beside the
-            // first.
-            let mut entries = std::fs::read_dir(dir)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            entries.sort_by_key(|path| (path.is_symlink(), path.clone()));
-            for path in entries {
-                if path.is_dir() {
-                    visit_dir(&path, files, seen)?;
-                } else if path.is_file() {
-                    files.push(path);
-                }
-            }
-            Ok(())
-        }
-
-        visit_dir(path, &mut files, &mut std::collections::HashSet::new())
-            .map_err(|e| RagError::ConfigError(format!("Failed to read directory: {}", e)))?;
-
-        if let Some(pattern) = pattern {
-            files.retain(|f| {
-                let path_str = f.to_string_lossy();
-                matches_glob_pattern(&path_str, pattern)
-            });
-        }
-
-        Ok(files)
-    }
-
-    fn walk_directory_flat(
-        &self,
-        path: &std::path::Path,
-        pattern: Option<&str>,
-    ) -> RagResult<Vec<PathBuf>> {
-        let mut files = Vec::new();
-
-        let entries = std::fs::read_dir(path)
-            .map_err(|e| RagError::ConfigError(format!("Failed to read directory: {}", e)))?;
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                files.push(path);
-            }
-        }
-
-        if let Some(pattern) = pattern {
-            files.retain(|f| {
-                let path_str = f.to_string_lossy();
-                matches_glob_pattern(&path_str, pattern)
-            });
-        }
-
-        Ok(files)
     }
 
     async fn ingest_text(
@@ -1291,6 +1231,83 @@ fn chrono_now() -> String {
 ///
 /// Uses the `glob` crate's `Pattern` for matching. Returns `false` if the
 /// pattern is invalid.
+/// The files a directory ingest takes from `root`, each named by the route
+/// that reaches it. Two passes, so that route is always the real one:
+///
+/// 1. every real (non-symlink) entry, recursively when `recursive`, in
+///    sorted order -- symlinks are set aside;
+/// 2. then the symlinks, in the order found: one is followed only when it
+///    reaches a file or directory not already taken (identity by canonical
+///    path), its own symlinks set aside in turn.
+///
+/// So a file reachable as a real path and through a symlink (a symlinked
+/// directory anywhere in the tree, or a file symlink beside its target) is
+/// taken once, under its real path, whatever order the filesystem lists
+/// entries in; a symlink cycle is never followed twice.
+fn walk_directory(
+    root: &std::path::Path,
+    pattern: Option<&str>,
+    recursive: bool,
+) -> RagResult<Vec<PathBuf>> {
+    struct Walk {
+        recursive: bool,
+        dirs: std::collections::HashSet<PathBuf>,
+        files: std::collections::HashSet<PathBuf>,
+        found: Vec<PathBuf>,
+        symlinks: std::collections::VecDeque<PathBuf>,
+    }
+
+    impl Walk {
+        fn dir(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
+            if !self.dirs.insert(std::fs::canonicalize(dir)?) {
+                return Ok(());
+            }
+            let mut entries = std::fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_unstable();
+            for path in entries {
+                if path.is_symlink() {
+                    self.symlinks.push_back(path);
+                } else {
+                    self.entry(path)?;
+                }
+            }
+            Ok(())
+        }
+
+        fn entry(&mut self, path: PathBuf) -> std::io::Result<()> {
+            if path.is_dir() {
+                if self.recursive {
+                    self.dir(&path)?;
+                }
+            } else if path.is_file() && self.files.insert(std::fs::canonicalize(&path)?) {
+                self.found.push(path);
+            }
+            Ok(())
+        }
+    }
+
+    let mut walk = Walk {
+        recursive,
+        dirs: Default::default(),
+        files: Default::default(),
+        found: Vec::new(),
+        symlinks: Default::default(),
+    };
+    let read = |e: std::io::Error| RagError::ConfigError(format!("Failed to read directory: {e}"));
+    walk.dir(root).map_err(read)?;
+    while let Some(link) = walk.symlinks.pop_front() {
+        // A broken link is neither a file nor a directory: skipped.
+        walk.entry(link).map_err(read)?;
+    }
+    let mut files = walk.found;
+    if let Some(pattern) = pattern {
+        files.retain(|f| matches_glob_pattern(&f.to_string_lossy(), pattern));
+    }
+    Ok(files)
+}
+
 fn matches_glob_pattern(path: &str, pattern: &str) -> bool {
     glob::Pattern::new(pattern)
         .map(|p| p.matches(path))
@@ -1430,20 +1447,21 @@ impl KnowledgeBaseBuilder {
 // =============================================================================
 
 /// `template` with its `{context}`, `{query}` and `{question}` placeholders
-/// (and `{{`, a literal `{`) filled in one pass over the template: text inserted for one placeholder
+/// (and `{{` / `}}`, literal braces) filled in one pass over the template: text inserted for one placeholder
 /// is never scanned for another, so a retrieved chunk that happens to hold
 /// `{query}` (code, or a planted document) is passed through as written,
 /// not rewritten with the user's query.
 fn fill_template(template: &str, context: &str, query: &str) -> String {
     let mut out = String::with_capacity(template.len() + context.len() + query.len());
     let mut rest = template;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let tail = &rest[open..];
-        // `{{` is a literal `{` (how a template from elsewhere -- a
-        // Bedrock one -- carries its own braces through untouched).
-        if let Some(after) = tail.strip_prefix("{{") {
-            out.push('{');
+    while let Some(at) = rest.find(['{', '}']) {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        // `{{` and `}}` are literal braces (how a template from elsewhere
+        // -- a Bedrock one -- carries its own braces through untouched); a
+        // lone `}` is itself.
+        if let Some(after) = tail.strip_prefix("{{").or_else(|| tail.strip_prefix("}}")) {
+            out.push_str(&tail[..1]);
             rest = after;
             continue;
         }
@@ -1460,7 +1478,7 @@ fn fill_template(template: &str, context: &str, query: &str) -> String {
                 rest = &tail[placeholder.len()..];
             }
             None => {
-                out.push('{');
+                out.push_str(&tail[..1]);
                 rest = &tail[1..];
             }
         }
@@ -1625,7 +1643,11 @@ mod tests {
         // `{{` is a literal brace: an escaped template's own `{context}`.
         assert_eq!(
             fill_template("{{context}} {context}", "C", "q"),
-            "{context}} C"
+            "{context} C"
+        );
+        assert_eq!(
+            fill_template("JSON {{\"a\": 1}} } {query}", "C", "q"),
+            "JSON {\"a\": 1} } q"
         );
     }
 

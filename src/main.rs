@@ -573,9 +573,16 @@ enum RagAction {
         #[arg(long)]
         pattern: Option<String>,
 
-        /// Recursive directory search (`--recursive false` for the
-        /// directory's own files only)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Recursive directory search (`--recursive=false` for the
+        /// directory's own files only; a bare `--recursive` is true)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
         recursive: bool,
 
         /// Also remove the chunks of files once ingested from under the
@@ -645,8 +652,15 @@ enum RagAction {
         #[arg(long)]
         prompt_template: Option<String>,
 
-        /// Show citations (`--citations false` to hide them)
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Show citations (`--citations=false` to hide them)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
         citations: bool,
     },
 
@@ -673,14 +687,15 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Delete only the chunks stored under this source, exactly as
-        /// stored (a document id, or the `Source:` kb-ingest printed),
+        /// Delete only the chunks stored under this exact source (a
+        /// document id, or one file's `Source:` as kb-ingest printed it),
         /// instead of the whole knowledge base
         #[arg(long, conflicts_with = "path")]
         source: Option<String>,
 
-        /// Delete only the chunks ingested from this file or directory,
-        /// resolved the way kb-ingest stored it (it need not still exist)
+        /// Delete only the chunks ingested from this file or directory
+        /// (a directory: every file under it), resolved the way kb-ingest
+        /// stored it (it need not still exist)
         #[arg(long)]
         path: Option<String>,
 
@@ -2614,8 +2629,8 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 println!("\nIngestion complete:");
                 // What the chunks are stored under (a file's absolute path;
                 // a directory's files under this prefix): the `source` to
-                // filter by, or delete with `kb-delete --source` (or
-                // `kb-delete --path` with the path as typed).
+                // filter by. A file is deleted with `kb-delete --source` (or
+                // `--path`), a directory with `kb-delete --path`.
                 println!("  Source: {}", result.metadata.source_id);
                 println!("  Documents processed: {}", result.documents_processed);
                 println!("  Chunks created: {}", result.chunks_created);
@@ -3215,4 +3230,51 @@ async fn load_cli_embedder(
 ) -> Result<std::sync::Arc<dyn llama_rs::rag::TextEmbedder>, Box<dyn std::error::Error>> {
     let storage = storage.clone();
     Ok(tokio::task::spawn_blocking(move || llama_rs::rag::load_embedder(&storage)).await??)
+}
+
+#[cfg(all(test, feature = "rag"))]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn ingest_recursive(args: &[&str]) -> bool {
+        let mut argv = vec!["llama-rs", "rag", "kb-ingest", "-n", "kb", "docs"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).expect("parses").command {
+            Commands::Rag {
+                action: RagAction::KbIngest { recursive, .. },
+            } => recursive,
+            _ => panic!("kb-ingest expected"),
+        }
+    }
+
+    /// `--recursive` defaults to true, may be given bare (true), and can be
+    /// turned off with `--recursive=false`.
+    #[test]
+    fn recursive_takes_an_optional_value() {
+        assert!(ingest_recursive(&[]));
+        assert!(ingest_recursive(&["--recursive"]));
+        assert!(ingest_recursive(&["--recursive=true"]));
+        assert!(!ingest_recursive(&["--recursive=false"]));
+        // A bare flag before the path never takes the path as its value.
+        let argv = [
+            "llama-rs",
+            "rag",
+            "kb-ingest",
+            "--recursive",
+            "docs",
+            "-n",
+            "kb",
+        ];
+        let Commands::Rag {
+            action: RagAction::KbIngest {
+                recursive, path, ..
+            },
+        } = Cli::try_parse_from(argv).expect("parses").command
+        else {
+            panic!("kb-ingest expected");
+        };
+        assert!(recursive);
+        assert_eq!(path, "docs");
+    }
 }

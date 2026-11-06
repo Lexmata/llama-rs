@@ -103,7 +103,7 @@ Knowledge base id (required).
 .BR \-\-pattern " " \fIPATTERN\fR
 File pattern for directories (e.g., "*.md").
 .TP
-.BR \-\-recursive " " \fItrue|false\fR
+.BR \-\-recursive [=\fItrue|false\fR]
 Recursive directory search. Default: true.
 .TP
 .BR \-\-prune
@@ -147,7 +147,7 @@ Knowledge base name (required).
 .BR \-\-prompt-template " " \fITEMPLATE\fR
 Custom prompt template using {context} and {query} placeholders.
 .TP
-.BR \-\-citations " " \fItrue|false\fR
+.BR \-\-citations [=\fItrue|false\fR]
 Show citations. Default: true.
 .RE
 .TP
@@ -159,9 +159,9 @@ Delete a knowledge base's documents.
 .RS
 .TP
 .BR \-\-source " " \fISOURCE\fR
-Delete only the chunks stored under one source, exactly as stored: the
-path \fBkb-ingest\fR printed as \fBSource:\fR (with every file under it,
-for a directory), or a document id.
+Delete only the chunks stored under one exact source: a document id, or
+one file's path as \fBkb-ingest\fR printed it as \fBSource:\fR. Never a
+prefix; delete a directory with \fB\-\-path\fR.
 .TP
 .BR \-\-path " " \fIPATH\fR
 Delete only the chunks ingested from a file or directory, resolved the way

@@ -2351,7 +2351,9 @@ async fn directory_sources_follow_the_directory() {
         .into_owned();
     std::fs::remove_dir_all(&base).unwrap();
     assert_eq!(
-        kb.delete_source(&dir_text).await.unwrap(),
+        kb.delete_path(std::path::Path::new(&dir_text))
+            .await
+            .unwrap(),
         (expected - 1) as u64,
         "a vanished directory's chunks (the symlinked one included)"
     );
@@ -2463,6 +2465,45 @@ async fn directory_prune_is_opt_in_and_routes_are_stable() {
         2,
         "prune removed gone.md, kept the origin-less row"
     );
+    std::fs::remove_dir_all(&base).unwrap();
+    drop_table_direct(table).await;
+}
+
+/// The real route wins across directories too (a symlink in an earlier-
+/// sorted directory never claims a real directory first), and a file
+/// symlink beside its target is taken once.
+#[cfg(unix)]
+#[tokio::test]
+async fn walk_takes_each_file_once_by_its_real_route() {
+    let table = "test_kb_walk_real_route";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-walk-{}", std::process::id()));
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("a")).unwrap();
+    std::fs::create_dir_all(root.join("z")).unwrap();
+    std::fs::write(root.join("z").join("f.md"), "z text").unwrap();
+    std::fs::write(root.join("guide.md"), "guide text").unwrap();
+    std::os::unix::fs::symlink(root.join("z"), root.join("a").join("link")).unwrap();
+    std::os::unix::fs::symlink(root.join("guide.md"), root.join("latest.md")).unwrap();
+    kb.ingest(llama_rs::rag::DataSource::Directory {
+        path: root.clone(),
+        pattern: None,
+        recursive: true,
+        prune: false,
+    })
+    .await
+    .unwrap();
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    let mut sources = store.list_metadata_values("source", None).await.unwrap();
+    sources.sort();
+    let expected = [
+        root.join("guide.md").to_string_lossy().into_owned(),
+        root.join("z").join("f.md").to_string_lossy().into_owned(),
+    ];
+    assert_eq!(sources, expected, "each file once, by its real path");
     std::fs::remove_dir_all(&base).unwrap();
     drop_table_direct(table).await;
 }

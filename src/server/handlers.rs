@@ -2796,11 +2796,13 @@ pub async fn retrieve_and_generate(
         && let Some(ref template) = gen_config.prompt_template
     {
         // Bedrock's placeholders are `$query$` / `$search_results$`; the
-        // template's own braces are escaped (`{{`) first, so text that
-        // happens to read `{context}` or `{question}` stays literal.
+        // template's own braces are escaped (`{{`, `}}`) first, so text
+        // that happens to read `{context}` or `{question}` -- or JSON --
+        // stays as written.
         let converted = template
             .text_prompt_template
             .replace('{', "{{")
+            .replace('}', "}}")
             .replace("$query$", "{query}")
             .replace("$search_results$", "{context}");
         checked = checked.with_prompt_template(converted);
