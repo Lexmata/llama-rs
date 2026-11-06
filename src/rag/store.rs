@@ -906,6 +906,9 @@ enum IndexAction {
     /// Valid but not as configured: built anew under a temporary name and
     /// swapped in, the old one serving until then.
     Rebuild,
+    /// As configured, but a rebuild was cut off and left a temporary index
+    /// behind: dropped.
+    Cleanup,
 }
 
 /// One index of a store's table (see [`RagStore::index_statements`]).
@@ -926,18 +929,27 @@ struct IndexStatement {
     /// Each entry is a group of renderings, any one of which satisfies it
     /// (Postgres renders some text more than one way).
     expect: Vec<Vec<String>>,
-    /// The CONCURRENTLY build of the same index under [`REBUILD_SUFFIX`]
-    /// (a valid but outdated index is replaced by building this, then
-    /// swapping it in: the old one keeps serving until then).
+    /// The CONCURRENTLY build of the same index under its temporary name
+    /// (`staged`): a valid but outdated index is replaced by building this,
+    /// then swapping it in, the old one serving until then.
     rebuild_sql: String,
-    /// The index's bare name, what the rebuilt one is renamed to.
+    /// The index's bare name.
     name: String,
+    /// Whether an outdated index is rebuilt on its own: for an index whose
+    /// definition does not depend on the configuration (every version and
+    /// every process builds it alike). A vector index built for another
+    /// configuration is only reported, and rebuilt by
+    /// [`RagStore::reindex`]: two processes with different settings must
+    /// never rebuild it back and forth.
+    auto_rebuild: bool,
+    /// The temporary names of a rebuild, qualified and bare: the new index
+    /// built aside (`staged`) and the old one renamed aside at the swap
+    /// (`retired`). Short and hashed from the index's name, so they never
+    /// lengthen an identifier or collide with a knowledge base's
+    /// relations.
+    staged: (String, String),
+    retired: (String, String),
 }
-
-/// The suffix a replacement index is built under before it is swapped in
-/// (see [`IndexStatement::rebuild_sql`]); the knowledge-base id check
-/// reserves it (`RELATION_SUFFIXES`).
-const REBUILD_SUFFIX: &str = "_n";
 
 /// RAG vector store backed by PostgreSQL + pgvector. Cloning shares the
 /// connection pool (see [`Self::for_table_config`]).
@@ -962,6 +974,9 @@ pub struct RagStore {
     /// The in-process queue per source for replacements (see
     /// [`Self::locked_replace`]), shared by every store on this pool.
     source_locks: SourceLocks,
+    /// Whether an index built for another configuration was reported
+    /// already (said once per store, not every recheck).
+    outdated_warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// [`RagStore::keyword_column`]: the table has the keyword column.
@@ -1056,6 +1071,20 @@ const REMOVE_BATCH: usize = 50;
 /// replacement of it to finish before giving up.
 const REPLACE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// 64-bit FNV-1a of `bytes`: a stable, dependency-free name hash (for the
+/// temporary index names of a rebuild).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// The advisory-lock key of one source's re-ingests and removals: the one
+/// format both the in-process queue and the database lock use.
+fn source_lock_key(table: &str, origin: &str, source: &str) -> String {
+    format!("llama-rs source: {table}: {origin}: {source}")
+}
+
 /// pgvector's largest `hnsw.ef_search`.
 const MAX_EF_SEARCH: usize = 1000;
 
@@ -1142,6 +1171,7 @@ impl RagStore {
             iterative_scans: has_iterative_scans(&version),
             keyword_column: Default::default(),
             source_locks: Default::default(),
+            outdated_warned: Default::default(),
         })
     }
 
@@ -1308,6 +1338,19 @@ impl RagStore {
     /// never altered (`Ok(true)`). Catalog lookups only when nothing is
     /// missing.
     pub async fn ensure_indexes(&self) -> RagResult<IndexState> {
+        self.indexes(false).await
+    }
+
+    /// [`Self::ensure_indexes`], also rebuilding every index that differs
+    /// from this store's configuration (a vector index built for another
+    /// distance metric, index type or parameters) -- which `ensure_indexes`
+    /// only reports, so processes with different settings never rebuild it
+    /// back and forth. The operator's explicit `kb-reindex`.
+    pub async fn reindex(&self) -> RagResult<IndexState> {
+        self.indexes(true).await
+    }
+
+    async fn indexes(&self, force: bool) -> RagResult<IndexState> {
         let client = self.client().await?;
         let table = self.config.table_name();
         let marked: Option<String> = client
@@ -1323,7 +1366,7 @@ impl RagStore {
         }
         // What needs building, read on the pooled connection: the common
         // case (nothing) never opens a connection of its own.
-        let (needed, state) = self.pending_indexes(&client).await?;
+        let (needed, state) = self.pending_indexes(&client, force).await?;
         drop(client);
         if !needed {
             return Ok(state);
@@ -1341,7 +1384,7 @@ impl RagStore {
             .await
             .map_err(|e| RagError::ConnectionFailed(format!("{}", e)))?;
         let connection = tokio::spawn(connection);
-        let result = self.locked_build(&build).await;
+        let result = self.locked_build(&build, force).await;
         // Dropping the client lets the connection send its Terminate and
         // finish: the session ends cleanly (its lock released) rather than
         // by a cut socket.
@@ -1355,13 +1398,16 @@ impl RagStore {
     async fn pending_indexes(
         &self,
         client: &tokio_postgres::Client,
+        force: bool,
     ) -> RagResult<(bool, IndexState)> {
         let mut state = IndexState::Complete;
         for index in self.buildable_index_statements(client).await? {
-            match self.index_action(client, &index).await? {
+            match self.index_action(client, &index, force).await? {
                 IndexAction::Present => {}
                 IndexAction::Wait => state = IndexState::Waiting,
-                IndexAction::Build { .. } | IndexAction::Rebuild => return Ok((true, state)),
+                IndexAction::Build { .. } | IndexAction::Rebuild | IndexAction::Cleanup => {
+                    return Ok((true, state));
+                }
             }
         }
         Ok((false, state))
@@ -1373,6 +1419,7 @@ impl RagStore {
         &self,
         client: &tokio_postgres::Client,
         index: &IndexStatement,
+        force: bool,
     ) -> RagResult<IndexAction> {
         // `None`: missing; `Some(false)`: left invalid; valid but not the
         // index as configured (see `expect`): outdated.
@@ -1385,14 +1432,39 @@ impl RagStore {
             .await
             .map_err(query_failed)?
             .map(|row| (row.get(0), row.get(1)));
+        // A rebuild cut off part-way leaves one of its temporary indexes.
+        let leftover: bool = client
+            .query_one(
+                "SELECT to_regclass($1) IS NOT NULL OR to_regclass($2) IS NOT NULL",
+                &[&index.staged.0, &index.retired.0],
+            )
+            .await
+            .map_err(query_failed)?
+            .get(0);
         let (valid, outdated) = match &found {
             Some((true, definition)) => {
                 let current = index
                     .expect
                     .iter()
                     .all(|group| group.iter().any(|text| definition.contains(text.as_str())));
-                if current {
-                    return Ok(IndexAction::Present);
+                if current || !(index.auto_rebuild || force) {
+                    if !current
+                        && !self
+                            .outdated_warned
+                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        tracing::warn!(
+                            index = %index.qualified_name,
+                            "this index was built for another configuration (distance metric, \
+                             index type or parameters): searches may not use it; rebuild it \
+                             with `llama-rs rag kb-reindex`"
+                        );
+                    }
+                    return Ok(if leftover {
+                        IndexAction::Cleanup
+                    } else {
+                        IndexAction::Present
+                    });
                 }
                 (Some(true), true)
             }
@@ -1428,7 +1500,11 @@ impl RagStore {
     /// [`IndexState::Busy`] -- so an index another session is still building
     /// CONCURRENTLY (also `indisvalid = false`) is never mistaken for a
     /// failed one and dropped under it.
-    async fn locked_build(&self, client: &tokio_postgres::Client) -> RagResult<IndexState> {
+    async fn locked_build(
+        &self,
+        client: &tokio_postgres::Client,
+        force: bool,
+    ) -> RagResult<IndexState> {
         let lock_key = format!("llama-rs index build: {}", self.config.table_name());
         let locked: bool = client
             .query_one("SELECT pg_try_advisory_lock(hashtext($1))", &[&lock_key])
@@ -1444,7 +1520,7 @@ impl RagStore {
             .batch_execute("SET statement_timeout = 0")
             .await
             .map_err(query_failed)?;
-        self.build_missing_indexes(client).await
+        self.build_missing_indexes(client, force).await
     }
 
     /// The body of [`Self::ensure_indexes`], under its lock: each missing
@@ -1456,11 +1532,26 @@ impl RagStore {
     async fn build_missing_indexes(
         &self,
         client: &tokio_postgres::Client,
+        force: bool,
     ) -> RagResult<IndexState> {
         let mut state = IndexState::Complete;
         let mut failures = Vec::new();
         for index in self.buildable_index_statements(client).await? {
-            let action = match self.index_action(client, &index).await? {
+            // Leftovers of a rebuild cut off part-way (this lock rules out
+            // one in progress): before the swap, the staged copy; after it,
+            // the retired old index. Either is only a cost now.
+            for temporary in [&index.staged.0, &index.retired.0] {
+                if let Err(e) = client
+                    .execute(
+                        &format!("DROP INDEX CONCURRENTLY IF EXISTS {temporary}"),
+                        &[],
+                    )
+                    .await
+                {
+                    failures.push(format!("{temporary}: {e}"));
+                }
+            }
+            let action = match self.index_action(client, &index, force).await? {
                 IndexAction::Present => continue,
                 IndexAction::Wait => {
                     state = IndexState::Waiting;
@@ -1471,33 +1562,27 @@ impl RagStore {
             let built = async {
                 match action {
                     IndexAction::Rebuild => {
-                        // The replacement first (a leftover of a failed
-                        // attempt dropped), then the swap: the outdated
-                        // index serves until the new one is ready.
-                        let temporary = format!("{}{REBUILD_SUFFIX}", index.qualified_name);
-                        client
-                            .execute(
-                                &format!("DROP INDEX CONCURRENTLY IF EXISTS {temporary}"),
-                                &[],
-                            )
-                            .await?;
+                        // The replacement built aside first, then the swap
+                        // -- both renames in one transaction, so the name
+                        // always names a valid index -- then the old one
+                        // dropped. Cut off anywhere, what is left is a
+                        // temporary index the next check drops.
                         client.execute(&index.rebuild_sql, &[]).await?;
                         client
-                            .execute(
-                                &format!(
-                                    "DROP INDEX CONCURRENTLY IF EXISTS {}",
-                                    index.qualified_name
-                                ),
-                                &[],
-                            )
+                            .batch_execute(&format!(
+                                "BEGIN; ALTER INDEX {} RENAME TO {}; \
+                                 ALTER INDEX {} RENAME TO {}; COMMIT",
+                                index.qualified_name, index.retired.1, index.staged.0, index.name
+                            ))
                             .await?;
                         client
                             .execute(
-                                &format!("ALTER INDEX {temporary} RENAME TO {}", index.name),
+                                &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.retired.0),
                                 &[],
                             )
                             .await?;
                     }
+                    IndexAction::Cleanup => {}
                     IndexAction::Build { replace } => {
                         if replace {
                             client
@@ -1577,17 +1662,22 @@ impl RagStore {
         let mut add = |name: String,
                        definition: String,
                        expect: Vec<Vec<String>>,
-                       keyword: bool,
+                       (keyword, auto_rebuild): (bool, bool),
                        ivfflat_lists: Option<u16>| {
+            let qualified_name = qualify(&name);
+            let hash = fnv1a(qualified_name.as_bytes());
+            let staged = format!("llama_rs_n_{hash:016x}");
+            let retired = format!("llama_rs_o_{hash:016x}");
             statements.push(IndexStatement {
                 sql: format!("CREATE INDEX {how} {name} {definition}"),
-                rebuild_sql: format!(
-                    "CREATE INDEX CONCURRENTLY {name}{REBUILD_SUFFIX} {definition}"
-                ),
-                qualified_name: qualify(&name),
+                rebuild_sql: format!("CREATE INDEX CONCURRENTLY {staged} {definition}"),
+                staged: (qualify(&staged), staged),
+                retired: (qualify(&retired), retired),
+                qualified_name,
                 keyword,
                 ivfflat_lists,
                 expect,
+                auto_rebuild,
                 name,
             });
         };
@@ -1620,7 +1710,8 @@ impl RagStore {
                 format!("{bare}_embedding_idx"),
                 format!("ON {table} USING {method} (embedding {ops_class}) {with_clause}"),
                 expect,
-                false,
+                // Configuration-dependent: reported, rebuilt by `reindex`.
+                (false, false),
                 lists,
             );
         }
@@ -1634,7 +1725,7 @@ impl RagStore {
             format!("{bare}_source_idx"),
             format!("ON {table} ((metadata->>'source') text_pattern_ops)"),
             vec![vec!["text_pattern_ops".to_string()]],
-            false,
+            (false, true),
             None,
         );
         if self.config.search_type() == super::SearchType::Hybrid {
@@ -1642,7 +1733,7 @@ impl RagStore {
                 format!("{bare}_content_tsv_idx"),
                 format!("ON {table} USING gin (content_tsv)"),
                 vec![vec!["USING gin (content_tsv)".to_string()]],
-                true,
+                (true, true),
                 None,
             );
         }
@@ -1660,6 +1751,7 @@ impl RagStore {
             iterative_scans: self.iterative_scans,
             keyword_column: Default::default(),
             source_locks: self.source_locks.clone(),
+            outdated_warned: Default::default(),
         }
     }
 
@@ -1727,32 +1819,36 @@ impl RagStore {
         // scan needs (the threshold is applied after it, see
         // `search_vector_inner`).
         let iterative = (filtered || limit > MAX_EF_SEARCH) && self.iterative_scans;
-        let (names, values): (Vec<&str>, Vec<String>) = match self.config.index_type() {
-            super::IndexType::Hnsw { .. } => {
-                let ef = if filtered && !iterative {
-                    MAX_EF_SEARCH
-                } else {
-                    limit.clamp(40, MAX_EF_SEARCH)
-                };
-                let mut settings = vec![("hnsw.ef_search", ef.to_string())];
-                if iterative {
-                    settings.push(("hnsw.iterative_scan", "strict_order".into()));
-                }
-                settings.into_iter().unzip()
-            }
-            super::IndexType::IvfFlat { lists } => {
-                // Unfiltered only (a filtered IVFFlat search runs exactly,
-                // see `search_vector_inner`; IVFFlat's only iterative mode
-                // is relaxed-order, whose rows a `LIMIT` would cut): the
-                // usual starting point, the square root of the lists.
-                let lists = usize::from(lists.max(1));
-                let probes = (lists as f64).sqrt().ceil() as usize;
-                vec![("ivfflat.probes", probes.max(1).to_string())]
-                    .into_iter()
-                    .unzip()
-            }
-            super::IndexType::None => return Ok(()),
+        // Both methods' candidate settings are stated whatever index is
+        // configured: the table's index may still be one built for another
+        // configuration (reported, until `kb-reindex`), and it must not
+        // fall back to pgvector's defaults (40 HNSW candidates, one IVFFlat
+        // list) meanwhile. IVFFlat's probes: the usual starting point, the
+        // square root of the lists (the configured ones, else 100). A
+        // filtered IVFFlat search runs exactly instead (see
+        // `search_vector_inner`; its only iterative mode is relaxed-order,
+        // whose rows a `LIMIT` would cut).
+        if matches!(self.config.index_type(), super::IndexType::None) {
+            return Ok(());
+        }
+        let ef = if filtered && !iterative {
+            MAX_EF_SEARCH
+        } else {
+            limit.clamp(40, MAX_EF_SEARCH)
         };
+        let lists = match self.config.index_type() {
+            super::IndexType::IvfFlat { lists } => usize::from(lists.max(1)),
+            _ => 100,
+        };
+        let probes = ((lists as f64).sqrt().ceil() as usize).max(1);
+        let mut settings = vec![
+            ("hnsw.ef_search", ef.to_string()),
+            ("ivfflat.probes", probes.to_string()),
+        ];
+        if iterative && matches!(self.config.index_type(), super::IndexType::Hnsw { .. }) {
+            settings.push(("hnsw.iterative_scan", "strict_order".into()));
+        }
+        let (names, values): (Vec<&str>, Vec<String>) = settings.into_iter().unzip();
         // All of them in one round trip.
         let calls: Vec<String> = (0..names.len())
             .map(|i| format!("set_config(${}, ${}, true)", 2 * i + 1, 2 * i + 2))
@@ -1983,20 +2079,18 @@ impl RagStore {
             // database.
             let mut held = Vec::new();
             let mut candidates: Vec<&String> = Vec::new();
+            let mut keys: Vec<String> = Vec::new();
             for source in batch {
-                let key = format!("llama-rs source: {table}: {origin}: {source}");
+                let key = source_lock_key(table, origin, source);
                 match self.source_locks.lock_for(&key).try_lock_owned() {
                     Ok(guard) => {
                         held.push(guard);
                         candidates.push(source);
+                        keys.push(key);
                     }
                     Err(_) => busy.push(source.clone()),
                 }
             }
-            let keys: Vec<String> = candidates
-                .iter()
-                .map(|source| format!("llama-rs source: {table}: {origin}: {source}"))
-                .collect();
             let outcome = async {
                 let mut client = self.client().await?;
                 let tx = client
@@ -2119,7 +2213,7 @@ impl RagStore {
         docs: Vec<NewDocument>,
     ) -> RagResult<(u64, Vec<i64>)> {
         let table = self.config.table_name();
-        let lock_key = format!("llama-rs source: {table}: {origin}: {source}");
+        let lock_key = source_lock_key(table, origin, source);
         // One deadline for the whole wait -- the in-process queue and the
         // database lock together -- so a request queued behind others never
         // waits more than REPLACE_LOCK_WAIT in all.
@@ -3056,6 +3150,7 @@ mod tests {
             iterative_scans: true,
             keyword_column: Default::default(),
             source_locks: Default::default(),
+            outdated_warned: Default::default(),
         };
         let statements = store.index_statements(true);
         assert_eq!(statements.len(), 3);

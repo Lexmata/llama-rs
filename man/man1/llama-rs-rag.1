@@ -151,6 +151,13 @@ Custom prompt template using {context} and {query} placeholders.
 Show citations. Default: true.
 .RE
 .TP
+.BR kb-reindex
+Rebuild a knowledge base's indexes that differ from the config file (after
+changing the distance metric, index type or index parameters). Each is built
+aside and swapped in; the old index serves until then. A server only
+reports such an index, so processes with different settings never rebuild
+it back and forth.
+.TP
 .BR kb-stats
 Show knowledge base statistics.
 .TP

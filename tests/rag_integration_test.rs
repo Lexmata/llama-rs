@@ -2713,10 +2713,13 @@ async fn prune_keeps_unreachable_directories() {
     drop_table_direct(table).await;
 }
 
-/// An index built for another configuration (a changed distance metric)
-/// is rebuilt as configured, under its own name.
+/// A vector index built for another configuration (a changed distance
+/// metric) is only reported by `ensure_indexes` -- two processes with
+/// different settings never rebuild it back and forth -- and rebuilt by
+/// `reindex`, aside and swapped in; a temporary index a cut-off rebuild
+/// left behind is dropped by the next check.
 #[tokio::test]
-async fn reconfigured_vector_index_is_rebuilt() {
+async fn reconfigured_vector_index_is_rebuilt_on_request() {
     let table = "test_reconfigured_vector_index";
     drop_table_direct(table).await;
     let cosine = RagStore::connect(test_config_metric(table, DistanceMetric::Cosine))
@@ -2727,41 +2730,63 @@ async fn reconfigured_vector_index_is_rebuilt() {
     let l2 = RagStore::connect(test_config_metric(table, DistanceMetric::L2))
         .await
         .expect("connect");
-    l2.ensure_indexes().await.expect("rebuild");
     let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
         .await
         .expect("connect");
     tokio::spawn(async move {
         let _ = connection.await;
     });
-    let definition: String = admin
-        .query_one(
-            &format!("SELECT pg_get_indexdef('{table}_embedding_idx'::regclass)"),
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
-    assert!(!definition.contains("vector_cosine_ops"), "{definition}");
-    assert!(definition.contains("vector_l2_ops"), "{definition}");
-    // As configured now: a second check finds it current -- no endless
-    // rebuild (the same index, by oid).
+    let definition_sql = format!("SELECT pg_get_indexdef('{table}_embedding_idx'::regclass)");
     let oid_sql = format!("SELECT '{table}_embedding_idx'::regclass::oid");
     let before: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
+    l2.ensure_indexes().await.expect("ensure_indexes");
+    let after: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
+    assert_eq!(before, after, "ensure_indexes only reports it");
+
+    l2.reindex().await.expect("reindex");
+    let definition: String = admin.query_one(&definition_sql, &[]).await.unwrap().get(0);
+    assert!(definition.contains("vector_l2_ops"), "{definition}");
+    let rebuilt: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
     assert_eq!(
-        l2.ensure_indexes().await.expect("ensure_indexes"),
+        l2.reindex().await.expect("reindex"),
         llama_rs::rag::IndexState::Complete
     );
-    let after: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
-    assert_eq!(before, after, "not rebuilt again");
-    let leftovers: i64 = admin
+    let again: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
+    assert_eq!(rebuilt, again, "as configured now: not rebuilt again");
+    let temporaries: i64 = admin
         .query_one(
-            &format!("SELECT count(*) FROM pg_class WHERE relname = '{table}_embedding_idx_n'"),
+            "SELECT count(*) FROM pg_class WHERE relname LIKE 'llama\\_rs\\_%'",
             &[],
         )
         .await
         .unwrap()
         .get(0);
-    assert_eq!(leftovers, 0, "the temporary index was renamed into place");
+    assert_eq!(temporaries, 0, "the swap left no temporary index");
+
+    // A cut-off rebuild's leftover (the hashed staging name) is dropped.
+    let qualified = format!("{table}_embedding_idx");
+    let hash = qualified
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let leftover = format!("llama_rs_n_{hash:016x}");
+    admin
+        .execute(
+            &format!("CREATE INDEX {leftover} ON {table} ((metadata->>'x'))"),
+            &[],
+        )
+        .await
+        .unwrap();
+    l2.ensure_indexes().await.expect("ensure_indexes");
+    let present: bool = admin
+        .query_one(
+            &format!("SELECT to_regclass('{leftover}') IS NOT NULL"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!present, "the leftover was dropped");
     drop_table_direct(table).await;
 }

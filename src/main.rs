@@ -666,6 +666,21 @@ enum RagAction {
         citations: bool,
     },
 
+    /// Rebuild a knowledge base's indexes that differ from the config file
+    /// (after changing the distance metric, index type or index
+    /// parameters): built aside and swapped in, the old index serving
+    /// until then
+    #[command(name = "kb-reindex")]
+    KbReindex {
+        /// Knowledge base name
+        #[arg(short, long)]
+        name: String,
+
+        /// Path to TOML config file
+        #[arg(short, long)]
+        config: Option<String>,
+    },
+
     /// Show knowledge base statistics
     #[command(name = "kb-stats")]
     KbStats {
@@ -2751,6 +2766,18 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
                 println!("\n[Note: Pass this prompt to your LLM for generation]");
 
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+
+        RagAction::KbReindex { name, config } => {
+            rt.block_on(async {
+                // Read-only for a missing table: nothing to reindex.
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                };
+                let state = kb.reindex().await?;
+                println!("Knowledge base '{name}' indexes: {state:?}");
                 Ok::<_, Box<dyn std::error::Error>>(())
             })?;
         }

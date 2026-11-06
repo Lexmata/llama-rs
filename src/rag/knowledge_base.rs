@@ -498,6 +498,13 @@ impl KnowledgeBase {
         })
     }
 
+    /// Rebuild every index of this knowledge base's table that differs from
+    /// its configuration (see `RagStore::reindex`): what `kb-reindex` runs
+    /// after the distance metric, index type or parameters changed.
+    pub async fn reindex(&self) -> RagResult<super::store::IndexState> {
+        self.store.reindex().await
+    }
+
     /// Build any index missing on this knowledge base's table, if the
     /// table is one a store created (see `RagStore::ensure_indexes`): what
     /// a CLI ingest calls when done, as the server does after each ingest.
@@ -909,9 +916,13 @@ impl KnowledgeBase {
         // rest of the directory is still ingested.
         let (entries, unreadable) = entries;
         // Sources under a path the walk could not read are never pruned.
-        let unreadable_prefixes: Vec<String> = unreadable
+        let unreadable_prefixes: Vec<(String, String)> = unreadable
             .iter()
-            .map(|(path, _)| file_source_id(path))
+            .map(|(path, _)| {
+                let source = file_source_id(path);
+                let below = under(&source);
+                (source, below)
+            })
             .collect();
         for (path, error) in unreadable {
             result
@@ -953,7 +964,7 @@ impl KnowledgeBase {
                 .filter(|source| {
                     !unreadable_prefixes
                         .iter()
-                        .any(|bad| source == bad || source.starts_with(&under(bad)))
+                        .any(|(bad, below)| source == bad || source.starts_with(below.as_str()))
                 })
                 .collect();
             // A file is gone when its directory is still there and readable
@@ -961,13 +972,17 @@ impl KnowledgeBase {
             // share not mounted right now -- the two look alike) is never
             // taken as its files' deletion; `kb-delete --path` removes it.
             let gone = tokio::task::spawn_blocking(move || {
+                // Each directory checked once, however many candidates.
+                let mut readable: HashMap<PathBuf, bool> = HashMap::new();
                 candidates
                     .into_iter()
                     .filter(|source| {
                         let path = std::path::Path::new(source);
-                        let parent_readable = path
-                            .parent()
-                            .is_some_and(|dir| std::fs::read_dir(dir).is_ok());
+                        let parent_readable = path.parent().is_some_and(|dir| {
+                            *readable
+                                .entry(dir.to_path_buf())
+                                .or_insert_with(|| std::fs::read_dir(dir).is_ok())
+                        });
                         parent_readable && matches!(path.try_exists(), Ok(false))
                     })
                     .collect::<Vec<_>>()
