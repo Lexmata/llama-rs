@@ -716,10 +716,7 @@ impl KnowledgeBase {
 
         // Build prompt
         let prompt = if let Some(template) = &config.prompt_template {
-            template
-                .replace("{context}", &context)
-                .replace("{query}", query)
-                .replace("{question}", query)
+            fill_template(template, &context, query)
         } else {
             self.default_prompt(&context, query)
         };
@@ -759,13 +756,37 @@ impl KnowledgeBase {
         Ok(())
     }
 
-    /// Delete every chunk stored under `source` (whatever its origin): one
-    /// ingested file -- by the source `kb-ingest` printed -- or document.
+    /// Delete the chunks of one source, each under the lock a re-ingest
+    /// takes (so a removal and a concurrent re-ingest never interleave):
+    ///
+    /// - a path that exists is resolved as ingest stores it (its canonical
+    ///   path, see `file_source_id`) -- a directory meaning every file
+    ///   ingested from under it, as `kb-ingest` of a directory stored them;
+    /// - anything else is a source as stored: a document id, or a file
+    ///   path that no longer exists, from both origins.
+    ///
     /// Returns how many chunks were removed.
     pub async fn delete_source(&self, source: &str) -> RagResult<u64> {
-        self.store
-            .delete_with_filter(super::MetadataFilter::eq("source", source))
-            .await
+        let path = std::path::Path::new(source);
+        if path.is_dir() {
+            let mut prefix = file_source_id(path);
+            if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+                prefix.push(std::path::MAIN_SEPARATOR);
+            }
+            let mut removed = 0;
+            for file in self.store.sources_with_prefix(&prefix).await? {
+                removed += self.store.remove_source(&file, ORIGIN_FILE).await?;
+            }
+            return Ok(removed);
+        }
+        if path.exists() {
+            return self
+                .store
+                .remove_source(&file_source_id(path), ORIGIN_FILE)
+                .await;
+        }
+        Ok(self.store.remove_source(source, ORIGIN_FILE).await?
+            + self.store.remove_source(source, ORIGIN_DOCUMENT).await?)
     }
 
     /// Get statistics about the knowledge base
@@ -1326,6 +1347,39 @@ impl KnowledgeBaseBuilder {
 // Tests
 // =============================================================================
 
+/// `template` with its `{context}`, `{query}` and `{question}` placeholders
+/// filled in one pass over the template: text inserted for one placeholder
+/// is never scanned for another, so a retrieved chunk that happens to hold
+/// `{query}` (code, or a planted document) is passed through as written,
+/// not rewritten with the user's query.
+fn fill_template(template: &str, context: &str, query: &str) -> String {
+    let mut out = String::with_capacity(template.len() + context.len() + query.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let tail = &rest[open..];
+        let filled = [
+            ("{context}", context),
+            ("{query}", query),
+            ("{question}", query),
+        ]
+        .into_iter()
+        .find(|(placeholder, _)| tail.starts_with(placeholder));
+        match filled {
+            Some((placeholder, value)) => {
+                out.push_str(value);
+                rest = &tail[placeholder.len()..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The `origin` of chunks ingested from a file (`DataSource::File` /
 /// `Directory`): with the source, what a re-ingest replaces.
 use super::store::ORIGIN_FILE;
@@ -1431,6 +1485,21 @@ fn passes_min_score(search_type: SearchType, score: Option<f32>, min_score: f32)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Placeholders are filled in one pass: a chunk holding `{query}` is
+    /// passed through, never rewritten with the user's query.
+    #[test]
+    fn templates_fill_placeholders_once() {
+        assert_eq!(
+            fill_template(
+                "C: {context} Q: {query} / {question} {other}",
+                "x {query} y",
+                "why"
+            ),
+            "C: x {query} y Q: why / why {other}"
+        );
+        assert_eq!(fill_template("{", "c", "q"), "{");
+    }
 
     /// A retrieval request is checked before any work: a query, a bounded
     /// result count, and a search type the store is configured for.

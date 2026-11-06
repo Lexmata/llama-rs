@@ -52,7 +52,9 @@ pub enum MetadataFilter {
     },
 
     /// Greater than a number: only rows whose value is a JSON number
-    /// (others never match); a non-numeric `value` is refused.
+    /// (others never match). `value` is a JSON number or a string holding
+    /// a decimal literal (compared exactly as written, beyond f64
+    /// precision); anything else is refused.
     Gt {
         field: String,
         value: serde_json::Value,
@@ -347,11 +349,14 @@ impl MetadataFilter {
             Self::Contains { field, value } => {
                 let pattern = bind(format!("%{}%", escape_like(value)));
                 let json = field_json(field)?;
+                // The `CASE` guarantees `jsonb_array_elements` only ever
+                // sees an array (`AND` does not fix evaluation order, and on
+                // a scalar or object it raises an error).
                 format!(
-                    "({} OR (jsonb_typeof({json}) = 'array' AND EXISTS (\
+                    "({} OR CASE WHEN jsonb_typeof({json}) = 'array' THEN EXISTS (\
                      SELECT 1 FROM jsonb_array_elements({json}) element \
                      WHERE jsonb_typeof(element) = 'string' \
-                     AND element #>> '{{}}' ILIKE {pattern} {LIKE_ESCAPE})))",
+                     AND element #>> '{{}}' ILIKE {pattern} {LIKE_ESCAPE}) ELSE FALSE END)",
                     string_like(field, "ILIKE", &pattern)?
                 )
             }
@@ -689,18 +694,49 @@ fn numeric_comparison(
     value: &serde_json::Value,
     bind: &mut impl FnMut(String) -> String,
 ) -> RagResult<String> {
-    if !value.is_number() {
-        return Err(RagError::Unsupported(format!(
-            "a numeric comparison on '{field}' needs a number, not {value}"
-        )));
-    }
+    // A JSON number, or a string holding a plain decimal literal -- bound
+    // as that exact text, so a bound beyond f64 precision (a 23-digit id,
+    // `1e-400`) is compared as written, not as a rounded float.
+    let literal = match value {
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(text) if is_decimal_literal(text) => text.clone(),
+        _ => {
+            return Err(RagError::Unsupported(format!(
+                "a numeric comparison on '{field}' needs a number, not {value}"
+            )));
+        }
+    };
     let json = field_json(field)?;
     let text = field_text(field)?;
-    let param = bind(value.to_string());
+    let param = bind(literal);
     Ok(format!(
         "CASE WHEN jsonb_typeof({json}) = 'number' THEN ({text})::numeric {op} {param}::text::numeric \
          ELSE FALSE END"
     ))
+}
+
+/// Whether `text` is a plain decimal literal Postgres `numeric` reads
+/// exactly: an optional sign, digits with an optional fraction (or a bare
+/// fraction), an optional exponent. No `NaN` / `Infinity`, no spaces.
+fn is_decimal_literal(text: &str) -> bool {
+    let body = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match body.find(['e', 'E']) {
+        Some(at) => (&body[..at], Some(&body[at + 1..])),
+        None => (body, None),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (mantissa, None),
+    };
+    let digits = |part: &str| part.bytes().all(|b| b.is_ascii_digit());
+    let mantissa_ok = digits(whole)
+        && fraction.is_none_or(digits)
+        && !(whole.is_empty() && fraction.is_none_or(str::is_empty));
+    let exponent_ok = exponent.is_none_or(|e| {
+        let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+        !e.is_empty() && digits(e)
+    });
+    mantissa_ok && exponent_ok
 }
 
 /// The equality a filter-text `field=value` means. A number whose text
@@ -710,13 +746,21 @@ fn numeric_comparison(
 /// (`10.50` finds 10.5) -- numbers only, through the numeric comparisons,
 /// so `02134` never finds the different string "2134" -- or the exact text
 /// as written (`02134` finds "02134").
+///
+/// The numeric reading's bounds are the text as typed (see
+/// `numeric_comparison`), never the f64 it parsed to. `true` / `false`
+/// likewise mean the JSON boolean or the stored text "true" / "false".
 fn text_equality(field: &str, parsed: serde_json::Value, text: &str) -> MetadataFilter {
     match &parsed {
         serde_json::Value::Number(n) if n.to_string() != text => MetadataFilter::or(vec![
             MetadataFilter::and(vec![
-                MetadataFilter::gte(field, parsed.clone()),
-                MetadataFilter::lte(field, parsed.clone()),
+                MetadataFilter::gte(field, text),
+                MetadataFilter::lte(field, text),
             ]),
+            MetadataFilter::eq(field, text),
+        ]),
+        serde_json::Value::Bool(_) => MetadataFilter::or(vec![
+            MetadataFilter::eq(field, parsed.clone()),
             MetadataFilter::eq(field, text),
         ]),
         _ => MetadataFilter::eq(field, parsed),
@@ -860,6 +904,9 @@ pub struct RagStore {
     /// semantic table is never altered), so a refused hybrid request costs
     /// no lookup after the first.
     keyword_column: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// The in-process queue per source for replacements (see
+    /// [`Self::locked_replace`]), shared by every store on this pool.
+    source_locks: SourceLocks,
 }
 
 /// [`RagStore::keyword_column`]: the table has the keyword column.
@@ -871,8 +918,31 @@ const KEYWORD_ABSENT: u8 = 2;
 /// [`RagStore::replace_source`]); must match the knowledge base's.
 pub(super) const ORIGIN_FILE: &str = "file";
 
-/// How long a replacement of one source waits for another replacement of
-/// it to finish before giving up.
+/// One in-process lock per source key, created on first use and dropped
+/// once nobody holds or waits for it (so the map holds only sources in
+/// flight). Cloning shares the map.
+#[derive(Clone, Default)]
+struct SourceLocks(
+    #[allow(clippy::type_complexity)] // key -> its lock: one map, used in one place
+    std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+    >,
+);
+
+impl SourceLocks {
+    /// The lock for `key`, after dropping the map's entries nobody uses.
+    fn lock_for(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = match self.0.lock() {
+            Ok(map) => map,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        map.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        std::sync::Arc::clone(map.entry(key.to_string()).or_default())
+    }
+}
+
+/// How long a replacement of one source waits for another process's
+/// replacement of it to finish before giving up.
 const REPLACE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// pgvector's largest `hnsw.ef_search`.
@@ -960,6 +1030,7 @@ impl RagStore {
             pg,
             iterative_scans: has_iterative_scans(&version),
             keyword_column: Default::default(),
+            source_locks: Default::default(),
         })
     }
 
@@ -1382,6 +1453,7 @@ impl RagStore {
             pg: std::sync::Arc::clone(&self.pg),
             iterative_scans: self.iterative_scans,
             keyword_column: Default::default(),
+            source_locks: self.source_locks.clone(),
         }
     }
 
@@ -1651,13 +1723,59 @@ impl RagStore {
         docs: Vec<NewDocument>,
     ) -> RagResult<Vec<i64>> {
         self.check_dimensions(&docs)?;
+        Ok(self.locked_replace(source, origin, docs).await?.1)
+    }
+
+    /// Remove every chunk of one source from one `origin` (a file's also
+    /// takes its origin-less rows, as [`Self::replace_source`]), under the
+    /// same lock as a replacement -- so a removal and a concurrent
+    /// re-ingest of the source never interleave. Returns how many chunks
+    /// were removed.
+    pub async fn remove_source(&self, source: &str, origin: &str) -> RagResult<u64> {
+        Ok(self.locked_replace(source, origin, Vec::new()).await?.0)
+    }
+
+    /// The sources stored under `prefix` (a directory's files), from the
+    /// file origin or none.
+    pub async fn sources_with_prefix(&self, prefix: &str) -> RagResult<Vec<String>> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!(
+                    "SELECT DISTINCT metadata->>'source' FROM {} \
+                     WHERE metadata->>'source' LIKE $1 {LIKE_ESCAPE} \
+                     AND (metadata->>'origin' = $2 OR NOT (metadata ? 'origin'))",
+                    self.config.table_name()
+                ),
+                &[&format!("{}%", escape_like(prefix)), &ORIGIN_FILE],
+            )
+            .await
+            .map_err(query_failed)?;
+        Ok(rows.iter().filter_map(|row| row.get(0)).collect())
+    }
+
+    /// Delete one source's rows of `origin` and insert `docs`, in the
+    /// transaction that holds the source's advisory lock: how many rows
+    /// were deleted, and the new ids.
+    ///
+    /// Waiting for the lock: replacements in this process queue on an
+    /// in-process lock per source, in arrival order (`tokio::sync::Mutex`
+    /// is fair), so none is starved and none holds a pooled connection
+    /// while it waits. Only the one at the head contends for the database
+    /// lock, against other processes (replicas, the CLI): it tries it, and
+    /// when another process holds it, ends its transaction, gives the
+    /// connection back and tries again shortly (backing off to 500 ms),
+    /// for up to [`REPLACE_LOCK_WAIT`].
+    async fn locked_replace(
+        &self,
+        source: &str,
+        origin: &str,
+        docs: Vec<NewDocument>,
+    ) -> RagResult<(u64, Vec<i64>)> {
         let table = self.config.table_name();
         let lock_key = format!("llama-rs source: {table}: {origin}: {source}");
-        // A waiter never holds a pooled connection: it tries the lock, and
-        // when another replacement holds it, ends its transaction, gives
-        // the connection back and tries again shortly (backing off to
-        // 500 ms) -- so replacements queued on one source cannot starve the
-        // pool of the connections retrievals and other ingests need.
+        let local = self.source_locks.lock_for(&lock_key);
+        let _queued = local.lock().await;
         let delete = if origin == ORIGIN_FILE {
             format!(
                 "DELETE FROM {table} WHERE metadata->>'source' = $1 \
@@ -1693,18 +1811,19 @@ impl RagStore {
                 .get(0);
             if locked {
                 // The work runs in the transaction that holds the lock.
-                tx.execute(&delete, &[&source, &origin])
+                let deleted = tx
+                    .execute(&delete, &[&source, &origin])
                     .await
                     .map_err(query_failed)?;
                 let ids = self.insert_in(&tx, docs.take().unwrap_or_default()).await?;
                 tx.commit().await.map_err(query_failed)?;
-                return Ok(ids);
+                return Ok((deleted, ids));
             }
             tx.rollback().await.map_err(query_failed)?;
             drop(client);
             if started.elapsed() > REPLACE_LOCK_WAIT {
                 return Err(RagError::QueryFailed(format!(
-                    "another ingest of source {source:?} held its lock for over {}s",
+                    "another process's ingest of source {source:?} held its lock for over {}s",
                     REPLACE_LOCK_WAIT.as_secs()
                 )));
             }
@@ -2419,6 +2538,36 @@ mod tests {
     }
 
     #[test]
+    fn decimal_literals_are_plain_numbers_only() {
+        for good in [
+            "3",
+            "-3",
+            "+0.5",
+            ".5",
+            "5.",
+            "1e3",
+            "1E-400",
+            "12345678901234567890123",
+        ] {
+            assert!(is_decimal_literal(good), "{good}");
+        }
+        for bad in [
+            "", ".", "e3", "1e", "1e+", "NaN", "Infinity", "1 2", "0x10", "--1",
+        ] {
+            assert!(!is_decimal_literal(bad), "{bad}");
+        }
+        let (_, params) = MetadataFilter::gte("id", "12345678901234567890123")
+            .to_sql(0)
+            .unwrap();
+        assert_eq!(params, ["12345678901234567890123"], "bound as written");
+        assert!(MetadataFilter::gt("id", "abc").to_sql(0).is_err());
+        assert!(matches!(
+            MetadataFilter::parse("published=true").unwrap(),
+            MetadataFilter::Or { .. }
+        ));
+    }
+
+    #[test]
     fn iterative_scans_need_pgvector_0_8() {
         assert!(has_iterative_scans("0.8.0"));
         assert!(has_iterative_scans("0.10.1"));
@@ -2519,6 +2668,7 @@ mod tests {
             pg: pg_config,
             iterative_scans: true,
             keyword_column: Default::default(),
+            source_locks: Default::default(),
         };
         let statements = store.index_statements(true);
         assert_eq!(statements.len(), 3);

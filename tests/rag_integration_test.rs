@@ -70,6 +70,11 @@ fn make_doc(content: &str, seed: u32, metadata: Option<serde_json::Value>) -> Ne
     }
 }
 
+/// Held by every test that changes a database-wide setting (`ALTER
+/// DATABASE ... SET`): two at once would race on the same settings row,
+/// and one would see the other's setting.
+static DATABASE_SETTINGS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Allow (`true`, the default) or steer away from (`false`) sequential
 /// scans for new connections to the test database.
 async fn set_database_seqscan(allowed: bool) {
@@ -1749,6 +1754,8 @@ async fn filters_see_ingested_metadata_literally() {
 /// its rows even when none is among the nearest candidates.
 #[tokio::test]
 async fn indexed_search_is_not_capped_by_the_candidate_list() {
+    // Database-wide settings: one such test at a time.
+    let _settings = DATABASE_SETTINGS.lock().await;
     let table = "test_hnsw_candidates";
     drop_table_direct(table).await;
     // On a table this small the planner prefers an exact sequential scan
@@ -1878,6 +1885,8 @@ async fn listing_values_quotes_the_key() {
 /// a plain literal): the key is an escape string either way.
 #[tokio::test]
 async fn filter_keys_stay_quoted_without_standard_strings() {
+    // Database-wide settings: one such test at a time.
+    let _settings = DATABASE_SETTINGS.lock().await;
     let table = "test_filter_nonstandard_strings";
     drop_table_direct(table).await;
     let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
@@ -1963,6 +1972,8 @@ async fn concurrent_reingests_leave_one_version() {
 /// lists hold still returns them all (the short result is rerun exactly).
 #[tokio::test]
 async fn unfiltered_ivfflat_search_returns_its_limit() {
+    // Database-wide settings: one such test at a time.
+    let _settings = DATABASE_SETTINGS.lock().await;
     let table = "test_ivfflat_large_limit";
     drop_table_direct(table).await;
     let mut config = test_config(table);
@@ -2023,6 +2034,8 @@ async fn a_file_is_one_source_whatever_its_path() {
 /// COMMITTED itself).
 #[tokio::test]
 async fn concurrent_reingests_under_repeatable_read_leave_one_version() {
+    // Database-wide settings: one such test at a time.
+    let _settings = DATABASE_SETTINGS.lock().await;
     let table = "test_concurrent_reingest_rr";
     drop_table_direct(table).await;
     let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
@@ -2171,8 +2184,123 @@ async fn file_reingest_replaces_originless_rows() {
         "{contents:?}"
     );
 
-    assert_eq!(kb.delete_source(&source).await.unwrap(), 2);
-    assert_eq!(store.count().await.unwrap(), 0);
+    // The existing file's path means the file's chunks; the client's
+    // document of the same name is another namespace and stays.
+    assert_eq!(kb.delete_source(&source).await.unwrap(), 1);
+    assert_eq!(store.count().await.unwrap(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
+    drop_table_direct(table).await;
+}
+
+/// `delete_source` resolves a path as ingest stored it: a directory means
+/// every file ingested from under it, a relative path its canonical file.
+#[tokio::test]
+async fn delete_source_resolves_paths_like_ingest() {
+    let table = "test_kb_delete_paths";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let dir = std::env::temp_dir().join(format!("llama-rs-del-{}", std::process::id()));
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(dir.join("a.md"), "alpha text").unwrap();
+    std::fs::write(sub.join("b.md"), "beta text").unwrap();
+    let other = std::env::temp_dir().join(format!("llama-rs-del-other-{}.md", std::process::id()));
+    std::fs::write(&other, "other text").unwrap();
+    kb.ingest(llama_rs::rag::DataSource::Directory {
+        path: dir.clone(),
+        pattern: None,
+        recursive: true,
+    })
+    .await
+    .unwrap();
+    kb.ingest(llama_rs::rag::DataSource::File {
+        path: other.clone(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(kb.stats().await.unwrap().document_count, 3);
+
+    let dotted = dir.join(".").join("sub").join("..").join("a.md");
+    assert_eq!(
+        kb.delete_source(&dotted.to_string_lossy()).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        kb.delete_source(&dir.to_string_lossy()).await.unwrap(),
+        1,
+        "sub/b.md"
+    );
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        1,
+        "the other file stays"
+    );
+
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::remove_file(&other).unwrap();
+    drop_table_direct(table).await;
+}
+
+/// Filter text compares numbers exactly as written (beyond f64), and
+/// `true` finds a stored string "true" too; `stringContains` on a key that
+/// holds objects for some rows and arrays for others never errors.
+#[tokio::test]
+async fn filter_text_numbers_and_booleans_match_as_written() {
+    let table = "test_filter_text_exact";
+    drop_table_direct(table).await;
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store.create_table().await.expect("create_table");
+    // serde_json (no arbitrary precision) would round this to an f64, so the
+    // exact value is written with SQL below.
+    let big = json!(0);
+    for (seed, metadata) in [
+        (
+            1,
+            json!({"id": big, "published": "true", "mixed": {"k": "v"}}),
+        ),
+        (2, json!({"id": 1, "published": true, "mixed": ["finance"]})),
+        (3, json!({"id": 2, "published": false, "mixed": "plain"})),
+    ] {
+        store
+            .insert(make_doc(&format!("doc {seed}"), seed, Some(metadata)))
+            .await
+            .unwrap();
+    }
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    admin
+        .execute(
+            &format!(
+                "UPDATE {table} SET metadata = jsonb_set(metadata, '{{id}}', \
+                 '12345678901234567890123'::jsonb) WHERE content = 'doc 1'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let count = |filter: &str| {
+        let store = store.clone();
+        let filter = MetadataFilter::parse(filter).unwrap();
+        async move {
+            store
+                .search_with_filter(&make_embedding(1), Some(10), Some(filter))
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    assert_eq!(count("id=12345678901234567890123").await, 1, "beyond f64");
+    assert_eq!(count("published=true").await, 2, "boolean or its text");
+    assert_eq!(
+        count("mixed~fin").await,
+        1,
+        "a list member; objects never error"
+    );
     drop_table_direct(table).await;
 }
