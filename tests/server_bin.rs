@@ -10,7 +10,7 @@ fn help_lists_expected_flags() {
         .expect("failed to run llama-rs-server --help");
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--host", "--port", "--config", "<MODEL>"] {
+    for flag in ["--host", "--port", "--config", "[MODEL]", "--jev"] {
         assert!(help.contains(flag), "missing {flag} in --help:\n{help}");
     }
 }
@@ -33,7 +33,7 @@ fn missing_model_arg_is_an_error() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("<MODEL>"),
+        stderr.contains("<MODEL>") || stderr.contains("[MODEL]"),
         "expected usage error:\n{stderr}"
     );
 }

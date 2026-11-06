@@ -58,14 +58,7 @@ fn batched_prefill_branch_taken_for_streamed_moe_only() {
     );
 
     // --- Phase 2: single-token decode -> batched branch NOT taken ---
-    let next = {
-        let data = logits.as_f32().unwrap();
-        data.iter()
-            .enumerate()
-            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-            .unwrap()
-            .0 as u32
-    };
+    let next = llama_rs::sampling::argmax(logits.as_f32().unwrap()).unwrap() as u32;
     let _ = streamed.forward(&[next], &mut ctx).unwrap();
     let after_decode = BATCHED_PREFILL_LAYER_COUNT.load(Ordering::Relaxed);
     assert_eq!(

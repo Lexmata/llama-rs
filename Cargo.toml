@@ -76,7 +76,7 @@ server = [
     "dep:minijinja",
     "dep:minijinja-contrib",
 ]
-rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob"]
+rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob", "dep:futures"]
 rag-sqlite = ["dep:rusqlite", "dep:glob"]
 huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
 onnx = ["dep:prost"]
@@ -100,7 +100,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = tr
 clap = { version = "4.6", features = ["derive", "env"], optional = true }
 clap_mangen = { version = "0.3", optional = true }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["raw_value"] }
+indexmap = { version = "2", features = ["serde"] }
 unicode-normalization = "0.1"
 rand = "0.10"
 rand_distr = "0.6"

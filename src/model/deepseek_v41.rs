@@ -336,7 +336,7 @@ impl Model for DeepSeekV41Model {
         prompt: &[u32],
         ctx: &mut InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<ModelResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
         if !self.has_dspark() {
@@ -350,7 +350,7 @@ impl Model for DeepSeekV41Model {
             cache,
             backend.as_ref(),
             max_tokens,
-            eos_token,
+            eos_tokens,
             sampler,
         ))
     }
@@ -360,7 +360,8 @@ impl Model for DeepSeekV41Model {
     }
 
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        let mut ctx = InferenceContext::new(&self.config, backend);
+        // Attention state lives in v41_cache; the generic KV is never read.
+        let mut ctx = InferenceContext::new_no_kv(&self.config, backend);
         match self.create_cache() {
             Ok(cache) => ctx.v41_cache = Some(cache),
             // Unreachable for builder-validated models; degrade to a
@@ -4785,7 +4786,7 @@ impl DeepSeekV41Model {
                 *l += *x;
             }
             let row_t = Tensor::from_f32(&row, vec![vocab])?;
-            output_ids.push(argmax_logit(&row_t)?);
+            output_ids.push(argmax_logit(&row_t, 0)?);
             all_logits.push(row);
             markov_embs.push(emb);
             collapsed_all.push(collapsed);
@@ -4978,7 +4979,7 @@ impl DeepSeekV41Model {
         cache: &mut DeepSeekV41Cache,
         backend: &dyn Backend,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut Sampler,
     ) -> ModelResult<(Vec<u32>, DsparkStats)> {
         let draft = self.dspark_attached.as_ref().ok_or_else(|| {
@@ -5021,14 +5022,23 @@ impl DeepSeekV41Model {
         let mut stats = DsparkStats::default();
 
         while generated.len() < max_tokens {
-            if next == eos_token {
+            if eos_tokens.contains(&next) {
                 generated.push(next);
                 break;
             }
             let remaining = cache.max_seq_len.saturating_sub(cache.seq_len);
             if remaining == 0 {
-                // Context exhausted: stop cleanly with what exists rather
-                // than erroring mid-generation (mirrors `mtp_generate`).
+                // Context exhausted: stop cleanly rather than erroring
+                // mid-generation (mirrors `mtp_generate`). `next` was already
+                // sampled and needs no forward to emit, as plain decoding
+                // would emit it.
+                generated.push(next);
+                break;
+            }
+            if generated.len() + 1 >= max_tokens {
+                // Only `next` itself fits the budget: emit it without
+                // drafting, verifying or another forward.
+                generated.push(next);
                 break;
             }
             if remaining < block + 2 {
@@ -5088,17 +5098,25 @@ impl DeepSeekV41Model {
             generated.push(next);
             all_tokens.push(next);
             let mut accepted = 0;
+            let mut mismatch = None;
             while accepted < n_verify {
                 let verified = sampler.sample(&rows[accepted], &all_tokens);
                 if verified != block_ids[accepted + 1] {
+                    mismatch = Some(verified);
                     break;
                 }
                 stats.accepted += 1;
                 all_tokens.push(verified);
                 accepted += 1;
             }
-            // Bonus: the main sample at the first unverified position.
-            let bonus = sampler.sample(&rows[accepted], &all_tokens);
+            // Bonus: the main sample at the first unverified position. On a
+            // mismatch that sample was already drawn; drawing it again would
+            // count it twice (penalties) or draw the RNG twice, so a committed
+            // position is sampled exactly once, as in plain decoding.
+            let bonus = match mismatch {
+                Some(verified) => verified,
+                None => sampler.sample(&rows[accepted], &all_tokens),
+            };
             all_tokens.push(bonus);
             for i in 0..accepted {
                 if generated.len() >= max_tokens {
@@ -5106,16 +5124,15 @@ impl DeepSeekV41Model {
                 }
                 generated.push(block_ids[1 + i]);
             }
-            let mut emitted_bonus = false;
             if generated.len() < max_tokens {
                 generated.push(bonus);
-                emitted_bonus = true;
             }
-            if bonus == eos_token {
+            if eos_tokens.contains(&bonus) {
                 break;
             }
-            if !emitted_bonus {
-                // Max tokens reached: the cache state no longer matters.
+            if generated.len() >= max_tokens {
+                // Max tokens reached: the cache state no longer matters, so
+                // skip the commit forward and the next sample.
                 break;
             }
             // Commit the emitted mainstream `[next, d_1..d_k, bonus]`
@@ -6346,13 +6363,7 @@ mod tests {
             max_abs_diff < 1e-3,
             "fused vs CPU logits must agree within 1e-3, max diff {max_abs_diff}"
         );
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap()
-        };
+        let argmax = |v: &[f32]| crate::sampling::argmax(v).unwrap();
         assert_eq!(
             argmax(&fused_logits),
             argmax(&cpu_logits),
@@ -7612,14 +7623,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                6,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 6, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain, "DSpark must not change greedy output");
         assert!(stats.drafted > 0, "drafting happened");
@@ -7648,14 +7652,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                6,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 6, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain, "rejections must not change greedy output");
         assert!(stats.drafted > 0, "drafting happened");
@@ -7682,14 +7679,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                6,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 6, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain);
         assert_eq!(stats.drafted, 0);
@@ -7707,7 +7697,7 @@ mod tests {
         let backend = CpuBackend::new();
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
-        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, u32::MAX, &mut sampler) {
+        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, &[], &mut sampler) {
             Err(ModelError::ConfigError(msg)) => assert!(msg.contains("DSpark"), "got: {msg}"),
             other => panic!("expected ConfigError, got: {other:?}"),
         }
@@ -7727,7 +7717,7 @@ mod tests {
             .forward_with_cache(&[1], &mut cache, &backend)
             .unwrap();
         let mut sampler = greedy_sampler();
-        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, u32::MAX, &mut sampler) {
+        match model.dspark_generate(&[1, 2], &mut cache, &backend, 6, &[], &mut sampler) {
             Err(ModelError::ConfigError(msg)) => assert!(msg.contains("fresh"), "got: {msg}"),
             other => panic!("expected ConfigError, got: {other:?}"),
         }
@@ -7751,14 +7741,7 @@ mod tests {
         let mut cache = model.create_cache().unwrap();
         let mut sampler = greedy_sampler();
         let (tokens, _stats) = model
-            .dspark_generate(
-                &prompt,
-                &mut cache,
-                backend.as_ref(),
-                5,
-                u32::MAX,
-                &mut sampler,
-            )
+            .dspark_generate(&prompt, &mut cache, backend.as_ref(), 5, &[], &mut sampler)
             .unwrap();
         assert_eq!(tokens, plain);
     }

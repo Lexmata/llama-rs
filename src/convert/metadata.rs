@@ -605,6 +605,202 @@ mod tokenizer_tests {
         );
     }
 
+    /// A tokenizer with no BOS/EOS whose vocab holds plain `<s>`/`</s>`
+    /// pieces must not gain them on reload: export omits the id keys and
+    /// the pieces stay `Normal`, so the GGUF fallback (control-typed
+    /// markers only) does not pick them.
+    #[test]
+    fn missing_bos_eos_survive_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let mut src = Tokenizer::from_hf_json_str(json).unwrap();
+        src.special_tokens.bos_token_id = crate::tokenizer::NO_TOKEN;
+        src.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
+        let (_dir, path) = write_gguf_with(src.to_gguf_metadata());
+        let gguf = GgufFile::open(&path).unwrap();
+        let restored = Tokenizer::from_gguf(&gguf).unwrap();
+        assert_eq!(restored.special_tokens.bos(), None);
+        assert_eq!(restored.special_tokens.eos(), None);
+    }
+
+    /// A removed BOS/EOS stays removed through export even when `<s>`/`</s>`
+    /// are declared special (control-typed): only a legacy `"llama"` file
+    /// falls back to them, and export never writes that model name.
+    #[test]
+    fn removed_bos_eos_with_control_markers_survive_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": [
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ]
+        }"#;
+        let mut src = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(src.special_tokens.bos(), Some(1), "fixture names <s>");
+        src.special_tokens.bos_token_id = crate::tokenizer::NO_TOKEN;
+        src.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
+        let kv = src.to_gguf_metadata();
+        let (_dir, path) = write_gguf_with(kv);
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.bos(), None);
+        assert_eq!(restored.special_tokens.eos(), None);
+    }
+
+    /// A legacy LLaMA SentencePiece GGUF that omits the id keys still finds
+    /// its control-typed `<s>`/`</s>`.
+    #[test]
+    fn legacy_llama_gguf_without_id_keys_finds_its_markers() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": [
+                {"id": 1, "content": "<s>", "special": true},
+                {"id": 2, "content": "</s>", "special": true}
+            ]
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        let kv: Vec<_> = src
+            .to_gguf_metadata()
+            .into_iter()
+            .filter(|(k, _)| {
+                k != "tokenizer.ggml.bos_token_id" && k != "tokenizer.ggml.eos_token_id"
+            })
+            .map(|(k, v)| {
+                if k == "tokenizer.ggml.model" {
+                    (k, crate::gguf::MetadataValue::String("llama".to_string()))
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let (_dir, path) = write_gguf_with(kv);
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.bos(), Some(1));
+        assert_eq!(restored.special_tokens.eos(), Some(2));
+    }
+
+    /// A legacy `"llama"` file with neither id keys nor a token_type array
+    /// still finds `<s>`/`</s>` by content.
+    #[test]
+    fn legacy_llama_gguf_without_token_types_finds_its_markers() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1, "</s>": 2}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        let kv: Vec<_> = src
+            .to_gguf_metadata()
+            .into_iter()
+            .filter(|(k, _)| {
+                !matches!(
+                    k.as_str(),
+                    "tokenizer.ggml.bos_token_id"
+                        | "tokenizer.ggml.eos_token_id"
+                        | "tokenizer.ggml.token_type"
+                )
+            })
+            .map(|(k, v)| {
+                if k == "tokenizer.ggml.model" {
+                    (k, crate::gguf::MetadataValue::String("llama".to_string()))
+                } else {
+                    (k, v)
+                }
+            })
+            .collect();
+        let (_dir, path) = write_gguf_with(kv);
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.bos(), Some(1));
+        assert_eq!(restored.special_tokens.eos(), Some(2));
+    }
+
+    /// Export pins the BOS policy as `default_add_bos`: an explicit
+    /// SentencePiece BOS prepends, a fallback-only BOS does not, and a
+    /// template that starts with the BOS prepends even in a byte-level vocab.
+    #[test]
+    fn export_writes_the_tokenizers_bos_policy() {
+        let add_bos = |json: &str| {
+            let tok = Tokenizer::from_hf_json_str(json).unwrap();
+            let kv = tok.to_gguf_metadata();
+            let v = kv
+                .iter()
+                .find(|(k, _)| k == "tokenizer.ggml.add_bos_token")
+                .map(|(_, v)| matches!(v, crate::gguf::MetadataValue::Bool(true)))
+                .expect("add_bos_token written");
+            assert_eq!(v, tok.default_add_bos());
+            v
+        };
+        assert!(add_bos(
+            r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1}, "merges": []},
+            "added_tokens": [{"id": 1, "content": "<s>", "special": true}]
+        }"#
+        ));
+        assert!(!add_bos(
+            r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<s>": 1}, "merges": []},
+            "added_tokens": []
+        }"#
+        ));
+        assert!(add_bos(
+            r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<|begin_of_text|>": 1}, "merges": []},
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "added_tokens": [{"id": 1, "content": "<|begin_of_text|>", "special": true}],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}}],
+                "pair": []
+            }
+        }"#
+        ));
+    }
+
+    /// A WordPiece embedding tokenizer keeps its `[CLS] $A [SEP]` wrapping
+    /// through GGUF (as the cls/sep ids), so GGUF embeddings match.
+    #[test]
+    fn wordpiece_template_survives_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "WordPiece", "vocab": {"[CLS]": 0, "[SEP]": 1, "a": 2, "[UNK]": 3}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [
+                {"id": 0, "content": "[CLS]", "special": true},
+                {"id": 1, "content": "[SEP]", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        let want = src.encode_with_template("a").unwrap();
+        assert_eq!(want, vec![0, 2, 1]);
+        let (_dir, path) = write_gguf_with(src.to_gguf_metadata());
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert!(restored.has_post_processor_template());
+        assert_eq!(restored.encode_with_template("a").unwrap(), want);
+    }
+
+    /// A fallback (ordinary-piece) EOS still decodes as its text after a
+    /// GGUF round trip.
+    #[test]
+    fn plain_eos_decodes_as_text_after_a_gguf_round_trip() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "</s>": 1}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let src = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(src.decode(&[0, 1]).unwrap(), "a</s>");
+        let (_dir, path) = write_gguf_with(src.to_gguf_metadata());
+        let restored = Tokenizer::from_gguf(&GgufFile::open(&path).unwrap()).unwrap();
+        assert_eq!(restored.special_tokens.eos(), Some(1));
+        assert_eq!(restored.decode(&[0, 1]).unwrap(), "a</s>");
+    }
+
     /// Merge priority is carried by ARRAY ORDER, and the internal store is a
     /// HashMap keyed by pair, so the emitter has to sort. Assert the emitted
     /// sequence equals the source order directly.

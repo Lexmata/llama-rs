@@ -17,7 +17,7 @@
 //! println!("{}", response);
 //! ```
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
@@ -51,8 +51,44 @@ pub enum EngineError {
     #[error("Embedding error: {0}")]
     Embedding(#[from] crate::model::EmbeddingError),
 
+    /// The request's grammar cannot be served. A property of the request,
+    /// not an engine fault.
+    #[error("Grammar error: {0}")]
+    Grammar(GrammarError),
+
+    /// The prompt leaves no room in the context to generate.
+    #[error(
+        "the prompt is {prompt} tokens, which does not fit the {context}-token context with room to generate"
+    )]
+    PromptTooLong { prompt: usize, context: usize },
+
     #[error("Engine error: {0}")]
     Other(String),
+}
+
+/// The one prompt-fit rule (the engine, the OpenAI server and the cluster
+/// worker all apply it): a `prompt_len`-token prompt must leave room in a
+/// `context`-token window for at least one generated token, else
+/// [`EngineError::PromptTooLong`].
+pub fn check_prompt_fits(prompt_len: usize, context: usize) -> Result<(), EngineError> {
+    if prompt_len >= context {
+        return Err(EngineError::PromptTooLong {
+            prompt: prompt_len,
+            context,
+        });
+    }
+    Ok(())
+}
+
+/// Why a request's grammar cannot be served (see [`EngineError::Grammar`]).
+#[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
+pub enum GrammarError {
+    /// The grammar source does not parse.
+    #[error("invalid GBNF grammar: {0}")]
+    Invalid(String),
+    /// The grammar admits no next token.
+    #[error("the grammar admits no next token; generation cannot continue")]
+    DeadEnd,
 }
 
 /// Longest token span a single prefill forward processes. The fused CUDA
@@ -79,6 +115,89 @@ fn forward_prefill(
     ctx: &mut InferenceContext,
     chunk: usize,
 ) -> Result<crate::tensor::Tensor, EngineError> {
+    forward_prefill_cancellable(model, tokens, ctx, chunk, &|| false)?
+        .ok_or_else(|| EngineError::Other("prefill was cancelled".into()))
+}
+
+/// What one [`constrained_step`] produced.
+pub(crate) enum CoreStep {
+    /// The sampled token.
+    Token(u32),
+    /// `cancelled` was set before or during the forward.
+    Cancelled,
+    /// The grammar can take nothing more and its output is a full match.
+    GrammarComplete,
+}
+
+/// The core of one decode step, shared by [`Engine`]'s loop and the OpenAI
+/// server's (`ServerDecoder`): forward the input (the whole prompt on the
+/// first step, chunked and cancellable; the last token after), mask the
+/// logits in place with the grammar (reusing `mask`), and sample. The
+/// callers add only their own end-id, render and record rules, so a
+/// sampling or grammar rule cannot reach one loop and miss the other.
+/// A grammar that admits no token (short of a full match) is
+/// [`GrammarError::DeadEnd`].
+pub(crate) fn constrained_step(
+    model: &dyn Model,
+    ctx: &mut InferenceContext,
+    tokens: &[u32],
+    sampler: &mut Sampler,
+    grammar: Option<&crate::sampling::grammar::GrammarSampler>,
+    mask: &mut Vec<bool>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<CoreStep, EngineError> {
+    if cancelled() {
+        return Ok(CoreStep::Cancelled);
+    }
+    let input = if ctx.position == 0 {
+        tokens
+    } else {
+        &tokens[tokens.len() - 1..]
+    };
+    let mut logits = match forward_prefill_cancellable(model, input, ctx, PREFILL_CHUNK, cancelled)?
+    {
+        Some(logits) => logits,
+        None => return Ok(CoreStep::Cancelled),
+    };
+    // Mask in place: `apply_mask_into` reuses `mask`, and mutating the
+    // sampled tensor avoids a per-token copy and rebuild.
+    if let Some(gs) = grammar {
+        let data = logits
+            .as_f32_mut()
+            .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
+        if !gs.apply_mask_into(data, mask) {
+            if gs.exhausted_is_complete() {
+                return Ok(CoreStep::GrammarComplete);
+            }
+            return Err(EngineError::Grammar(GrammarError::DeadEnd));
+        }
+    }
+    Ok(CoreStep::Token(sampler.sample(&logits, tokens)))
+}
+
+/// Whether `tokens` already end in EOS, so there is nothing to generate --
+/// the one rule for the engine's decode loop and the server's decoder. A
+/// lone BOS is a sequence's start, not its end, even where the model's BOS
+/// and EOS are the same id (`<|endoftext|>`): an empty prompt that encodes
+/// to just BOS still generates.
+pub(crate) fn ends_in_eos(tokenizer: &Tokenizer, tokens: &[u32]) -> bool {
+    match tokens {
+        [only] if tokenizer.special_tokens.bos() == Some(*only) => false,
+        [.., last] => tokenizer.is_eos(*last),
+        [] => false,
+    }
+}
+
+/// [`forward_prefill`] that checks `cancelled` before each chunk and returns
+/// `Ok(None)` once it is set, so an abandoned long prefill ends at the next
+/// chunk boundary rather than running to completion.
+fn forward_prefill_cancellable(
+    model: &dyn Model,
+    tokens: &[u32],
+    ctx: &mut InferenceContext,
+    chunk: usize,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<crate::tensor::Tensor>, EngineError> {
     let chunk = if model.architecture() == Architecture::Qwen4Exp {
         chunk.max(1)
     } else {
@@ -86,9 +205,14 @@ fn forward_prefill(
     };
     let mut logits = None;
     for part in tokens.chunks(chunk) {
+        if cancelled() {
+            return Ok(None);
+        }
         logits = Some(model.forward(part, ctx)?);
     }
-    logits.ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
+    logits
+        .map(Some)
+        .ok_or_else(|| EngineError::Other("prefill requires at least one token".into()))
 }
 
 // ============================================================================
@@ -120,22 +244,32 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 ///   v_head_dim]` per layer. For a 78-layer model this runs to megabytes per
 ///   position, which is why DeepSeek-V2/V3 and GLM-5.x exhaust memory at large
 ///   contexts.
-/// - **Heterogeneous dense** (`KVCache::new_heterogeneous`) allocates only for
-///   layers owning their slot (`kv_source_layer[i] == i`); sharing layers index
-///   into another layer's tensors, so counting every layer over-counts.
-/// - **Uniform dense** (`KVCache::with_value_dim`, via `build_kv_cache`)
-///   allocates `[num_kv_heads, max_seq, key_length]` for K and
-///   `[num_kv_heads, max_seq, value_length]` for V (`value_length` falling
-///   back to `key_length` when unset). Note
-///   `key_length`, NOT `head_dim`: it is read independently from GGUF metadata
-///   (`{arch}.attention.key_length`) and the two differ on real models. Sizing
-///   on `head_dim` under-counts, which over-grants context and allocates a
-///   cache too large for memory — the exact failure this module prevents.
+/// - **Qwen4Exp** never allocates the generic cache; each attention layer owns
+///   a `Qwen4ExpCache` (K, V and the QSA indexer keys), priced by
+///   [`crate::model::qwen4exp::kv_bytes_per_position`] from the same geometry
+///   `Qwen4ExpCache::new` allocates.
+/// - **Dense** (uniform or heterogeneous) is priced by the per-slot plan the
+///   CPU allocator uses: K at `key_length` and V at `value_length` (not
+///   `head_dim`, which differs on real models), and no slot for recurrent
+///   layers (`recurrent`, from [`crate::model::recurrent_layer_mask`]), which
+///   keep their state outside the KV cache on both the CPU and CUDA paths.
+///   On the CPU (`use_gpu == false`) only layers owning their slot
+///   (`kv_source_layer[i] == i`) are counted
+///   ([`crate::model::kv_cache_bytes_per_position`]). With `use_gpu` every
+///   attention layer is counted
+///   ([`crate::model::kv_cache_bytes_per_position_unshared`]), because the
+///   CUDA engine does not share slots; on the other GPU backends, which do,
+///   that over-counts, the safe direction.
 ///
-/// f32 is exact here rather than merely conservative: `build_kv_cache`
-/// allocates `DType::F32` unconditionally and never consults `kv_cache_type`.
-/// The quantized cache types live on paths that do not route through
+/// f32 is exact for the dense CPU cache: `build_kv_cache` allocates
+/// `DType::F32` unconditionally and never consults `kv_cache_type`. The
+/// quantized cache types live on paths that do not route through
 /// `clamp_context_len_with`.
+///
+/// Known limits of the GPU budget (both pre-date this estimate): free VRAM is
+/// read before the weights upload, so the 25 % share is of a pool the weights
+/// then shrink; and Qwen4Exp QSA layers (and every layer on a fallback tier)
+/// keep their caches in host RAM while the budget is VRAM.
 ///
 /// One known omission: the DSA indexer's per-layer `[max_seq_len,
 /// index_head_dim]` buffer is not counted, absorbed by
@@ -146,45 +280,27 @@ pub const MIN_AUTO_CONTEXT_LEN: usize = 512;
 /// attention caches windowed slots that are cheaper than dense. V4 is therefore
 /// under-granted context rather than over-granted — the safe direction, but not
 /// exact. Making it exact means teaching this function the V4 cache shape.
-pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig) -> u64 {
+pub(crate) fn kv_bytes_per_position(cfg: &ModelConfig, recurrent: &[bool], use_gpu: bool) -> u64 {
     const F32: u64 = 4;
-    /// K and V of a heterogeneous layer, allocated at the same shape.
-    const KV: u64 = 2;
-
     if cfg.mla.is_active() {
         let per_layer =
             cfg.num_heads as u64 * (cfg.mla.qk_head_dim() + cfg.mla.v_head_dim) as u64 * F32;
         return per_layer * cfg.num_layers as u64;
     }
-
-    if let Some(layer_configs) = &cfg.attention_layer_configs {
-        // Mirror of `KVCache::new_heterogeneous` (`crate::model`), which indexes
-        // `kv_source_layer[i]` UNCHECKED for `i in 0..layer_configs.len()`. The
-        // two are only truly equivalent when
-        // `attention_layer_configs.len() == num_layers == kv_source_layer.len()`
-        // (the loader guarantees this); this estimate degrades gracefully via
-        // `.get()` where the allocator would panic, so a length mismatch surfaces
-        // there, not as a silently wrong budget here.
-        let owners = cfg
-            .kv_source_layer
-            .clone()
-            .unwrap_or_else(|| (0..cfg.num_layers).collect());
-        return layer_configs
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| owners.get(*i).copied() == Some(*i))
-            .map(|(_, c)| KV * c.num_kv_heads as u64 * c.head_dim as u64 * F32)
-            .sum();
+    if cfg.qwen4exp.is_some() {
+        // Qwen4Exp never allocates the generic KV cache: each attention layer
+        // owns a `Qwen4ExpCache` (K, V and QSA indexer keys).
+        return crate::model::qwen4exp::kv_bytes_per_position(cfg);
     }
-
-    // Uniform layers: K at `key_length`, V at `value_length` (an unset value
-    // width means V is as wide as K), as `build_kv_cache` allocates them.
-    let value_length = if cfg.value_length > 0 {
-        cfg.value_length
-    } else {
-        cfg.key_length
-    };
-    cfg.num_kv_heads as u64 * (cfg.key_length + value_length) as u64 * F32 * cfg.num_layers as u64
+    // Dense caches (uniform and heterogeneous) are sized by the same slot
+    // plan the CPU allocator uses. The CUDA engine allocates a K/V pair for
+    // every attention layer and does not share slots, so the GPU estimate
+    // prices shared layers too (an over-count on the other GPU backends,
+    // which share like the CPU: the safe direction).
+    if use_gpu {
+        return crate::model::kv_cache_bytes_per_position_unshared(cfg, recurrent);
+    }
+    crate::model::kv_cache_bytes_per_position(cfg, recurrent)
 }
 
 /// Resolve the context length to actually allocate for.
@@ -268,8 +384,20 @@ fn available_memory_for_kv(use_gpu: bool) -> u64 {
 /// `load_distributed` honours an explicit `max_context_len` but applies no
 /// memory-derived bound, because the shards' memory is not this node's to
 /// measure.
-fn clamp_context_len(cfg: &mut ModelConfig, requested: Option<usize>, use_gpu: bool) {
-    clamp_context_len_with(cfg, requested, available_memory_for_kv(use_gpu));
+fn clamp_context_len<S: crate::model::ModelSource>(
+    source: &mut S,
+    requested: Option<usize>,
+    use_gpu: bool,
+) -> Result<(), EngineError> {
+    let recurrent = crate::model::recurrent_layer_mask(&*source)?;
+    clamp_context_len_with(
+        source.config_mut(),
+        requested,
+        available_memory_for_kv(use_gpu),
+        &recurrent,
+        use_gpu,
+    );
+    Ok(())
 }
 
 /// [`clamp_context_len`] with the memory figure supplied.
@@ -277,9 +405,15 @@ fn clamp_context_len(cfg: &mut ModelConfig, requested: Option<usize>, use_gpu: b
 /// Split out so the write-back is testable: the bound is only useful if it
 /// actually lands in `cfg.max_seq_len`, and probing real host memory or a CUDA
 /// device inside a unit test is neither deterministic nor available on CI.
-fn clamp_context_len_with(cfg: &mut ModelConfig, requested: Option<usize>, available: u64) {
+fn clamp_context_len_with(
+    cfg: &mut ModelConfig,
+    requested: Option<usize>,
+    available: u64,
+    recurrent: &[bool],
+    use_gpu: bool,
+) {
     let model_max = cfg.max_seq_len;
-    let per_position = kv_bytes_per_position(cfg);
+    let per_position = kv_bytes_per_position(cfg, recurrent, use_gpu);
     let effective = effective_context_len(requested, model_max, per_position, available);
     if effective < model_max {
         tracing::info!(
@@ -793,6 +927,9 @@ impl StopReason {
 struct DecodePolicy<'a> {
     stop_token_ids: &'a [u32],
     on_token: &'a mut dyn FnMut(u32) -> bool,
+    /// Whether the consumer has gone away; checked before each step and
+    /// between prefill chunks, so an abandoned run stops promptly.
+    cancelled: &'a dyn Fn() -> bool,
 }
 
 // ============================================================================
@@ -822,12 +959,6 @@ pub struct Engine {
     /// silently drop the clamp that keeps shards from evicting a sequence
     /// that is still generating.
     cluster_max_sequences: Option<usize>,
-    /// Grammar-constrained generation needs the full token vocabulary as
-    /// strings. Building it walks the tokenizer once; it never changes for a
-    /// loaded engine, so it is built lazily on the first grammar request and
-    /// shared (cheap `Arc` clone) with every `GrammarSampler` after that. A
-    /// worker owns one engine, so this is per-worker, not per-request.
-    grammar_vocab: OnceLock<Arc<[String]>>,
 }
 
 /// A dismantled [`Engine`]: see [`Engine::into_parts`].
@@ -1279,7 +1410,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: Some(cluster.max_sequences),
-            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1306,13 +1436,9 @@ impl Engine {
     /// Shared by every GGUF-backed constructor so they cannot drift.
     fn gguf_tail(gguf: &GgufFile, tokenizer: &Tokenizer, config: &EngineConfig) -> GgufTail {
         let chat_template = ChatTemplate::detect(gguf);
-        // If the GGUF explicitly says add_bos_token, use that. Otherwise fall
-        // back to the tokenizer-family default: non-byte-level models add BOS
-        // when they define one, byte-level BPE models (Qwen, GPT-2, ...) do not.
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or_else(|| tokenizer.default_add_bos());
+        // The tokenizer's single BOS policy (it already reads the GGUF's
+        // `add_bos_token` key).
+        let add_bos = tokenizer.default_add_bos();
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
             top_k: config.top_k,
@@ -1509,7 +1635,7 @@ impl Engine {
         // This path builds a RESIDENT local CPU model whose MLA cache is sized
         // from `max_seq_len`, so it needs the same bound as the single-node
         // paths. `--gpu` is rejected above, hence `use_gpu: false`.
-        clamp_context_len(loader.config_mut(), config.max_context_len, false);
+        clamp_context_len(&mut loader, config.max_context_len, false)?;
         let model_config = loader.config().clone();
         for remote in &remotes {
             if remote.num_layers() as usize != model_config.num_layers {
@@ -1544,7 +1670,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1678,7 +1803,7 @@ impl Engine {
             config.streaming = Some(effective);
         }
         // Bound the context before the config is cloned; see clamp_context_len.
-        clamp_context_len(loader.config_mut(), config.max_context_len, config.use_gpu);
+        clamp_context_len(&mut loader, config.max_context_len, config.use_gpu)?;
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
         tracing::info!(
@@ -1764,7 +1889,6 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -1820,15 +1944,14 @@ impl Engine {
                 && let Ok(gen_cfg) = serde_json::from_str::<serde_json::Value>(&gen_str)
                 && let Some(eos) = gen_cfg.get("eos_token_id")
             {
-                let id = eos
-                    .as_u64()
-                    .or_else(|| eos.as_array()?.first()?.as_u64())
-                    .map(|v| v as u32);
-                if let Some(id) = id {
-                    tracing::info!("Generation EOS from generation_config.json: {id}");
-                    tokenizer.special_tokens.eos_token_id = id;
-                }
+                apply_generation_eos(&mut tokenizer, eos);
             }
+        }
+        if tokenizer.special_tokens.eos().is_none() {
+            tracing::warn!(
+                "the tokenizer and generation_config.json name no EOS token; generation \
+                 only stops at max_tokens or a stop pattern"
+            );
         }
 
         tracing::info!("Vocabulary size: {}", tokenizer.vocab_size);
@@ -1863,7 +1986,7 @@ impl Engine {
         }
 
         // Bound the context before the config is cloned; see clamp_context_len.
-        clamp_context_len(loader.config_mut(), config.max_context_len, config.use_gpu);
+        clamp_context_len(&mut loader, config.max_context_len, config.use_gpu)?;
 
         let expert_store = loader.expert_store();
         let model_config = loader.config().clone();
@@ -1952,7 +2075,9 @@ impl Engine {
         tracing::info!("Chat template: {:?}", chat_template);
 
         // For HF models, default to adding BOS
-        let add_bos = true;
+        // The tokenizer's own policy (stated `add_bos_token`, a BOS-leading
+        // template, the family default), as for GGUF.
+        let add_bos = tokenizer.default_add_bos();
 
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
@@ -1977,7 +2102,6 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -2050,7 +2174,9 @@ impl Engine {
         tracing::info!("Chat template: {:?}", chat_template);
 
         // For ONNX models, default to adding BOS
-        let add_bos = true;
+        // The tokenizer's own policy (stated `add_bos_token`, a BOS-leading
+        // template, the family default), as for GGUF.
+        let add_bos = tokenizer.default_add_bos();
 
         let sampler_config = SamplerConfig {
             temperature: config.temperature,
@@ -2075,7 +2201,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
-            grammar_vocab: OnceLock::new(),
         })
     }
 
@@ -2506,12 +2631,7 @@ impl Engine {
     /// Report an MTP run's counters and decode its tokens, shared by every
     /// backend so `--mtp --gpu` and `--mtp` on CPU cannot drift in what they
     /// print or how they trim.
-    fn finish_mtp(
-        &self,
-        generated: &[u32],
-        stats: crate::model::speculative::MtpStats,
-        eos: u32,
-    ) -> Result<String, EngineError> {
+    fn finish_mtp(&self, generated: &[u32], stats: crate::model::speculative::MtpStats) -> String {
         // eprintln, not tracing: this is requested output, not a log
         // record. The acceptance rate is the point of --mtp, so it must
         // appear whatever RUST_LOG says.
@@ -2531,24 +2651,42 @@ impl Engine {
             stats.draft_time.as_secs_f64() * 1000.0,
             stats.verify_time.as_secs_f64() * 1000.0,
         );
+        // The reply ends at the first end-of-generation id the run emitted.
         let end = generated
             .iter()
-            .position(|&t| t == eos)
+            .position(|&t| self.tokenizer.is_eos(t))
             .unwrap_or(generated.len());
-        // Also honor stop patterns, same as the plain path — otherwise a
-        // model emitting a stop pattern under --mtp leaks chat scaffolding
-        // that the plain path would have trimmed, breaking the
-        // "token-identical to the plain path by design" property.
-        let decoded = self.tokenizer.decode(&generated[..end])?;
-        let mut trimmed = decoded.as_str();
-        for pattern in self.chat_template.stop_patterns() {
-            if let Some(idx) = trimmed.find(pattern) {
-                trimmed = &trimmed[..idx];
-                break;
+        // Render exactly as the plain path does (`render_reply`: streaming
+        // decode + stop filter, an undecodable token ends the reply with a
+        // warning), so stop patterns cannot leak chat scaffolding and the
+        // "token-identical to the plain path by design" property holds for
+        // the printed text too; then the plain path's trim.
+        self.render_reply(&generated[..end]).trim().to_string()
+    }
+
+    /// Render generated `tokens` exactly as the plain decode loop does:
+    /// streaming byte-safe decoding through a [`StopFilter`], ending at a
+    /// stop pattern or at an undecodable token (warned), with leftover bytes
+    /// finished at the end. The `--mtp`/`--dspark` paths use it so they print
+    /// what plain decoding would.
+    fn render_reply(&self, tokens: &[u32]) -> String {
+        let patterns = self.chat_template.stop_patterns();
+        let mut render = ReplyRenderer::default();
+        let mut out = String::new();
+        for &token in tokens {
+            match render.push(&self.tokenizer, token, patterns, &mut out) {
+                Ok(false) => {}
+                Ok(true) => break,
+                Err(e) => {
+                    tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
+                    break;
+                }
             }
         }
-        // Match the plain path's trim (engine.rs returns output.trim()).
-        Ok(trimmed.trim().to_string())
+        if let Some(rest) = render.finish(patterns) {
+            out.push_str(&rest);
+        }
+        out
     }
 
     /// Report a DSpark run's counters and decode its tokens. Same shared-
@@ -2558,8 +2696,7 @@ impl Engine {
         &self,
         generated: &[u32],
         stats: crate::model::speculative::DsparkStats,
-        eos: u32,
-    ) -> Result<String, EngineError> {
+    ) -> String {
         // eprintln, not tracing: requested output, not a log record.
         eprintln!(
             "DSpark: drafted {} accepted {} ({:.0}% acceptance), \
@@ -2570,27 +2707,22 @@ impl Engine {
             stats.draft_time.as_secs_f64() * 1000.0,
             stats.verify_time.as_secs_f64() * 1000.0,
         );
+        // The reply ends at the first end-of-generation id the run emitted.
         let end = generated
             .iter()
-            .position(|&t| t == eos)
+            .position(|&t| self.tokenizer.is_eos(t))
             .unwrap_or(generated.len());
-        let decoded = self.tokenizer.decode(&generated[..end])?;
-        let mut trimmed = decoded.as_str();
-        for pattern in self.chat_template.stop_patterns() {
-            if let Some(idx) = trimmed.find(pattern) {
-                trimmed = &trimmed[..idx];
-                break;
-            }
-        }
-        Ok(trimmed.trim().to_string())
+        self.render_reply(&generated[..end]).trim().to_string()
     }
 
-    /// Generate text from a prompt.
+    /// Create an [`InferenceContext`] for this engine's model, honouring the
+    /// configured KV cache type.
     ///
-    /// The prompt is automatically wrapped with the detected chat template
-    /// unless it already contains chat formatting tokens.
-    ///
-    /// Create an InferenceContext respecting the configured KV cache type.
+    /// Always the model's own context, so model-specific state (recurrent,
+    /// MLA, V4/V4.1, Qwen4Exp, a device engine's or a shard cluster's no-KV
+    /// context) is never lost. No TurboQuant cache is attached: the
+    /// single-node forward never reads one (only distributed shards run
+    /// TurboQuant attention).
     pub fn create_inference_context(&self) -> InferenceContext {
         // Qwen4Exp owns its per-sequence attention state (`qwen4exp_state`)
         // and never reads `ctx.kv_cache`, so route it straight through the
@@ -3080,15 +3212,9 @@ impl Engine {
     /// Grammar masking needs every token's text; the tokenizer is immutable
     /// for a loaded engine, so this walks it at most once and hands out a
     /// cheap `Arc` clone thereafter.
-    fn grammar_vocab(&self) -> Arc<[String]> {
-        self.grammar_vocab
-            .get_or_init(|| {
-                (0..self.config.vocab_size as u32)
-                    .map(|id| self.tokenizer.get_token(id).unwrap_or("").to_string())
-                    .collect::<Vec<String>>()
-                    .into()
-            })
-            .clone()
+    fn grammar_vocab(&self) -> Arc<crate::sampling::grammar::GrammarVocab> {
+        // The tokenizer's own cached builder (shared with the server).
+        self.tokenizer.grammar_vocab(self.config.vocab_size)
     }
 
     /// One iteration of the token decode loop shared by [`Engine::generate`]
@@ -3111,43 +3237,37 @@ impl Engine {
         mask_scratch: &mut Vec<bool>,
         policy: DecodePolicy<'_>,
     ) -> Result<Option<StopReason>, EngineError> {
-        let eos = self.tokenizer.special_tokens.eos_token_id;
         // A prompt (or a previous step's token) that is already EOS has
         // nothing to generate.
-        if let Some(&last) = tokens.last()
-            && last == eos
-        {
+        if ends_in_eos(&self.tokenizer, tokens) {
             return Ok(Some(StopReason::EndOfSequence));
         }
 
-        let input_tokens = if ctx.position == 0 {
-            &tokens[..]
-        } else {
-            &tokens[tokens.len() - 1..]
+        let next_token = match constrained_step(
+            self.model.as_ref(),
+            ctx,
+            tokens,
+            sampler,
+            grammar.as_deref(),
+            mask_scratch,
+            policy.cancelled,
+        )? {
+            CoreStep::Token(t) => t,
+            CoreStep::Cancelled => return Ok(Some(StopReason::Callback)),
+            CoreStep::GrammarComplete => return Ok(Some(StopReason::GrammarComplete)),
         };
-        let mut logits = forward_prefill(self.model.as_ref(), input_tokens, ctx, PREFILL_CHUNK)?;
 
-        // Mask in place: `apply_mask_into` reuses `mask_scratch`, and mutating
-        // the sampled tensor avoids the per-token `to_vec` + rebuild the
-        // grammar path used to do.
-        if let Some(gs) = grammar.as_mut() {
-            let data = logits
-                .as_f32_mut()
-                .map_err(|e| EngineError::Other(format!("logits must be f32: {e}")))?;
-            gs.apply_mask_into(data, mask_scratch);
-        }
-        let next_token = sampler.sample(&logits, tokens);
-
-        if next_token == eos {
+        if self.tokenizer.is_eos(next_token) {
             return Ok(Some(StopReason::EndOfSequence));
         }
         if policy.stop_token_ids.contains(&next_token) {
             return Ok(Some(StopReason::StopToken(next_token)));
         }
-        if let Some(gs) = grammar.as_mut()
-            && let Ok(text) = self.tokenizer.decode(&[next_token])
-        {
-            gs.record_token(&text);
+        // The grammar records the token by id, through its bytes: a
+        // character split across tokens is recorded whole once it completes,
+        // exactly the text the mask checked.
+        if let Some(gs) = grammar.as_mut() {
+            gs.record_token_id(next_token);
         }
 
         if !(policy.on_token)(next_token) {
@@ -3163,6 +3283,11 @@ impl Engine {
         Ok(None)
     }
 
+    /// [`check_prompt_fits`] against this engine's context.
+    fn check_prompt_fits(&self, prompt_len: usize) -> Result<(), EngineError> {
+        check_prompt_fits(prompt_len, self.config.max_seq_len)
+    }
+
     /// Returns the generated text (not including the prompt).
     pub fn generate(&self, prompt: &str, max_tokens: usize) -> Result<String, EngineError> {
         let mut ctx = self.create_inference_context();
@@ -3171,6 +3296,9 @@ impl Engine {
         // Wrap prompt with chat template
         let formatted = self.chat_template.wrap_prompt(prompt);
         let mut tokens = self.tokenizer.encode(&formatted, self.add_bos)?;
+        // A prompt with no room to generate is an error, not an empty reply,
+        // on every path (the MTP/DSpark branches below included).
+        self.check_prompt_fits(tokens.len())?;
 
         // MTP speculative decoding: greedy-only, DeepSeek models with a
         // loaded MTP head. Token-identical to the plain path by design.
@@ -3187,15 +3315,19 @@ impl Engine {
         // decode" as an observable property — and that property is exactly
         // what this project's MTP tests assert. Greedy is the only setting
         // where there is no RNG draw order to diverge on, so it's the only
-        // setting where the identity is literally checkable.
+        // setting where the identity is literally checkable. Greedy does keep
+        // penalty counts, so the identity also needs every committed position
+        // sampled exactly once -- which `mtp_generate` and `dspark_generate`
+        // both guarantee (a rejected position's sample is the token they emit).
         if self.engine_config.use_mtp {
-            if self.sampler_config.temperature != 0.0 {
+            if !self.sampler_config.is_greedy() {
                 tracing::warn!(
-                    "--mtp requires greedy decoding (temperature 0); \
+                    "--mtp requires greedy decoding (temperature 0 or top-k 1, Mirostat off); \
                      running plain decode"
                 );
             } else {
-                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // Every end-of-generation id stops the draft loop itself.
+                let eos = self.tokenizer.eos_ids();
                 // One hook for both backends (`Model::mtp_generate`): the CPU
                 // DeepSeek model drives `CpuMtpDriver`, the fused CUDA path
                 // drives `DeepSeekGpuInference` through
@@ -3206,11 +3338,11 @@ impl Engine {
                 // error.
                 match self
                     .model
-                    .mtp_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                    .mtp_generate(&tokens, &mut ctx, max_tokens, &eos, &mut sampler)
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
-                        return self.finish_mtp(&generated, stats, eos);
+                        return Ok(self.finish_mtp(&generated, stats));
                     }
                     None => tracing::warn!(
                         "--mtp needs a DeepSeek/GLM-5.2 model with a loaded MTP \
@@ -3228,20 +3360,21 @@ impl Engine {
         // model/backend pair cannot draft" and is a fall-back, not an
         // error.
         if self.engine_config.use_dspark {
-            if self.sampler_config.temperature != 0.0 {
+            if !self.sampler_config.is_greedy() {
                 tracing::warn!(
-                    "--dspark requires greedy decoding (temperature 0); \
+                    "--dspark requires greedy decoding (temperature 0 or top-k 1, Mirostat off); \
                      running plain decode"
                 );
             } else {
-                let eos = self.tokenizer.special_tokens.eos_token_id;
+                // Every end-of-generation id stops the draft loop itself.
+                let eos = self.tokenizer.eos_ids();
                 match self
                     .model
-                    .dspark_generate(&tokens, &mut ctx, max_tokens, eos, &mut sampler)
+                    .dspark_generate(&tokens, &mut ctx, max_tokens, &eos, &mut sampler)
                 {
                     Some(run) => {
                         let (generated, stats) = run.map_err(EngineError::Model)?;
-                        return self.finish_dspark(&generated, stats, eos);
+                        return Ok(self.finish_dspark(&generated, stats));
                     }
                     None => tracing::warn!(
                         "--dspark needs a DeepSeek-V4.1 model with attached DSpark \
@@ -3253,9 +3386,17 @@ impl Engine {
 
         let mut output = String::new();
         let stop_patterns = self.chat_template.stop_patterns();
-        let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
         let mut mask_scratch: Vec<bool> = Vec::new();
+        // A token that cannot be decoded ends generation (its text is lost, so
+        // a stop pattern spanning it could not be detected); the text the
+        // filter had released before it is returned, as a stream yields it.
+        let mut decode_error = None;
+        // The streams' renderer: same stop, hold-back and end-of-text rules.
+        let mut render = ReplyRenderer::default();
 
+        // Never decode past the context (the reply ends there); the prompt
+        // was checked to fit right after encoding.
+        let max_tokens = max_tokens.min(self.config.max_seq_len - tokens.len());
         for _ in 0..max_tokens {
             let step = self.decode_step(
                 &mut ctx,
@@ -3265,46 +3406,32 @@ impl Engine {
                 &mut mask_scratch,
                 DecodePolicy {
                     stop_token_ids: &[],
-                    on_token: &mut |next_token| {
-                        // Decode token
-                        if let Ok(text) = self.tokenizer.decode(&[next_token]) {
-                            // Stop patterns. Prior iterations guarantee `output`
-                            // holds no full pattern, so any new match must end in
-                            // `text`: scanning the last `max_stop_len - 1` bytes
-                            // of the old output plus the new text covers every
-                            // possible match.
-                            let prev_len = output.len();
-                            output.push_str(&text);
-                            let mut window_start =
-                                prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                            // The byte-offset subtraction may land inside a
-                            // multi-byte UTF-8 char; back up to a char boundary
-                            // before slicing.
-                            while !output.is_char_boundary(window_start) {
-                                window_start -= 1;
-                            }
-                            let window = &output[window_start..];
-                            let mut stop_idx = None;
-                            for pattern in stop_patterns {
-                                if let Some(idx) = window.find(pattern) {
-                                    stop_idx = Some(window_start + idx);
-                                    break;
-                                }
-                            }
-
-                            if let Some(idx) = stop_idx {
-                                // Keep only the text before the stop pattern.
-                                output.truncate(idx);
-                                return false;
-                            }
+                    cancelled: &|| false,
+                    on_token: &mut |next_token| match render.push(
+                        &self.tokenizer,
+                        next_token,
+                        stop_patterns,
+                        &mut output,
+                    ) {
+                        Ok(stopped) => !stopped,
+                        Err(e) => {
+                            decode_error = Some(e);
+                            false
                         }
-                        true
                     },
                 },
             )?;
             if step.is_some() {
                 break;
             }
+        }
+        if let Some(e) = decode_error {
+            // As a stream would have yielded the text before the error, keep
+            // what was generated and say why it stopped.
+            tracing::warn!("generation stopped at a token that cannot be decoded: {e}");
+        }
+        if let Some(rest) = render.finish(stop_patterns) {
+            output.push_str(&rest);
         }
 
         Ok(output.trim().to_string())
@@ -3329,33 +3456,60 @@ impl Engine {
         &self,
         tokens: &[u32],
         sampling: SamplingParams,
+        on_token: impl FnMut(u32) -> bool,
+    ) -> Result<StopReason, EngineError> {
+        self.generate_ids_cancellable(tokens, sampling, on_token, &|| false)
+    }
+
+    /// [`Self::generate_ids`] that also stops (with
+    /// [`StopReason::Callback`]) once `cancelled` returns true, checked
+    /// before each decode step and between prefill chunks, so a consumer
+    /// that went away ends the run promptly even mid-prefill, not only at
+    /// the next emitted token.
+    pub fn generate_ids_cancellable(
+        &self,
+        tokens: &[u32],
+        sampling: SamplingParams,
         mut on_token: impl FnMut(u32) -> bool,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<StopReason, EngineError> {
         if tokens.is_empty() {
             return Err(EngineError::Other(
                 "generate_ids requires at least one prompt token".into(),
             ));
         }
+        // A prompt with no room is refused before any setup (a grammar's
+        // first use decodes the whole vocabulary).
+        self.check_prompt_fits(tokens.len())?;
 
         let mut ctx = self.create_inference_context();
         let mut sampler = Sampler::new(sampling.sampler_config(), self.config.vocab_size);
-        let mut grammar = match sampling.grammar.as_deref() {
+        let grammar = match sampling.grammar.as_deref() {
             // The reserved marker selects the same `Grammar::Json` sampler the
             // direct OpenAI handler builds for a tools request, so a routed
             // tools request samples under exactly the direct path's grammar.
             Some(JSON_GRAMMAR_SENTINEL) => Some(crate::sampling::grammar::GrammarSampler::json(
-                self.grammar_vocab(),
+                &self.grammar_vocab(),
             )),
             Some(src) => {
                 let gram = crate::sampling::grammar::GbnfGrammar::parse(src)
-                    .map_err(|e| EngineError::Other(format!("invalid GBNF grammar: {e}")))?;
-                Some(crate::sampling::grammar::GrammarSampler::new(
+                    .map_err(|e| EngineError::Grammar(GrammarError::Invalid(e.to_string())))?;
+                Some(crate::sampling::grammar::GrammarSampler::from_vocab(
                     crate::sampling::grammar::Grammar::Gbnf(gram),
-                    self.grammar_vocab(),
+                    &self.grammar_vocab(),
                 ))
             }
             None => None,
         };
+        // A complete match may stop on any end-of-generation id, the
+        // request's stop ids (a routed turn's end-of-turn ids) included.
+        let end_ids: Vec<u32> = self
+            .tokenizer
+            .eos_ids()
+            .into_iter()
+            .chain(sampling.stop_token_ids.iter().copied())
+            .collect();
+        let mut grammar = grammar.map(|g| g.with_end_ids(end_ids));
 
         let mut all_tokens: Vec<u32> = tokens.to_vec();
 
@@ -3364,7 +3518,13 @@ impl Engine {
         // loop did -- including reporting `MaxTokens` for a zero-token budget.
         let mut mask_scratch: Vec<bool> = Vec::new();
         let mut reason = StopReason::MaxTokens;
-        for _ in 0..sampling.max_tokens {
+        // Never decode past the context: a routed request whose prompt
+        // nearly fills it ends with `MaxTokens` ("length"), exactly as the
+        // direct handler does, instead of a forward error.
+        let budget = sampling
+            .max_tokens
+            .min(self.config.max_seq_len - all_tokens.len());
+        for _ in 0..budget {
             if let Some(stop) = self.decode_step(
                 &mut ctx,
                 &mut sampler,
@@ -3374,6 +3534,7 @@ impl Engine {
                 DecodePolicy {
                     stop_token_ids: &sampling.stop_token_ids,
                     on_token: &mut on_token,
+                    cancelled,
                 },
             )? {
                 reason = stop;
@@ -3394,18 +3555,400 @@ impl Engine {
 
     /// Extract embeddings from text using the model.
     pub fn embed(&self, text: &str) -> Result<Vec<f32>, EngineError> {
+        self.embed_with(&self.embedding_config()?, text)
+    }
+
+    /// [`Self::embed`] for several texts, in order, through one inference
+    /// context (reset between texts) -- not a fresh context, and KV cache,
+    /// per text.
+    pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.embed_batch_with(&self.embedding_config()?, texts)
+    }
+
+    /// [`Self::embed`] with an explicit configuration (see
+    /// [`Self::embedding_config`]).
+    pub fn embed_with(
+        &self,
+        config: &EmbeddingConfig,
+        text: &str,
+    ) -> Result<Vec<f32>, EngineError> {
         let mut ctx = self.create_inference_context();
-        let embed_config = EmbeddingConfig::default();
-        let extractor = EmbeddingExtractor::new(embed_config, &self.config);
-        let embedding =
-            extractor.embed_text(self.model.as_ref(), &self.tokenizer, &mut ctx, text)?;
-        Ok(embedding)
+        let extractor = EmbeddingExtractor::new(config.clone(), &self.config);
+        Ok(extractor.embed_text(self.model.as_ref(), &self.tokenizer, &mut ctx, text)?)
+    }
+
+    /// [`Self::embed_batch`] with an explicit configuration.
+    pub fn embed_batch_with(
+        &self,
+        config: &EmbeddingConfig,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let mut ctx = self.create_inference_context();
+        self.embed_batch_in(config, &mut ctx, texts)
+    }
+
+    /// [`Self::embed_batch_with`] through a caller's context (from
+    /// [`Self::create_inference_context`], reset before each text): a
+    /// caller embedding batch after batch keeps one context, and its KV
+    /// cache, instead of allocating one per batch.
+    pub fn embed_batch_in(
+        &self,
+        config: &EmbeddingConfig,
+        ctx: &mut InferenceContext,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let extractor = EmbeddingExtractor::new(config.clone(), &self.config);
+        Ok(extractor.embed_batch(self.model.as_ref(), &self.tokenizer, ctx, texts)?)
+    }
+
+    /// How this model's embeddings are made: its own pooling (see
+    /// [`EmbeddingConfig::for_model`]), the same for every embedding path.
+    pub fn embedding_config(&self) -> Result<EmbeddingConfig, EngineError> {
+        Ok(EmbeddingConfig::for_model(&self.config)?)
     }
 }
 
 // ============================================================================
 // Streaming generation
 // ============================================================================
+
+/// Length of the longest stop pattern (`0` when there is none).
+fn max_stop_len(patterns: &[&str]) -> usize {
+    patterns.iter().map(|p| p.len()).max().unwrap_or(0)
+}
+
+/// Earliest start of a full stop pattern in `text` that could involve the
+/// text appended after `prev_len` (earlier text was already checked), given
+/// the patterns' maximum length.
+fn earliest_stop_within(
+    text: &str,
+    prev_len: usize,
+    patterns: &[&str],
+    max_len: usize,
+) -> Option<usize> {
+    if max_len == 0 {
+        return None;
+    }
+    let mut start = prev_len.saturating_sub(max_len - 1);
+    while !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let window = &text[start..];
+    patterns
+        .iter()
+        // An empty pattern would match everywhere; it is not a stop pattern.
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| window.find(*p))
+        .min()
+        .map(|i| start + i)
+}
+
+/// How much of `text` can be emitted without risk: everything except the
+/// longest suffix that is a proper prefix of some stop pattern (it may yet
+/// complete into one and must then be withheld).
+fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
+    let hold = (1..max_len.min(text.len() + 1))
+        .rev()
+        .find(|&k| {
+            let start = text.len() - k;
+            text.is_char_boundary(start)
+                && patterns
+                    .iter()
+                    .any(|p| p.len() > k && p.as_bytes().starts_with(&text.as_bytes()[start..]))
+        })
+        .unwrap_or(0);
+    text.len() - hold
+}
+
+/// Streams a reply as the non-streaming path returns it, `trim()`med:
+/// leading whitespace is dropped until the first non-whitespace text, and
+/// trailing whitespace is held back until more text follows (so the reply's
+/// final whitespace is never sent). Shared by the direct streaming handler
+/// and the cluster gateway.
+#[cfg(feature = "server")]
+#[derive(Default)]
+pub(crate) struct ReplyTrim {
+    started: bool,
+    held: String,
+}
+
+#[cfg(feature = "server")]
+impl ReplyTrim {
+    /// The part of `text` that can go out now (possibly empty).
+    pub(crate) fn push(&mut self, text: &str) -> String {
+        let text = if self.started {
+            text
+        } else {
+            text.trim_start()
+        };
+        if text.is_empty() {
+            return String::new();
+        }
+        self.started = true;
+        // Only `text` is scanned: a whitespace-only chunk extends the held
+        // run in place (linear in a long run, never quadratic); otherwise
+        // the held run plus `text` up to its own trailing whitespace goes
+        // out, and that trailing whitespace becomes the new held run.
+        let keep = text.trim_end().len();
+        if keep == 0 {
+            self.held.push_str(text);
+            return String::new();
+        }
+        let mut out = std::mem::take(&mut self.held);
+        out.push_str(&text[..keep]);
+        self.held.push_str(&text[keep..]);
+        out
+    }
+}
+
+/// The one per-token render step, shared by `Engine::generate`,
+/// `render_reply` (`--mtp`/`--dspark`), `ChatEngine::chat_with_prefix`, both
+/// engine streams, the OpenAI server handlers and the cluster gateway:
+/// byte-safe streaming decode (with partial UTF-8 kept across tokens)
+/// straight into the [`StopFilter`]'s buffer, stop-pattern hold-back, and the
+/// end-of-text tail (a character the text ended inside as U+FFFD; nothing
+/// after a stop pattern).
+#[derive(Default)]
+pub(crate) struct ReplyRenderer {
+    stop: StopFilter,
+    pending: Vec<u8>,
+}
+
+impl ReplyRenderer {
+    /// Decode `token` and append what the filter releases to `out`.
+    /// `Ok(true)` when a stop pattern ended the text. On an undecodable token
+    /// the filter is aborted (nothing it held is released) and the error
+    /// returned for the caller to report.
+    pub(crate) fn push(
+        &mut self,
+        tokenizer: &Tokenizer,
+        token: u32,
+        patterns: &[&str],
+        out: &mut String,
+    ) -> Result<bool, crate::tokenizer::TokenizerError> {
+        // Decode straight into the filter's own buffer (no scratch copy).
+        let pending = &mut self.pending;
+        let result = self.stop.push_with(patterns, out, |buf| {
+            tokenizer.decode_token_streaming_into(token, pending, buf)
+        });
+        if result.is_err() {
+            self.stop.abort();
+        }
+        result
+    }
+
+    /// A renderer whose text starts with `prefix` (the start of a chat
+    /// reply): the prefix goes through the stop filter like generated text,
+    /// so a stop pattern beginning in it and ending in generated text is
+    /// caught. Also returns whether a stop pattern inside the prefix already
+    /// ended the reply.
+    fn with_prefix(prefix: &str, patterns: &[&str], out: &mut String) -> (Self, bool) {
+        let mut render = Self::default();
+        let stopped = render.stop.push_into(prefix, patterns, out);
+        (render, stopped)
+    }
+
+    /// The stream failed: nothing held back is released.
+    fn abort(&mut self) {
+        self.stop.abort();
+    }
+
+    /// End of text: leftover bytes, then whatever the filter held back
+    /// (nothing after a stop pattern or an error; `None` when there is no
+    /// text). Every stream path also calls it before reporting a mid-stream
+    /// error, since held-back text is real output.
+    pub(crate) fn finish(&mut self, patterns: &[&str]) -> Option<String> {
+        self.stop.finish(&mut self.pending, patterns)
+    }
+}
+
+/// Apply generation_config.json's `eos_token_id` (an id or an array) to
+/// `tokenizer`: every listed id ends generation. The tokenizer's own EOS
+/// stays primary when the list contains it (tokenizer_config.json named the
+/// end-of-turn marker the chat template emits); otherwise the first listed
+/// id becomes the EOS and the tokenizer's own EOS is kept as an extra stop
+/// id, so neither config's end marker is lost. The rest are extra
+/// end-of-generation ids.
+fn apply_generation_eos(tokenizer: &mut Tokenizer, eos: &serde_json::Value) {
+    // Only ids inside the vocabulary (`u32::try_from` also refuses a value
+    // that would wrap to an unrelated id); anything else is logged.
+    let vocab = tokenizer.vocab_size;
+    let valid = |v: &serde_json::Value| -> Option<u32> {
+        let id = v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&id| (id as usize) < vocab);
+        if id.is_none() {
+            tracing::warn!(
+                "generation_config.json eos_token_id {v} is not a vocabulary id; ignored"
+            );
+        }
+        id
+    };
+    let ids: Vec<u32> = match eos.as_array() {
+        Some(a) => a.iter().filter_map(valid).collect(),
+        None => valid(eos).into_iter().collect(),
+    };
+    let Some(&first) = ids.first() else {
+        return;
+    };
+    let current = tokenizer.special_tokens.eos();
+    let primary = match current {
+        Some(c) if ids.contains(&c) => c,
+        _ => first,
+    };
+    tokenizer.special_tokens.eos_token_id = primary;
+    // An ordinary piece made EOS keeps decoding as its text.
+    tokenizer.note_plain_special(primary);
+    let extra: Vec<u32> = ids
+        .iter()
+        .copied()
+        .chain(current)
+        .filter(|&i| i != primary)
+        .collect();
+    tokenizer.set_extra_eos_ids(extra);
+    tracing::info!(
+        "Generation EOS from generation_config.json: {primary} (also stopping on {:?})",
+        tokenizer.extra_eos_ids()
+    );
+}
+
+/// Streamed text with stop-pattern handling shared by [`GenerationStream`]
+/// and [`ChatStream`]: emits only text that can no longer turn out to be the
+/// start of a stop pattern, stops at the earliest pattern (in any order of
+/// the pattern list), and flushes what it held back when the stream ends.
+#[derive(Default)]
+struct StopFilter {
+    /// Unemitted text plus a lookback of already-emitted text, enough for a
+    /// pattern to straddle the boundary; older text is dropped.
+    text: String,
+    emitted: usize,
+    stopped: bool,
+    /// Longest pattern length, computed once per stream.
+    max_len: Option<usize>,
+    /// Ended by an error ([`Self::abort`]) rather than a stop pattern.
+    aborted: bool,
+}
+
+impl StopFilter {
+    /// Append `piece`; returns the text now safe to emit and whether a stop
+    /// pattern ended the stream.
+    #[cfg(test)]
+    fn push(&mut self, piece: &str, patterns: &[&str]) -> (String, bool) {
+        let mut out = String::new();
+        let stopped = self.push_into(piece, patterns, &mut out);
+        (out, stopped)
+    }
+
+    /// Like [`Self::push_into`], with the new text written straight into the
+    /// filter's buffer by `write` (a decoder), avoiding an intermediate copy.
+    /// A `write` error leaves the buffer as it was and is returned.
+    fn push_with<E>(
+        &mut self,
+        patterns: &[&str],
+        out: &mut String,
+        write: impl FnOnce(&mut String) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        debug_assert!(!self.aborted, "StopFilter pushed after an error");
+        if self.stopped {
+            return Ok(true);
+        }
+        let prev = self.text.len();
+        if let Err(e) = write(&mut self.text) {
+            self.text.truncate(prev);
+            return Err(e);
+        }
+        Ok(self.release(prev, patterns, out))
+    }
+
+    /// [`Self::push`] appending the releasable text to `out` in place (no
+    /// per-piece allocation on the non-stream paths); returns whether a stop
+    /// pattern ended the text.
+    fn push_into(&mut self, piece: &str, patterns: &[&str], out: &mut String) -> bool {
+        // After a stop pattern or an error nothing more is released (and no
+        // path pushes after an error).
+        debug_assert!(!self.aborted, "StopFilter pushed after an error");
+        if self.stopped {
+            return true;
+        }
+        let prev = self.text.len();
+        self.text.push_str(piece);
+        self.release(prev, patterns, out)
+    }
+
+    /// After text was appended at `prev`: stop at a pattern involving the new
+    /// text, or release what can no longer start one; trims the buffer.
+    fn release(&mut self, prev: usize, patterns: &[&str], out: &mut String) -> bool {
+        let max_len = *self.max_len.get_or_insert_with(|| max_stop_len(patterns));
+        if let Some(idx) = earliest_stop_within(&self.text, prev, patterns, max_len) {
+            out.push_str(&self.text[self.emitted..idx.max(self.emitted)]);
+            self.emitted = self.text.len();
+            self.stopped = true;
+            return true;
+        }
+        let safe = stop_safe_end(&self.text, patterns, max_len).max(self.emitted);
+        out.push_str(&self.text[self.emitted..safe]);
+        self.emitted = safe;
+        // Keep only what a future match could still start in: the
+        // unemitted tail plus `max_len - 1` bytes before it.
+        let lookback = max_len.saturating_sub(1);
+        let mut cut = self.emitted.saturating_sub(lookback);
+        while !self.text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut > 0 {
+            self.text.drain(..cut);
+            self.emitted -= cut;
+        }
+        false
+    }
+
+    /// End of a stream: leftover partial UTF-8 `pending` bytes (decoded
+    /// lossily) go through the filter, then whatever it held back is
+    /// released; nothing after a stop pattern or an error.
+    fn finish(&mut self, pending: &mut Vec<u8>, patterns: &[&str]) -> Option<String> {
+        if self.stopped {
+            pending.clear();
+            return None;
+        }
+        let mut out = String::new();
+        if !pending.is_empty() {
+            let tail = String::from_utf8_lossy(&std::mem::take(pending)).into_owned();
+            let stopped = self.push_into(&tail, patterns, &mut out);
+            if stopped {
+                return (!out.is_empty()).then_some(out);
+            }
+        }
+        if let Some(rest) = self.flush() {
+            out.push_str(&rest);
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// The stream failed: nothing held back is released after the error.
+    /// The filter then reports the text as ended, like after a stop pattern;
+    /// [`Self::aborted`] tells the two apart.
+    fn abort(&mut self) {
+        self.stopped = true;
+        self.aborted = true;
+    }
+
+    /// Whether the text ended on an error rather than a stop pattern.
+    #[cfg(test)]
+    fn aborted(&self) -> bool {
+        self.aborted
+    }
+
+    /// The held-back tail, once, when the stream ends without a stop pattern.
+    fn flush(&mut self) -> Option<String> {
+        if self.stopped || self.emitted >= self.text.len() {
+            return None;
+        }
+        let out = self.text[self.emitted..].to_string();
+        self.emitted = self.text.len();
+        Some(out)
+    }
+}
 
 /// Iterator that yields generated tokens as strings.
 ///
@@ -3417,9 +3960,12 @@ pub struct GenerationStream<'a> {
     tokens: Vec<u32>,
     remaining: usize,
     done: bool,
-    accumulated: String,
-    /// Pending bytes for incomplete UTF-8 sequences across token boundaries
-    pending_bytes: Vec<u8>,
+    /// Decode, partial-UTF-8 and stop-pattern state (see [`ReplyRenderer`]).
+    render: ReplyRenderer,
+    /// A prompt-encoding failure, yielded as the first item.
+    init_error: Option<EngineError>,
+    /// A mid-stream error, yielded after the held-back text before it.
+    pending_error: Option<EngineError>,
 }
 
 impl<'a> GenerationStream<'a> {
@@ -3432,10 +3978,12 @@ impl<'a> GenerationStream<'a> {
             tracing::debug!("formatted prompt: {:?}", formatted);
             tracing::debug!("add_bos: {}", engine.add_bos);
         }
-        let tokens = engine
-            .tokenizer
-            .encode(&formatted, engine.add_bos)
-            .unwrap_or_default();
+        let (tokens, init_error) = match engine.tokenizer.encode(&formatted, engine.add_bos) {
+            Ok(tokens) => (tokens, None),
+            // Surfaced as the stream's first item, like any other failure,
+            // instead of generating from an empty prompt.
+            Err(e) => (Vec::new(), Some(EngineError::Tokenizer(e))),
+        };
         if std::env::var("LLAMA_DEBUG").is_ok() {
             tracing::debug!(
                 "encoded {} tokens: {:?}",
@@ -3449,16 +3997,34 @@ impl<'a> GenerationStream<'a> {
             }
         }
 
+        // The same prompt-fit rule and context cap as `generate` and
+        // `generate_ids`: a prompt with no room is the stream's first error,
+        // and decoding never runs past the context.
+        let init_error = init_error.or_else(|| engine.check_prompt_fits(tokens.len()).err());
+        let remaining = max_tokens.min(engine.config.max_seq_len.saturating_sub(tokens.len()));
         Self {
             engine,
             ctx,
             sampler,
             tokens,
-            remaining: max_tokens,
+            remaining,
             done: false,
-            accumulated: String::new(),
-            pending_bytes: Vec::new(),
+            render: ReplyRenderer::default(),
+            init_error,
+            pending_error: None,
         }
+    }
+}
+
+impl GenerationStream<'_> {
+    /// End of stream: decode any incomplete UTF-8 bytes still pending
+    /// (lossily, as the non-streaming path would), run them through the stop
+    /// filter, and release whatever it held back.
+    fn finish(&mut self) -> Option<Result<String, EngineError>> {
+        self.done = true;
+        self.render
+            .finish(self.engine.chat_template.stop_patterns())
+            .map(Ok)
     }
 }
 
@@ -3466,118 +4032,115 @@ impl<'a> Iterator for GenerationStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.remaining == 0 {
-            return None;
-        }
-
-        // Check EOS from last token
-        if let Some(&last) = self.tokens.last()
-            && last == self.engine.tokenizer.special_tokens.eos_token_id
-        {
+        if let Some(e) = self.init_error.take() {
+            self.render.abort();
             self.done = true;
-            return None;
+            return Some(Err(e));
         }
-
-        // Forward pass
-        let input_tokens = if self.ctx.position == 0 {
-            &self.tokens[..]
-        } else {
-            &self.tokens[self.tokens.len() - 1..]
-        };
-
-        let logits = match forward_prefill(
-            self.engine.model.as_ref(),
-            input_tokens,
-            &mut self.ctx,
-            PREFILL_CHUNK,
-        ) {
-            Ok(l) => l,
-            Err(e) => {
-                self.done = true;
-                return Some(Err(e));
+        if let Some(e) = self.pending_error.take() {
+            return Some(Err(e));
+        }
+        loop {
+            if self.done || self.remaining == 0 {
+                return self.finish();
             }
-        };
 
-        let next_token = self.sampler.sample(&logits, &self.tokens);
+            // Check EOS from last token
+            if let Some(&last) = self.tokens.last()
+                && self.engine.tokenizer.is_eos(last)
+            {
+                return self.finish();
+            }
 
-        if std::env::var("LLAMA_DEBUG_LOGITS").is_ok() {
-            let logit_data = logits.as_f32().unwrap();
-            let mut indexed: Vec<(usize, f32)> = logit_data.iter().copied().enumerate().collect();
-            indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let step = self.tokens.len();
-            let mut top5 = String::new();
-            use std::fmt::Write as _;
-            for (id, score) in indexed.iter().take(5) {
-                let tok_str = self
+            // Forward pass
+            let input_tokens = if self.ctx.position == 0 {
+                &self.tokens[..]
+            } else {
+                &self.tokens[self.tokens.len() - 1..]
+            };
+
+            let logits = match forward_prefill(
+                self.engine.model.as_ref(),
+                input_tokens,
+                &mut self.ctx,
+                PREFILL_CHUNK,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    // The text held back as a possible stop prefix is real
+                    // output: yield it before the error (as the server and
+                    // gateway do), then the error on the next call.
+                    self.done = true;
+                    let patterns = self.engine.chat_template.stop_patterns();
+                    if let Some(rest) = self.render.finish(patterns) {
+                        self.pending_error = Some(e);
+                        return Some(Ok(rest));
+                    }
+                    return Some(Err(e));
+                }
+            };
+
+            let next_token = self.sampler.sample(&logits, &self.tokens);
+
+            if std::env::var("LLAMA_DEBUG_LOGITS").is_ok() {
+                let logit_data = logits.as_f32().unwrap();
+                let mut indexed: Vec<(usize, f32)> =
+                    logit_data.iter().copied().enumerate().collect();
+                indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                let step = self.tokens.len();
+                let mut top5 = String::new();
+                use std::fmt::Write as _;
+                for (id, score) in indexed.iter().take(5) {
+                    let tok_str = self
+                        .engine
+                        .tokenizer
+                        .get_token(*id as u32)
+                        .unwrap_or_default();
+                    let _ = write!(top5, " {}({:.2})={:?}", id, score, tok_str);
+                }
+                let chosen_str = self
                     .engine
                     .tokenizer
-                    .get_token(*id as u32)
+                    .get_token(next_token)
                     .unwrap_or_default();
-                let _ = write!(top5, " {}({:.2})={:?}", id, score, tok_str);
+                tracing::debug!("step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})");
             }
-            let chosen_str = self
-                .engine
-                .tokenizer
-                .get_token(next_token)
-                .unwrap_or_default();
-            tracing::debug!("step={step} top5:{top5} -> chosen={next_token}({chosen_str:?})");
-        }
 
-        // Check EOS
-        if next_token == self.engine.tokenizer.special_tokens.eos_token_id {
-            self.done = true;
-            return None;
-        }
+            // Check EOS
+            if self.engine.tokenizer.is_eos(next_token) {
+                return self.finish();
+            }
 
-        // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
-        match self
-            .engine
-            .tokenizer
-            .decode_token_streaming(next_token, &mut self.pending_bytes)
-        {
-            Ok(text) => {
-                self.tokens.push(next_token);
-                self.remaining -= 1;
-
-                if text.is_empty() {
-                    // Pending bytes not yet forming valid UTF-8; recurse to next token
-                    return self.next();
-                }
-
-                // Check stop patterns. Prior iterations guarantee `accumulated`
-                // holds no full pattern, so any new match must end in `text`:
-                // scanning the last `max_stop_len - 1` bytes of the old
-                // accumulated text plus the new text covers every match.
-                let stop_patterns = self.engine.chat_template.stop_patterns();
-                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
-                let prev_len = self.accumulated.len();
-                self.accumulated.push_str(&text);
-                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                // The byte-offset subtraction may land inside a multi-byte
-                // UTF-8 char; back up to a char boundary before slicing.
-                while !self.accumulated.is_char_boundary(window_start) {
-                    window_start -= 1;
-                }
-                let window = &self.accumulated[window_start..];
-                for pattern in stop_patterns {
-                    if let Some(win_idx) = window.find(pattern) {
-                        let idx = window_start + win_idx;
+            // Decode (streaming-aware: accumulates incomplete UTF-8 across tokens)
+            let mut out = String::new();
+            return match self.render.push(
+                &self.engine.tokenizer,
+                next_token,
+                self.engine.chat_template.stop_patterns(),
+                &mut out,
+            ) {
+                Ok(stopped) => {
+                    self.tokens.push(next_token);
+                    self.remaining -= 1;
+                    if stopped {
                         self.done = true;
-                        if idx > prev_len {
-                            let before = &self.accumulated[prev_len..idx];
-                            return Some(Ok(before.to_string()));
-                        }
-                        return None;
+                        return (!out.is_empty()).then_some(Ok(out));
                     }
+                    if out.is_empty() {
+                        // Pending bytes, or held back as a possible
+                        // stop-pattern prefix.
+                        continue;
+                    }
+                    Some(Ok(out))
                 }
-
-                Some(Ok(text))
-            }
-            Err(e) => {
-                self.tokens.push(next_token);
-                self.remaining -= 1;
-                Some(Err(EngineError::Tokenizer(e)))
-            }
+                Err(e) => {
+                    // The token's text is lost, so a stop pattern spanning it
+                    // could never be seen: end the stream here, without
+                    // adding the token to the history (as every other path).
+                    self.done = true;
+                    Some(Err(EngineError::Tokenizer(e)))
+                }
+            };
         }
     }
 }
@@ -3585,6 +4148,11 @@ impl<'a> Iterator for GenerationStream<'a> {
 // ============================================================================
 // ChatEngine
 // ============================================================================
+
+/// Spare positions kept free when the chat history is trimmed, so the next
+/// turn is not immediately over the limit. (A fresh context's first-turn
+/// prompt is checked against the hard limit.)
+const CONTEXT_SLACK: usize = 100;
 
 /// High-level chat engine that maintains conversation state.
 ///
@@ -3633,100 +4201,7 @@ impl ChatEngine {
 
     /// Send a message and get the full response.
     pub fn chat(&mut self, message: &str) -> Result<String, EngineError> {
-        let max_tokens = self.engine.engine_config.max_tokens;
-
-        // Format the message using the chat template
-        let formatted = if self.is_first_turn {
-            self.engine
-                .chat_template
-                .format_first_turn(&self.system_prompt, message)
-        } else {
-            self.engine.chat_template.format_continuation(message)
-        };
-
-        // Encode new tokens
-        let new_tokens = self
-            .engine
-            .tokenizer
-            .encode(&formatted, self.is_first_turn && self.engine.add_bos)?;
-
-        // Check context length and trim if needed
-        self.ensure_context_space(new_tokens.len(), max_tokens);
-
-        // Add new tokens to conversation
-        self.conversation_tokens.extend(&new_tokens);
-
-        // Batch-prefill: process ALL prompt tokens in a single forward pass.
-        // This is dramatically faster than one-at-a-time, especially on GPU
-        // backends where kernel launch overhead dominates for tiny batches.
-        let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
-        let mut response_text = String::new();
-
-        if new_tokens.is_empty() {
-            self.is_first_turn = false;
-            return Ok(response_text);
-        }
-
-        let prefill_logits = forward_prefill(
-            self.engine.model.as_ref(),
-            &new_tokens,
-            &mut self.ctx,
-            PREFILL_CHUNK,
-        )?;
-        let first_token = self
-            .sampler
-            .sample(&prefill_logits, &self.conversation_tokens);
-
-        if first_token == eos_id {
-            self.is_first_turn = false;
-            return Ok(response_text);
-        }
-
-        if let Ok(text) = self.engine.tokenizer.decode(&[first_token]) {
-            response_text.push_str(&text);
-        }
-        self.conversation_tokens.push(first_token);
-
-        // Autoregressive decode for the remaining tokens
-        for _ in 1..max_tokens {
-            // Check stop patterns
-            let should_stop = self
-                .engine
-                .chat_template
-                .stop_patterns()
-                .iter()
-                .any(|p| response_text.contains(p));
-            if should_stop {
-                for pattern in self.engine.chat_template.stop_patterns() {
-                    if let Some(idx) = response_text.find(pattern) {
-                        response_text.truncate(idx);
-                        break;
-                    }
-                }
-                break;
-            }
-
-            let last_token = *self
-                .conversation_tokens
-                .last()
-                .unwrap_or(&self.engine.tokenizer.special_tokens.bos_token_id);
-
-            let logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
-            let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
-
-            if next_token == eos_id {
-                break;
-            }
-
-            if let Ok(text) = self.engine.tokenizer.decode(&[next_token]) {
-                response_text.push_str(&text);
-            }
-
-            self.conversation_tokens.push(next_token);
-        }
-
-        self.is_first_turn = false;
-        Ok(response_text.trim().to_string())
+        self.chat_with_prefix(message, "")
     }
 
     /// Send a message and get the full response, with a prefix injected as the
@@ -3738,92 +4213,92 @@ impl ChatEngine {
     /// sequence (e.g. `{` for JSON output).
     pub fn chat_with_prefix(&mut self, message: &str, prefix: &str) -> Result<String, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
+        let mut response_text = String::new();
 
-        let formatted = if self.is_first_turn {
-            self.engine
-                .chat_template
-                .format_first_turn(&self.system_prompt, message)
-        } else {
-            self.engine.chat_template.format_continuation(message)
+        // The prefix is appended to the formatted prompt so it becomes part
+        // of the prefill.
+        let Some(prefill_logits) = self.begin_turn(message, prefix, max_tokens)? else {
+            self.is_first_turn = false;
+            return Ok(self.prefix_only_reply(prefix));
         };
-
-        // Append prefix to the formatted prompt so it becomes part of the prefill
-        let formatted_with_prefix = format!("{}{}", formatted, prefix);
-
-        let new_tokens = self.engine.tokenizer.encode(
-            &formatted_with_prefix,
-            self.is_first_turn && self.engine.add_bos,
-        )?;
-
-        self.ensure_context_space(new_tokens.len(), max_tokens);
-        self.conversation_tokens.extend(&new_tokens);
-
-        let eos_id = self.engine.tokenizer.special_tokens.eos_token_id;
-        let mut response_text = prefix.to_string();
-
-        if new_tokens.is_empty() {
-            self.is_first_turn = false;
-            return Ok(response_text);
+        // The prompt (with any first-turn header) is committed and in the
+        // context: even if a decode step fails below, the next turn must not
+        // add a second header.
+        self.is_first_turn = false;
+        if max_tokens == 0 {
+            // The prompt is in the context; there is no budget for a reply
+            // (as `chat_streaming` yields nothing).
+            return Ok(self.prefix_only_reply(prefix));
         }
-
-        let prefill_logits = forward_prefill(
-            self.engine.model.as_ref(),
-            &new_tokens,
-            &mut self.ctx,
-            PREFILL_CHUNK,
-        )?;
-        let first_token = self
-            .sampler
-            .sample(&prefill_logits, &self.conversation_tokens);
-
-        if first_token == eos_id {
-            self.is_first_turn = false;
-            return Ok(response_text);
+        let mut logits = prefill_logits;
+        // The same renderer the streams use, so stop patterns, held-back
+        // prefixes, leftover bytes and decode errors end every path alike.
+        let patterns = self.engine.chat_template.stop_patterns();
+        let (mut render, prefix_stopped) =
+            ReplyRenderer::with_prefix(prefix, patterns, &mut response_text);
+        if prefix_stopped {
+            return Ok(self.finish_turn(response_text));
         }
-
-        if let Ok(text) = self.engine.tokenizer.decode(&[first_token]) {
-            response_text.push_str(&text);
-        }
-        self.conversation_tokens.push(first_token);
-
-        for _ in 1..max_tokens {
-            let should_stop = self
-                .engine
-                .chat_template
-                .stop_patterns()
-                .iter()
-                .any(|p| response_text.contains(p));
-            if should_stop {
-                for pattern in self.engine.chat_template.stop_patterns() {
-                    if let Some(idx) = response_text.find(pattern) {
-                        response_text.truncate(idx);
+        for step in 0..max_tokens {
+            if step > 0 {
+                let last_token = self
+                    .conversation_tokens
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| self.engine.tokenizer.special_tokens.seed_token());
+                logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
+            }
+            let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
+            if self.engine.tokenizer.is_eos(next_token) {
+                // Not committed to the conversation: no penalty for later turns.
+                self.sampler.forget(next_token);
+                break;
+            }
+            match render.push(
+                &self.engine.tokenizer,
+                next_token,
+                patterns,
+                &mut response_text,
+            ) {
+                Ok(stopped) => {
+                    self.conversation_tokens.push(next_token);
+                    if stopped {
                         break;
                     }
                 }
-                break;
+                Err(e) => {
+                    // Its text (and any stop pattern spanning it) is lost:
+                    // end the turn with the reply so far, without committing
+                    // or counting a token nobody saw.
+                    tracing::warn!("chat turn stopped at a token that cannot be decoded: {e}");
+                    self.sampler.forget(next_token);
+                    break;
+                }
             }
-
-            let last_token = *self
-                .conversation_tokens
-                .last()
-                .unwrap_or(&self.engine.tokenizer.special_tokens.bos_token_id);
-
-            let logits = self.engine.model.forward(&[last_token], &mut self.ctx)?;
-            let next_token = self.sampler.sample(&logits, &self.conversation_tokens);
-
-            if next_token == eos_id {
-                break;
-            }
-
-            if let Ok(text) = self.engine.tokenizer.decode(&[next_token]) {
-                response_text.push_str(&text);
-            }
-
-            self.conversation_tokens.push(next_token);
         }
+        if let Some(rest) = render.finish(patterns) {
+            response_text.push_str(&rest);
+        }
+        Ok(self.finish_turn(response_text))
+    }
 
-        self.is_first_turn = false;
-        Ok(response_text.trim().to_string())
+    /// How a generated reply leaves `chat_with_prefix`: the stop filter has
+    /// already cut it, so it is only trimmed.
+    fn finish_turn(&self, text: String) -> String {
+        text.trim().to_string()
+    }
+
+    /// The reply of a turn that generated nothing: the prefix, cut at any
+    /// stop pattern inside it, trimmed.
+    fn prefix_only_reply(&self, prefix: &str) -> String {
+        // The same seeding the generating path uses.
+        let patterns = self.engine.chat_template.stop_patterns();
+        let mut text = String::new();
+        let (mut render, stopped) = ReplyRenderer::with_prefix(prefix, patterns, &mut text);
+        if !stopped && let Some(rest) = render.finish(patterns) {
+            text.push_str(&rest);
+        }
+        text.trim().to_string()
     }
 
     /// Send a message and stream the response token by token.
@@ -3833,47 +4308,22 @@ impl ChatEngine {
     pub fn chat_streaming(&mut self, message: &str) -> Result<ChatStream<'_>, EngineError> {
         let max_tokens = self.engine.engine_config.max_tokens;
 
-        // Format the message
-        let formatted = if self.is_first_turn {
-            self.engine
-                .chat_template
-                .format_first_turn(&self.system_prompt, message)
-        } else {
-            self.engine.chat_template.format_continuation(message)
-        };
-
-        // Encode new tokens
-        let new_tokens = self
-            .engine
-            .tokenizer
-            .encode(&formatted, self.is_first_turn && self.engine.add_bos)?;
-
-        // Ensure context space
-        self.ensure_context_space(new_tokens.len(), max_tokens);
-
-        // Add new tokens to conversation
-        self.conversation_tokens.extend(&new_tokens);
-
         // Batch-prefill all prompt tokens in a single forward pass.
-        let prefill_logits = if !new_tokens.is_empty() {
-            Some(forward_prefill(
-                self.engine.model.as_ref(),
-                &new_tokens,
-                &mut self.ctx,
-                PREFILL_CHUNK,
-            )?)
-        } else {
-            None
-        };
+        let prefill_logits = self.begin_turn(message, "", max_tokens)?;
 
         self.is_first_turn = false;
 
         Ok(ChatStream {
             chat_engine: self,
             remaining: max_tokens,
-            done: false,
-            accumulated: String::new(),
+            // Nothing new to consume means nothing to continue from: the
+            // conversation's last token is already in the context, and
+            // forwarding it again would put the context ahead of it (as
+            // `chat` returns early in the same case).
+            done: prefill_logits.is_none(),
+            render: ReplyRenderer::default(),
             prefill_logits,
+            pending_error: None,
         })
     }
 
@@ -3885,24 +4335,166 @@ impl ChatEngine {
         self.is_first_turn = true;
     }
 
-    /// Ensure there's enough space in the context for new tokens + generation.
-    fn ensure_context_space(&mut self, new_token_count: usize, max_gen_tokens: usize) {
-        let total_len = self.conversation_tokens.len() + new_token_count + max_gen_tokens;
-
-        if total_len > self.engine.config.max_seq_len {
-            let excess = total_len - self.engine.config.max_seq_len + 100;
-
-            if excess >= self.conversation_tokens.len() {
-                tracing::warn!("Context full, resetting conversation");
-                self.conversation_tokens.clear();
-                self.ctx.reset();
+    /// Format and encode `message` (plus `prefix`, appended to the formatted
+    /// prompt) for the next turn, make room in the context, append it to the
+    /// conversation, and prefill every committed token the context has not
+    /// consumed yet: the new prompt plus, when the previous turn ended on a
+    /// stop pattern or `max_tokens`, its last committed token, which was
+    /// never fed forward. Returns the prefill logits, or `None` when there
+    /// was nothing to prefill. A failed prefill un-commits the prompt.
+    ///
+    /// A turn that opens a fresh context (the first turn, or one after a
+    /// context-full reset) gets the first-turn prompt with the system prompt
+    /// and BOS when that fits with `max_tokens`; otherwise the bare message
+    /// with BOS (logged), and an error when not even that fits.
+    fn begin_turn(
+        &mut self,
+        message: &str,
+        prefix: &str,
+        max_tokens: usize,
+    ) -> Result<Option<crate::tensor::Tensor>, EngineError> {
+        let limit = self.engine.config.max_seq_len;
+        let add_bos = self.engine.add_bos;
+        let encode = |this: &Self, first_turn: bool| -> Result<Vec<u32>, EngineError> {
+            let formatted = if first_turn {
+                this.engine
+                    .chat_template
+                    .format_first_turn(&this.system_prompt, message)
             } else {
-                tracing::info!("Trimming {} tokens from context", excess);
-                self.conversation_tokens = self.conversation_tokens[excess..].to_vec();
-                self.ctx.kv_cache.shift_left(excess);
-                self.ctx.position = self.ctx.position.saturating_sub(excess);
+                this.engine.chat_template.format_continuation(message)
+            };
+            Ok(this
+                .engine
+                .tokenizer
+                .encode(&format!("{formatted}{prefix}"), first_turn && add_bos)?)
+        };
+
+        // Plan first, changing nothing, so a refused turn leaves the
+        // conversation, context, sampler and first-turn flag as they were.
+        // An empty conversation is a fresh context whatever the flag says.
+        let first = self.is_first_turn || self.conversation_tokens.is_empty();
+        let continuation = if first {
+            None
+        } else {
+            Some(encode(self, false)?)
+        };
+        let overflow = continuation
+            .as_ref()
+            .and_then(|c| self.context_overflow(c.len(), max_tokens));
+        let reset = overflow.is_some_and(|excess| excess >= self.conversation_tokens.len());
+        let (new_tokens, as_first_turn) = if first || reset {
+            // A fresh context: the first-turn prompt (system prompt, BOS)
+            // when it fits with the budget; otherwise the bare message, still
+            // with BOS; refused when not even that fits.
+            let first_turn = encode(self, true)?;
+            if first_turn.len() + max_tokens <= limit {
+                (first_turn, true)
+            } else {
+                let mut bare = match continuation {
+                    Some(c) => c,
+                    None => encode(self, false)?,
+                };
+                if add_bos && let Some(bos) = self.engine.tokenizer.special_tokens.bos() {
+                    bare.insert(0, bos);
+                }
+                if bare.len() + max_tokens > limit {
+                    return Err(EngineError::Other(format!(
+                        "the message ({} tokens) plus max_tokens ({max_tokens}) exceeds the \
+                         context length ({limit})",
+                        bare.len()
+                    )));
+                }
+                tracing::warn!(
+                    "the first-turn prompt (with system prompt) does not fit with max_tokens; \
+                     continuing without the system prompt"
+                );
+                (bare, false)
+            }
+        } else {
+            (continuation.unwrap_or_default(), false)
+        };
+
+        // Apply. When the history is trimmed or reset, keep a copy of it so a
+        // failed prefill can give it back.
+        let first_before = self.is_first_turn;
+        let prior_history = overflow.map(|_| self.conversation_tokens.clone());
+        if reset {
+            tracing::warn!("Context full, resetting conversation");
+            self.conversation_tokens.clear();
+            self.ctx.reset();
+            // The penalties described the dropped history.
+            self.sampler.reset();
+        } else if let Some(excess) = overflow {
+            self.trim_history(excess);
+        }
+        if first || reset {
+            self.is_first_turn = as_first_turn;
+        }
+        let (committed_from, position_before) = (self.conversation_tokens.len(), self.ctx.position);
+        self.conversation_tokens.extend(&new_tokens);
+        let consumed = self.ctx.position.min(self.conversation_tokens.len());
+        if consumed == self.conversation_tokens.len() {
+            return Ok(None);
+        }
+        match forward_prefill(
+            self.engine.model.as_ref(),
+            &self.conversation_tokens[consumed..],
+            &mut self.ctx,
+            PREFILL_CHUNK,
+        ) {
+            Ok(logits) => Ok(Some(logits)),
+            Err(e) => {
+                // Do not keep a prompt the model never consumed: the next
+                // turn would prefill it again (with a second first-turn
+                // header when this was the first turn).
+                self.is_first_turn = first_before;
+                match prior_history {
+                    // The history was trimmed or reset first, which cannot be
+                    // undone in the context: give the conversation back and
+                    // start the context afresh, so the next turn re-prefills
+                    // what still fits.
+                    Some(history) => {
+                        self.conversation_tokens = history;
+                        self.ctx.reset();
+                    }
+                    None => {
+                        self.conversation_tokens.truncate(committed_from);
+                        if self.engine.model.supports_speculative_rollback() {
+                            self.ctx.rewind_to(position_before);
+                        } else {
+                            // Recurrent (or other non-KV) state cannot be
+                            // rewound past the partial prefill: rebuild the
+                            // context from the kept conversation next turn.
+                            self.ctx.reset();
+                        }
+                    }
+                }
+                Err(e)
             }
         }
+    }
+
+    /// How many history tokens must go for `new_token_count` prompt tokens
+    /// plus `max_gen_tokens` to fit, keeping [`CONTEXT_SLACK`] spare; `None`
+    /// when everything fits. An excess of at least the history length means
+    /// a full reset.
+    fn context_overflow(&self, new_token_count: usize, max_gen_tokens: usize) -> Option<usize> {
+        let total_len = self.conversation_tokens.len() + new_token_count + max_gen_tokens;
+        let max = self.engine.config.max_seq_len;
+        (total_len > max).then(|| total_len - max + CONTEXT_SLACK)
+    }
+
+    /// Drop the oldest `excess` history tokens from the conversation and
+    /// the context.
+    ///
+    /// Trimming keeps the sampler's penalty counts: they count sampled
+    /// tokens, not conversation positions, so there is no exact per-token
+    /// undo for the dropped prefix. A full reset clears them.
+    fn trim_history(&mut self, excess: usize) {
+        tracing::info!("Trimming {} tokens from context", excess);
+        self.conversation_tokens.drain(..excess);
+        self.ctx.kv_cache.shift_left(excess);
+        self.ctx.position = self.ctx.position.saturating_sub(excess);
     }
 }
 
@@ -3917,112 +4509,120 @@ pub struct ChatStream<'a> {
     chat_engine: &'a mut ChatEngine,
     remaining: usize,
     done: bool,
-    accumulated: String,
+    /// Decode, partial-UTF-8 and stop-pattern state (see [`ReplyRenderer`]).
+    render: ReplyRenderer,
     /// Logits from the batched prefill pass; consumed on the first `next()` call.
     prefill_logits: Option<crate::tensor::Tensor>,
+    /// An error to yield on the next call, after the held-back text that
+    /// preceded it.
+    pending_error: Option<EngineError>,
+}
+
+impl ChatStream<'_> {
+    /// End of stream: decode leftover partial UTF-8 bytes (lossily), run them
+    /// through the stop filter, and release what it held back; nothing after
+    /// a stop pattern or an error.
+    fn finish(&mut self) -> Option<Result<String, EngineError>> {
+        self.done = true;
+        self.render
+            .finish(self.chat_engine.engine.chat_template.stop_patterns())
+            .map(Ok)
+    }
 }
 
 impl<'a> Iterator for ChatStream<'a> {
     type Item = Result<String, EngineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.done || self.remaining == 0 {
-            return None;
+        if let Some(e) = self.pending_error.take() {
+            return Some(Err(e));
         }
-
-        // Check stop patterns on accumulated text
-        for pattern in self.chat_engine.engine.chat_template.stop_patterns() {
-            if self.accumulated.contains(pattern) {
-                self.done = true;
-                return None;
+        loop {
+            if self.done || self.remaining == 0 {
+                return self.finish();
             }
-        }
 
-        // On the first call, use the prefill logits (no extra forward pass).
-        // On subsequent calls, run the standard single-token decode.
-        let logits = if let Some(prefill) = self.prefill_logits.take() {
-            prefill
-        } else {
-            let last_token = *self.chat_engine.conversation_tokens.last().unwrap_or(
-                &self
+            // On the first call, use the prefill logits (no extra forward pass).
+            // On subsequent calls, run the standard single-token decode.
+            let logits = if let Some(prefill) = self.prefill_logits.take() {
+                prefill
+            } else {
+                let last_token = self
+                    .chat_engine
+                    .conversation_tokens
+                    .last()
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.chat_engine
+                            .engine
+                            .tokenizer
+                            .special_tokens
+                            .seed_token()
+                    });
+
+                match self
                     .chat_engine
                     .engine
-                    .tokenizer
-                    .special_tokens
-                    .bos_token_id,
-            );
-
-            match self
-                .chat_engine
-                .engine
-                .model
-                .forward(&[last_token], &mut self.chat_engine.ctx)
-            {
-                Ok(l) => l,
-                Err(e) => {
-                    self.done = true;
-                    return Some(Err(EngineError::Model(e)));
-                }
-            }
-        };
-
-        let next_token = self
-            .chat_engine
-            .sampler
-            .sample(&logits, &self.chat_engine.conversation_tokens);
-
-        // Check for EOS
-        if next_token
-            == self
-                .chat_engine
-                .engine
-                .tokenizer
-                .special_tokens
-                .eos_token_id
-        {
-            self.done = true;
-            return None;
-        }
-
-        match self.chat_engine.engine.tokenizer.decode(&[next_token]) {
-            Ok(text) => {
-                // Check stop patterns in accumulated + new text. Prior
-                // iterations guarantee `accumulated` holds no full pattern,
-                // so any new match must end in `text`: scanning the last
-                // `max_stop_len - 1` bytes of the old accumulated text plus
-                // the new text covers every match.
-                let stop_patterns = self.chat_engine.engine.chat_template.stop_patterns();
-                let max_stop_len = stop_patterns.iter().map(|p| p.len()).max().unwrap_or(0);
-                let prev_len = self.accumulated.len();
-                self.accumulated.push_str(&text);
-                let mut window_start = prev_len.saturating_sub(max_stop_len.saturating_sub(1));
-                // The byte-offset subtraction may land inside a multi-byte
-                // UTF-8 char; back up to a char boundary before slicing.
-                while !self.accumulated.is_char_boundary(window_start) {
-                    window_start -= 1;
-                }
-                let window = &self.accumulated[window_start..];
-                for pattern in stop_patterns {
-                    if let Some(win_idx) = window.find(pattern) {
-                        let idx = window_start + win_idx;
+                    .model
+                    .forward(&[last_token], &mut self.chat_engine.ctx)
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        // Held-back text first (real output), then the error.
                         self.done = true;
-                        let before = &self.accumulated[prev_len..idx];
-                        self.chat_engine.conversation_tokens.push(next_token);
-                        if !before.is_empty() {
-                            return Some(Ok(before.to_string()));
+                        let patterns = self.chat_engine.engine.chat_template.stop_patterns();
+                        if let Some(rest) = self.render.finish(patterns) {
+                            self.pending_error = Some(EngineError::Model(e));
+                            return Some(Ok(rest));
                         }
-                        return None;
+                        return Some(Err(EngineError::Model(e)));
                     }
                 }
-                self.chat_engine.conversation_tokens.push(next_token);
-                self.remaining -= 1;
-                Some(Ok(text))
+            };
+
+            let next_token = self
+                .chat_engine
+                .sampler
+                .sample(&logits, &self.chat_engine.conversation_tokens);
+
+            // Check for EOS
+            if self.chat_engine.engine.tokenizer.is_eos(next_token) {
+                // The EOS ends the turn without joining the conversation, so it
+                // must not carry a penalty into the next one.
+                self.chat_engine.sampler.forget(next_token);
+                return self.finish();
             }
-            Err(e) => {
-                self.chat_engine.conversation_tokens.push(next_token);
-                self.remaining -= 1;
-                Some(Err(EngineError::Tokenizer(e)))
-            }
+
+            let mut out = String::new();
+            return match self.render.push(
+                &self.chat_engine.engine.tokenizer,
+                next_token,
+                self.chat_engine.engine.chat_template.stop_patterns(),
+                &mut out,
+            ) {
+                Ok(stopped) => {
+                    self.chat_engine.conversation_tokens.push(next_token);
+                    if stopped {
+                        self.done = true;
+                        return (!out.is_empty()).then_some(Ok(out));
+                    }
+                    self.remaining -= 1;
+                    if out.is_empty() {
+                        // Pending bytes, or held back as a possible
+                        // stop-pattern prefix.
+                        continue;
+                    }
+                    Some(Ok(out))
+                }
+                Err(e) => {
+                    // The token's text is lost, so a stop pattern spanning it
+                    // could never be seen: end the stream here, without
+                    // committing (or counting) a token nobody saw.
+                    self.chat_engine.sampler.forget(next_token);
+                    self.done = true;
+                    Some(Err(EngineError::Tokenizer(e)))
+                }
+            };
         }
     }
 }
@@ -4030,6 +4630,60 @@ impl<'a> Iterator for ChatStream<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A prompt ending in EOS has nothing to generate, but a lone BOS that
+    /// shares its id with EOS (`<|endoftext|>`) is a start, not an end.
+    #[test]
+    fn ends_in_eos_exempts_a_lone_bos() {
+        use crate::tokenizer::TokenType;
+        let vocab = ["<|endoftext|>", "a"];
+        let mut tok = Tokenizer::for_test(&vocab, vec![TokenType::Normal; vocab.len()]);
+        tok.special_tokens.bos_token_id = 0;
+        tok.special_tokens.eos_token_id = 0;
+        assert!(!ends_in_eos(&tok, &[0]), "a lone BOS generates");
+        assert!(ends_in_eos(&tok, &[1, 0]));
+        assert!(!ends_in_eos(&tok, &[0, 1]));
+        assert!(!ends_in_eos(&tok, &[]));
+    }
+
+    /// generation_config.json's EOS array: the tokenizer's own EOS stays
+    /// primary when listed, and every listed id ends generation.
+    #[test]
+    fn generation_eos_array_keeps_the_named_eos_and_stops_on_all() {
+        let json = r#"{
+            "model": {"type": "BPE", "vocab": {"a": 0, "<|end_of_text|>": 1, "<|eom|>": 2, "<|eot_id|>": 3}, "merges": []},
+            "added_tokens": []
+        }"#;
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = 3;
+        apply_generation_eos(&mut tok, &serde_json::json!([1, 2, 3]));
+        assert_eq!(tok.special_tokens.eos(), Some(3));
+        assert_eq!(tok.extra_eos_ids(), &[1, 2]);
+        assert!(tok.is_eos(1) && tok.is_eos(2) && tok.is_eos(3));
+        assert!(!tok.is_eos(0));
+
+        // No EOS yet: the first listed id is primary.
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = crate::tokenizer::NO_TOKEN;
+        apply_generation_eos(&mut tok, &serde_json::json!(2));
+        assert_eq!(tok.special_tokens.eos(), Some(2));
+        assert!(tok.extra_eos_ids().is_empty());
+
+        // An EOS the list omits stays a stop id behind the listed primary.
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = 3;
+        apply_generation_eos(&mut tok, &serde_json::json!(1));
+        assert_eq!(tok.special_tokens.eos(), Some(1));
+        assert_eq!(tok.extra_eos_ids(), &[3]);
+        assert!(!tok.is_eos(crate::tokenizer::NO_TOKEN));
+
+        // Out-of-vocabulary or wrapping ids are refused; the EOS is kept.
+        let mut tok = Tokenizer::from_hf_json_str(json).unwrap();
+        tok.special_tokens.eos_token_id = 3;
+        apply_generation_eos(&mut tok, &serde_json::json!([99, 4294967298u64]));
+        assert_eq!(tok.special_tokens.eos(), Some(3));
+        assert!(tok.extra_eos_ids().is_empty());
+    }
 
     const GIB: u64 = 1024 * 1024 * 1024;
     const MILLION_CTX: usize = 1_048_576;
@@ -4127,10 +4781,91 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            kv_bytes_per_position(&cfg),
+            kv_bytes_per_position(&cfg, &[], false),
             32 * 2 * 8 * 128 * 4,
             "must size on key_length (128), not head_dim (64)"
         );
+    }
+
+    /// V is priced at `value_length`, which can differ from `key_length`, and
+    /// recurrent layers, which never allocate a KV slot, are not priced.
+    #[test]
+    fn the_dense_estimate_prices_value_length_and_skips_recurrent_layers() {
+        let cfg = ModelConfig {
+            num_layers: 4,
+            num_kv_heads: 2,
+            key_length: 128,
+            value_length: 256,
+            ..Default::default()
+        };
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], false),
+            4 * 2 * (128 + 256) * 4
+        );
+        let hybrid = [true, true, true, false];
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &hybrid, false),
+            2 * (128 + 256) * 4
+        );
+        // The estimate is exactly what a context of that length allocates.
+        let mut one = cfg.clone();
+        one.max_seq_len = 1;
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &hybrid, false),
+            crate::model::kv_cache_bytes(&one, &hybrid)
+        );
+    }
+
+    /// The CUDA engine allocates every attention layer's K/V and ignores
+    /// `kv_source_layer`, so the GPU estimate must not discount shared slots.
+    #[test]
+    fn the_gpu_estimate_prices_shared_slots() {
+        let layer = |kv_heads: usize, head_dim: usize| crate::model::AttentionLayerConfig {
+            layer_type: crate::model::AttentionLayerType::Global,
+            head_dim,
+            num_kv_heads: kv_heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: head_dim,
+            sliding_window: 0,
+        };
+        let cfg = ModelConfig {
+            num_layers: 3,
+            attention_layer_configs: Some(vec![layer(8, 128), layer(8, 128), layer(4, 64)]),
+            kv_source_layer: Some(vec![0, 0, 2]),
+            ..Default::default()
+        };
+        let cpu = 2 * 8 * 128 * 4 + 2 * 4 * 64 * 4;
+        assert_eq!(kv_bytes_per_position(&cfg, &[], false), cpu);
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], true),
+            cpu + 2 * 8 * 128 * 4
+        );
+    }
+
+    /// Qwen4Exp keeps K, V and the QSA indexer keys per attention layer in
+    /// its own cache; recurrent layers have none.
+    #[test]
+    fn the_qwen4exp_estimate_prices_its_own_attention_cache() {
+        let cfg = ModelConfig {
+            num_layers: 4,
+            num_kv_heads: 2,
+            key_length: 16,
+            value_length: 16,
+            qsa: Some(crate::model::QsaConfig {
+                index_n_heads: 4,
+                index_head_dim: 32,
+                index_top_k: 64,
+            }),
+            qwen4exp: Some(crate::model::Qwen4ExpConfig {
+                recurrent_layers: vec![true, false, true, false],
+                compress_ratios: vec![0, 4, 0, 0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Layer 1: K+V plus a 32-wide indexer; layer 3: K+V plus width 1.
+        let expect = ((2 * 32 + 32) + (2 * 32 + 1)) * 4;
+        assert_eq!(kv_bytes_per_position(&cfg, &[], false), expect);
     }
 
     /// V is allocated at `value_length`, so a model whose value width
@@ -4144,7 +4879,10 @@ mod tests {
             value_length: 128,
             ..Default::default()
         };
-        assert_eq!(kv_bytes_per_position(&cfg), 2 * 4 * (192 + 128) * 4);
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], false),
+            2 * 4 * (192 + 128) * 4
+        );
         // And it matches what the cache the forward uses actually allocates.
         let cfg = ModelConfig {
             max_seq_len: 8,
@@ -4152,7 +4890,7 @@ mod tests {
         };
         let cache = crate::model::build_kv_cache_for_test(&cfg);
         assert_eq!(
-            kv_bytes_per_position(&cfg),
+            kv_bytes_per_position(&cfg, &[], false),
             (cache.memory_usage() / cfg.max_seq_len) as u64
         );
     }
@@ -4179,7 +4917,7 @@ mod tests {
             ..Default::default()
         };
         let expect = 2 * 8 * 128 * 4 + 2 * 4 * 64 * 4;
-        assert_eq!(kv_bytes_per_position(&cfg), expect);
+        assert_eq!(kv_bytes_per_position(&cfg, &[], false), expect);
     }
 
     /// A degenerate config (no layers, or no KV dims) yields a zero
@@ -4217,7 +4955,7 @@ mod tests {
             key_length: 128,
             ..Default::default()
         };
-        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB);
+        clamp_context_len_with(&mut cfg, Some(4096), 128 * GIB, &[], false);
         assert_eq!(
             cfg.max_seq_len, 4096,
             "an explicit request must be written back"
@@ -4227,7 +4965,7 @@ mod tests {
             max_seq_len: MILLION_CTX,
             ..Default::default()
         };
-        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4);
+        clamp_context_len_with(&mut opted_out, Some(0), GIB / 4, &[], false);
         assert_eq!(
             opted_out.max_seq_len, MILLION_CTX,
             "--ctx-len 0 must leave the model maximum untouched"
@@ -4263,8 +5001,8 @@ mod tests {
         );
         assert!(!dense.mla.is_active(), "dense fixture must not be MLA");
 
-        let dense_cost = kv_bytes_per_position(&dense);
-        let mla_cost = kv_bytes_per_position(&mla);
+        let dense_cost = kv_bytes_per_position(&dense, &[], false);
+        let mla_cost = kv_bytes_per_position(&mla, &[], false);
         assert_eq!(dense_cost, 32 * 2 * 8 * 128 * 4);
         assert_eq!(mla_cost, 32 * 128 * (192 + 128) * 4);
         assert!(
@@ -4511,6 +5249,252 @@ mod tests {
 
         b.write_to_file(&path).expect("write tiny MoE gguf");
         (dir, path)
+    }
+
+    /// A first turn whose system prompt cannot fit with the generation
+    /// budget falls back to the continuation form (with BOS) instead of
+    /// overrunning the context, on the first try and on every retry.
+    #[test]
+    fn first_turn_that_cannot_fit_drops_the_system_prompt() {
+        let (_dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            max_tokens: 40,
+            max_context_len: Some(64),
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny MoE fixture must load");
+        assert_eq!(engine.config.max_seq_len, 64);
+        let system = "<tok3>".repeat(40);
+        let sys_id = engine.tokenizer().encode("<tok3>", false).unwrap()[0];
+        let mut chat = ChatEngine::new(engine, Some(system));
+        for _ in 0..2 {
+            chat.chat("<tok4><tok5>").unwrap();
+            // The model may emit the token itself; the 40-token system
+            // prompt must not be there.
+            let count = chat
+                .conversation_tokens
+                .iter()
+                .filter(|&&t| t == sys_id)
+                .count();
+            assert!(
+                count < 40,
+                "the oversized system prompt was prefilled ({count})"
+            );
+            assert!(chat.conversation_tokens.len() <= 64);
+            // Start a fresh context for the retry.
+            chat.conversation_tokens.clear();
+            chat.ctx.reset();
+            chat.is_first_turn = true;
+        }
+        // A message that cannot fit even without the system prompt is
+        // refused before anything is committed.
+        let err = chat.chat(&"<tok4>".repeat(40)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the context length"),
+            "{err}"
+        );
+        assert!(chat.conversation_tokens.is_empty());
+        assert_eq!(chat.ctx.position, 0);
+        assert!(
+            chat.is_first_turn,
+            "a refused turn must leave the next one a first turn"
+        );
+
+        // Mid-conversation, a refused oversized message leaves the history,
+        // the context and the first-turn flag untouched.
+        chat.chat("<tok4>").unwrap();
+        let before = (
+            chat.conversation_tokens.clone(),
+            chat.ctx.position,
+            chat.is_first_turn,
+        );
+        let err = chat.chat(&"<tok4>".repeat(40)).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds the context length"),
+            "{err}"
+        );
+        assert_eq!(
+            (
+                chat.conversation_tokens.clone(),
+                chat.ctx.position,
+                chat.is_first_turn
+            ),
+            before
+        );
+    }
+
+    /// `--mtp`/`--dspark` render their tokens like the plain loop: a stop
+    /// pattern split across tokens cuts the reply, and an undecodable token
+    /// ends it with what came before. A reply that only has a prefix is cut
+    /// at a stop pattern inside the prefix, by the same filter.
+    #[test]
+    fn render_reply_and_prefix_reply_use_the_stop_filter() {
+        let (dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let mut engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .expect("tiny MoE fixture must load");
+        let tok_path = dir.path().join("tokenizer.json");
+        std::fs::write(
+            &tok_path,
+            r#"{"model": {"type": "BPE", "vocab": {"<unk>":0,"<s>":1,"</s>":2,"Hi":3," Us":4,"er:":5,"x":6}, "merges": []}}"#,
+        )
+        .unwrap();
+        engine.tokenizer = Tokenizer::from_hf_json(&tok_path).unwrap();
+        engine.chat_template = ChatTemplate::None; // stop pattern "User:"
+        assert_eq!(engine.render_reply(&[3, 6]), "Hix");
+        assert_eq!(engine.render_reply(&[3, 4, 5, 6]).trim(), "Hi");
+        // An out-of-range id ends the reply; text before it survives.
+        assert_eq!(engine.render_reply(&[3, 6, 999, 3]), "Hix");
+
+        let chat = ChatEngine::new(engine, None);
+        assert_eq!(chat.prefix_only_reply("ab User: cd"), "ab");
+        assert_eq!(chat.prefix_only_reply(" {"), "{");
+    }
+
+    /// A stop pattern split across pieces is never leaked: its leading
+    /// fragment is held back and dropped once the pattern completes; text
+    /// that turns out not to be a pattern is released; and the earliest
+    /// pattern wins regardless of the order of the pattern list.
+    #[test]
+    fn stop_filter_holds_back_split_patterns() {
+        let patterns = ["<|im_end|>", "<|im_start|>"];
+        let mut f = StopFilter::default();
+        let mut out = String::new();
+        for piece in ["Hello", " wor", "ld<|im", "_end|> ignored"] {
+            let (emit, stopped) = f.push(piece, &patterns);
+            out.push_str(&emit);
+            if stopped {
+                break;
+            }
+        }
+        assert_eq!(out, "Hello world");
+        assert_eq!(f.flush(), None);
+
+        // A held prefix that never completes is flushed at the end.
+        let mut f = StopFilter::default();
+        let (emit, stopped) = f.push("a <|im", &patterns);
+        assert_eq!((emit.as_str(), stopped), ("a ", false));
+        let (emit, _) = f.push("pressive", &patterns);
+        assert_eq!(emit, "<|impressive");
+        let (emit, _) = f.push(" <|", &patterns);
+        assert_eq!(emit, " ");
+        assert_eq!(f.flush().as_deref(), Some("<|"));
+
+        // Memory stays bounded: only a pattern-length lookback is kept.
+        let mut f = StopFilter::default();
+        for _ in 0..1000 {
+            let (emit, stopped) = f.push("word ", &patterns);
+            assert_eq!((emit.as_str(), stopped), ("word ", false));
+        }
+        assert!(f.text.len() < 32, "kept {} bytes", f.text.len());
+        // A pattern still straddling the kept lookback is caught.
+        let (emit, stopped) = f.push("<|im_e", &patterns);
+        assert_eq!((emit.as_str(), stopped), ("", false));
+        let (emit, stopped) = f.push("nd|>", &patterns);
+        assert_eq!((emit.as_str(), stopped), ("", true));
+
+        // An empty pattern is not a stop pattern.
+        let with_empty = ["", "<|im_end|>"];
+        let mut f = StopFilter::default();
+        assert_eq!(f.push("abc", &with_empty), ("abc".to_string(), false));
+
+        // After an error nothing held back is released, by flush or push.
+        let mut f = StopFilter::default();
+        let _ = f.push("x <|", &patterns);
+        f.abort();
+        assert_eq!(f.flush(), None);
+        assert!(f.aborted(), "an error is not a stop pattern");
+
+        // Earliest match, not list order.
+        let late_first = ["</s>", "<|im_end|>"];
+        assert_eq!(
+            earliest_stop_within(
+                "x<|im_end|>y</s>",
+                0,
+                &late_first,
+                max_stop_len(&late_first)
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            stop_safe_end("abc<", &late_first, max_stop_len(&late_first)),
+            3
+        );
+        assert_eq!(
+            stop_safe_end("abc", &late_first, max_stop_len(&late_first)),
+            3
+        );
+    }
+
+    /// A chat turn that ends on `max_tokens` leaves its last committed
+    /// token unforwarded; the next turn must prefill it with the new prompt,
+    /// so the context never falls more than that one token behind the
+    /// conversation, whichever chat entry point is used.
+    #[test]
+    fn chat_turns_keep_the_context_in_step_with_the_conversation() {
+        let (_dir, path) = write_tiny_moe_gguf_for_engine_test();
+        let config = EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            max_tokens: 3,
+            temperature: 0.0,
+            ..Default::default()
+        };
+        let engine = Engine::load(config).expect("tiny MoE fixture must load");
+        let prompt = "<tok3><tok4><tok5>";
+        assert!(
+            !engine.tokenizer().encode(prompt, false).unwrap().is_empty(),
+            "the fixture tokenizer must encode the test prompt"
+        );
+        let mut chat = ChatEngine::new(engine, None);
+        let behind = |chat: &ChatEngine| {
+            chat.conversation_tokens.len() as isize - chat.ctx.position as isize
+        };
+        let mut lens = Vec::new();
+        for turn in 0..4 {
+            match turn % 3 {
+                0 => {
+                    chat.chat(prompt).unwrap();
+                }
+                1 => {
+                    chat.chat_with_prefix(prompt, "<tok6>").unwrap();
+                }
+                _ => {
+                    for piece in chat.chat_streaming(prompt).unwrap() {
+                        piece.unwrap();
+                    }
+                }
+            }
+            let b = behind(&chat);
+            assert!((0..=1).contains(&b), "turn {turn}: context behind by {b}");
+            lens.push(chat.conversation_tokens.len());
+        }
+        assert!(
+            lens.windows(2).all(|w| w[0] < w[1]),
+            "turns must grow the conversation: {lens:?}"
+        );
+        // An empty prompt never re-forwards a consumed token: positions only
+        // move forward, nothing committed is dropped, and the context ends
+        // within one token of the conversation (never ahead of it).
+        let (len_before, pos_before) = (chat.conversation_tokens.len(), chat.ctx.position);
+        let was_behind = behind(&chat);
+        for piece in chat.chat_streaming("").unwrap() {
+            piece.unwrap();
+        }
+        let b = behind(&chat);
+        assert!((0..=1).contains(&b), "empty prompt: context behind by {b}");
+        assert!(chat.conversation_tokens.len() >= len_before);
+        assert!(chat.ctx.position >= pos_before);
+        if was_behind == 0 {
+            assert_eq!(
+                (chat.conversation_tokens.len(), chat.ctx.position),
+                (len_before, pos_before),
+                "nothing pending: an empty prompt must change nothing"
+            );
+        }
     }
 
     /// A non-streaming load (the overwhelmingly common case: `--streaming`
@@ -5308,14 +6292,7 @@ mod tests {
                 &fed[fed.len() - 1..]
             };
             let logits = engine.model().forward(input, &mut ctx).unwrap();
-            let next = logits
-                .as_f32()
-                .unwrap()
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap();
+            let next = crate::sampling::argmax(logits.as_f32().unwrap()).unwrap() as u32;
             if next == engine.tokenizer().special_tokens.eos_token_id {
                 break;
             }
@@ -5371,25 +6348,51 @@ mod tests {
         assert_eq!(reason, StopReason::MaxTokens);
     }
 
+    /// Streamed text is trimmed exactly as the non-streaming reply's
+    /// `trim()`: leading whitespace dropped (a whitespace-only first chunk
+    /// included), trailing whitespace never sent.
+    #[test]
+    #[cfg(feature = "server")]
+    fn reply_trim_matches_a_whole_trim() {
+        let chunks = ["\n", " Hello", " ", "world", "\n\n"];
+        let mut trim = ReplyTrim::default();
+        let streamed: String = chunks.iter().map(|c| trim.push(c)).collect();
+        assert_eq!(streamed, chunks.concat().trim());
+    }
+
+    /// A cancelled run stops before any work: no token, `Callback`.
+    #[test]
+    fn generate_ids_cancellable_stops_when_cancelled() {
+        let (_dir, engine) = tiny_qwen4exp_engine();
+        let mut got = Vec::new();
+        let reason = engine
+            .generate_ids_cancellable(
+                &[1, 2, 3],
+                SamplingParams::greedy(4),
+                |id| {
+                    got.push(id);
+                    true
+                },
+                &|| true,
+            )
+            .unwrap();
+        assert_eq!(reason, StopReason::Callback);
+        assert!(got.is_empty());
+    }
+
     /// The reserved JSON marker selects the structural-JSON grammar rather
     /// than failing to parse as GBNF. The fixture's vocabulary is all
     /// `<tokN>` strings, none of which can begin a JSON document, so under the
-    /// grammar every token is masked and the run cannot equal the unconstrained
-    /// greedy run. This is the grammar the direct OpenAI tools path and the
-    /// cluster gateway both use.
+    /// grammar every token is masked: the run must stop with the
+    /// grammar-exhausted error (never sample a forbidden token), which only
+    /// the JSON grammar reaches — a GBNF parse of the marker would fail
+    /// before generating. This is the grammar the direct OpenAI tools path
+    /// and the cluster gateway both use.
     #[test]
     fn generate_ids_honors_the_json_grammar_sentinel() {
         let (_dir, engine) = tiny_qwen4exp_engine();
-        let mut plain = Vec::new();
-        engine
-            .generate_ids(&[1, 2, 3], SamplingParams::greedy(4), |id| {
-                plain.push(id);
-                true
-            })
-            .unwrap();
-
         let mut constrained = Vec::new();
-        let reason = engine
+        let err = engine
             .generate_ids(
                 &[1, 2, 3],
                 SamplingParams {
@@ -5401,18 +6404,12 @@ mod tests {
                     true
                 },
             )
-            .expect("the JSON marker must be recognized, not parsed as GBNF");
-        assert_ne!(
-            constrained, plain,
-            "the JSON grammar must change the sampled ids"
-        );
+            .expect_err("no fixture token can start JSON");
         assert!(
-            matches!(
-                reason,
-                StopReason::GrammarComplete | StopReason::MaxTokens | StopReason::EndOfSequence
-            ),
-            "the JSON path must not report an unrelated stop reason: {reason:?}"
+            err.to_string().contains("grammar admits no next token"),
+            "the JSON marker must be recognized, not parsed as GBNF: {err}"
         );
+        assert!(constrained.is_empty(), "no forbidden token may be emitted");
     }
 
     /// `stop_token_ids` ends generation without emitting the stop id, the

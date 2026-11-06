@@ -31,6 +31,9 @@ pub mod batch;
 #[cfg(feature = "council")]
 pub mod council_handlers;
 mod handlers;
+#[allow(unused_imports)]
+pub(crate) use handlers::{EMPTY_PROMPT, PROMPT_NOT_TOKENIZABLE};
+pub mod jev;
 mod types;
 
 pub use api::{DistributedServing, ServerConfig, build_app_state, build_router, run_server};
@@ -39,6 +42,7 @@ pub use batch::{
     SharedBatchScheduler, new_batch_scheduler,
 };
 pub use handlers::{AppState, QueueFull, RequestQueue};
+pub use jev::{JevState, build_jev_router};
 pub use types::*;
 
 // Shared with `crate::cluster`'s gateway: the gateway calls the real OpenAI
@@ -50,8 +54,8 @@ pub use types::*;
 pub(crate) use handlers::chat_completions as handlers_chat_completions;
 #[cfg(feature = "cluster")]
 pub(crate) use handlers::{
-    OPENAI_ADD_BOS, chunk_event, forced_function, parse_tool_calls, render_chat_prompt,
-    stop_boundary,
+    chunk_event, forced_function, parse_tool_calls, render_chat_prompt, send_bounded,
+    send_with_stall_timeout,
 };
 
 #[cfg(feature = "rag")]

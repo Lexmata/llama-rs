@@ -41,16 +41,9 @@ use llama_rs::backend::cuda::CudaBackend;
 use llama_rs::model::{InferenceContext, Model, ModelLoader, qwen4exp::build_qwen4exp_model};
 use llama_rs::{Engine, EngineConfig};
 
-/// First-maximum argmax (Rust's `max_by` returns the *last* maximum on a tie,
-/// which would pick a different token).
+/// First-maximum argmax, the engine's own (`sampling::argmax`).
 fn argmax(v: &[f32]) -> u32 {
-    let mut best = 0usize;
-    for (i, &x) in v.iter().enumerate().skip(1) {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best as u32
+    llama_rs::sampling::argmax(v).unwrap_or(0) as u32
 }
 
 /// Whether a CUDA device is usable. On a host with none the device tests skip

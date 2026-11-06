@@ -95,7 +95,7 @@ pub mod gguf;
 #[cfg(feature = "huggingface")]
 pub mod huggingface;
 pub mod io;
-#[cfg(feature = "cli")]
+pub mod jev;
 pub mod logging;
 pub mod model;
 #[cfg(feature = "onnx")]
@@ -115,7 +115,7 @@ pub use backend::tensor_parallel::{
 };
 pub use backend::{Backend, BackendError, default_backend};
 pub use config::{Config, ConfigError};
-pub use engine::{ChatEngine, ChatTemplate, Engine, EngineConfig, EngineError};
+pub use engine::{ChatEngine, ChatTemplate, Engine, EngineConfig, EngineError, GrammarError};
 pub use gguf::{
     GgufBuilder, GgufData, GgufFile, GgufReader, GgufWriter, QuantizeOptions, QuantizeStats,
     TensorToWrite, quantize_model,

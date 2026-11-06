@@ -31,7 +31,7 @@ __device__ __forceinline__ float half_to_float(unsigned short h) {
     unsigned int mant = h & 0x3FF;
     
     if (exp == 0) {
-        if (mant == 0) return sign ? -0.0f : 0.0f;
+        if (mant == 0) { return sign ? -0.0f : 0.0f; }
         // Denormal
         while ((mant & 0x400) == 0) { mant <<= 1; exp--; }
         exp++; mant &= 0x3FF;
@@ -315,7 +315,7 @@ __global__ void rope_single_pos(float* q, float* k,
                                  int use_neox) {
     int head = blockIdx.x;
     int half_dim = head_dim / 2;
-    if (head >= num_heads) return;
+    if (head >= num_heads) { return; }
     float position = (float)pos / freq_scale;
 
     // Block-strided over the pairs, so a head wider than 2 * blockDim.x
@@ -363,7 +363,7 @@ __global__ void vec_mat_q4k(const unsigned char* weight,  // [num_blocks, 144]
                             float* out,                    // [n]
                             int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
     
     int num_blocks = k / 256;
     float sum = 0.0f;
@@ -439,7 +439,7 @@ __global__ void vec_mat_q8_0(const unsigned char* weight,  // [num_blocks, n, 34
                               float* out,                   // [n]
                               int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
     
     int num_blocks = k / 32;
     float sum = 0.0f;
@@ -476,7 +476,7 @@ __global__ void vec_mat_q4_0(const unsigned char* weight,  // [num_blocks, n, 18
                               float* out,                   // [n]
                               int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
     
     int num_blocks = k / 32;
     float sum = 0.0f;
@@ -520,7 +520,7 @@ __global__ void vec_mat_qmxfp4(const unsigned char* weight,  // [num_blocks, n, 
                                float* out,                   // [n]
                                int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     // Doubled E2M1 codebook in nibble order, matching the host
     // `KVALUES_FP4_DOUBLED` and the OCP `kvalues_fp4`: the halved scale
@@ -583,13 +583,13 @@ __global__ void v4_rope(float* data,           // [rows, head_dim] in-place
                         int pos, int inverse) {
     int half = rope_dim / 2;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= rows * half) return;
+    if (idx >= rows * half) { return; }
     int row = idx / half;
     int i = idx % half;
     float theta = (float)pos * inv_freq[i];
     float s = sinf(theta);
     float c = cosf(theta);
-    if (inverse) s = -s;
+    if (inverse) { s = -s; }
     float* base = data + (size_t)row * head_dim + (head_dim - rope_dim);
     float x0 = base[2 * i];
     float x1 = base[2 * i + 1];
@@ -609,7 +609,7 @@ __global__ void v4_scores(const float* q,     // [heads, head_dim]
                           int heads, int head_dim, int n_keys) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = heads * n_keys;
-    if (idx >= total) return;
+    if (idx >= total) { return; }
     int h = idx / n_keys;
     int s = idx % n_keys;
     const float* qh = q + (size_t)h * head_dim;
@@ -631,7 +631,7 @@ __global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
                                  float* out,          // [heads, head_dim]
                                  int heads, int head_dim, int n_keys) {
     int h = blockIdx.x;
-    if (h >= heads) return;
+    if (h >= heads) { return; }
     int tid = threadIdx.x;
     int nt = blockDim.x;
     const float* sc = scores + (size_t)h * n_keys;
@@ -645,7 +645,7 @@ __global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
     sh[tid] = mx;
     __syncthreads();
     for (int stride = nt / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) sh[tid] = fmaxf(sh[tid], sh[tid + stride]);
+        if (tid < stride) { sh[tid] = fmaxf(sh[tid], sh[tid + stride]); }
         __syncthreads();
     }
     float mx_all = sh[0];
@@ -654,14 +654,14 @@ __global__ void v4_attn_weighted(const float* scores, // [heads, n_keys]
     // thread (256x). Only thread 0 seeds it; every thread adds its
     // strided key subset.
     float ds = 0.0f;
-    if (tid == 0) ds = expf(sinks[h] - mx_all);
+    if (tid == 0) { ds = expf(sinks[h] - mx_all); }
     for (int s = tid; s < n_keys; s += nt) {
         ds += expf(sc[s] - mx_all);
     }
     sh[tid] = ds;
     __syncthreads();
     for (int stride = nt / 2; stride > 0; stride >>= 1) {
-        if (tid < stride) sh[tid] += sh[tid + stride];
+        if (tid < stride) { sh[tid] += sh[tid + stride]; }
         __syncthreads();
     }
     float inv = 1.0f / sh[0];
@@ -689,7 +689,7 @@ __global__ void v4_pool(const float* k_rows, // [n_rows, d]
                         float* out,          // [d]
                         int n_rows, int d) {
     int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= d) return;
+    if (c >= d) { return; }
     float mx = -3.402823466e+38F;
     for (int r = 0; r < n_rows; r++) {
         mx = fmaxf(mx, s_rows[(size_t)r * d + c]);
@@ -711,7 +711,7 @@ __global__ void v4_pool(const float* k_rows, // [n_rows, d]
 // host for a memcpy.
 __global__ void v4_write_row(float* dst, const float* src, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) dst[i] = src[i];
+    if (i < n) { dst[i] = src[i]; }
 }
 
 // Strided row-slice gather: dst[row*len + c] = src[idx[row]*stride + off
@@ -722,7 +722,7 @@ __global__ void v4_gather_rows(const float* src, const int* idx,
                                float* dst, int off, int len, int stride,
                                int n_idx) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_idx * len) return;
+    if (i >= n_idx * len) { return; }
     int row = i / len;
     int c = i % len;
     dst[(size_t)row * len + c] = src[(size_t)idx[row] * stride + off + c];
@@ -735,7 +735,7 @@ __global__ void v4_gather_rows(const float* src, const int* idx,
 __global__ void v4_swiglu_clamp_mul(const float* up, const float* gate,
                                     float* out, float limit, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
+    if (i >= n) { return; }
     float u = fminf(fmaxf(up[i], -limit), limit);
     float g = fminf(gate[i], limit);
     // SiLU(g) * u, matching the CPU `backend.silu` = g / (1 + exp(-g)).
@@ -758,7 +758,7 @@ __global__ void vec_mat_q6k(const unsigned char* weight,
                             float* out,
                             int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     int num_blocks = k / 256;
     float sum = 0.0f;
@@ -819,7 +819,7 @@ __global__ void vec_mat_q5k(const unsigned char* weight,
                             float* out,
                             int k, int n) {
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     int num_blocks = k / 256;
     float sum = 0.0f;
@@ -950,25 +950,27 @@ __global__ void attention_single_head(const float* q,        // [head_dim]
     }
 }
 
-// Copy a single KV pair to the cache at position pos
-// k, v: [num_kv_heads * head_dim]
-// k_cache, v_cache: [num_kv_heads * max_seq_len * head_dim]
+// Copy a single KV pair to the cache at position pos. Keys and values may
+// have different per-head widths (k_dim, v_dim).
+// k: [num_kv_heads * k_dim], v: [num_kv_heads * v_dim]
+// k_cache: [num_kv_heads, max_seq_len, k_dim]
+// v_cache: [num_kv_heads, max_seq_len, v_dim]
+// Dispatch: at least num_kv_heads * max(k_dim, v_dim) threads.
 __global__ void update_kv_cache(const float* k, const float* v,
                                  float* k_cache, float* v_cache,
-                                 int num_kv_heads, int head_dim,
+                                 int num_kv_heads, int k_dim, int v_dim,
                                  int max_seq_len, int pos) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int total = num_kv_heads * head_dim;
-    
-    if (idx < total) {
-        int head = idx / head_dim;
-        int d = idx % head_dim;
-        
-        // Cache layout: [num_kv_heads, max_seq_len, head_dim]
-        int cache_idx = head * max_seq_len * head_dim + pos * head_dim + d;
-        
-        k_cache[cache_idx] = k[idx];
-        v_cache[cache_idx] = v[idx];
+
+    if (idx < num_kv_heads * k_dim) {
+        int head = idx / k_dim;
+        int d = idx % k_dim;
+        k_cache[((size_t)head * max_seq_len + pos) * k_dim + d] = k[idx];
+    }
+    if (idx < num_kv_heads * v_dim) {
+        int head = idx / v_dim;
+        int d = idx % v_dim;
+        v_cache[((size_t)head * max_seq_len + pos) * v_dim + d] = v[idx];
     }
 }
 
@@ -1096,7 +1098,7 @@ __global__ void deltanet_conv1d_silu(
     int kernel_size
 ) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= channels) return;
+    if (ch >= channels) { return; }
 
     int buf_len = kernel_size - 1;
 
@@ -1122,8 +1124,12 @@ __global__ void deltanet_conv1d_silu(
 // DeltaNet: Full recurrent state update + gated RMS norm output
 // ============================================================================
 //
-// One block per value head. Single thread per block handles all per-head math
-// (head dimensions are small ~64-128, so GPU parallelism is across heads).
+// One block per value head; the block's threads split the head's value rows
+// (state rows). Every per-row operation (decay, S k, delta update, S q) only
+// touches its own row of S, so rows are independent; each element sees the
+// same operations in the same order as a single-thread sweep, and the scalar
+// per-head terms (beta, gate, Q/K norms, the output RMS) are computed by every
+// thread with the same sequential sums.
 //
 // conv_out: [qkv_dim] - output of conv1d+silu
 // gate_z: [d_inner] - output of gate projection
@@ -1162,8 +1168,9 @@ __global__ void deltanet_recurrent(
     int kv_ratio    = config_buf[4];
 
     int vh = blockIdx.x;
-    if (vh >= num_v_heads) return;
-    if (threadIdx.x != 0) return;
+    if (vh >= num_v_heads) {
+        return;
+    }
 
     // Beta/alpha uses interleaved group layout for the packed ba_raw buffer
     int ba_kh = vh / kv_ratio;
@@ -1179,8 +1186,11 @@ __global__ void deltanet_recurrent(
     // Gate: softplus(alpha + dt_bias) * ssm_a
     float gate_val = alpha_raw + dt_bias[vh];
     float gate;
-    if (gate_val > 20.0f) gate = gate_val;
-    else gate = logf(1.0f + expf(gate_val));
+    if (gate_val > 20.0f) {
+        gate = gate_val;
+    } else {
+        gate = logf(1.0f + expf(gate_val));
+    }
     gate *= ssm_a[vh];
 
     // Q, K, V offsets into conv_out
@@ -1215,44 +1225,40 @@ __global__ void deltanet_recurrent(
     int s_offset = vh * head_v_dim * head_k_dim;
     float* s = ssm_state + s_offset;
 
-    // Decay state: s *= exp(gate)
     float decay = expf(gate);
-    if (decay > 1e10f) decay = 1e10f;
-    for (int i = 0; i < head_v_dim * head_k_dim; i++) {
-        s[i] *= decay;
+    if (decay > 1e10f) {
+        decay = 1e10f;
     }
 
-    // sk = S^T @ k_normalized → [head_v_dim]
-    // S is [head_v_dim, head_k_dim], k is [head_k_dim]
-    // sk[vi] = sum_ki(S[vi, ki] * k[ki])
-    for (int vi = 0; vi < head_v_dim; vi++) {
+    int o_offset = vh * head_v_dim;
+    for (int vi = threadIdx.x; vi < head_v_dim; vi += blockDim.x) {
+        float* row = s + vi * head_k_dim;
+
+        // Decay the row (s *= exp(gate)) and form sk = S[vi, :] . k_normalized
         float dot = 0.0f;
         for (int ki = 0; ki < head_k_dim; ki++) {
+            float sv = row[ki] * decay;
+            row[ki] = sv;
             float k_val = conv_out[k_offset + ki] * k_inv_norm;
-            dot += s[vi * head_k_dim + ki] * k_val;
+            dot += sv * k_val;
         }
 
         // delta = (v - sk) * beta
         float v_val = conv_out[v_offset + vi];
         float delta = (v_val - dot) * beta;
 
-        // State update: s[vi, :] += delta * k^T
+        // State update s[vi, :] += delta * k^T, then o[vi] = S[vi, :] . q_normalized
+        float odot = 0.0f;
         for (int ki = 0; ki < head_k_dim; ki++) {
             float k_val = conv_out[k_offset + ki] * k_inv_norm;
-            s[vi * head_k_dim + ki] += delta * k_val;
-        }
-    }
-
-    // Output: o = S @ q_normalized → [head_v_dim]
-    int o_offset = vh * head_v_dim;
-    for (int vi = 0; vi < head_v_dim; vi++) {
-        float dot = 0.0f;
-        for (int ki = 0; ki < head_k_dim; ki++) {
+            float sv = row[ki] + delta * k_val;
+            row[ki] = sv;
             float q_val = conv_out[q_offset + ki] * q_inv_norm * q_scale;
-            dot += s[vi * head_k_dim + ki] * q_val;
+            odot += sv * q_val;
         }
-        output[o_offset + vi] = dot;
+        output[o_offset + vi] = odot;
     }
+    __syncthreads();
 
     // Gated RMS norm: output = rms_norm(output) * silu(gate_z)
     float ss = 0.0f;
@@ -1262,9 +1268,11 @@ __global__ void deltanet_recurrent(
     }
     float rms = sqrtf(ss / (float)head_v_dim + norm_eps);
     float rms_inv = 1.0f / rms;
+    // Every thread has read all of `output` before any overwrites it.
+    __syncthreads();
 
     int norm_w_len = head_v_dim;
-    for (int d = 0; d < head_v_dim; d++) {
+    for (int d = threadIdx.x; d < head_v_dim; d += blockDim.x) {
         float normed = output[o_offset + d] * rms_inv * norm_w[d % norm_w_len];
         float z = gate_z[o_offset + d];
         // 0 = silu (default, Qwen3Next/Qwen3.5), 1 = sigmoid (Qwen4Exp).
@@ -1278,9 +1286,11 @@ __global__ void deltanet_recurrent(
 // DeltaNet: pack beta/alpha into the group-interleaved recurrent layout
 // ============================================================================
 //
-// beta/alpha: [num_v_heads] each, in value-head order.
-// ba: [num_k_heads * 2 * kv_ratio], grouped as [kh][beta_r..][alpha_r..].
-// One block per k-head group; `kv_ratio` lanes (looped if wider than a block).
+// beta/alpha: [rows, num_v_heads] each, in value-head order.
+// ba: [rows, num_k_heads * 2 * kv_ratio], each row grouped as
+// [kh][beta_r..][alpha_r..].
+// Grid (num_k_heads, rows): one block per k-head group of one row;
+// `kv_ratio` lanes (looped if wider than a block).
 __global__ void deltanet_ba_pack(
     const float* beta,
     const float* alpha,
@@ -1290,13 +1300,17 @@ __global__ void deltanet_ba_pack(
     int kv_ratio
 ) {
     int kh = blockIdx.x;
-    if (kh >= num_k_heads) return;
+    if (kh >= num_k_heads) { return; }
+    size_t row = blockIdx.y;
+    const float* beta_r = beta + row * (size_t)num_v_heads;
+    const float* alpha_r = alpha + row * (size_t)num_v_heads;
+    float* ba_r = ba + row * (size_t)num_k_heads * 2 * (size_t)kv_ratio;
     int group = kh * 2 * kv_ratio;
     for (int r = threadIdx.x; r < kv_ratio; r += blockDim.x) {
         int vh = kh * kv_ratio + r;
-        if (vh >= num_v_heads) continue;
-        ba[group + r] = beta[vh];
-        ba[group + kv_ratio + r] = alpha[vh];
+        if (vh >= num_v_heads) { continue; }
+        ba_r[group + r] = beta_r[vh];
+        ba_r[group + kv_ratio + r] = alpha_r[vh];
     }
 }
 
@@ -1318,7 +1332,7 @@ __global__ void mamba2_conv1d_silu(
     int has_bias
 ) {
     int ch = blockIdx.x * blockDim.x + threadIdx.x;
-    if (ch >= channels) return;
+    if (ch >= channels) { return; }
 
     int buf_len = kernel_size - 1;
 
@@ -1377,8 +1391,8 @@ __global__ void mamba2_recurrent(
     int has_d    = config_buf[5];
 
     int h = blockIdx.x;
-    if (h >= n_heads) return;
-    if (threadIdx.x != 0) return;
+    if (h >= n_heads) { return; }
+    if (threadIdx.x != 0) { return; }
 
     int conv_ch = d_inner + 2 * n_groups * d_state;
     int group_size = n_heads / n_groups;
@@ -1401,7 +1415,7 @@ __global__ void mamba2_recurrent(
             s[n] = decay * s[n] + dt * b[n] * x;
             acc += c[n] * s[n];
         }
-        if (has_d != 0) acc += ssm_d[h] * x;
+        if (has_d != 0) { acc += ssm_d[h] * x; }
 
         float z = in_proj[idx];
         float silu_z = z / (1.0f + expf(-z));
@@ -1424,7 +1438,7 @@ __global__ void mamba2_group_norm(
     float eps
 ) {
     int g = blockIdx.x;
-    if (threadIdx.x != 0) return;
+    if (threadIdx.x != 0) { return; }
 
     const float* yg = y + g * group_size;
     float* og = out + g * group_size;
@@ -1480,7 +1494,7 @@ __global__ void mla_rope_write(
     int kv_lora
 ) {
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int qk_head = qk_nope + qk_rope;
     int half = qk_rope / 2;
     float pos = (float)position;
@@ -1539,7 +1553,7 @@ __global__ void mla_attn(
     int max_seq
 ) {
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int kv_len = position + 1;
     const float* qh = q + h * qk_head;
     const float* kh = k_cache + (size_t)h * max_seq * qk_head;
@@ -1554,7 +1568,7 @@ __global__ void mla_attn(
         }
         dot *= softmax_scale;
         sh[t] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
     }
     float denom = 0.0f;
     for (int t = 0; t < kv_len; t++) {
@@ -1597,7 +1611,7 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     float* reduce = shared;
 
     int head = blockIdx.x;
-    if (head >= num_heads) return;
+    if (head >= num_heads) { return; }
 
     float* head_data = data + head * kl;
     int tid = threadIdx.x;
@@ -1611,7 +1625,7 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     reduce[tid] = local_ss;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
 
@@ -1648,7 +1662,7 @@ __global__ void partial_rope(float* q, float* k,
         head_ptr = q + block * kl + rope_offset;
     } else {
         int kv_head = block - num_q_heads;
-        if (kv_head >= num_kv_heads) return;
+        if (kv_head >= num_kv_heads) { return; }
         head_ptr = k + kv_head * kl + rope_offset;
     }
 
@@ -1695,7 +1709,7 @@ __global__ void rope_leading(const float* inv_freq,
         head_ptr = q + block * head_dim;
     } else {
         int kv_head = block - num_q_heads;
-        if (kv_head >= num_kv_heads) return;
+        if (kv_head >= num_kv_heads) { return; }
         head_ptr = k + kv_head * head_dim;
     }
 
@@ -1727,7 +1741,7 @@ __global__ void attention_gate_sigmoid(const float* gate, const float* attn,
 __global__ void split_q_gate(const float* q_raw, float* q_out, float* gate_out,
                               int num_heads, int kl, int vl) {
     int head = blockIdx.x;
-    if (head >= num_heads) return;
+    if (head >= num_heads) { return; }
     int tid = threadIdx.x;
     int nt = blockDim.x;
     int per_head = kl + vl;
@@ -1785,7 +1799,7 @@ __global__ void attention_full(const float* q, const float* k, const float* v,
         reduction[tid] = local_dot;
         __syncthreads();
         for (int stride = nt / 2; stride > 0; stride >>= 1) {
-            if (tid < stride) reduction[tid] += reduction[tid + stride];
+            if (tid < stride) { reduction[tid] += reduction[tid + stride]; }
             __syncthreads();
         }
 
@@ -1846,7 +1860,7 @@ __global__ void vec_mat_f16(const half* x, const half* weight,
     int row = blockIdx.x;
     int tid = threadIdx.x;
     int nt  = blockDim.x;
-    if (row >= out_dim) return;
+    if (row >= out_dim) { return; }
 
     float sum = 0.0f;
     const half* w_row = weight + row * in_dim;
@@ -1856,7 +1870,7 @@ __global__ void vec_mat_f16(const half* x, const half* weight,
     reduce[tid] = sum;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
     if (tid == 0) {
@@ -1904,7 +1918,7 @@ __global__ void rms_norm_f16(const half* x, const half* weight,
     reduce[tid] = local_ss;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
     float rms_inv = rsqrtf(reduce[0] / (float)n + eps);
@@ -1913,47 +1927,50 @@ __global__ void rms_norm_f16(const half* x, const half* weight,
     }
 }
 
-// Flash Attention (cached) — O(head_dim) shared memory, supports any kv_len
+// Flash Attention (cached) — O(v_dim) shared memory, supports any kv_len
 // Replaces attention_multihead for generation (single query per head)
 // Uses online softmax: no materialization of full score array
-// Dispatch: grid(num_heads), block(256)
+// Query/key heads are head_dim wide; value heads are v_dim wide.
+// Dispatch: grid(num_heads), block(256),
+// shared (v_dim + blockDim.x + 4) floats
 __global__ void flash_attention_cached(
     const float* q,         // [num_heads * head_dim]
     const float* k_cache,   // [num_kv_heads * max_seq_len * head_dim]
-    const float* v_cache,   // [num_kv_heads * max_seq_len * head_dim]
-    float* out,             // [num_heads * head_dim]
+    const float* v_cache,   // [num_kv_heads * max_seq_len * v_dim]
+    float* out,             // [num_heads * v_dim]
     int num_heads, int num_kv_heads,
-    int head_dim, int max_seq_len,
+    int head_dim, int v_dim, int max_seq_len,
     int kv_len, float scale,
     int kv_start,           // first key attended (sliding window), 0 = all
     float softcap           // logit softcap (cap * tanh(s / cap)), 0 = off
 ) {
     extern __shared__ float smem[];
-    float* accum   = smem;                         // [head_dim]
-    float* reduce  = smem + head_dim;              // [blockDim.x]
-    float* s_vals  = smem + head_dim + blockDim.x; // [4]: max, sum, weight, correction
+    float* accum   = smem;                      // [v_dim]
+    float* reduce  = smem + v_dim;              // [blockDim.x]
+    float* s_vals  = smem + v_dim + blockDim.x; // [4]: max, sum, weight, correction
 
     int head = blockIdx.x;
     int tid  = threadIdx.x;
     int nt   = blockDim.x;
     int kv_head = head / (num_heads / num_kv_heads);
 
-    for (int d = tid; d < head_dim; d += nt) accum[d] = 0.0f;
+    for (int d = tid; d < v_dim; d += nt) { accum[d] = 0.0f; }
     if (tid == 0) { s_vals[0] = -CUDART_INF_F; s_vals[1] = 0.0f; }
     __syncthreads();
 
     const float* q_head = q + head * head_dim;
-    int k_off = kv_head * max_seq_len * head_dim;
-    int v_off = kv_head * max_seq_len * head_dim;
+    size_t k_off = (size_t)kv_head * max_seq_len * head_dim;
+    size_t v_off = (size_t)kv_head * max_seq_len * v_dim;
 
     for (int pos = kv_start; pos < kv_len; pos++) {
         float local_dot = 0.0f;
-        for (int d = tid; d < head_dim; d += nt)
+        for (int d = tid; d < head_dim; d += nt) {
             local_dot += q_head[d] * k_cache[k_off + pos * head_dim + d];
+        }
         reduce[tid] = local_dot;
         __syncthreads();
         for (int s = nt / 2; s > 0; s >>= 1) {
-            if (tid < s) reduce[tid] += reduce[tid + s];
+            if (tid < s) { reduce[tid] += reduce[tid + s]; }
             __syncthreads();
         }
         float score = reduce[0] * scale;
@@ -1976,15 +1993,125 @@ __global__ void flash_attention_cached(
         __syncthreads();
 
         float w = s_vals[2], c = s_vals[3];
-        for (int d = tid; d < head_dim; d += nt)
-            accum[d] = accum[d] * c + w * v_cache[v_off + pos * head_dim + d];
+        for (int d = tid; d < v_dim; d += nt) {
+            accum[d] = accum[d] * c + w * v_cache[v_off + (size_t)pos * v_dim + d];
+        }
         __syncthreads();
     }
 
     float inv = (s_vals[1] > 0.0f) ? 1.0f / s_vals[1] : 0.0f;
-    int out_base = head * head_dim;
-    for (int d = tid; d < head_dim; d += nt)
+    int out_base = head * v_dim;
+    for (int d = tid; d < v_dim; d += nt) {
         out[out_base + d] = accum[d] * inv;
+    }
+}
+
+// Causal attention for a run of query rows at consecutive positions.
+// Row r's query sits at position first_kv_len - 1 + r and attends cache
+// positions 0..first_kv_len + r (its own K/V must already be in the cache).
+// Dispatch: grid(num_heads, n_rows), block(32 * n_warps), dynamic shared
+// memory n_warps * (v_dim + 2) floats. Each warp takes every n_warps-th
+// position with a lane-split dot product and its own online softmax; the
+// warps' partial results are merged at the end. head_dim (the key width)
+// and v_dim (the value width) are each <= 32 * FA_ROWS_MAX_PER_LANE.
+// q: [n_rows, num_heads * head_dim], out: [n_rows, num_heads * v_dim],
+// k_cache: [num_kv_heads, max_seq_len, head_dim],
+// v_cache: [num_kv_heads, max_seq_len, v_dim].
+#define FA_ROWS_MAX_PER_LANE 16
+__global__ void flash_attention_rows(
+    const float* q, const float* k_cache, const float* v_cache, float* out,
+    int num_heads, int num_kv_heads, int head_dim, int v_dim, int max_seq_len,
+    int first_kv_len, float scale
+) {
+    extern __shared__ float smem[];
+    int n_warps = blockDim.x / 32;
+    float* w_acc = smem;                        // [n_warps * v_dim]
+    float* w_max = smem + n_warps * v_dim;      // [n_warps]
+    float* w_sum = w_max + n_warps;             // [n_warps]
+
+    int head = blockIdx.x;
+    int row = blockIdx.y;
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int kv_len = first_kv_len + row;
+    int kv_head = head / (num_heads / num_kv_heads);
+    int per_lane = (head_dim + 31) / 32;
+    int per_lane_v = (v_dim + 31) / 32;
+
+    const float* qh = q + ((size_t)row * num_heads + head) * head_dim;
+    const float* kb = k_cache + (size_t)kv_head * max_seq_len * head_dim;
+    const float* vb = v_cache + (size_t)kv_head * max_seq_len * v_dim;
+
+    float qr[FA_ROWS_MAX_PER_LANE];
+    float acc[FA_ROWS_MAX_PER_LANE];
+    #pragma unroll
+    for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+        int d = lane + 32 * j;
+        qr[j] = (j < per_lane && d < head_dim) ? qh[d] : 0.0f;
+        acc[j] = 0.0f;
+    }
+
+    float m = -CUDART_INF_F;
+    float l = 0.0f;
+    for (int pos = warp; pos < kv_len; pos += n_warps) {
+        const float* kr = kb + (size_t)pos * head_dim;
+        float dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+            int d = lane + 32 * j;
+            if (j < per_lane && d < head_dim) {
+                dot += qr[j] * kr[d];
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, off);
+        }
+        float score = dot * scale;
+        float m_new = fmaxf(m, score);
+        float corr = expf(m - m_new);
+        float p = expf(score - m_new);
+        l = l * corr + p;
+        const float* vr = vb + (size_t)pos * v_dim;
+        #pragma unroll
+        for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+            int d = lane + 32 * j;
+            if (j < per_lane_v && d < v_dim) {
+                acc[j] = acc[j] * corr + p * vr[d];
+            }
+        }
+        m = m_new;
+    }
+
+    #pragma unroll
+    for (int j = 0; j < FA_ROWS_MAX_PER_LANE; j++) {
+        int d = lane + 32 * j;
+        if (j < per_lane_v && d < v_dim) {
+            w_acc[warp * v_dim + d] = acc[j];
+        }
+    }
+    if (lane == 0) {
+        w_max[warp] = m;
+        w_sum[warp] = l;
+    }
+    __syncthreads();
+
+    float gmax = -CUDART_INF_F;
+    for (int w = 0; w < n_warps; w++) {
+        gmax = fmaxf(gmax, w_max[w]);
+    }
+    float* o = out + ((size_t)row * num_heads + head) * v_dim;
+    for (int d = threadIdx.x; d < v_dim; d += blockDim.x) {
+        float total = 0.0f;
+        float val = 0.0f;
+        for (int w = 0; w < n_warps; w++) {
+            if (w_sum[w] > 0.0f) {
+                float c = expf(w_max[w] - gmax);
+                total += w_sum[w] * c;
+                val += w_acc[w * v_dim + d] * c;
+            }
+        }
+        o[d] = (total > 0.0f) ? val / total : 0.0f;
+    }
 }
 
 // Batched RoPE: apply RoPE to [num_heads, seq_len, head_dim] tensors
@@ -2000,7 +2127,7 @@ __global__ void rope_batch(float* q, float* k,
     int i    = threadIdx.x;
     int half_dim = head_dim / 2;
 
-    if (i >= half_dim) return;
+    if (i >= half_dim) { return; }
 
     int pos = start_pos + s;
     float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)head_dim);
@@ -2053,7 +2180,7 @@ __global__ void update_kv_cache_batch(const float* k_new, const float* v_new,
                                        int start_pos) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = num_kv_heads * seq_len * head_dim;
-    if (idx >= total) return;
+    if (idx >= total) { return; }
 
     int head = idx / (seq_len * head_dim);
     int remainder = idx % (seq_len * head_dim);
@@ -2078,7 +2205,7 @@ __global__ void batched_linear(const float* x, const float* weight,
     int tid = threadIdx.x;
     int nt  = blockDim.x;
 
-    if (row >= out_dim || b >= batch_size) return;
+    if (row >= out_dim || b >= batch_size) { return; }
 
     extern __shared__ float reduce[];
 
@@ -2091,7 +2218,7 @@ __global__ void batched_linear(const float* x, const float* weight,
     reduce[tid] = sum;
     __syncthreads();
     for (int s = nt / 2; s > 0; s >>= 1) {
-        if (tid < s) reduce[tid] += reduce[tid + s];
+        if (tid < s) { reduce[tid] += reduce[tid + s]; }
         __syncthreads();
     }
     if (tid == 0) {
@@ -2143,10 +2270,10 @@ __global__ void turboquant_attention_2bit(
         for (int d = 0; d < packed_dim; d++) {
             unsigned char packed = k_entry[d];
             int base_d = d * 4;
-            if (base_d < head_dim) dot += q_head[base_d] * k_centroids[packed & 0x3];
-            if (base_d + 1 < head_dim) dot += q_head[base_d + 1] * k_centroids[(packed >> 2) & 0x3];
-            if (base_d + 2 < head_dim) dot += q_head[base_d + 2] * k_centroids[(packed >> 4) & 0x3];
-            if (base_d + 3 < head_dim) dot += q_head[base_d + 3] * k_centroids[(packed >> 6) & 0x3];
+            if (base_d < head_dim) { dot += q_head[base_d] * k_centroids[packed & 0x3]; }
+            if (base_d + 1 < head_dim) { dot += q_head[base_d + 1] * k_centroids[(packed >> 2) & 0x3]; }
+            if (base_d + 2 < head_dim) { dot += q_head[base_d + 2] * k_centroids[(packed >> 4) & 0x3]; }
+            if (base_d + 3 < head_dim) { dot += q_head[base_d + 3] * k_centroids[(packed >> 6) & 0x3]; }
         }
         scores[pos] = dot * scale;
     }
@@ -2158,14 +2285,16 @@ __global__ void turboquant_attention_2bit(
         local_max = fmaxf(local_max, scores[pos]);
     }
     // Warp reduce max
-    for (int offset = 16; offset > 0; offset >>= 1)
+    for (int offset = 16; offset > 0; offset >>= 1) {
         local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFF, local_max, offset));
-    if (tid % 32 == 0) smem[kv_len + head_dim + (tid / 32)] = local_max;
+    }
+    if (tid % 32 == 0) { smem[kv_len + head_dim + (tid / 32)] = local_max; }
     __syncthreads();
     float global_max = -1e30f;
     int num_warps_actual = (blockDim.x + 31) / 32;
-    for (int w = 0; w < num_warps_actual; w++)
+    for (int w = 0; w < num_warps_actual; w++) {
         global_max = fmaxf(global_max, smem[kv_len + head_dim + w]);
+    }
 
     float local_sum = 0.0f;
     for (int pos = tid; pos < kv_len; pos += blockDim.x) {
@@ -2173,13 +2302,15 @@ __global__ void turboquant_attention_2bit(
         scores[pos] = e;
         local_sum += e;
     }
-    for (int offset = 16; offset > 0; offset >>= 1)
+    for (int offset = 16; offset > 0; offset >>= 1) {
         local_sum += __shfl_down_sync(0xFFFFFFFF, local_sum, offset);
-    if (tid % 32 == 0) smem[kv_len + head_dim + (tid / 32)] = local_sum;
+    }
+    if (tid % 32 == 0) { smem[kv_len + head_dim + (tid / 32)] = local_sum; }
     __syncthreads();
     float total_sum = 0.0f;
-    for (int w = 0; w < num_warps_actual; w++)
+    for (int w = 0; w < num_warps_actual; w++) {
         total_sum += smem[kv_len + head_dim + w];
+    }
     float inv_sum = 1.0f / (total_sum + 1e-8f);
 
     for (int pos = tid; pos < kv_len; pos += blockDim.x) {
@@ -2196,7 +2327,7 @@ __global__ void turboquant_attention_2bit(
 
     for (int pos = 0; pos < kv_len; pos++) {
         float w = scores[pos];
-        if (w < 1e-8f) continue;
+        if (w < 1e-8f) { continue; }
         const unsigned char* v_entry = v_base + pos * packed_dim;
         for (int d = tid; d < head_dim; d += blockDim.x) {
             int byte_idx = d / 4;
@@ -2245,13 +2376,13 @@ __global__ void dsa_rope(
     int position
 ) {
     int r = blockIdx.x;
-    if (r >= num_rows || threadIdx.x != 0) return;
-    if (rope_dims <= 0) return;
+    if (r >= num_rows || threadIdx.x != 0) { return; }
+    if (rope_dims <= 0) { return; }
     // `rope_dims > d_i` would make the offset below negative and this kernel
     // would write *ahead* of `data` — out of bounds with no fault reported.
     // Host-side validation (validate_dsa_supported) rejects that geometry
     // before any device state exists; this is the belt-and-braces device guard.
-    if (rope_dims > d_i) return;
+    if (rope_dims > d_i) { return; }
     int half = rope_dims / 2;
     float* row = data + (size_t)r * d_i + (d_i - rope_dims);
     float pos = (float)position;
@@ -2287,7 +2418,7 @@ __global__ void dsa_scores(
     int d_i
 ) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s >= kv_len) return;
+    if (s >= kv_len) { return; }
     const float* k = keys + (size_t)s * d_i;
     float acc = 0.0f;
     for (int j = 0; j < h_i; j++) {
@@ -2335,13 +2466,13 @@ __global__ void dsa_rope_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int r = blockIdx.x;
-    if (r >= rows_per_token || threadIdx.x != 0) return;
-    if (rope_dims <= 0) return;
+    if (r >= rows_per_token || threadIdx.x != 0) { return; }
+    if (rope_dims <= 0) { return; }
     // Same belt-and-braces guard as `dsa_rope`: `rope_dims > d_i` would make
     // the offset below negative and write *ahead* of `data`.
-    if (rope_dims > d_i) return;
+    if (rope_dims > d_i) { return; }
     int actual_row = row_offset + row;
     int half = rope_dims / 2;
     float* rowp = data
@@ -2383,11 +2514,11 @@ __global__ void dsa_scores_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int actual_row = row_offset + row;
     int kv_len = positions[actual_row] + 1;
     int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s >= kv_len) return;
+    if (s >= kv_len) { return; }
     const float* qr = q + (size_t)actual_row * h_i * d_i;
     const float* wr = w + (size_t)actual_row * h_i;
     const float* k = keys + (size_t)s * d_i;
@@ -2435,7 +2566,7 @@ __global__ void mla_attn_sparse(
     int max_seq
 ) {
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     const float* qh = q + h * qk_head;
     const float* kh = k_cache + (size_t)h * max_seq * qk_head;
     float* sh = scores + (size_t)h * max_seq;
@@ -2447,7 +2578,7 @@ __global__ void mla_attn_sparse(
     for (int d = 0; d < v_head; d++) {
         oh[d] = 0.0f;
     }
-    if (sel_len <= 0) return;
+    if (sel_len <= 0) { return; }
 
     float max_logit = -1e30f;
     int valid = 0;
@@ -2466,10 +2597,10 @@ __global__ void mla_attn_sparse(
         }
         dot *= softmax_scale;
         sh[i] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
         valid++;
     }
-    if (valid == 0) return;
+    if (valid == 0) { return; }
 
     float denom = 0.0f;
     for (int i = 0; i < sel_len; i++) {
@@ -2482,7 +2613,7 @@ __global__ void mla_attn_sparse(
     const float* vh = v_cache + (size_t)h * max_seq * v_head;
     for (int i = 0; i < sel_len; i++) {
         int p = sel[i];
-        if (p < 0 || p >= max_seq) continue;
+        if (p < 0 || p >= max_seq) { continue; }
         float wgt = sh[i] * inv;
         const float* vt = vh + (size_t)p * v_head;
         for (int d = 0; d < v_head; d++) {
@@ -2524,9 +2655,9 @@ __global__ void mla_attn_sparse(
 __global__ void add_f32_rows(const float* a, const float* b, float* out,
                               int n, int row_offset, int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     int base = (row_offset + row) * n;
     out[base + idx] = a[base + idx] + b[base + idx];
 }
@@ -2541,9 +2672,9 @@ __global__ void add_bias_rows(const float* out_in, const float* bias,
                                float* out, int n, int in_row_offset,
                                int out_row_offset, int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     out[(out_row_offset + row) * n + idx] =
         out_in[(in_row_offset + row) * n + idx] + bias[idx];
 }
@@ -2551,9 +2682,9 @@ __global__ void add_bias_rows(const float* out_in, const float* bias,
 __global__ void mul_f32_rows(const float* a, const float* b, float* out,
                               int n, int row_offset, int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     int base = (row_offset + row) * n;
     out[base + idx] = a[base + idx] * b[base + idx];
 }
@@ -2567,9 +2698,9 @@ __global__ void silu_f32_rows(const float* x, float* out, int n,
                                int x_row_offset, int out_row_offset,
                                int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n) return;
+    if (idx >= n) { return; }
     float val = x[(x_row_offset + row) * n + idx];
     out[(out_row_offset + row) * n + idx] = val / (1.0f + expf(-val));
 }
@@ -2579,7 +2710,7 @@ __global__ void rms_norm_fused_rows(const float* x, const float* weight,
                                      int x_row_offset, int out_row_offset,
                                      int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     const float* xr = x + (x_row_offset + row) * n;
     float* outr = out + (out_row_offset + row) * n;
 
@@ -2596,7 +2727,7 @@ __global__ void rms_norm_fused_rows(const float* x, const float* weight,
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
 
@@ -2618,7 +2749,7 @@ __global__ void layer_norm_fused_rows(const float* x, const float* weight,
                                        int x_row_offset, int out_row_offset,
                                        int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     const float* xr = x + (x_row_offset + row) * n;
     float* outr = out + (out_row_offset + row) * n;
 
@@ -2634,7 +2765,7 @@ __global__ void layer_norm_fused_rows(const float* x, const float* weight,
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
     float mean = sdata[0] / (float)n;
@@ -2649,7 +2780,7 @@ __global__ void layer_norm_fused_rows(const float* x, const float* weight,
     __syncthreads();
 
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
 
@@ -2669,9 +2800,9 @@ __global__ void vec_mat_f32_rows(const float* vec, const float* mat, float* out,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     float sum = 0.0f;
@@ -2686,9 +2817,9 @@ __global__ void vec_mat_q4k_rows(const unsigned char* weight, const float* vec,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 256;
@@ -2750,9 +2881,9 @@ __global__ void vec_mat_q8_0_rows(const unsigned char* weight, const float* vec,
                                    int x_row_offset, int out_row_offset,
                                    int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 32;
@@ -2781,9 +2912,9 @@ __global__ void vec_mat_q4_0_rows(const unsigned char* weight, const float* vec,
                                    int x_row_offset, int out_row_offset,
                                    int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 32;
@@ -2816,9 +2947,9 @@ __global__ void vec_mat_q6k_rows(const unsigned char* weight, const float* vec,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 256;
@@ -2867,9 +2998,9 @@ __global__ void vec_mat_q5k_rows(const unsigned char* weight, const float* vec,
                                   int x_row_offset, int out_row_offset,
                                   int n_rows) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int col = blockIdx.x * blockDim.x + threadIdx.x;
-    if (col >= n) return;
+    if (col >= n) { return; }
 
     const float* vecr = vec + (x_row_offset + row) * k;
     int num_blocks = k / 256;
@@ -2977,9 +3108,9 @@ __global__ void mla_rope_write_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int actual_row = row_offset + row;
     int qk_head = qk_nope + qk_rope;
     int half = qk_rope / 2;
@@ -3042,9 +3173,9 @@ __global__ void mla_attn_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int actual_row = row_offset + row;
     int position = positions[actual_row];
     int kv_len = position + 1;
@@ -3061,7 +3192,7 @@ __global__ void mla_attn_rows(
         }
         dot *= softmax_scale;
         sh[t] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
     }
     float denom = 0.0f;
     for (int t = 0; t < kv_len; t++) {
@@ -3107,9 +3238,9 @@ __global__ void mla_attn_sparse_rows(
     int n_rows
 ) {
     int row = blockIdx.y;
-    if (row >= n_rows) return;
+    if (row >= n_rows) { return; }
     int h = blockIdx.x;
-    if (h >= heads || threadIdx.x != 0) return;
+    if (h >= heads || threadIdx.x != 0) { return; }
     int actual_row = row_offset + row;
     int sel_len = sel_lens[actual_row];
     const int* sel_r = sel + (size_t)actual_row * max_seq;
@@ -3123,7 +3254,7 @@ __global__ void mla_attn_sparse_rows(
     for (int d = 0; d < v_head; d++) {
         oh[d] = 0.0f;
     }
-    if (sel_len <= 0) return;
+    if (sel_len <= 0) { return; }
 
     float max_logit = -1e30f;
     int valid = 0;
@@ -3140,10 +3271,10 @@ __global__ void mla_attn_sparse_rows(
         }
         dot *= softmax_scale;
         sh[i] = dot;
-        if (dot > max_logit) max_logit = dot;
+        if (dot > max_logit) { max_logit = dot; }
         valid++;
     }
-    if (valid == 0) return;
+    if (valid == 0) { return; }
 
     float denom = 0.0f;
     for (int i = 0; i < sel_len; i++) {
@@ -3155,7 +3286,7 @@ __global__ void mla_attn_sparse_rows(
     const float* vh = v_cache + (size_t)h * max_seq * v_head;
     for (int i = 0; i < sel_len; i++) {
         int p = sel_r[i];
-        if (p < 0 || p >= max_seq) continue;
+        if (p < 0 || p >= max_seq) { continue; }
         float wgt = sh[i] * inv;
         const float* vt = vh + (size_t)p * v_head;
         for (int d = 0; d < v_head; d++) {
@@ -3201,7 +3332,7 @@ __global__ void hc_mix_norm(const float* res, const float* gamma, float* xn,
     sdata[tid] = local_sum;
     __syncthreads();
     for (int s = blockDim.x / 2; s > 0; s >>= 1) {
-        if (tid < s) sdata[tid] += sdata[tid + s];
+        if (tid < s) { sdata[tid] += sdata[tid + s]; }
         __syncthreads();
     }
     if (tid == 0) {
@@ -3265,7 +3396,7 @@ __global__ void hc_combine(const float* res, const float* block_out,
                            int n_embd, int hc, int T) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = n_embd * hc * T;
-    if (idx >= total) return;
+    if (idx >= total) { return; }
     int token = idx % T;
     int rest = idx / T;
     int c = rest % hc;
@@ -3274,8 +3405,146 @@ __global__ void hc_combine(const float* res, const float* block_out,
     out[idx] = res[idx] + block_out[e * T + token] * w;
 }
 
+// bf16-resident weight matvec (Jev / Qwen3.5 bf16 checkpoints).
+//
+// `w` is the HF `[out, inp]` row-major bf16 matrix, so output row `o` is the
+// `inp` contiguous bf16 values at `w + o * inp`. One warp owns one output row:
+// it streams that row from global memory exactly once, widens bf16 -> f32 in
+// registers (bf16 is the top half of an f32) and dots it against `t` (<= 16)
+// activation rows at once, so a prefill chunk of `t` tokens pays one weight
+// read instead of `t`. Activation row `r` is `x[(x_row_offset + r) * inp ..]`,
+// its result lands at `y[(y_row_offset + r) * out + o]`.
+//
+// When `inp % 8 == 0` each lane loads 8 bf16 (16 bytes) per step and the
+// matching activations as two float4; otherwise a scalar loop handles any
+// `inp`. Accumulation is f32 per lane followed by a warp shuffle reduction.
+#define MATVEC_BF16_MAX_T 16
+
+__device__ __forceinline__ float bf16_lo_f32(unsigned int u) {
+    return __uint_as_float(u << 16);
+}
+
+__device__ __forceinline__ float bf16_hi_f32(unsigned int u) {
+    return __uint_as_float(u & 0xffff0000u);
+}
+
+__global__ void matvec_bf16_rows(const unsigned short* __restrict__ w,
+                                 const float* __restrict__ x,
+                                 float* __restrict__ y,
+                                 int out, int inp,
+                                 int x_row_offset, int y_row_offset,
+                                 int t) {
+    int row = (int)((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= out) {
+        return;
+    }
+    const unsigned short* wr = w + (size_t)row * (size_t)inp;
+    const float* xb = x + (size_t)x_row_offset * (size_t)inp;
+
+    float acc[MATVEC_BF16_MAX_T];
+    #pragma unroll
+    for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+        acc[j] = 0.0f;
+    }
+
+    if ((inp & 7) == 0) {
+        const uint4* wv = (const uint4*)wr;
+        int nvec = inp >> 3;
+        for (int v = lane; v < nvec; v += 32) {
+            uint4 p = wv[v];
+            float w0 = bf16_lo_f32(p.x);
+            float w1 = bf16_hi_f32(p.x);
+            float w2 = bf16_lo_f32(p.y);
+            float w3 = bf16_hi_f32(p.y);
+            float w4 = bf16_lo_f32(p.z);
+            float w5 = bf16_hi_f32(p.z);
+            float w6 = bf16_lo_f32(p.w);
+            float w7 = bf16_hi_f32(p.w);
+            size_t base = (size_t)v << 3;
+            #pragma unroll
+            for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+                if (j < t) {
+                    const float4* xv = (const float4*)(xb + (size_t)j * (size_t)inp + base);
+                    float4 a = xv[0];
+                    float4 b = xv[1];
+                    acc[j] += w0 * a.x + w1 * a.y + w2 * a.z + w3 * a.w
+                            + w4 * b.x + w5 * b.y + w6 * b.z + w7 * b.w;
+                }
+            }
+        }
+    } else {
+        for (int i = lane; i < inp; i += 32) {
+            float wf = __uint_as_float(((unsigned int)wr[i]) << 16);
+            #pragma unroll
+            for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+                if (j < t) {
+                    acc[j] += wf * xb[(size_t)j * (size_t)inp + i];
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int j = 0; j < MATVEC_BF16_MAX_T; j++) {
+        if (j < t) {
+            float v = acc[j];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, off);
+            }
+            if (lane == 0) {
+                y[(size_t)(y_row_offset + j) * (size_t)out + row] = v;
+            }
+        }
+    }
+}
+
 } // extern "C"
 "#;
+
+/// The include directory NVRTC needs for `cuda_fp16.h`: `$CUDA_HOME/include`,
+/// then `$CUDA_PATH/include`, then a fixed list of common toolkit locations.
+/// The first one that actually contains `cuda_fp16.h` wins; the result is
+/// empty when none does. `env` looks up an environment variable (injected so
+/// the ordering is testable without touching the process environment).
+pub(crate) fn nvrtc_include_dirs(env: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    let from_env = ["CUDA_HOME", "CUDA_PATH"].into_iter().filter_map(|k| {
+        env(k).filter(|v| !v.is_empty()).map(|v| {
+            std::path::Path::new(&v)
+                .join("include")
+                .to_string_lossy()
+                .into_owned()
+        })
+    });
+    let fixed = [
+        "/usr/local/cuda/include",
+        "/opt/cuda/targets/x86_64-linux/include",
+        "/opt/cuda/include",
+        "/usr/include",
+    ]
+    .into_iter()
+    .map(str::to_string);
+    from_env
+        .chain(fixed)
+        .find(|dir| std::path::Path::new(dir).join("cuda_fp16.h").exists())
+        .into_iter()
+        .collect()
+}
+
+/// Most activation rows one `matvec_bf16_rows` launch dots against each
+/// weight row (must equal `MATVEC_BF16_MAX_T` in [`KERNEL_SOURCE`]).
+pub const MATVEC_BF16_MAX_T: usize = 16;
+
+/// Threads per block of `deltanet_recurrent` (they split a head's state rows).
+const DELTANET_RECURRENT_THREADS: u32 = 128;
+
+/// Warps per block of `flash_attention_rows`.
+const FLASH_ROWS_WARPS: usize = 8;
+
+/// Largest head size `flash_attention_rows` takes (32 lanes times
+/// `FA_ROWS_MAX_PER_LANE` in [`KERNEL_SOURCE`]).
+pub const FLASH_ROWS_MAX_HEAD_DIM: usize = 512;
 
 /// Compiled CUDA kernels
 #[allow(dead_code)]
@@ -3349,6 +3618,7 @@ pub struct CudaKernels {
 
     // Flash Attention
     pub flash_attention_cached: CudaFunction,
+    pub flash_attention_rows: CudaFunction,
 
     // TurboQuant
     pub turboquant_attention_2bit: CudaFunction,
@@ -3398,6 +3668,10 @@ pub struct CudaKernels {
     pub vec_mat_q6k_rows: CudaFunction,
     pub vec_mat_q5k_rows: CudaFunction,
 
+    // bf16-resident weight matvec (single and batched, up to
+    // `MATVEC_BF16_MAX_T` activation rows per weight read).
+    pub matvec_bf16_rows: CudaFunction,
+
     // Qwen3.8-Flash-Next hyper-connection blocks.
     pub hc_mix_norm: CudaFunction,
     pub hc_mix_gate: CudaFunction,
@@ -3408,29 +3682,7 @@ pub struct CudaKernels {
 impl CudaKernels {
     /// Compile and load all CUDA kernels
     pub fn new(ctx: Arc<CudaContext>) -> BackendResult<Self> {
-        // NVRTC needs `cuda_fp16.h`. An explicit `CUDA_HOME` / `CUDA_PATH`
-        // (the toolkit root, as nvcc and most CUDA tooling read it) wins over
-        // the conventional install locations, so a toolkit outside them
-        // (a pip `nvidia-cuda-runtime` wheel, a versioned
-        // `/usr/local/cuda-12.x`) can still be used.
-        let env_roots: Vec<String> = ["CUDA_HOME", "CUDA_PATH"]
-            .iter()
-            .filter_map(|var| std::env::var(var).ok())
-            .filter(|root| !root.is_empty())
-            .map(|root| format!("{root}/include"))
-            .collect();
-        let mut include_paths = Vec::new();
-        for candidate in env_roots.iter().map(String::as_str).chain([
-            "/usr/local/cuda/include",
-            "/opt/cuda/targets/x86_64-linux/include",
-            "/opt/cuda/include",
-            "/usr/include",
-        ]) {
-            if std::path::Path::new(candidate).join("cuda_fp16.h").exists() {
-                include_paths.push(candidate.to_string());
-                break;
-            }
-        }
+        let include_paths = nvrtc_include_dirs(|k| std::env::var(k).ok());
 
         let opts = cudarc::nvrtc::CompileOptions {
             include_paths,
@@ -3495,6 +3747,7 @@ impl CudaKernels {
             mul_f16: load("mul_f16")?,
             rms_norm_f16: load("rms_norm_f16")?,
             flash_attention_cached: load("flash_attention_cached")?,
+            flash_attention_rows: load("flash_attention_rows")?,
             turboquant_attention_2bit: load("turboquant_attention_2bit")?,
             rope_batch: load("rope_batch")?,
             update_kv_cache_batch: load("update_kv_cache_batch")?,
@@ -3526,6 +3779,7 @@ impl CudaKernels {
             rms_norm_fused_rows: load("rms_norm_fused_rows")?,
             layer_norm_fused_rows: load("layer_norm_fused_rows")?,
             vec_mat_f32_rows: load("vec_mat_f32_rows")?,
+            matvec_bf16_rows: load("matvec_bf16_rows")?,
             vec_mat_q4k_rows: load("vec_mat_q4k_rows")?,
             vec_mat_q8_0_rows: load("vec_mat_q8_0_rows")?,
             vec_mat_q4_0_rows: load("vec_mat_q4_0_rows")?,
@@ -4132,7 +4386,8 @@ impl CudaKernels {
     /// kernel expects (`[kh][beta_r..][alpha_r..]`), as `gpu_only.rs` builds.
     /// `config` is `[num_v_heads, num_k_heads, head_v_dim, head_k_dim, kv_ratio,
     /// d_inner, qkv_dim]` on the device; `num_v_heads` is passed separately
-    /// only to size the launch grid (one thread per value head).
+    /// only to size the launch grid (one block per value head, its threads
+    /// splitting the head's state rows).
     #[allow(clippy::too_many_arguments)]
     pub fn deltanet_recurrent(
         &self,
@@ -4176,7 +4431,7 @@ impl CudaKernels {
             self.deltanet_recurrent,
             LaunchConfig {
                 grid_dim: (num_v_heads as u32, 1, 1),
-                block_dim: (1, 1, 1),
+                block_dim: (DELTANET_RECURRENT_THREADS, 1, 1),
                 shared_mem_bytes: 0,
             },
             ssm_state,
@@ -4215,29 +4470,71 @@ impl CudaKernels {
         num_v_heads: usize,
         kv_ratio: usize,
     ) -> BackendResult<()> {
-        if num_k_heads == 0 || num_v_heads == 0 || kv_ratio == 0 {
+        self.deltanet_ba_pack_rows(
+            stream,
+            beta,
+            alpha,
+            ba,
+            num_k_heads,
+            num_v_heads,
+            kv_ratio,
+            1,
+        )
+    }
+
+    /// [`Self::deltanet_ba_pack`] over `rows` consecutive tokens in one
+    /// launch: `beta`/`alpha` are `[rows, num_v_heads]` and `ba` is
+    /// `[rows, num_k_heads * 2 * kv_ratio]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn deltanet_ba_pack_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        beta: &CudaView<'_, f32>,
+        alpha: &CudaView<'_, f32>,
+        ba: &mut CudaViewMut<'_, f32>,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        kv_ratio: usize,
+        rows: usize,
+    ) -> BackendResult<()> {
+        if num_k_heads == 0 || num_v_heads == 0 || kv_ratio == 0 || rows == 0 {
             return Err(BackendError::OperationFailed(
-                "deltanet_ba_pack: num_k_heads, num_v_heads and kv_ratio must be nonzero".into(),
+                "deltanet_ba_pack: num_k_heads, num_v_heads, kv_ratio and rows must be nonzero"
+                    .into(),
             ));
         }
-        let ba_len = num_k_heads * 2 * kv_ratio;
-        if beta.len() < num_v_heads || alpha.len() < num_v_heads || ba.len() < ba_len {
+        let overflow =
+            || BackendError::OperationFailed("deltanet_ba_pack: geometry overflows usize".into());
+        let in_need = rows.checked_mul(num_v_heads).ok_or_else(overflow)?;
+        let ba_need = num_k_heads
+            .checked_mul(2 * kv_ratio)
+            .and_then(|l| l.checked_mul(rows))
+            .ok_or_else(overflow)?;
+        if beta.len() < in_need || alpha.len() < in_need || ba.len() < ba_need {
             return Err(BackendError::OperationFailed(format!(
                 "deltanet_ba_pack: short buffer (beta {}, alpha {}, ba {}; need {} / {} / {})",
                 beta.len(),
                 alpha.len(),
                 ba.len(),
-                num_v_heads,
-                num_v_heads,
-                ba_len
+                in_need,
+                in_need,
+                ba_need
             )));
         }
+        let rows_u32 = u32::try_from(rows)
+            .ok()
+            .filter(|&r| r <= 65_535)
+            .ok_or_else(|| {
+                BackendError::OperationFailed(format!(
+                    "deltanet_ba_pack: {rows} rows exceeds the grid's y limit (65535)"
+                ))
+            })?;
         let block = kv_ratio.clamp(1, 256) as u32;
         crate::launch_kernel!(
             stream,
             self.deltanet_ba_pack,
             LaunchConfig {
-                grid_dim: (num_k_heads as u32, 1, 1),
+                grid_dim: (num_k_heads as u32, rows_u32, 1),
                 block_dim: (block, 1, 1),
                 shared_mem_bytes: 0,
             },
@@ -4249,6 +4546,201 @@ impl CudaKernels {
             &(kv_ratio as i32)
         )
         .map_err(|e| BackendError::OperationFailed(format!("deltanet_ba_pack: {e}")))?;
+        Ok(())
+    }
+
+    /// Causal attention for `n_rows` query rows at consecutive positions:
+    /// row `r` attends cache positions `0..first_kv_len + r` (its own K/V
+    /// already written). `q` is `[n_rows, num_heads * head_dim]` and `out`
+    /// `[n_rows, num_heads * v_dim]`; the K cache is `[num_kv_heads,
+    /// max_seq_len, head_dim]` and the V cache `[num_kv_heads, max_seq_len,
+    /// v_dim]` (a key width different from the value width is served). One
+    /// block per (head, row).
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_attention_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        q: &CudaView<'_, f32>,
+        k_cache: &CudaView<'_, f32>,
+        v_cache: &CudaView<'_, f32>,
+        out: &mut CudaViewMut<'_, f32>,
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        v_dim: usize,
+        max_seq_len: usize,
+        first_kv_len: usize,
+        n_rows: usize,
+        scale: f32,
+    ) -> BackendResult<()> {
+        if head_dim == 0
+            || head_dim > FLASH_ROWS_MAX_HEAD_DIM
+            || v_dim == 0
+            || v_dim > FLASH_ROWS_MAX_HEAD_DIM
+            || num_kv_heads == 0
+            || !num_heads.is_multiple_of(num_kv_heads)
+            || first_kv_len == 0
+            || n_rows == 0
+            // grid (heads, rows): CUDA caps grid y at 65535, grid x at 2^31-1.
+            || n_rows > 65_535
+            || num_heads > i32::MAX as usize
+            || first_kv_len + n_rows - 1 > max_seq_len
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "flash_attention_rows: bad geometry (heads {num_heads}, kv heads {num_kv_heads}, \
+                 head_dim {head_dim} / v_dim {v_dim} (max {FLASH_ROWS_MAX_HEAD_DIM}), \
+                 first kv_len {first_kv_len}, rows {n_rows}, max_seq_len {max_seq_len})"
+            )));
+        }
+        let q_len = n_rows * num_heads * head_dim;
+        let out_len = n_rows * num_heads * v_dim;
+        let k_len = num_kv_heads * max_seq_len * head_dim;
+        let v_len = num_kv_heads * max_seq_len * v_dim;
+        if q.len() < q_len || out.len() < out_len || k_cache.len() < k_len || v_cache.len() < v_len
+        {
+            return Err(BackendError::OperationFailed(format!(
+                "flash_attention_rows: short buffer (q {}, out {}, k {}, v {}; need {} / {} / {} / {})",
+                q.len(),
+                out.len(),
+                k_cache.len(),
+                v_cache.len(),
+                q_len,
+                out_len,
+                k_len,
+                v_len
+            )));
+        }
+        let shared = FLASH_ROWS_WARPS * (v_dim + 2) * std::mem::size_of::<f32>();
+        crate::launch_kernel!(
+            stream,
+            self.flash_attention_rows,
+            LaunchConfig {
+                grid_dim: (num_heads as u32, n_rows as u32, 1),
+                block_dim: ((32 * FLASH_ROWS_WARPS) as u32, 1, 1),
+                shared_mem_bytes: shared as u32,
+            },
+            q,
+            k_cache,
+            v_cache,
+            out,
+            &(num_heads as i32),
+            &(num_kv_heads as i32),
+            &(head_dim as i32),
+            &(v_dim as i32),
+            &(max_seq_len as i32),
+            &(first_kv_len as i32),
+            &scale
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("flash_attention_rows: {e}")))?;
+        Ok(())
+    }
+
+    /// `y[o] = sum_i W[o, i] * x[i]` for a bf16-resident weight.
+    ///
+    /// `w` holds the HF `[out, inp]` row-major bf16 bits (the bytes an
+    /// internal `[inp, out]` linear weight tensor carries); `x` is `[inp]`
+    /// f32 and `y` receives `[out]` f32.
+    pub fn matvec_bf16(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: usize,
+        inp: usize,
+    ) -> BackendResult<()> {
+        self.matvec_bf16_rows(stream, w, x, y, out, inp, 0, 0, 1)
+    }
+
+    /// Batched [`Self::matvec_bf16`]: `x` is `[t, inp]`, `y` is `[t, out]`,
+    /// and each weight row is read from memory once for all `t` rows
+    /// (`1 <= t <=` [`MATVEC_BF16_MAX_T`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_bf16_batched(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: usize,
+        inp: usize,
+        t: usize,
+    ) -> BackendResult<()> {
+        self.matvec_bf16_rows(stream, w, x, y, out, inp, 0, 0, t)
+    }
+
+    /// Row-offset form of [`Self::matvec_bf16_batched`]: reads activation
+    /// rows `x_row_offset..x_row_offset + t` of a `[_, inp]` buffer and
+    /// writes rows `y_row_offset..y_row_offset + t` of a `[_, out]` buffer,
+    /// matching the `vec_mat_*_rows` contract `linear_gpu_rows` dispatches.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn matvec_bf16_rows(
+        &self,
+        stream: &Arc<CudaStream>,
+        w: &CudaSlice<u16>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        out: usize,
+        inp: usize,
+        x_row_offset: usize,
+        y_row_offset: usize,
+        t: usize,
+    ) -> BackendResult<()> {
+        if t == 0 || t > MATVEC_BF16_MAX_T {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: t must be in 1..={MATVEC_BF16_MAX_T}, got {t}"
+            )));
+        }
+        if out == 0 || inp == 0 {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: out and inp must be nonzero (out={out}, inp={inp})"
+            )));
+        }
+        let overflow =
+            || BackendError::OperationFailed("matvec_bf16: geometry overflows usize".into());
+        let w_need = out.checked_mul(inp).ok_or_else(overflow)?;
+        let x_need = x_row_offset
+            .checked_add(t)
+            .and_then(|rows| rows.checked_mul(inp))
+            .ok_or_else(overflow)?;
+        let y_need = y_row_offset
+            .checked_add(t)
+            .and_then(|rows| rows.checked_mul(out))
+            .ok_or_else(overflow)?;
+        if w.len() < w_need || x.len() < x_need || y.len() < y_need {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: short buffer (w {}, x {}, y {}; need {w_need} / {x_need} / {y_need})",
+                w.len(),
+                x.len(),
+                y.len()
+            )));
+        }
+        let fits = |v: usize| i32::try_from(v).is_ok();
+        if !(fits(out) && fits(inp) && fits(x_row_offset) && fits(y_row_offset)) {
+            return Err(BackendError::OperationFailed(format!(
+                "matvec_bf16: dimension exceeds i32 (out={out}, inp={inp})"
+            )));
+        }
+        // Eight warps (eight output rows) per 256-thread block.
+        const ROWS_PER_BLOCK: usize = 8;
+        crate::launch_kernel!(
+            stream,
+            self.matvec_bf16_rows,
+            LaunchConfig {
+                grid_dim: (out.div_ceil(ROWS_PER_BLOCK) as u32, 1, 1),
+                block_dim: ((ROWS_PER_BLOCK * 32) as u32, 1, 1),
+                shared_mem_bytes: 0,
+            },
+            w,
+            x,
+            y,
+            &(out as i32),
+            &(inp as i32),
+            &(x_row_offset as i32),
+            &(y_row_offset as i32),
+            &(t as i32)
+        )
+        .map_err(|e| BackendError::OperationFailed(format!("matvec_bf16: {e}")))?;
         Ok(())
     }
 }
@@ -4559,6 +5051,218 @@ mod tests {
         );
     }
 
+    /// The block-parallel recurrence (threads over value rows) against the
+    /// host reference with a value head wider than one block, so the row
+    /// stride loop runs more than once.
+    #[test]
+    fn device_deltanet_recurrent_wide_head_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("deltanet_recurrent wide head") else {
+            return;
+        };
+        use crate::model::deltanet::DeltaNetGateActivation;
+
+        let (num_v_heads, num_k_heads) = (4usize, 2usize);
+        let (head_v_dim, head_k_dim) = (300usize, 16usize);
+        let kv_ratio = num_v_heads / num_k_heads;
+        let qkv_dim = 2 * num_k_heads * head_k_dim + num_v_heads * head_v_dim;
+        let d_inner = num_v_heads * head_v_dim;
+        let ba_len = num_k_heads * 2 * kv_ratio;
+        let state_len = num_v_heads * head_v_dim * head_k_dim;
+        let conv_out = rnd(qkv_dim, 31);
+        let gate_z = rnd(d_inner, 32);
+        let ba_raw = rnd(ba_len, 33);
+        let ssm_a: Vec<f32> = rnd(num_v_heads, 34)
+            .iter()
+            .map(|x| -0.5 - x.abs())
+            .collect();
+        let dt_bias = rnd(num_v_heads, 35);
+        let norm_w = rnd(head_v_dim, 36);
+        let ssm0 = rnd(state_len, 37);
+        let config = vec![
+            num_v_heads as i32,
+            num_k_heads as i32,
+            head_v_dim as i32,
+            head_k_dim as i32,
+            kv_ratio as i32,
+            d_inner as i32,
+            qkv_dim as i32,
+        ];
+        let mut host_state = ssm0.clone();
+        let expected = host_deltanet_recurrent(
+            &mut host_state,
+            &conv_out,
+            &gate_z,
+            &ba_raw,
+            &ssm_a,
+            &dt_bias,
+            &norm_w,
+            num_v_heads,
+            num_k_heads,
+            head_v_dim,
+            head_k_dim,
+            kv_ratio,
+            1e-6,
+            1e-6,
+            false,
+        );
+        let d_config = stream.clone_htod(&config).expect("config htod");
+        let mut d_state = htod(&stream, &ssm0);
+        let mut d_out = alloc(&stream, d_inner);
+        kernels
+            .deltanet_recurrent(
+                &stream,
+                &mut d_state.slice_mut(..),
+                &htod(&stream, &conv_out).slice(..),
+                &htod(&stream, &gate_z).slice(..),
+                &htod(&stream, &ba_raw).slice(..),
+                &htod(&stream, &ssm_a).slice(..),
+                &htod(&stream, &dt_bias).slice(..),
+                &htod(&stream, &norm_w).slice(..),
+                &mut d_out.slice_mut(..),
+                &d_config.slice(..),
+                num_v_heads,
+                1e-6,
+                1e-6,
+                DeltaNetGateActivation::Silu,
+            )
+            .expect("device deltanet_recurrent");
+        let got_out = dtoh(&stream, &d_out.slice(..));
+        let got_state = dtoh(&stream, &d_state.slice(..));
+        assert!(max_diff(&got_out, &expected) < 1e-5, "output mismatch");
+        assert!(max_diff(&got_state, &host_state) < 1e-5, "state mismatch");
+    }
+
+    /// Host causal attention for `flash_attention_rows`: row `r` attends
+    /// positions `0..first_kv_len + r`.
+    #[allow(clippy::too_many_arguments)]
+    fn host_attention_rows(
+        q: &[f32],
+        k_cache: &[f32],
+        v_cache: &[f32],
+        num_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        v_dim: usize,
+        max_seq_len: usize,
+        first_kv_len: usize,
+        n_rows: usize,
+        scale: f32,
+    ) -> Vec<f32> {
+        let group = num_heads / num_kv_heads;
+        let mut out = vec![0.0f32; n_rows * num_heads * v_dim];
+        for r in 0..n_rows {
+            let kv_len = first_kv_len + r;
+            for h in 0..num_heads {
+                let kvh = h / group;
+                let qh = &q[(r * num_heads + h) * head_dim..][..head_dim];
+                let scores: Vec<f32> = (0..kv_len)
+                    .map(|p| {
+                        let kr = &k_cache[(kvh * max_seq_len + p) * head_dim..][..head_dim];
+                        qh.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale
+                    })
+                    .collect();
+                let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                let l: f32 = w.iter().sum();
+                let o = &mut out[(r * num_heads + h) * v_dim..][..v_dim];
+                for (p, wp) in w.iter().enumerate() {
+                    let vr = &v_cache[(kvh * max_seq_len + p) * v_dim..][..v_dim];
+                    for (od, vd) in o.iter_mut().zip(vr) {
+                        *od += wp / l * vd;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `flash_attention_rows` (one block per head and query row) against
+    /// the host reference, at a head size that is not a multiple of 32, at
+    /// the Qwen3.5 head size and with a value width unlike the key width;
+    /// plus its geometry guards.
+    #[test]
+    fn device_flash_attention_rows_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("flash_attention_rows parity") else {
+            return;
+        };
+        for &(num_heads, num_kv_heads, head_dim, v_dim, first_kv_len, n_rows) in &[
+            (4usize, 2usize, 72usize, 72usize, 20usize, 5usize),
+            (16, 4, 256, 256, 1, 16),
+            (4, 2, 96, 40, 7, 6),
+        ] {
+            let max_seq_len = 48usize;
+            let scale = 1.0 / (head_dim as f32).sqrt();
+            let q = rnd(n_rows * num_heads * head_dim, 41);
+            let k_cache = rnd(num_kv_heads * max_seq_len * head_dim, 42);
+            let v_cache = rnd(num_kv_heads * max_seq_len * v_dim, 43);
+            let want = host_attention_rows(
+                &q,
+                &k_cache,
+                &v_cache,
+                num_heads,
+                num_kv_heads,
+                head_dim,
+                v_dim,
+                max_seq_len,
+                first_kv_len,
+                n_rows,
+                scale,
+            );
+            let d_q = htod(&stream, &q);
+            let d_k = htod(&stream, &k_cache);
+            let d_v = htod(&stream, &v_cache);
+            let mut d_out = alloc(&stream, want.len());
+            kernels
+                .flash_attention_rows(
+                    &stream,
+                    &d_q.slice(..),
+                    &d_k.slice(..),
+                    &d_v.slice(..),
+                    &mut d_out.slice_mut(..),
+                    num_heads,
+                    num_kv_heads,
+                    head_dim,
+                    v_dim,
+                    max_seq_len,
+                    first_kv_len,
+                    n_rows,
+                    scale,
+                )
+                .expect("flash_attention_rows");
+            let got = dtoh(&stream, &d_out.slice(..));
+            let d = max_diff(&got, &want);
+            assert!(d < 1e-5, "head_dim {head_dim} v_dim {v_dim}: max diff {d}");
+        }
+
+        let d_q = alloc(&stream, 4 * 600);
+        let d_kv = alloc(&stream, 4 * 600);
+        let mut d_out = alloc(&stream, 4 * 600);
+        let mut bad = |hd: usize, nh: usize, nkv: usize, first: usize, rows: usize| {
+            kernels
+                .flash_attention_rows(
+                    &stream,
+                    &d_q.slice(..),
+                    &d_kv.slice(..),
+                    &d_kv.slice(..),
+                    &mut d_out.slice_mut(..),
+                    nh,
+                    nkv,
+                    hd,
+                    hd,
+                    1,
+                    first,
+                    rows,
+                    1.0,
+                )
+                .is_err()
+        };
+        assert!(bad(513, 1, 1, 1, 1), "head_dim above the per-lane limit");
+        assert!(bad(8, 3, 2, 1, 1), "heads not a multiple of kv heads");
+        assert!(bad(8, 1, 1, 0, 1), "zero first kv_len");
+        assert!(bad(8, 1, 1, 1, 2), "rows past max_seq_len");
+        assert!(bad(8, 1, 1, 1, 65_536), "rows past the grid y limit");
+    }
+
     /// Device `deltanet_ba_pack` against a host permute at the real
     /// checkpoint's `kv_ratio = 3`, plus its malformed-config guard.
     #[test]
@@ -4601,6 +5305,59 @@ mod tests {
             max_diff(&got, &expected),
             0.0,
             "ba pack must be an exact permute"
+        );
+
+        // Row-strided form: one launch over several tokens equals packing
+        // each token on its own.
+        let rows = 4usize;
+        let beta_rows = rnd(rows * num_v_heads, 33);
+        let alpha_rows = rnd(rows * num_v_heads, 34);
+        let mut expected_rows = vec![0.0f32; rows * ba_len];
+        for t in 0..rows {
+            for kh in 0..num_k_heads {
+                for r in 0..kv_ratio {
+                    let vh = kh * kv_ratio + r;
+                    let group = t * ba_len + kh * 2 * kv_ratio;
+                    expected_rows[group + r] = beta_rows[t * num_v_heads + vh];
+                    expected_rows[group + kv_ratio + r] = alpha_rows[t * num_v_heads + vh];
+                }
+            }
+        }
+        let d_beta_rows = htod(&stream, &beta_rows);
+        let d_alpha_rows = htod(&stream, &alpha_rows);
+        let mut d_ba_rows = alloc(&stream, rows * ba_len);
+        kernels
+            .deltanet_ba_pack_rows(
+                &stream,
+                &d_beta_rows.slice(..),
+                &d_alpha_rows.slice(..),
+                &mut d_ba_rows.slice_mut(..),
+                num_k_heads,
+                num_v_heads,
+                kv_ratio,
+                rows,
+            )
+            .expect("device deltanet_ba_pack_rows");
+        let got_rows = dtoh(&stream, &d_ba_rows.slice(..));
+        assert_eq!(
+            max_diff(&got_rows, &expected_rows),
+            0.0,
+            "row-strided ba pack must equal per-row packing"
+        );
+        assert!(
+            kernels
+                .deltanet_ba_pack_rows(
+                    &stream,
+                    &d_beta_rows.slice(..),
+                    &d_alpha_rows.slice(..),
+                    &mut d_ba_rows.slice_mut(..rows * ba_len - 1),
+                    num_k_heads,
+                    num_v_heads,
+                    kv_ratio,
+                    rows,
+                )
+                .is_err(),
+            "a ba buffer short of rows * ba_len must be rejected"
         );
 
         // kv_ratio == 0 would divide by zero / size a zero grid.
@@ -5373,6 +6130,7 @@ mod tests {
                 &(nh as i32),
                 &(nkv as i32),
                 &(hd as i32),
+                &(hd as i32),
                 &(max_seq as i32),
                 &(kv_len as i32),
                 &scale,
@@ -5605,5 +6363,418 @@ mod tests {
         let dk = max_diff(&got_k, &expect_k);
         assert!(dq < 1e-5, "grid-stride Q must match host, max diff {dq}");
         assert!(dk < 1e-5, "grid-stride K must match host, max diff {dk}");
+    }
+
+    /// Round an f32 to the nearest bf16 (ties to even), returning the bits.
+    fn f32_to_bf16_bits(v: f32) -> u16 {
+        let bits = v.to_bits();
+        let lsb = (bits >> 16) & 1;
+        ((bits + 0x7fff + lsb) >> 16) as u16
+    }
+
+    fn bf16_bits_to_f32(b: u16) -> f32 {
+        f32::from_bits(u32::from(b) << 16)
+    }
+
+    /// Deterministic bf16 weight matrix in HF `[out, in]` row-major order.
+    fn rnd_bf16(n: usize, seed: u64) -> Vec<u16> {
+        rnd(n, seed).into_iter().map(f32_to_bf16_bits).collect()
+    }
+
+    /// Host `y[o] = sum_i W[o, i] * x[i]` on the same bf16 values, accumulated
+    /// in f64 so the reference carries no summation-order error of its own.
+    fn host_matvec_bf16(w: &[u16], x: &[f32], out: usize, inp: usize) -> Vec<f32> {
+        (0..out)
+            .map(|o| {
+                let row = &w[o * inp..(o + 1) * inp];
+                row.iter()
+                    .zip(x)
+                    .map(|(&b, &xv)| f64::from(bf16_bits_to_f32(b)) * f64::from(xv))
+                    .sum::<f64>() as f32
+            })
+            .collect()
+    }
+
+    /// Max absolute difference relative to the reference's largest magnitude.
+    fn rel_err(got: &[f32], want: &[f32]) -> f32 {
+        assert_eq!(got.len(), want.len(), "length mismatch");
+        let scale = want.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-30);
+        max_diff(got, want) / scale
+    }
+
+    /// `CUDA_HOME` wins over `CUDA_PATH`, which wins over the hardcoded
+    /// candidates; an env dir without `cuda_fp16.h` is skipped, and the
+    /// result holds only the first usable directory.
+    #[test]
+    fn nvrtc_include_dirs_prefers_cuda_home_then_cuda_path() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let path = tempfile::tempdir().expect("tempdir");
+        let bare = tempfile::tempdir().expect("tempdir");
+        for d in [&home, &path] {
+            std::fs::create_dir_all(d.path().join("include")).expect("mkdir");
+            std::fs::write(d.path().join("include/cuda_fp16.h"), "").expect("header");
+        }
+        std::fs::create_dir_all(bare.path().join("include")).expect("mkdir");
+        let inc = |d: &tempfile::TempDir| d.path().join("include").to_string_lossy().into_owned();
+        let s = |d: &tempfile::TempDir| d.path().to_string_lossy().into_owned();
+
+        let both = nvrtc_include_dirs(|k| match k {
+            "CUDA_HOME" => Some(s(&home)),
+            "CUDA_PATH" => Some(s(&path)),
+            _ => None,
+        });
+        assert_eq!(both, vec![inc(&home)], "CUDA_HOME must win");
+
+        let only_path = nvrtc_include_dirs(|k| match k {
+            "CUDA_HOME" => Some(s(&bare)),
+            "CUDA_PATH" => Some(s(&path)),
+            _ => None,
+        });
+        assert_eq!(
+            only_path,
+            vec![inc(&path)],
+            "a CUDA_HOME without cuda_fp16.h must fall through to CUDA_PATH"
+        );
+
+        // With neither env dir usable, the result is the hardcoded fallback,
+        // which is at most one directory and never the env ones.
+        let fallback = nvrtc_include_dirs(|k| match k {
+            "CUDA_HOME" => Some(s(&bare)),
+            _ => None,
+        });
+        assert!(fallback.len() <= 1);
+        assert!(!fallback.contains(&inc(&bare)));
+    }
+
+    /// Host reference for `partial_rope`, written from the RoPE definition:
+    /// rotate `rope_dims` of each `kl`-wide head (the leading section, or
+    /// the trailing one when `at_end`), pair `(i, i + rope_dims/2)` for NeoX
+    /// or `(2i, 2i + 1)` otherwise, angle `pos / freq_scale *
+    /// freq_base^(-2i / rope_dims)`. Other dims are left untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn host_partial_rope(
+        x: &mut [f32],
+        heads: usize,
+        kl: usize,
+        rope_dims: usize,
+        pos: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        neox: bool,
+        at_end: bool,
+    ) {
+        let half = rope_dims / 2;
+        let off = if at_end { kl - rope_dims } else { 0 };
+        for h in 0..heads {
+            let head = &mut x[h * kl + off..h * kl + off + rope_dims];
+            for i in 0..half {
+                let freq = 1.0 / freq_base.powf((2 * i) as f32 / rope_dims as f32);
+                let theta = pos as f32 / freq_scale * freq;
+                let (sin, cos) = theta.sin_cos();
+                let (a, b) = if neox {
+                    (i, i + half)
+                } else {
+                    (2 * i, 2 * i + 1)
+                };
+                let (x0, x1) = (head[a], head[b]);
+                head[a] = x0 * cos - x1 * sin;
+                head[b] = x1 * cos + x0 * sin;
+            }
+        }
+    }
+
+    /// `partial_rope` matches the host reference for both section placements
+    /// (`rotate_at_end` 0 and 1) and both pair layouts, on Q and K heads, and
+    /// leaves the unrotated dims bit-identical.
+    #[test]
+    fn device_partial_rope_matches_host_both_ends() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("partial_rope parity") else {
+            return;
+        };
+        let (nq, nkv, kl, rope_dims) = (4usize, 2usize, 32usize, 8usize);
+        let (pos, freq_base, freq_scale) = (37usize, 10000.0f32, 1.0f32);
+        for at_end in [false, true] {
+            for neox in [false, true] {
+                let q0 = rnd(nq * kl, 900 + at_end as u64 * 2 + neox as u64);
+                let k0 = rnd(nkv * kl, 950 + at_end as u64 * 2 + neox as u64);
+                let mut d_q = htod(&stream, &q0);
+                let mut d_k = htod(&stream, &k0);
+                crate::launch_kernel!(
+                    stream,
+                    kernels.partial_rope,
+                    LaunchConfig {
+                        grid_dim: ((nq + nkv) as u32, 1, 1),
+                        block_dim: ((rope_dims / 2) as u32, 1, 1),
+                        shared_mem_bytes: 0,
+                    },
+                    &mut d_q,
+                    &mut d_k,
+                    &(nq as i32),
+                    &(nkv as i32),
+                    &(kl as i32),
+                    &(rope_dims as i32),
+                    &(if at_end { kl - rope_dims } else { 0 } as i32),
+                    &(pos as i32),
+                    &freq_base,
+                    &freq_scale,
+                    &i32::from(neox),
+                    &(rope_dims as i32)
+                )
+                .expect("partial_rope launch");
+                let got_q = dtoh(&stream, &d_q.slice(..));
+                let got_k = dtoh(&stream, &d_k.slice(..));
+
+                let mut want_q = q0.clone();
+                let mut want_k = k0.clone();
+                host_partial_rope(
+                    &mut want_q,
+                    nq,
+                    kl,
+                    rope_dims,
+                    pos,
+                    freq_base,
+                    freq_scale,
+                    neox,
+                    at_end,
+                );
+                host_partial_rope(
+                    &mut want_k,
+                    nkv,
+                    kl,
+                    rope_dims,
+                    pos,
+                    freq_base,
+                    freq_scale,
+                    neox,
+                    at_end,
+                );
+                let what = format!("at_end={at_end} neox={neox}");
+                assert!(max_diff(&got_q, &want_q) <= 1e-5, "{what}: q differs");
+                assert!(max_diff(&got_k, &want_k) <= 1e-5, "{what}: k differs");
+
+                // The section really moved: some rotated dim changed, and
+                // every dim outside the section is untouched.
+                let off = if at_end { kl - rope_dims } else { 0 };
+                let section = |d: usize| d >= off && d < off + rope_dims;
+                let mut rotated_changed = false;
+                for (i, (&g, &o)) in got_q.iter().zip(&q0).enumerate() {
+                    if section(i % kl) {
+                        rotated_changed |= g != o;
+                    } else {
+                        assert_eq!(g, o, "{what}: q dim {} outside the section changed", i % kl);
+                    }
+                }
+                assert!(
+                    rotated_changed,
+                    "{what}: nothing in the section was rotated"
+                );
+            }
+        }
+    }
+
+    /// Shapes the bf16 matvec tests cover: a non-multiple-of-8 `in`
+    /// (scalar tail path, row count not a multiple of the block's rows), a
+    /// tiny odd `in` shorter than a warp's second stride (5 x 33), and the
+    /// real Qwen3.5-9B MLP geometry (vectorised path).
+    const BF16_SHAPES: [(usize, usize); 3] = [(37, 300), (5, 33), (8192, 4096)];
+
+    #[test]
+    fn device_matvec_bf16_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16 parity") else {
+            return;
+        };
+        for (si, &(out, inp)) in BF16_SHAPES.iter().enumerate() {
+            let w = rnd_bf16(out * inp, 100 + si as u64);
+            let x = rnd(inp, 200 + si as u64);
+            let want = host_matvec_bf16(&w, &x, out, inp);
+
+            let d_w = stream.clone_htod(&w).expect("w htod");
+            let d_x = htod(&stream, &x);
+            let mut d_y = alloc(&stream, out);
+            kernels
+                .matvec_bf16(&stream, &d_w, &d_x, &mut d_y, out, inp)
+                .expect("matvec_bf16 launch");
+            let got = dtoh(&stream, &d_y.slice(..));
+
+            let err = rel_err(&got, &want);
+            assert!(
+                err <= 1e-5,
+                "matvec_bf16 out={out} in={inp}: rel err {err} > 1e-5"
+            );
+        }
+    }
+
+    #[test]
+    fn device_matvec_bf16_batched_matches_host() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16_batched parity") else {
+            return;
+        };
+        for (si, &(out, inp)) in BF16_SHAPES.iter().enumerate() {
+            let w = rnd_bf16(out * inp, 300 + si as u64);
+            let d_w = stream.clone_htod(&w).expect("w htod");
+            for &t in &[1usize, 5, 16] {
+                let x = rnd(t * inp, 400 + (si * 31 + t) as u64);
+                let mut want = Vec::with_capacity(t * out);
+                for r in 0..t {
+                    want.extend(host_matvec_bf16(&w, &x[r * inp..(r + 1) * inp], out, inp));
+                }
+
+                let d_x = htod(&stream, &x);
+                let mut d_y = alloc(&stream, t * out);
+                kernels
+                    .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, t)
+                    .expect("matvec_bf16_batched launch");
+                let got = dtoh(&stream, &d_y.slice(..));
+
+                let err = rel_err(&got, &want);
+                assert!(
+                    err <= 1e-5,
+                    "matvec_bf16_batched out={out} in={inp} t={t}: rel err {err} > 1e-5"
+                );
+                // Each row must also be its own matvec, not a smeared batch.
+                for r in 0..t {
+                    let row_err =
+                        rel_err(&got[r * out..(r + 1) * out], &want[r * out..(r + 1) * out]);
+                    assert!(
+                        row_err <= 1e-5,
+                        "matvec_bf16_batched t={t} row {r}: rel err {row_err}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matvec_bf16_batched_rejects_bad_geometry() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16 geometry") else {
+            return;
+        };
+        let (out, inp) = (4usize, 8usize);
+        let d_w = stream.clone_htod(&vec![0u16; out * inp]).expect("w htod");
+        let d_x = alloc(&stream, 17 * inp);
+        let mut d_y = alloc(&stream, 17 * out);
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, 17)
+                .is_err(),
+            "t > 16 must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, 0)
+                .is_err(),
+            "t == 0 must be rejected"
+        );
+        let short_w = stream
+            .clone_htod(&vec![0u16; out * inp - 1])
+            .expect("w htod");
+        assert!(
+            kernels
+                .matvec_bf16(&stream, &short_w, &d_x, &mut d_y, out, inp)
+                .is_err(),
+            "a weight shorter than out*in must be rejected"
+        );
+
+        // Activations / outputs one element short of t rows.
+        let short_x = alloc(&stream, 2 * inp - 1);
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &short_x, &mut d_y, out, inp, 2)
+                .is_err(),
+            "an x shorter than t*in must be rejected"
+        );
+        let mut short_y = alloc(&stream, 2 * out - 1);
+        assert!(
+            kernels
+                .matvec_bf16_batched(&stream, &d_w, &d_x, &mut short_y, out, inp, 2)
+                .is_err(),
+            "a y shorter than t*out must be rejected"
+        );
+
+        // Row offsets: the last row in range is fine, one more is not.
+        let x_rows = d_x.len() / inp;
+        let y_rows = d_y.len() / out;
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, x_rows - 1, 0, 1)
+                .is_ok(),
+            "the last whole x row must be accepted"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, x_rows, 0, 1)
+                .is_err(),
+            "an x row offset past the buffer must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, 0, y_rows, 1)
+                .is_err(),
+            "a y row offset past the buffer must be rejected"
+        );
+        // An offset so large that offset + t overflows usize must be an
+        // error, not a wrap-around (or a debug-build panic).
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, usize::MAX, 0, 1)
+                .is_err(),
+            "an x row offset that overflows must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16_rows(&stream, &d_w, &d_x, &mut d_y, out, inp, 0, usize::MAX, 1)
+                .is_err(),
+            "a y row offset that overflows must be rejected"
+        );
+
+        // Degenerate geometry.
+        assert!(
+            kernels
+                .matvec_bf16(&stream, &d_w, &d_x, &mut d_y, 0, inp)
+                .is_err(),
+            "out == 0 must be rejected"
+        );
+        assert!(
+            kernels
+                .matvec_bf16(&stream, &d_w, &d_x, &mut d_y, out, 0)
+                .is_err(),
+            "in == 0 must be rejected"
+        );
+        stream.synchronize().expect("sync");
+    }
+
+    /// Timing probe for the decode-shaped bf16 matvec (out=8192, in=4096).
+    /// Ignored by default; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "timing probe, not a correctness test"]
+    fn bench_matvec_bf16_8192x4096() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("matvec_bf16 timing") else {
+            return;
+        };
+        let (out, inp) = (8192usize, 4096usize);
+        let d_w = stream.clone_htod(&rnd_bf16(out * inp, 7)).expect("w htod");
+        let d_x = htod(&stream, &rnd(16 * inp, 8));
+        let mut d_y = alloc(&stream, 16 * out);
+        let iters = 200;
+        for &t in &[1usize, 16] {
+            for _ in 0..10 {
+                kernels
+                    .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, t)
+                    .expect("warmup");
+            }
+            stream.synchronize().expect("sync");
+            let start = std::time::Instant::now();
+            for _ in 0..iters {
+                kernels
+                    .matvec_bf16_batched(&stream, &d_w, &d_x, &mut d_y, out, inp, t)
+                    .expect("launch");
+            }
+            stream.synchronize().expect("sync");
+            let us = start.elapsed().as_secs_f64() * 1e6 / f64::from(iters);
+            let gbs = (out * inp * 2) as f64 / (us * 1e-6) / 1e9;
+            eprintln!(
+                "matvec_bf16 out={out} in={inp} t={t}: {us:.1} us/call ({gbs:.0} GB/s weight read)"
+            );
+        }
     }
 }

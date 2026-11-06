@@ -555,6 +555,24 @@ fn sse_response(
                     // response is already committed as 200, so emit the
                     // structured error event (code + request id, no peer text)
                     // and then the sentinel.
+                    // A peer's client error mid-stream (a grammar dead end
+                    // after some tokens) is still the client's, not an
+                    // outage: say so, with the locally defined message.
+                    Some(Err(ClusterError::Status(s)))
+                        if s.code() == tonic::Code::InvalidArgument =>
+                    {
+                        state.queue.push_back(sse_error_event_typed(
+                            &state.id,
+                            "invalid_request_error",
+                            "invalid_request",
+                            crate::cluster::client_errors::local_message(&s),
+                        ));
+                        state.stage = SseStage::Draining;
+                        return Some((
+                            Ok(state.queue.pop_front().expect("queued an error event")),
+                            state,
+                        ));
+                    }
                     Some(Err(_)) | None => {
                         state.queue.push_back(sse_error_event(
                             &state.id,
@@ -588,11 +606,16 @@ fn sse_response(
 /// A structured SSE error event: a stable code and the request id, never the
 /// peer's raw status text (which could carry another request's output).
 fn sse_error_event(id: &str, code: &str, message: &str) -> Event {
+    sse_error_event_typed(id, "server_error", code, message)
+}
+
+/// [`sse_error_event`] with an explicit OpenAI error `type`.
+fn sse_error_event_typed(id: &str, error_type: &str, code: &str, message: &str) -> Event {
     let payload = serde_json::json!({
         "id": id,
         "error": {
             "message": message,
-            "type": "server_error",
+            "type": error_type,
             "code": code,
         },
     });
@@ -671,12 +694,18 @@ async fn collect(mut stream: ChatStream) -> Result<Completion, ClusterError> {
 
 /// Map a routed failure onto an HTTP status.
 ///
-/// A fault decided before any peer work — the router reports an invalid
-/// argument for an empty prompt, say — is the client's, so it is a 400 and its
-/// locally-built message is safe to return. Every other failure is downstream
-/// (an unreachable seed, a peer status, a transport error) and is a bad
-/// gateway; its body carries a stable code, never the peer's raw status text,
-/// which could carry another request's output.
+/// An `InvalidArgument` — decided by the router (an empty or untokenizable
+/// prompt) or by the peer (a prompt over its context, a grammar that does
+/// not parse or admits no token) — is the client's fault, so it is a 400.
+/// Its body is the locally defined
+/// [`client_errors`](crate::cluster::client_errors) message for the stable
+/// code the status carries in its details (`Kind::status` builds it; a
+/// status without a known code gets the generic message), never the
+/// status text. Every
+/// other failure is downstream (an unreachable seed, a peer status, a
+/// transport error) and is a bad gateway; its body carries a stable code,
+/// never the peer's raw status text, which could carry another request's
+/// output.
 fn gateway_error(e: ClusterError) -> Response {
     match &e {
         ClusterError::NoPeers(_) => {
@@ -712,7 +741,7 @@ fn gateway_error(e: ClusterError) -> Response {
         ClusterError::Status(s) if s.code() == tonic::Code::InvalidArgument => (
             axum::http::StatusCode::BAD_REQUEST,
             Json(ErrorResponse::new(
-                s.message().to_string(),
+                crate::cluster::client_errors::local_message(s),
                 "invalid_request_error",
             )),
         )
@@ -755,7 +784,7 @@ mod tests {
     use super::{Gateway, chat_completions};
 
     fn tiny_qwen4exp_model() -> (tempfile::TempDir, PathBuf) {
-        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf_for_chat as write_qwen4exp_model_gguf;
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tiny_qwen4exp.gguf");
         write_qwen4exp_model_gguf(&path, 8, 1, 2);
@@ -763,8 +792,12 @@ mod tests {
     }
 
     async fn spawn_in_process_worker(path: &Path) -> String {
+        spawn_in_process_worker_ctx(path, 64).await
+    }
+
+    async fn spawn_in_process_worker_ctx(path: &Path, ctx: usize) -> String {
         let svc =
-            WorkerService::load(path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
+            WorkerService::load(path, Some(ctx), "tiny-qwen4exp", false, test_secret()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -1091,21 +1124,33 @@ mod tests {
         serde_json::from_slice(&bytes).expect("the direct handler must return JSON")
     }
 
+    /// The tiny checkpoint with JSON pieces in its vocabulary, so a tools
+    /// turn can produce a JSON document.
+    fn tiny_qwen4exp_json_model() -> (tempfile::TempDir, PathBuf) {
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf_for_json_chat;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("tiny_qwen4exp_json.gguf");
+        write_qwen4exp_model_gguf_for_json_chat(&path, 8, 1, 2);
+        (dir, path)
+    }
+
+    const TOOLS_BODY: &str = r#"{"model":"tiny","messages":[{"role":"user","content":"What is the weather in Paris?"}],"max_tokens":16,"temperature":0.0,"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
+
     /// The gateway owns the tool half of the OpenAI surface: a `tools` request
-    /// must constrain sampling (same JSON grammar as the direct handler), parse
-    /// the output, and set `tool_calls` + `finish_reason` identically.
+    /// must constrain sampling (same JSON grammar as the direct handler),
+    /// parse the output, and set the message, `finish_reason` and usage
+    /// identically.
     #[tokio::test(flavor = "multi_thread")]
     async fn gateway_tools_request_matches_the_direct_server() {
-        let (_dir, path) = tiny_qwen4exp_model();
-        let addr = spawn_in_process_worker(&path).await;
+        let (_dir, path) = tiny_qwen4exp_json_model();
+        let addr = spawn_in_process_worker_ctx(&path, 512).await;
         let gateway = gateway_for(&path, &addr).await;
 
-        let body = r#"{"model":"tiny","messages":[{"role":"user","content":"What is the weather in Paris?"}],"max_tokens":16,"temperature":0.0,"tools":[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]}"#;
-        let (status, got) = post_chat(gateway, body).await;
-        assert_eq!(status, StatusCode::OK);
+        let (status, got) = post_chat(gateway, TOOLS_BODY).await;
+        assert_eq!(status, StatusCode::OK, "{got}");
         let got: serde_json::Value = serde_json::from_str(&got).unwrap();
 
-        let req: crate::server::ChatCompletionRequest = serde_json::from_str(body).unwrap();
+        let req: crate::server::ChatCompletionRequest = serde_json::from_str(TOOLS_BODY).unwrap();
         let direct = direct_chat_json(&path, req).await;
 
         assert_eq!(
@@ -1117,5 +1162,26 @@ mod tests {
             direct["choices"][0]["finish_reason"]
         );
         assert_eq!(got["usage"], direct["usage"]);
+    }
+
+    /// Over a vocabulary that cannot start a JSON document, the tools
+    /// grammar admits no token: both paths refuse with a client error naming
+    /// the grammar dead end, never emitting a forbidden token, and the
+    /// gateway does not report it as a peer outage.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_tools_grammar_dead_end_is_a_client_error_on_both_paths() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let addr = spawn_in_process_worker(&path).await;
+        let gateway = gateway_for(&path, &addr).await;
+
+        let (status, got) = post_chat(gateway, TOOLS_BODY).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{got}");
+        assert!(got.contains("grammar admits no next token"), "{got}");
+
+        let req: crate::server::ChatCompletionRequest = serde_json::from_str(TOOLS_BODY).unwrap();
+        let direct = direct_chat_json(&path, req).await;
+        assert_eq!(direct["error"]["type"], "invalid_request_error", "{direct}");
+        let message = direct["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("grammar admits no next token"), "{direct}");
     }
 }

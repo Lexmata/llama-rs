@@ -643,7 +643,7 @@ impl GpuInference for V41FusedEngine {
         &mut self,
         prompt: &[u32],
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<BackendResult<(Vec<u32>, crate::model::speculative::DsparkStats)>> {
         if !self.model.has_dspark() {
@@ -661,7 +661,7 @@ impl GpuInference for V41FusedEngine {
                 &mut self.cache,
                 &self.backend,
                 max_tokens,
-                eos_token,
+                eos_tokens,
                 sampler,
             )
             .map_err(|e| BackendError::OperationFailed(format!("V4.1 fused DSpark: {e}"))),
@@ -1788,7 +1788,7 @@ mod tests {
         );
         assert!(
             engine
-                .dspark_generate(&[1, 2], 4, 0, &mut sampler)
+                .dspark_generate(&[1, 2], 4, &[0], &mut sampler)
                 .is_none(),
             "an engine without draft weights must return None (run plain \
              decode), not an error and not a fabricated draft"
@@ -1815,7 +1815,7 @@ mod tests {
         let mut sampler =
             crate::sampling::Sampler::new(crate::sampling::SamplerConfig::default(), 8);
         assert!(
-            crate::backend::GpuInference::dspark_generate(&mut b, &[1], 2, 0, &mut sampler)
+            crate::backend::GpuInference::dspark_generate(&mut b, &[1], 2, &[0], &mut sampler)
                 .is_none(),
             "the default must be None so callers fall back to plain decode"
         );
@@ -1987,13 +1987,7 @@ mod tests {
         );
 
         // Argmax parity (the decode-relevant invariant) stated explicitly.
-        let argmax = |v: &[f32]| {
-            v.iter()
-                .enumerate()
-                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                .map(|(i, _)| i)
-                .unwrap()
-        };
+        let argmax = |v: &[f32]| crate::sampling::argmax(v).unwrap();
         assert_eq!(
             argmax(&fused_logits),
             argmax(&cpu_logits),

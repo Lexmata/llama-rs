@@ -138,6 +138,32 @@ pub enum RecurrentConfig {
     Mamba2(super::mamba2::Mamba2Config),
 }
 
+impl RecurrentConfig {
+    /// `(conv_state, ssm_state)` f32 lengths of one recurrent layer's state.
+    pub fn layer_state_lens(&self) -> (usize, usize) {
+        match self {
+            Self::DeltaNet(c) => (
+                c.conv_kernel.saturating_sub(1) * c.qkv_dim,
+                c.num_v_heads * c.head_v_dim * c.head_k_dim,
+            ),
+            Self::Mamba(c) => (
+                c.conv_kernel.saturating_sub(1) * c.d_inner,
+                c.d_inner * c.d_state,
+            ),
+            Self::Mamba2(c) => (
+                c.conv_kernel.saturating_sub(1) * c.conv_channels(),
+                c.n_heads * c.head_dim * c.d_state,
+            ),
+        }
+    }
+
+    /// Bytes of one recurrent layer's state (both buffers, f32).
+    pub fn layer_state_bytes(&self) -> u64 {
+        let (conv, ssm) = self.layer_state_lens();
+        (conv + ssm) as u64 * 4
+    }
+}
+
 /// Recurrent state for all layers (Qwen3Next DeltaNet or Mamba).
 #[derive(Debug, Clone)]
 pub struct RecurrentState {
@@ -150,9 +176,8 @@ impl RecurrentState {
             .map(|i| {
                 if i < is_recurrent.len() && is_recurrent[i] {
                     Some(match config {
-                        RecurrentConfig::DeltaNet(c) => {
-                            let conv_len = (c.conv_kernel - 1) * c.qkv_dim;
-                            let ssm_len = c.num_v_heads * c.head_v_dim * c.head_k_dim;
+                        RecurrentConfig::DeltaNet(_) => {
+                            let (conv_len, ssm_len) = config.layer_state_lens();
                             RecurrentLayerState::DeltaNet(DeltaNetState {
                                 conv_state: vec![0.0; conv_len],
                                 ssm_state: vec![0.0; ssm_len],
@@ -498,6 +523,40 @@ impl DeltaNetConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_state_lens_match_mamba_allocations() {
+        let mamba = MambaConfig {
+            d_inner: 12,
+            d_state: 5,
+            dt_rank: 3,
+            conv_kernel: 4,
+        };
+        let state = MambaState::new(&mamba);
+        let rc = RecurrentConfig::Mamba(mamba);
+        assert_eq!(
+            rc.layer_state_lens(),
+            (state.conv_state.len(), state.ssm_state.len())
+        );
+        let mamba2 = super::super::mamba2::Mamba2Config {
+            d_inner: 16,
+            d_state: 4,
+            n_heads: 4,
+            head_dim: 4,
+            n_groups: 2,
+            conv_kernel: 4,
+        };
+        let state = super::super::mamba2::Mamba2State::new(&mamba2);
+        let rc = RecurrentConfig::Mamba2(mamba2);
+        assert_eq!(
+            rc.layer_state_lens(),
+            (state.conv_state.len(), state.ssm_state.len())
+        );
+        assert_eq!(
+            rc.layer_state_bytes(),
+            4 * (state.conv_state.len() + state.ssm_state.len()) as u64
+        );
+    }
 
     #[test]
     fn delta_net_gate_activation_silu_is_the_default() {

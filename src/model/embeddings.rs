@@ -19,9 +19,10 @@
 //! [`crate::model::ModelError::UnsupportedCapability`] error, propagated here as
 //! [`EmbeddingError::Model`], rather than returning meaningless vectors.
 //!
-//! For dedicated bidirectional embedding models see
-//! [`crate::model::bert::BertModel::encode`]. The similarity/pooling helpers
-//! below remain useful for any externally-provided embedding vectors.
+//! A bidirectional embedding model (BERT-family) is encoded whole through
+//! [`Model::encode_sequence`] and its per-position states pooled the same
+//! way. The similarity/pooling helpers below remain useful for any
+//! externally-provided embedding vectors.
 
 use crate::model::{InferenceContext, Model, ModelConfig};
 use crate::tokenizer::Tokenizer;
@@ -54,6 +55,43 @@ impl Default for EmbeddingConfig {
             max_length: 512,
             truncation: TruncationStrategy::Right,
         }
+    }
+}
+
+impl EmbeddingConfig {
+    /// The configuration a model's embeddings are made with: its own
+    /// `pooling_type` (read from the GGUF at load, see
+    /// [`ModelConfig::pooling_type`]) -- 1 mean, 2 the first (CLS) token,
+    /// 3 the last token, absent (a generative model) mean -- so every path
+    /// (`/v1/embeddings`, RAG, the CLI) pools one model the same way. 0
+    /// (per-token outputs) and 4 (a reranker's score) are not sentence
+    /// embeddings and are refused rather than pooled into meaningless
+    /// vectors.
+    pub fn for_model(model: &ModelConfig) -> Result<Self, EmbeddingError> {
+        let pooling = match model.pooling_type {
+            None | Some(1) => PoolingStrategy::Mean,
+            Some(2) => PoolingStrategy::First,
+            Some(3) => PoolingStrategy::Last,
+            Some(0) => {
+                return Err(EmbeddingError::NotAnEmbeddingModel(
+                    "its pooling_type is 0 (per-token outputs)".into(),
+                ));
+            }
+            Some(4) => {
+                return Err(EmbeddingError::NotAnEmbeddingModel(
+                    "its pooling_type is 4 (rank): a reranker".into(),
+                ));
+            }
+            Some(other) => {
+                return Err(EmbeddingError::NotAnEmbeddingModel(format!(
+                    "its pooling_type {other} is not one this engine knows"
+                )));
+            }
+        };
+        Ok(Self {
+            pooling,
+            ..Self::default()
+        })
     }
 }
 
@@ -93,11 +131,40 @@ pub struct EmbeddingExtractor {
 
 impl EmbeddingExtractor {
     /// Create a new embedding extractor
-    pub fn new(config: EmbeddingConfig, model_config: &ModelConfig) -> Self {
+    /// `config.max_length` is capped to the model's context
+    /// (`model_config.max_seq_len`) for every caller -- the server, the
+    /// engine and RAG ingestion alike -- so an input is truncated to fit and
+    /// never overruns the context's KV cache.
+    pub fn new(mut config: EmbeddingConfig, model_config: &ModelConfig) -> Self {
+        if model_config.max_seq_len > 0 {
+            config.max_length = config.max_length.min(model_config.max_seq_len);
+        }
         Self {
             config,
             hidden_dim: model_config.hidden_size,
         }
+    }
+
+    /// The exact tokens an embedding of `text` is computed from: the bare
+    /// text (no BOS), truncated to `max_length`, then wrapped in the
+    /// tokenizer's special-token template if it has one (BERT's
+    /// `[CLS] $A [SEP]`, which CLS/mean pooling is trained on). The body is
+    /// truncated *before* wrapping, as HuggingFace does, so the template's
+    /// specials always survive. Callers that report token usage count these.
+    pub fn tokenize(&self, tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, EmbeddingError> {
+        let body = tokenizer.encode(text, false)?;
+        if !tokenizer.has_post_processor_template() {
+            return Ok(self.truncate_to(&body, self.config.max_length));
+        }
+        let overhead = tokenizer.template_overhead();
+        if self.config.max_length <= overhead {
+            return Err(EmbeddingError::MaxLengthTooSmall {
+                max_length: self.config.max_length,
+                overhead,
+            });
+        }
+        let budget = self.config.max_length - overhead;
+        Ok(tokenizer.wrap_with_template(&self.truncate_to(&body, budget)))
     }
 
     /// Extract embedding for a single text
@@ -108,11 +175,20 @@ impl EmbeddingExtractor {
         ctx: &mut InferenceContext,
         text: &str,
     ) -> Result<Vec<f32>, EmbeddingError> {
-        // Tokenize (without BOS token for embeddings)
-        let tokens = tokenizer.encode(text, false)?;
+        let tokens = self.tokenize(tokenizer, text)?;
+        self.embed_tokens(model, ctx, &tokens)
+    }
 
+    /// Embed already-tokenized input (see [`Self::tokenize`]; input over
+    /// `max_length` is truncated here too).
+    pub fn embed_tokens(
+        &self,
+        model: &dyn Model,
+        ctx: &mut InferenceContext,
+        tokens: &[u32],
+    ) -> Result<Vec<f32>, EmbeddingError> {
         // Truncate if needed
-        let tokens = self.truncate_tokens(&tokens);
+        let tokens = self.truncate_tokens(tokens);
 
         // Get embeddings for all tokens
         let embeddings = self.get_token_embeddings(model, ctx, &tokens)?;
@@ -150,17 +226,25 @@ impl EmbeddingExtractor {
 
     /// Truncate tokens based on configuration
     fn truncate_tokens(&self, tokens: &[u32]) -> Vec<u32> {
-        if tokens.len() <= self.config.max_length {
+        self.truncate_to(tokens, self.config.max_length)
+    }
+
+    /// Truncate `tokens` to `max` with the configured strategy.
+    fn truncate_to(&self, tokens: &[u32], max: usize) -> Vec<u32> {
+        if tokens.len() <= max {
             return tokens.to_vec();
         }
 
         match self.config.truncation {
-            TruncationStrategy::Right => tokens[..self.config.max_length].to_vec(),
-            TruncationStrategy::Left => tokens[tokens.len() - self.config.max_length..].to_vec(),
+            TruncationStrategy::Right => tokens[..max].to_vec(),
+            TruncationStrategy::Left => tokens[tokens.len() - max..].to_vec(),
             TruncationStrategy::Middle => {
-                let half = self.config.max_length / 2;
-                let mut truncated = tokens[..half].to_vec();
-                truncated.extend_from_slice(&tokens[tokens.len() - half..]);
+                // Head and tail together are exactly `max` (an odd length
+                // keeps one more tail token).
+                let head = max / 2;
+                let tail = max - head;
+                let mut truncated = tokens[..head].to_vec();
+                truncated.extend_from_slice(&tokens[tokens.len() - tail..]);
                 truncated
             }
         }
@@ -191,8 +275,21 @@ impl EmbeddingExtractor {
             return Err(EmbeddingError::EmptyInput);
         }
 
-        // Fresh causal pass from position 0.
+        // Fresh pass from position 0.
         ctx.reset();
+
+        // A bidirectional encoder states the whole sequence at once; a
+        // causal model (which does not offer that) is fed token by token.
+        match model.encode_sequence(tokens, ctx) {
+            Ok(states) => {
+                return states
+                    .iter()
+                    .map(|state| Ok(state.as_f32()?.to_vec()))
+                    .collect();
+            }
+            Err(crate::model::ModelError::UnsupportedCapability(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
 
         let mut embeddings = Vec::with_capacity(tokens.len());
         for &token in tokens {
@@ -289,6 +386,15 @@ pub enum EmbeddingError {
 
     #[error("Empty input")]
     EmptyInput,
+
+    #[error("not a sentence embedding model: {0}")]
+    NotAnEmbeddingModel(String),
+
+    #[error(
+        "max_length {max_length} leaves no room for text inside the tokenizer's \
+         {overhead}-token special-token template"
+    )]
+    MaxLengthTooSmall { max_length: usize, overhead: usize },
 }
 
 /// Compute cosine similarity between two embeddings
@@ -347,6 +453,112 @@ pub fn find_nearest(query: &[f32], embeddings: &[Vec<f32>], k: usize) -> Vec<(us
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long input is truncated *before* the template wraps it, so `[CLS]`
+    /// and `[SEP]` survive for every strategy.
+    #[test]
+    fn template_specials_survive_truncation() {
+        let json = r#"{
+            "model": {"type": "WordLevel", "vocab": {"[CLS]": 0, "[SEP]": 1, "a": 2, "[UNK]": 3}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [
+                {"id": 0, "content": "[CLS]", "special": true},
+                {"id": 1, "content": "[SEP]", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        assert_eq!(tok.template_overhead(), 2);
+        let text = vec!["a"; 20].join(" ");
+        for truncation in [
+            TruncationStrategy::Right,
+            TruncationStrategy::Left,
+            TruncationStrategy::Middle,
+        ] {
+            let config = EmbeddingConfig {
+                max_length: 6,
+                truncation,
+                ..Default::default()
+            };
+            let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
+            let ids = ex.tokenize(&tok, &text).unwrap();
+            assert_eq!(ids.len(), 6);
+            assert_eq!(ids.first(), Some(&0), "[CLS] kept");
+            assert_eq!(ids.last(), Some(&1), "[SEP] kept");
+        }
+    }
+
+    /// A `max_length` the template alone fills is a configuration error,
+    /// not a silently over-long input.
+    #[test]
+    fn max_length_must_exceed_the_template() {
+        let json = r#"{
+            "model": {"type": "WordLevel", "vocab": {"[CLS]": 0, "[SEP]": 1, "a": 2, "[UNK]": 3}, "unk_token": "[UNK]"},
+            "pre_tokenizer": {"type": "Whitespace"},
+            "added_tokens": [
+                {"id": 0, "content": "[CLS]", "special": true},
+                {"id": 1, "content": "[SEP]", "special": true}
+            ],
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [{"SpecialToken": {"id": "[CLS]", "type_id": 0}},
+                           {"Sequence": {"id": "A", "type_id": 0}},
+                           {"SpecialToken": {"id": "[SEP]", "type_id": 0}}],
+                "pair": []
+            }
+        }"#;
+        let tok = Tokenizer::from_hf_json_str(json).unwrap();
+        let config = EmbeddingConfig {
+            max_length: 2,
+            ..Default::default()
+        };
+        let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
+        assert!(matches!(
+            ex.tokenize(&tok, "a a"),
+            Err(EmbeddingError::MaxLengthTooSmall {
+                max_length: 2,
+                overhead: 2
+            })
+        ));
+    }
+
+    /// Truncation keeps exactly `max_length` tokens for every strategy.
+    #[test]
+    fn truncation_keeps_exactly_max_length() {
+        for truncation in [
+            TruncationStrategy::Right,
+            TruncationStrategy::Left,
+            TruncationStrategy::Middle,
+        ] {
+            let config = EmbeddingConfig {
+                max_length: 5,
+                truncation,
+                ..Default::default()
+            };
+            let ex = EmbeddingExtractor::new(config, &crate::model::ModelConfig::default());
+            let tokens: Vec<u32> = (0..12).collect();
+            assert_eq!(ex.truncate_tokens(&tokens).len(), 5);
+            assert_eq!(ex.truncate_tokens(&tokens[..3]).len(), 3);
+        }
+    }
+
+    /// The input length is capped to the model's context for every caller.
+    #[test]
+    fn max_length_is_capped_to_the_model_context() {
+        let model = crate::model::ModelConfig {
+            max_seq_len: 4,
+            ..Default::default()
+        };
+        let ex = EmbeddingExtractor::new(EmbeddingConfig::default(), &model);
+        let tokens: Vec<u32> = (0..12).collect();
+        assert_eq!(ex.truncate_tokens(&tokens).len(), 4);
+    }
 
     #[test]
     fn test_embedding_config_default() {
@@ -486,6 +698,82 @@ mod tests {
         let logits = logits.as_f32().unwrap();
         assert_ne!(pooled.len(), logits.len());
         assert_eq!(pooled, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// A bidirectional encoder is embedded from its whole-sequence states
+    /// (one call, every position), never fed token by token.
+    #[test]
+    fn an_encoder_is_embedded_from_its_whole_sequence() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelResult};
+        use crate::tensor::Tensor;
+        use std::sync::Arc;
+
+        struct Encoder {
+            config: ModelConfig,
+        }
+
+        impl Model for Encoder {
+            fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+                unreachable!("an encoder is not run causally")
+            }
+
+            fn hidden_states(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut InferenceContext,
+            ) -> ModelResult<Tensor> {
+                unreachable!("an encoder is not fed token by token")
+            }
+
+            fn encode_sequence(
+                &self,
+                tokens: &[u32],
+                _ctx: &mut InferenceContext,
+            ) -> ModelResult<Vec<Tensor>> {
+                // Position i's state depends on the whole length.
+                let n = tokens.len() as f32;
+                Ok((0..tokens.len())
+                    .map(|i| Tensor::from_f32(&[i as f32, n], vec![2]).unwrap())
+                    .collect())
+            }
+
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+
+            fn architecture(&self) -> Architecture {
+                Architecture::Bert
+            }
+        }
+
+        let config = ModelConfig {
+            vocab_size: 8,
+            hidden_size: 2,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            max_seq_len: 16,
+            ..Default::default()
+        };
+        let model = Encoder {
+            config: config.clone(),
+        };
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = InferenceContext::new(&config, backend);
+        let extractor = EmbeddingExtractor::new(
+            EmbeddingConfig {
+                pooling: PoolingStrategy::Mean,
+                normalize: false,
+                ..Default::default()
+            },
+            &config,
+        );
+        let embedding = extractor
+            .embed_tokens(&model, &mut ctx, &[1, 2, 3])
+            .unwrap();
+        assert_eq!(embedding, vec![1.0, 3.0]);
     }
 
     #[test]

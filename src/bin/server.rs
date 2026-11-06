@@ -8,7 +8,8 @@ use clap::Parser;
 use llama_rs::cli_args::DistributedArgs;
 use llama_rs::config::{
     Config, discover_config_path, resolve_distributed_cluster, resolve_host,
-    resolve_max_concurrent, resolve_max_queue_depth, resolve_model_path, resolve_port,
+    resolve_jev_queue_depth, resolve_max_concurrent, resolve_max_queue_depth, resolve_model_path,
+    resolve_port,
 };
 
 #[cfg(feature = "cluster")]
@@ -49,8 +50,24 @@ impl RoleArg {
 #[command(about = "HTTP server with OpenAI-compatible API", long_about = None)]
 #[command(version)]
 struct Cli {
-    /// Path to the GGUF model file
-    model: String,
+    /// Path to the GGUF model file (not used with `--jev`)
+    #[arg(required_unless_present = "jev", conflicts_with = "jev")]
+    model: Option<String>,
+
+    /// Serve the Jev-compatible `POST /v1/systemone` classification endpoint
+    /// instead of the chat API. Optional value: a Hugging Face repo id or a
+    /// local model directory [default: autotrust/JEV-9B]. `--gpu`,
+    /// `--ctx-len` and `--max-queue-depth` (requests waiting behind the one
+    /// running, default 8) apply; only `/v1/systemone` and `/health` are
+    /// served. Cannot be combined with a positional MODEL.
+    #[arg(
+        long,
+        value_name = "REPO_OR_DIR",
+        num_args = 0..=1,
+        default_missing_value = "autotrust/JEV-9B",
+        conflicts_with_all = ["distributed"]
+    )]
+    jev: Option<String>,
 
     /// Path to TOML configuration file.
     /// Searches llama-rs.toml, config/llama-rs.toml, .llama-rs.toml by default.
@@ -71,7 +88,9 @@ struct Cli {
     #[arg(long)]
     max_concurrent: Option<usize>,
 
-    /// Requests allowed to wait for a slot before answering 429 [default: 64]
+    /// Requests allowed to wait for a slot before answering 429 [default: 64;
+    /// 0 = the default]. With --jev: requests allowed to wait behind the
+    /// running one before answering 503 [default: 8; 0 = no waiting]
     #[arg(long)]
     max_queue_depth: Option<usize>,
 
@@ -188,12 +207,22 @@ struct Cli {
     #[arg(long, env = "RAG_DATABASE_URL")]
     rag_database_url: Option<String>,
 
+    /// Whether `--rag-database-url` was typed on the command line (not
+    /// filled from `RAG_DATABASE_URL`): clap's own record of the value's
+    /// source, set right after parsing.
+    #[cfg(feature = "rag")]
+    #[arg(skip)]
+    rag_url_from_cli: bool,
+
     /// Path to RAG config file (alternative to --rag-database-url)
     #[cfg(feature = "rag")]
     #[arg(long)]
     rag_config: Option<String>,
 }
 
+/// `tracing` target for operator-facing startup milestones; the default
+/// filter of [`llama_rs::logging::install_tracing`] shows it at `info`.
+const STARTUP: &str = llama_rs::logging::STARTUP_TARGET;
 /// Whether the config file at `path` sets `[server] host` itself (rather
 /// than leaving the built-in default).
 #[cfg(feature = "cluster")]
@@ -205,7 +234,22 @@ fn config_sets_host(path: Option<&std::path::Path>) -> bool {
 
 fn main() {
     llama_rs::logging::install_tracing();
-    let cli = Cli::parse();
+    // Parsed through the matches so a value's source is known (a flag typed
+    // on the command line vs one filled from the environment).
+    let matches = <Cli as clap::CommandFactory>::command().get_matches();
+    #[allow(unused_mut)]
+    let mut cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches)
+        // Formatted against the command, as `Cli::parse()` does (usage
+        // line and colour), before exiting.
+        .map_err(|e| e.format(&mut <Cli as clap::CommandFactory>::command()))
+        .unwrap_or_else(|e| e.exit());
+    #[cfg(feature = "rag")]
+    {
+        cli.rag_url_from_cli = matches.value_source("rag_database_url")
+            == Some(clap::parser::ValueSource::CommandLine);
+    }
+    // Taken before any field is moved out of `cli` below.
+    let jev_ignored = jev_ignored_flags(&cli);
 
     // Config layering: an explicit --config/LLAMA_CONFIG that fails to load is
     // fatal; without an explicit path, fall back to built-in defaults exactly
@@ -216,14 +260,14 @@ fn main() {
         Ok(cfg) => (cfg, true),
         Err(e) => {
             if cli.config.is_some() {
-                eprintln!("Error loading config: {}", e);
+                tracing::error!("Error loading config: {}", e);
                 std::process::exit(1);
             }
             (Config::default(), false)
         }
     };
 
-    let model_path = resolve_model_path(&cli.model, &cfg);
+    let model_path = resolve_model_path(cli.model.as_deref().unwrap_or(""), &cfg);
     let cli_host_given = cli.host.is_some();
     let host = resolve_host(cli.host, &cfg);
     let port = resolve_port(cli.port, &cfg);
@@ -237,9 +281,13 @@ fn main() {
         discover_config_path()
     };
     match (&cli.config, &discovered_config) {
-        (Some(path), _) => eprintln!("Using config file: {path}"),
-        (None, Some(path)) => eprintln!("Using discovered config file: {}", path.display()),
-        (None, None) => eprintln!("No config file found; using built-in defaults"),
+        (Some(path), _) => tracing::info!(target: STARTUP, "Using config file: {path}"),
+        (None, Some(path)) => {
+            tracing::info!(target: STARTUP, "Using discovered config file: {}", path.display())
+        }
+        (None, None) => {
+            tracing::info!(target: STARTUP, "No config file found; using built-in defaults")
+        }
     }
     // A discovered file that did not load set nothing: said, so its settings
     // (a host, say) are not taken to be in effect.
@@ -272,10 +320,10 @@ fn main() {
                     .map(std::path::Path::new)
                     .or(discovered_config.as_deref()),
             ));
-    eprintln!("Binding {host}:{port} (host from {host_source})");
+    tracing::info!(target: STARTUP, "Binding {host}:{port} (host from {host_source})");
     if host != "127.0.0.1" && host_from_discovered_config {
-        eprintln!(
-            "Warning: bind address {host} comes from a config file discovered in the \
+        tracing::warn!(
+            "bind address {host} comes from a config file discovered in the \
              current directory ({}); the server will accept non-local connections. \
              Pass --host 127.0.0.1 to override.",
             discovered_config
@@ -285,74 +333,188 @@ fn main() {
         );
     }
 
+    // Jev mode serves only the SystemOne route from its own runtime. It runs
+    // before RAG config resolution: Jev ignores RAG, so a stale --rag-config
+    // or a broken discovered RagConfig must not stop it from starting.
+    if let Some(source) = cli.jev.clone() {
+        let ignored = jev_ignored;
+        if !ignored.is_empty() {
+            tracing::warn!(
+                "{} {} ignored with --jev (Jev mode serves one classifier \
+                 request at a time and only /v1/systemone and /health)",
+                ignored.join(", "),
+                if ignored.len() == 1 { "is" } else { "are" }
+            );
+        }
+        if let Err(e) = run_jev(JevRunOptions {
+            source,
+            host: &host,
+            port,
+            max_context_len: resolve_ctx_len(cli.dist.ctx_len, &cfg),
+            max_waiting: resolve_jev_queue_depth(cli.max_queue_depth, &cfg),
+            use_gpu: resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
+        }) {
+            tracing::error!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // Determine RAG database URL: flag > --rag-config file > TOML > discovered RagConfig
     #[cfg(feature = "rag")]
-    let rag_database_url = {
-        if let Some(url) = &cli.rag_database_url {
+    let (rag_database_url, rag_config) = {
+        if cli.rag_database_url.is_some() {
             // The value may also arrive via RAG_DATABASE_URL (clap's env
-            // fallback); only warn when it was really passed as an argument.
-            let from_env = std::env::var("RAG_DATABASE_URL").ok().as_deref() == Some(url.as_str());
-            if !from_env {
-                eprintln!(
-                    "Notice: --rag-database-url was passed on the command line; argv is \
+            // fallback); only warn when it was really passed as an argument
+            // (clap's value source, not a guess from the value).
+            if cli.rag_url_from_cli {
+                tracing::warn!(
+                    "--rag-database-url was passed on the command line; argv is \
                      world-readable on most systems. Prefer the RAG_DATABASE_URL \
                      environment variable or a config file for credentials."
                 );
             }
         }
 
-        // An explicit --rag-config that fails to load is fatal — silently
-        // degrading to a lower-precedence source would hide a broken setup.
-        let rag_config_url = match &cli.rag_config {
-            Some(config_path) => match llama_rs::rag::RagConfig::load(Some(config_path)) {
-                Ok(config) => Some(config.connection_string().to_string()),
+        // The settings file: `--rag-config`, else config.toml's
+        // `[server] rag_config` -- a relative path there resolved against
+        // config.toml's own directory, not the working directory. Read once
+        // (`load_explicit`), its URL the one the file states itself (never
+        // an unrelated `DATABASE_URL`), and only when it states one: a file
+        // that only declares knowledge bases leaves the URL to the next
+        // source. `--rag-config` is a deliberate request, so a missing or
+        // broken file is fatal (never a quiet fall back to `default`); the
+        // config.toml key (which the generated template suggests) is only
+        // warned about when its file is missing.
+        let toml_rag_path = cfg.server.rag_config.as_ref().map(|path| {
+            let path = std::path::Path::new(path);
+            let base = cli
+                .config
+                .as_ref()
+                .map(std::path::PathBuf::from)
+                .or_else(|| discovered_config.clone())
+                .and_then(|file| file.parent().map(std::path::Path::to_path_buf));
+            match base {
+                Some(dir) if path.is_relative() => dir.join(path).to_string_lossy().into_owned(),
+                _ => path.to_string_lossy().into_owned(),
+            }
+        });
+        let explicit_path = match (&cli.rag_config, toml_rag_path) {
+            (Some(path), _) => Some(path.clone()),
+            (None, Some(path)) if !std::path::Path::new(&path).exists() => {
+                tracing::warn!("ignoring config.toml's rag_config: {path} does not exist");
+                None
+            }
+            (None, toml) => toml,
+        };
+        let from_flag = cli.rag_config.is_some();
+        let (rag_file, rag_config_url) = match &explicit_path {
+            Some(config_path) => match llama_rs::rag::RagConfig::load_explicit(config_path) {
+                Ok((config, own_url)) => (Some(config), own_url),
                 Err(e) => {
-                    eprintln!("Error loading RAG config from {config_path}: {e}");
+                    tracing::error!("Error loading RAG config from {config_path}: {e}");
                     std::process::exit(1);
                 }
             },
-            None => None,
+            None => (None, None),
         };
 
-        // Only probe for a discovered RagConfig when no higher-precedence
-        // source exists, so a broken CWD file can't warn on unrelated runs.
-        let discovered = if cli.rag_database_url.is_none()
-            && rag_config_url.is_none()
-            && cfg.server.rag_database_url.is_none()
-        {
-            match llama_rs::rag::RagConfig::load(None::<&str>) {
-                Ok(config) if !config.connection_string().is_empty() => {
-                    Some(config.connection_string().to_string())
+        // A discovered rag.toml (working directory) is the settings source
+        // when no --rag-config was given: its knowledge bases apply even
+        // when the URL comes from elsewhere (RAG_DATABASE_URL, config.toml).
+        // A broken one is fatal when RAG is on through another source (a
+        // broken declaration must never silently become `default`); with no
+        // other source it is only warned about, so a stray file never stops
+        // a server that does not use RAG.
+        // (Discovery runs only without a settings file, so no URL of a
+        // settings file can be among these.)
+        let url_elsewhere = cli.rag_database_url.is_some() || cfg.server.rag_database_url.is_some();
+        let discovered = if rag_file.is_none() {
+            match llama_rs::rag::RagConfig::discover() {
+                Ok(found) => Some(found),
+                Err(e) if url_elsewhere => {
+                    tracing::error!("Error loading the discovered RAG config: {e}");
+                    std::process::exit(1);
                 }
-                Ok(_) => None,
                 Err(e) => {
-                    eprintln!("Warning: ignoring discovered RAG config: {e}");
+                    tracing::warn!("ignoring discovered RAG config: {e}");
                     None
                 }
             }
         } else {
             None
         };
+        // Only a URL the discovered file states itself switches RAG on
+        // (`discover` never returns `DATABASE_URL`, which may belong to some
+        // other application); `RAG_DATABASE_URL` arrives as the flag.
+        let (discovered, discovered_url) = match discovered {
+            Some((config, own_url)) => (Some(config), own_url),
+            None => (None, None),
+        };
 
-        resolve_rag_url(
+        let url = resolve_rag_url(
             cli.rag_database_url,
             rag_config_url,
             cfg.server.rag_database_url.clone(),
-            discovered,
-        )
+            discovered_url,
+        );
+        // `--rag-config` means RAG is wanted: with no database URL from
+        // any source its knowledge bases would be dropped without a word
+        // (the RAG routes never mounted), so that is fatal. The config.toml
+        // key alone (perhaps only the template's suggestion) is a warning.
+        if url.is_none()
+            && let Some(path) = &explicit_path
+            && !from_flag
+        {
+            tracing::warn!(
+                "config.toml names RAG config file {path} but no RAG database URL was given; \
+                 RAG is off"
+            );
+        } else if url.is_none()
+            && let Some(path) = &explicit_path
+        {
+            tracing::error!(
+                "RAG config file {path} is set but no RAG database URL was given \
+                 (in the file, --rag-database-url / RAG_DATABASE_URL, or config.toml)"
+            );
+            std::process::exit(1);
+        }
+        // The settings (declared knowledge bases, tables) come from the
+        // explicit file, else a discovered one; the URL from the precedence
+        // chain above. With RAG on, they are validated here -- before the
+        // model loads, which can take minutes -- so a bad declaration in a
+        // discovered rag.toml stops the server at startup, as an explicit
+        // file's does.
+        let settings = rag_file.or(discovered);
+        // An embedding model is required too: without one nothing could be
+        // ingested or retrieved.
+        let check = |settings: &llama_rs::rag::RagConfig| {
+            settings.validate_knowledge_bases()?;
+            llama_rs::rag::configured_model(settings).map(|_| ())
+        };
+        if url.is_some()
+            && let Err(e) = match &settings {
+                Some(settings) => check(settings),
+                None => check(&llama_rs::rag::RagConfig::default()),
+            }
+        {
+            tracing::error!("Invalid RAG config: {e}");
+            std::process::exit(1);
+        }
+        (url, settings)
     };
 
     let cluster = resolve_distributed_cluster(cli.dist.distributed.clone(), &cfg);
     let max_concurrent = resolve_max_concurrent(cli.max_concurrent, &cfg);
     let max_queue_depth = resolve_max_queue_depth(cli.max_queue_depth, &cfg);
     match &cluster {
-        Some(path) => eprintln!("Serving across the shard cluster in {path}"),
-        None => eprintln!("Serving the checkpoint from this node"),
+        Some(path) => tracing::info!(target: STARTUP, "Serving across the shard cluster in {path}"),
+        None => tracing::info!(target: STARTUP, "Serving the checkpoint from this node"),
     }
 
     // `--ctx-len` wins over `[generation].max_context_len` on BOTH paths;
     // reading only the config here dropped the flag on a local server.
-    let max_context_len = cli.dist.ctx_len.unwrap_or(cfg.generation.max_context_len);
+    let max_context_len = resolve_ctx_len(cli.dist.ctx_len, &cfg);
 
     // A cluster role replaces the local server entirely: the gateway owns the
     // HTTP surface, the worker owns only the peer gRPC service. `standalone`
@@ -395,7 +557,7 @@ fn main() {
         } {
             Ok(section) => section,
             Err(e) => {
-                eprintln!("Error: {e}");
+                tracing::error!("{e}");
                 std::process::exit(1);
             }
         };
@@ -425,7 +587,7 @@ fn main() {
             let section = match build_cluster_section(role, &flags, file_section) {
                 Ok(section) => section,
                 Err(e) => {
-                    eprintln!("Error: {e}");
+                    tracing::error!("{e}");
                     std::process::exit(1);
                 }
             };
@@ -437,10 +599,10 @@ fn main() {
                 max_context_len,
                 resolve_use_gpu(cli.dist.gpu, cfg.model.gpu),
             ) {
-                eprintln!("Error: {e}");
+                tracing::error!("{e}");
                 let mut src = e.source();
                 while let Some(s) = src {
-                    eprintln!("  caused by: {s}");
+                    tracing::error!("caused by: {s}");
                     src = s.source();
                 }
                 std::process::exit(1);
@@ -461,15 +623,93 @@ fn main() {
         cfg: &cfg,
         #[cfg(feature = "rag")]
         rag_database_url,
+        #[cfg(feature = "rag")]
+        rag_config,
     }) {
-        eprintln!("Error: {e}");
+        tracing::error!("{e}");
         let mut src = e.source();
         while let Some(s) = src {
-            eprintln!("  caused by: {s}");
+            tracing::error!("caused by: {s}");
             src = s.source();
         }
         std::process::exit(1);
     }
+}
+
+/// `--ctx-len` if given, else `[generation].max_context_len` (0 = the
+/// mode's default). Shared by the chat and Jev paths so both honour the
+/// config file the same way.
+fn resolve_ctx_len(flag: Option<usize>, cfg: &Config) -> usize {
+    flag.unwrap_or(cfg.generation.max_context_len)
+}
+
+/// Flags the operator typed that Jev mode does not use. Jev runs one
+/// request at a time on its own runtime (so `--max-concurrent` has no
+/// effect), never streams experts or applies DSA, and serves no RAG or
+/// cluster surface.
+fn jev_ignored_flags(cli: &Cli) -> Vec<&'static str> {
+    let mut ignored = Vec::new();
+    if cli.max_concurrent.is_some() {
+        ignored.push("--max-concurrent");
+    }
+    ignored.extend(cli.dist.cluster_only_flags());
+    #[cfg(feature = "rag")]
+    {
+        // Only a value the operator typed: one filled from the
+        // RAG_DATABASE_URL environment (clap `env`) is not a flag they passed.
+        if cli.rag_url_from_cli {
+            ignored.push("--rag-database-url");
+        }
+        if cli.rag_config.is_some() {
+            ignored.push("--rag-config");
+        }
+    }
+    #[cfg(feature = "cluster")]
+    {
+        if cli.role.is_some() {
+            ignored.push("--role");
+        }
+        if cli.cluster_peer_port.is_some() {
+            ignored.push("--cluster-peer-port");
+        }
+        if !cli.cluster_seed.is_empty() {
+            ignored.push("--cluster-seed");
+        }
+        if cli.cluster_secret.is_some() {
+            ignored.push("--cluster-secret");
+        }
+    }
+    ignored
+}
+
+/// Everything `run_jev` needs.
+struct JevRunOptions<'a> {
+    source: String,
+    host: &'a str,
+    port: u16,
+    max_context_len: usize,
+    max_waiting: usize,
+    use_gpu: bool,
+}
+
+/// Serve the Jev `SystemOne` endpoint through the library's one startup
+/// sequence ([`llama_rs::server::jev::run_jev_server_with`]), with download
+/// progress shown.
+#[allow(clippy::field_reassign_with_default)]
+fn run_jev(o: JevRunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    use llama_rs::server::jev::run_jev_server_with;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut server_config = llama_rs::server::ServerConfig::default();
+    server_config.host = o.host.to_string();
+    server_config.port = o.port;
+    server_config.max_context_len = o.max_context_len;
+    server_config.jev_max_queue_depth = Some(o.max_waiting);
+    server_config.use_gpu = o.use_gpu;
+    server_config.jev = Some(o.source.clone());
+    rt.block_on(run_jev_server_with(o.source, &server_config, true))
 }
 
 /// Resolve the RAG database URL by precedence: `--rag-database-url` flag,
@@ -509,6 +749,9 @@ struct RunOptions<'a> {
     cfg: &'a Config,
     #[cfg(feature = "rag")]
     rag_database_url: Option<String>,
+    /// The RAG file's settings (knowledge bases, tables), if one was read.
+    #[cfg(feature = "rag")]
+    rag_config: Option<llama_rs::rag::RagConfig>,
 }
 
 // `ServerConfig` is `#[non_exhaustive]` and lives in another crate, so
@@ -529,6 +772,8 @@ fn run(opts: RunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
         cfg,
         #[cfg(feature = "rag")]
         rag_database_url,
+        #[cfg(feature = "rag")]
+        rag_config,
     } = opts;
 
     let distributed = match cluster {
@@ -580,6 +825,7 @@ fn run(opts: RunOptions<'_>) -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "rag")]
     {
         server_config.rag_database_url = rag_database_url;
+        server_config.rag_config = rag_config;
     }
 
     rt.block_on(async { llama_rs::server::run_server(server_config).await })
@@ -1245,5 +1491,78 @@ mod tests {
             "[model] gpu = true alone must not be discarded"
         );
         assert!(resolve_use_gpu(true, true), "both");
+    }
+}
+
+#[cfg(test)]
+mod jev_cli_tests {
+    use super::Cli;
+    use clap::Parser;
+
+    #[test]
+    fn jev_flag_without_model_parses() {
+        let cli = Cli::try_parse_from(["llama-rs-server", "--jev"]).expect("parse");
+        assert_eq!(cli.jev.as_deref(), Some("autotrust/JEV-9B"));
+        assert_eq!(cli.model, None);
+        let cli = Cli::try_parse_from(["llama-rs-server", "--jev", "/x/dir"]).expect("parse");
+        assert_eq!(cli.jev.as_deref(), Some("/x/dir"));
+    }
+
+    #[test]
+    fn jev_conflicts_with_distributed() {
+        assert!(
+            Cli::try_parse_from(["llama-rs-server", "--jev", "--distributed", "c.toml"]).is_err()
+        );
+    }
+
+    #[test]
+    fn model_required_without_jev() {
+        assert!(Cli::try_parse_from(["llama-rs-server"]).is_err());
+        assert!(Cli::try_parse_from(["llama-rs-server", "m.gguf"]).is_ok());
+    }
+
+    #[test]
+    fn jev_conflicts_with_positional_model() {
+        assert!(Cli::try_parse_from(["llama-rs-server", "m.gguf", "--jev"]).is_err());
+        assert!(
+            Cli::try_parse_from(["llama-rs-server", "m.gguf", "--jev", "autotrust/JEV-9B"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn jev_ignored_flags_are_named() {
+        let cli = Cli::try_parse_from(["llama-rs-server", "--jev"]).expect("parse");
+        assert!(super::jev_ignored_flags(&cli).is_empty());
+        let cli = Cli::try_parse_from([
+            "llama-rs-server",
+            "--jev",
+            "--max-concurrent",
+            "4",
+            "--streaming",
+            "--max-queue-depth",
+            "3",
+            "--gpu",
+            "--ctx-len",
+            "4096",
+        ])
+        .expect("parse");
+        let ignored = super::jev_ignored_flags(&cli);
+        assert!(ignored.contains(&"--max-concurrent"), "{ignored:?}");
+        assert!(ignored.contains(&"--streaming"), "{ignored:?}");
+        // Flags Jev does use are never reported.
+        for used in ["--max-queue-depth", "--gpu", "--ctx-len"] {
+            assert!(!ignored.contains(&used), "{used} in {ignored:?}");
+        }
+    }
+
+    #[test]
+    fn ctx_len_flag_wins_then_config() {
+        let mut cfg = llama_rs::config::Config::default();
+        cfg.generation.max_context_len = 4096;
+        assert_eq!(super::resolve_ctx_len(Some(1536), &cfg), 1536);
+        assert_eq!(super::resolve_ctx_len(None, &cfg), 4096);
+        cfg.generation.max_context_len = 0;
+        assert_eq!(super::resolve_ctx_len(None, &cfg), 0);
     }
 }

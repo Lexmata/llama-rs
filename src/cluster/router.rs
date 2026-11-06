@@ -123,6 +123,46 @@ pub struct Router {
     membership: Arc<Membership>,
 }
 
+/// The `host:port` part of a seed: the scheme and any path dropped (the one
+/// parse both comparisons below use).
+fn seed_host_port(seed: &str) -> &str {
+    let rest = seed.split_once("://").map_or(seed, |(_, rest)| rest);
+    rest.split_once('/')
+        .map_or(rest, |(host_port, _)| host_port)
+}
+
+/// A seed's `host:port` for comparison: scheme and trailing slashes
+/// stripped and the host lowercased, so `http://W1:9000/` and `w1:9000` are
+/// one worker.
+fn normalized_seed(seed: &str) -> String {
+    let host_port = seed_host_port(seed);
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => format!("{}:{port}", host.to_ascii_lowercase()),
+        None => host_port.to_ascii_lowercase(),
+    }
+}
+
+/// The socket address a seed names (scheme stripped), without DNS: an IP
+/// literal is itself, and `localhost` is the IPv4 loopback (a worker listens
+/// there by default). Mapping it to one address keeps deduplication
+/// order-independent: `[::1]:P` and `127.0.0.1:P` stay distinct whatever
+/// order the seeds come in. Any other hostname is compared by its text.
+fn seed_addresses(seed: &str) -> std::collections::HashSet<std::net::SocketAddr> {
+    let host_port = seed_host_port(seed);
+    if let Ok(addr) = host_port.parse::<std::net::SocketAddr>() {
+        return [addr].into_iter().collect();
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) if host.eq_ignore_ascii_case("localhost") => match port.parse() {
+            Ok(port) => [std::net::SocketAddr::from(([127, 0, 0, 1], port))]
+                .into_iter()
+                .collect(),
+            Err(_) => Default::default(),
+        },
+        _ => Default::default(),
+    }
+}
+
 impl Router {
     /// Build a gateway from a resolved config, a tokenizer and the
     /// checkpoint's chat configuration.
@@ -149,7 +189,27 @@ impl Router {
         cfg.discovery.validate()?;
         let membership =
             Membership::new_in(&cfg.discovery.name, cfg.secret, cfg.verify_peer_address);
-        for addr in &cfg.seeds {
+        // One slot per distinct worker: a seed that names a worker already
+        // listed (the same text, or another spelling of the same socket
+        // address, e.g. `localhost:9000` and `127.0.0.1:9000`; no DNS is
+        // done here) is one single-sequence replica, never two concurrent
+        // slots on it. `[::1]:9000` and `127.0.0.1:9000` stay distinct.
+        let mut seeds: Vec<&String> = Vec::with_capacity(cfg.seeds.len());
+        let mut seen: Vec<(String, std::collections::HashSet<std::net::SocketAddr>)> = Vec::new();
+        for seed in &cfg.seeds {
+            let addrs = seed_addresses(seed);
+            let text = normalized_seed(seed);
+            let same = seen
+                .iter()
+                .any(|(t, a)| *t == text || (!addrs.is_empty() && !a.is_disjoint(&addrs)));
+            if same {
+                tracing::warn!("cluster seed {seed} names a worker already listed; using it once");
+            } else {
+                seeds.push(seed);
+                seen.push((text, addrs));
+            }
+        }
+        for addr in seeds {
             membership.add_seed(PeerEntry::connect(addr, Origin::Seed)?);
         }
         Ok(Self {
@@ -171,17 +231,40 @@ impl Router {
     /// unreachable address) come back here; a failure once the stream has
     /// started is delivered as an `Err` item from [`ChatStream::next`].
     pub async fn chat(&self, req: OpenAiChatRequest) -> Result<ChatStream, ClusterError> {
+        // The sampling values depend on the request alone: refused first,
+        // before any render, tokenization or replica (the direct paths
+        // refuse them before admission too; the worker would only refuse
+        // them after holding its slot).
+        if crate::sampling::validate_sampling(
+            req.temperature,
+            req.top_p,
+            req.frequency_penalty,
+            req.presence_penalty,
+        )
+        .is_err()
+        {
+            return Err(ClusterError::Status(
+                crate::cluster::client_errors::Kind::InvalidSampling.status(),
+            ));
+        }
         let prompt = self.render_prompt(&req);
-        // The server's OpenAI path always encodes with BOS on (the
-        // `add_bos_token` metadata key is already handled inside `encode`), so
-        // the gateway uses the same constant rather than re-deriving it.
-        let prompt_tokens = self
-            .tokenizer
-            .encode(&prompt, crate::server::OPENAI_ADD_BOS)?;
+        // The model's BOS policy, the same call the direct OpenAI path makes,
+        // run off the async runtime (it is CPU work proportional to the
+        // prompt). A prompt that cannot be tokenized is the client's error.
+        let tokenizer = self.tokenizer.clone();
+        let prompt_tokens = tokio::task::spawn_blocking(move || {
+            tokenizer.encode(&prompt, tokenizer.default_add_bos())
+        })
+        .await
+        .map_err(|e| ClusterError::Status(tonic::Status::internal(format!("encode task: {e}"))))?
+        .map_err(|e| {
+            tracing::debug!("gateway prompt tokenization failed: {e}");
+            ClusterError::Status(crate::cluster::client_errors::Kind::TokenizationFailed.status())
+        })?;
         if prompt_tokens.is_empty() {
-            return Err(ClusterError::Status(tonic::Status::invalid_argument(
-                "the request rendered to an empty prompt",
-            )));
+            return Err(ClusterError::Status(
+                crate::cluster::client_errors::Kind::EmptyPrompt.status(),
+            ));
         }
         let prompt_len = prompt_tokens.len();
 
@@ -209,65 +292,98 @@ impl Router {
 
         // Chat-template patterns plus the caller's own stops; the same set the
         // direct server path scans.
-        let stops: Vec<String> = self
-            .template
-            .stop_patterns()
-            .iter()
-            .map(|s| s.to_string())
-            .chain(req.stop.iter().flatten().cloned())
-            .collect();
+        // A tools (JSON grammar) turn is not cut by stop sequences: its JSON
+        // is parsed whole, exactly as on the direct paths.
+        let stops: Vec<String> = if req.tools.is_some() {
+            Vec::new()
+        } else {
+            self.template
+                .stop_patterns()
+                .iter()
+                .map(|s| s.to_string())
+                .chain(req.stop.iter().flatten().cloned())
+                .collect()
+        };
 
-        let membership = self.membership.clone();
         let tokenizer = self.tokenizer.clone();
         let eog_ids = self.eog_ids.clone();
         let (tx, rx) = mpsc::channel(CHUNK_BUFFER);
 
-        tokio::spawn(async move {
-            let request = proto::GenerateRequest {
+        // Lease a free verified worker and await its acceptance here, before
+        // the stream is handed back: a refusal before any work (a prompt over
+        // its context, every worker busy or unreachable) is this call's
+        // `Err`, so the gateway answers it with a 4xx/5xx instead of a
+        // committed 200. The lease holds the worker's single-sequence slot
+        // for the whole generation: its fused KV holds one sequence, so a
+        // second overlapping `Generate` would corrupt the first. A client
+        // that goes away while this waits drops this future, and the lease
+        // with it.
+        let (lease, mut stream) = start_generation(
+            &self.membership,
+            proto::GenerateRequest {
                 token_ids: prompt_tokens,
                 sampling: Some(to_proto_sampling(&sampling)),
                 sequence_id: 0,
                 position: 0,
-            };
-            // The lease holds the worker's single-sequence slot for the whole
-            // generation: its fused KV holds one sequence, so a second
-            // overlapping `Generate` would corrupt the first.
-            // Stop waiting for a worker as soon as the client goes away, so
-            // an abandoned request neither waits forever nor holds a slot.
-            let started = tokio::select! {
-                started = start_generation(&membership, request) => started,
-                _ = tx.closed() => return,
-            };
-            let (_lease, mut stream) = match started {
-                Ok(started) => started,
-                Err(e) => {
-                    let _ = tx.send(Err(e)).await;
-                    return;
+            },
+        )
+        .await?;
+
+        tokio::spawn(async move {
+            let stop_refs: Vec<&str> = stops.iter().map(String::as_str).collect();
+            // The shared per-token renderer: byte-safe decode, stop hold-back
+            // and the end-of-text tail, exactly as the direct handlers.
+            let mut render = crate::engine::ReplyRenderer::default();
+            let mut completion_tokens = 0usize;
+            let mut finish_reason = "length".to_string();
+            let mut first = crate::engine::ReplyTrim::default();
+            // Send one delta, returning false when the consumer has hung up.
+            // Trimmed as the direct handler trims (`ReplyTrim`).
+            // One owned `String` per delta (the channel message itself);
+            // the sender is borrowed, not cloned per send.
+            let tx_ref = &tx;
+            let send = |text: &str, trim: &mut crate::engine::ReplyTrim| {
+                let text = trim.push(text);
+                async move {
+                    text.is_empty()
+                        || crate::server::send_with_stall_timeout(
+                            tx_ref,
+                            Ok(ChatEvent::Delta(text)),
+                        )
+                        .await
                 }
             };
 
-            let stop_refs: Vec<&str> = stops.iter().map(String::as_str).collect();
-            let mut pending: Vec<u8> = Vec::new();
-            let mut leftover = String::new();
-            let mut completion_tokens = 0usize;
-            let mut finish_reason = "length".to_string();
-            let mut first = true;
-
+            // One text buffer for the whole reply (cleared each token).
+            let mut out = String::new();
+            let mut hung_up = false;
+            let mut failure: Option<ClusterError> = None;
             loop {
                 // A client that leaves mid-prefill cancels the worker now,
                 // not at the first token.
                 let item = tokio::select! {
                     item = stream.next() => item,
-                    _ = tx.closed() => return,
+                    _ = tx.closed() => {
+                        hung_up = true;
+                        break;
+                    }
                 };
-                let Some(item) = item else {
-                    break;
+                let item = match item {
+                    Some(item) => item,
+                    // The stream ended without a `done` chunk, so the reply is
+                    // cut off: a failure, never a normal finish.
+                    None => {
+                        failure = Some(ClusterError::Status(tonic::Status::unavailable(
+                            "the peer's stream ended before the generation finished",
+                        )));
+                        break;
+                    }
                 };
                 let chunk = match item {
                     Ok(c) => c,
                     Err(e) => {
-                        let _ = tx.send(Err(e)).await;
-                        return;
+                        failure = Some(e);
+                        break;
                     }
                 };
                 if chunk.done {
@@ -282,71 +398,67 @@ impl Router {
                     finish_reason = "stop".to_string();
                     break;
                 }
-                let piece = match tokenizer.decode_token_streaming(chunk.token_id, &mut pending) {
-                    Ok(p) => p,
+                // Count every generated token before the stop check, matching
+                // the direct handlers: the token that *completes* a stop
+                // sequence is counted too, so the usage blocks agree.
+                completion_tokens += 1;
+                out.clear();
+                let stopped = match render.push(&tokenizer, chunk.token_id, &stop_refs, &mut out) {
+                    Ok(stopped) => stopped,
                     Err(e) => {
                         // Dropping the token silently would corrupt the text
                         // stream without a trace; surface it instead.
-                        let _ = tx.send(Err(ClusterError::Tokenizer(e))).await;
-                        return;
+                        failure = Some(ClusterError::Tokenizer(e));
+                        break;
                     }
                 };
-                // Count every generated token before the stop check, matching
-                // the direct streaming handler: the token that *completes* a
-                // stop sequence is counted too, so the two usage blocks agree.
-                // (A byte-fallback token can also decode to nothing until its
-                // continuation arrives; the direct handler counts it, so count
-                // it here too.)
-                completion_tokens += 1;
-                if piece.is_empty() {
-                    continue;
-                }
-
-                let mut buf = std::mem::take(&mut leftover);
-                buf.push_str(&piece);
-                let (emit_end, full_stop) = crate::server::stop_boundary(&buf, &stop_refs);
-                if emit_end > 0 {
-                    let mut text = buf[..emit_end].to_string();
-                    // Leading whitespace is trimmed until the FIRST visible
-                    // text: a first piece that is only whitespace ("\n")
-                    // sends nothing, and the next one is trimmed too.
-                    if first {
-                        text = text.trim_start().to_string();
-                    }
-                    if !text.is_empty() {
-                        first = false;
-                        if tx.send(Ok(ChatEvent::Delta(text))).await.is_err() {
-                            return; // consumer hung up; dropping the peer stream cancels it
-                        }
-                    }
-                }
-                if full_stop.is_some() {
-                    finish_reason = "stop".to_string();
-                    leftover.clear();
+                if !send(&out, &mut first).await {
+                    hung_up = true;
                     break;
                 }
-                leftover = buf[emit_end..].to_string();
-            }
-
-            // Flush a held-back tail that never became a stop sequence.
-            if !leftover.is_empty() {
-                let text = if first {
-                    leftover.trim_start().to_string()
-                } else {
-                    leftover
-                };
-                if !text.is_empty() {
-                    let _ = tx.send(Ok(ChatEvent::Delta(text))).await;
+                if stopped {
+                    finish_reason = "stop".to_string();
+                    break;
                 }
             }
 
-            let _ = tx
-                .send(Ok(ChatEvent::Done {
-                    finish_reason,
-                    prompt_tokens: prompt_len,
-                    completion_tokens,
-                }))
-                .await;
+            // Dropping the stream cancels a peer this task stopped reading
+            // early (it notices at its next forward step). The lease is
+            // released at once, before anything that can wait on a slow
+            // client: a worker still winding down refuses the next request
+            // as busy, which `start_generation` waits out.
+            drop(stream);
+            drop(lease);
+
+            // The reply is complete: finish it for the client first, so the
+            // response never waits on the peer winding down.
+            if !hung_up {
+                if let Some(e) = failure {
+                    // Text held back as a possible stop prefix is real output:
+                    // flush it before the error, as the direct handler does
+                    // (nothing comes back after an undecodable token, whose
+                    // renderer was aborted).
+                    if let Some(rest) = render.finish(&stop_refs) {
+                        let _ = send(&rest, &mut first).await;
+                    }
+                    let _ = crate::server::send_with_stall_timeout(&tx, Err(e)).await;
+                } else {
+                    // Held-back text and a character the stream ended inside
+                    // (as U+FFFD); nothing after a stop sequence.
+                    if let Some(rest) = render.finish(&stop_refs) {
+                        let _ = send(&rest, &mut first).await;
+                    }
+                    let _ = crate::server::send_with_stall_timeout(
+                        &tx,
+                        Ok(ChatEvent::Done {
+                            finish_reason,
+                            prompt_tokens: prompt_len,
+                            completion_tokens,
+                        }),
+                    )
+                    .await;
+                }
+            }
         });
 
         Ok(ChatStream { rx })
@@ -643,7 +755,7 @@ mod tests {
     /// Tiny synthetic `qwen4exp` checkpoint, the same fixture every
     /// engine-level qwen4exp test loads.
     fn tiny_qwen4exp_model() -> (tempfile::TempDir, PathBuf) {
-        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf;
+        use crate::model::qwen4exp::tests::write_qwen4exp_model_gguf_for_chat as write_qwen4exp_model_gguf;
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("tiny_qwen4exp.gguf");
         write_qwen4exp_model_gguf(&path, 8, 1, 2);
@@ -1028,6 +1140,39 @@ mod tests {
     }
 
     /// Workers can join, so a gateway with no seeds is valid.
+    /// A seed listed twice, or spelled differently for the same address, is
+    /// one worker: one slot, not two concurrent ones.
+    #[test]
+    fn duplicate_seeds_are_used_once() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let tokenizer = tokenizer_of(&path);
+        let chat = chat_setup_of(&path, &tokenizer);
+        let mut cfg = seed_cfg("127.0.0.1:1");
+        cfg.seeds.push("127.0.0.1:1".to_string());
+        cfg.seeds.push("localhost:1".to_string());
+        cfg.seeds.push("http://127.0.0.1:1".to_string());
+        cfg.seeds.push("http://WORKER-A:1/".to_string());
+        cfg.seeds.push("worker-a:1".to_string());
+        cfg.seeds.push("http://worker-a:1/v1".to_string());
+        let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
+        // The loopback worker once, the named worker once.
+        assert_eq!(router.membership().len(), 2);
+        // Two families of one port are two workers when named explicitly,
+        // in any order and with `localhost` anywhere in the list.
+        for seeds in [
+            ["localhost:1", "127.0.0.1:1", "[::1]:1"],
+            ["127.0.0.1:1", "[::1]:1", "localhost:1"],
+            ["[::1]:1", "localhost:1", "127.0.0.1:1"],
+        ] {
+            let tokenizer = tokenizer_of(&path);
+            let chat = chat_setup_of(&path, &tokenizer);
+            let mut cfg = seed_cfg(seeds[0]);
+            cfg.seeds.extend(seeds[1..].iter().map(|s| s.to_string()));
+            let router = Router::new(cfg, tokenizer, template_of(&path), chat).unwrap();
+            assert_eq!(router.membership().len(), 2, "{seeds:?}");
+        }
+    }
+
     #[test]
     fn a_gateway_without_seeds_builds() {
         let (_dir, path) = tiny_qwen4exp_model();

@@ -148,7 +148,6 @@ impl BatchedEngine {
         let queue_count_clone = queue_count.clone();
         let max_batch_size = config.max_batch_size;
         let max_seq_len = config.max_seq_len;
-        let eos_token_id = tokenizer.special_tokens.eos_token_id;
 
         let handle = tokio::spawn(async move {
             run_background_loop(
@@ -159,7 +158,6 @@ impl BatchedEngine {
                 queue_count_clone,
                 max_batch_size,
                 max_seq_len,
-                eos_token_id,
             )
             .await;
         });
@@ -215,7 +213,6 @@ async fn run_background_loop(
     queue_count: Arc<Mutex<usize>>,
     max_batch_size: usize,
     max_seq_len: usize,
-    eos_token_id: u32,
 ) {
     let mut active: Vec<ActiveSequence> = Vec::with_capacity(max_batch_size);
     let mut pending: Vec<BatchRequest> = Vec::new();
@@ -246,7 +243,7 @@ async fn run_background_loop(
         let mut i = 0;
         while i < active.len() {
             let seq = &mut active[i];
-            let result = step_sequence(seq, &model, &tokenizer, eos_token_id);
+            let result = step_sequence(seq, &model, &tokenizer);
 
             match result {
                 Ok(Some((token_id, text))) => {
@@ -372,11 +369,10 @@ fn step_sequence(
     seq: &mut ActiveSequence,
     model: &Arc<dyn Model>,
     tokenizer: &Arc<Tokenizer>,
-    eos_token_id: u32,
 ) -> Result<Option<(u32, String)>, crate::model::ModelError> {
     // Check EOS from last token
     if let Some(&last) = seq.tokens.last()
-        && last == eos_token_id
+        && tokenizer.is_eos(last)
     {
         return Ok(None);
     }
@@ -397,7 +393,7 @@ fn step_sequence(
     seq.tokens.push(next_token);
     seq.generated += 1;
 
-    if next_token == eos_token_id {
+    if tokenizer.is_eos(next_token) {
         return Ok(None);
     }
 

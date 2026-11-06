@@ -714,24 +714,20 @@ fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str
     Some((layer_num, expert_proj_hf_suffix(proj)))
 }
 
-impl ModelSource for SafeTensorsLoader {
-    fn config(&self) -> &ModelConfig {
-        &self.config
-    }
-
-    fn config_mut(&mut self) -> &mut ModelConfig {
-        &mut self.config
-    }
-
-    fn architecture(&self) -> Architecture {
-        self.architecture
-    }
-
-    fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+impl SafeTensorsLoader {
+    /// [`ModelSource::load_tensor`] without releasing the source pages.
+    fn load_tensor_mapped(&self, name: &str) -> ModelResult<Tensor> {
         // Qwen4Exp has its own flat naming, two fused sources and three
         // element transforms; it does not share the generic swap-only path.
         if self.architecture == Architecture::Qwen4Exp {
             return self.load_qwen4exp_tensor(name);
+        }
+        // Qwen3.5 shares the generic naming but needs element transforms
+        // (zero-centred norms, `A_log`) and the depthwise-conv reshape.
+        if self.architecture == Architecture::Qwen35
+            && let Some(t) = self.load_qwen35_special(name)?
+        {
+            return Ok(t);
         }
         // Qwen3Next de-groups its fused DeltaNet projections and applies
         // the zero-centred-norm / A_log transforms on top of the generic path.
@@ -741,148 +737,6 @@ impl ModelSource for SafeTensorsLoader {
         self.load_tensor_generic(name)
     }
 
-    fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
-        match self.load_tensor(name) {
-            Ok(t) => Ok(Some(t)),
-            // Absence is the question this method asks.
-            Err(ModelError::MissingTensor(_)) => Ok(None),
-            // Present but undecodable -- a damaged `_scale_inv`, a foreign
-            // FP8 scheme, a shape mismatch. Reporting None here would make
-            // the caller build a different model in silence.
-            Err(e) => Err(e),
-        }
-    }
-
-    fn streaming_config(&self) -> &StreamingConfig {
-        &self.streaming
-    }
-
-    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
-        self.expert_store.clone()
-    }
-
-    fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
-        if self.is_batched_expert_tensor(name) {
-            // Batched (fused) MoE tensors have no single HF counterpart in
-            // SafeTensors layout — per-expert specs are resolved via
-            // `try_per_expert_spec` instead.
-            return None;
-        }
-        if self.architecture == Architecture::Qwen3Next && !qwen3next_loads_raw(name) {
-            // The loader de-groups, reshapes or transforms these, so the raw
-            // HF bytes are not the tensor `load_tensor` returns.
-            return None;
-        }
-        let hf_name = self.name_mapper.to_hf(name)?;
-        self.streaming_spec(hf_name)
-    }
-
-    fn try_per_expert_spec(
-        &self,
-        layer_idx: usize,
-        expert_idx: usize,
-        proj: ExpertProj,
-    ) -> Option<TensorSpec> {
-        let proj_name = expert_proj_hf_suffix(proj);
-        match self.expert_tensor_name(layer_idx, expert_idx, proj_name) {
-            Some(hf_name) => self.streaming_spec(&hf_name),
-            None => self.fused_expert_spec(layer_idx, expert_idx, proj),
-        }
-    }
-}
-
-impl SafeTensorsLoader {
-    /// Streaming spec for one expert's projection inside the transformers-5
-    /// fused expert tensors (`mlp.experts.gate_up_proj` `[E, 2F, H]`, gate
-    /// rows first, and `mlp.experts.down_proj` `[E, H, F]`).
-    ///
-    /// Every per-expert slice of those tensors is one contiguous byte range
-    /// (gate = rows `[0, F)` of expert `e`, up = rows `[F, 2F)`, down = all
-    /// of expert `e`), so it streams exactly like a hub checkpoint's
-    /// separate `mlp.experts.{e}.*_proj.weight`: same dtype, same internal
-    /// `[in, out]` shape, and the per-expert HF name for errors and GPU
-    /// weight-store dispatch. `None` when the checkpoint has no fused
-    /// tensor for this layer, or the pair's headers do not describe dense
-    /// float `[E, 2F, H]` / `[E, H, F]` blocks with matching `E`, `F` and the
-    /// model's `H`.
-    ///
-    /// Only Qwen3Next is read this way: it is the one architecture whose
-    /// fused layout (gate rows before up rows, both `[out, in]`) is pinned
-    /// against its HF reference, so another architecture's fused tensors are
-    /// never sliced on an assumed layout.
-    fn fused_expert_spec(
-        &self,
-        layer_idx: usize,
-        expert_idx: usize,
-        proj: ExpertProj,
-    ) -> Option<TensorSpec> {
-        if self.architecture != Architecture::Qwen3Next {
-            return None;
-        }
-        // `tensor_spec` validates the header's byte span against its shape
-        // and dtype and refuses non-float payloads.
-        let layer = format!("model.layers.{layer_idx}.mlp.experts");
-        let gate_up = self.files.tensor_spec(&format!("{layer}.gate_up_proj"))?;
-        let down = self.files.tensor_spec(&format!("{layer}.down_proj"))?;
-        let [experts, two_f, hidden] = gate_up.shape[..] else {
-            return None;
-        };
-        let [down_experts, down_hidden, ff] = down.shape[..] else {
-            return None;
-        };
-        let consistent = ff.checked_mul(2) == Some(two_f)
-            && ff > 0
-            && ff == self.config.expert_intermediate_size
-            && experts == self.config.num_experts
-            && down_experts == experts
-            && hidden == self.config.hidden_size
-            && down_hidden == hidden
-            && gate_up.dtype == down.dtype;
-        if !consistent || expert_idx >= experts {
-            return None;
-        }
-        let whole = match proj {
-            ExpertProj::Gate | ExpertProj::Up => gate_up,
-            ExpertProj::Down => down,
-        };
-        let [_, rows, cols] = whole.shape[..] else {
-            return None;
-        };
-        if whole.dtype.block_size() != 1 {
-            return None;
-        }
-        let es = whole.dtype.size_for_elements(1);
-        let expert_bytes = rows.checked_mul(cols)?.checked_mul(es)?;
-        // The whole tensor must be exactly `E` experts of `expert_bytes`, so
-        // every per-expert slice below stays inside its checked span.
-        if experts.checked_mul(expert_bytes) != Some(whole.len) {
-            return None;
-        }
-        let (row_start, out_rows) = match proj {
-            ExpertProj::Down => (0, rows),
-            ExpertProj::Gate => (0, ff),
-            ExpertProj::Up => (ff, ff),
-        };
-        let offset = expert_idx
-            .checked_mul(expert_bytes)?
-            .checked_add(row_start.checked_mul(cols)?.checked_mul(es)?)?;
-        let len = out_rows.checked_mul(cols)?.checked_mul(es)?;
-        Some(TensorSpec {
-            shard: whole.shard,
-            offset: whole.offset.checked_add(u64::try_from(offset).ok()?)?,
-            len,
-            dtype: whole.dtype,
-            shape: vec![cols, out_rows],
-            name: format!(
-                "model.layers.{layer_idx}.mlp.experts.{expert_idx}.{}",
-                expert_proj_hf_suffix(proj)
-            ),
-            nvfp4: None,
-        })
-    }
-}
-
-impl SafeTensorsLoader {
     /// The architecture-neutral load: name mapping, batched experts, FP8 /
     /// MXFP8 / NVFP4 decoding, native half-precision 2-D weights and the
     /// PyTorch `[out, in]` -> internal `[in, out]` shape swap.
@@ -1068,7 +922,196 @@ impl SafeTensorsLoader {
         tensor.set_name(name);
         Ok(tensor)
     }
+}
 
+impl ModelSource for SafeTensorsLoader {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn config_mut(&mut self) -> &mut ModelConfig {
+        &mut self.config
+    }
+
+    fn architecture(&self) -> Architecture {
+        self.architecture
+    }
+
+    fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+        let tensor = self.load_tensor_mapped(name)?;
+        // The returned tensor owns a copy of its bytes, so this process's
+        // mapping of the source range can go: without this, a streaming load
+        // keeps every tensor it has read resident as file-backed RSS until
+        // the loader is dropped (~3.8 GB of JEV-9B's 18 GB by the end of the
+        // load on a 15 GB host, more on a host with more free memory).
+        if let Some(hf_name) = self.name_mapper.to_hf(name) {
+            self.files.release_pages(hf_name);
+        }
+        Ok(tensor)
+    }
+
+    fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        match self.load_tensor(name) {
+            Ok(t) => Ok(Some(t)),
+            // Absence is the question this method asks.
+            Err(ModelError::MissingTensor(_)) => Ok(None),
+            // Present but undecodable -- a damaged `_scale_inv`, a foreign
+            // FP8 scheme, a shape mismatch. Reporting None here would make
+            // the caller build a different model in silence.
+            Err(e) => Err(e),
+        }
+    }
+
+    fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+        // Qwen4Exp splits fused sources and batched experts gather many HF
+        // tensors; neither is a plain header lookup, so ask the full path.
+        // Qwen3Next de-groups and transforms its DeltaNet tensors, so they
+        // are not a plain header lookup either.
+        if matches!(
+            self.architecture,
+            Architecture::Qwen4Exp | Architecture::Qwen3Next
+        ) || self.is_batched_expert_tensor(name)
+        {
+            return Ok(self.try_load_tensor(name)?.is_some());
+        }
+        // Every other tensor (the Qwen3.5 transformed ones included) is
+        // resolved exactly as `load_tensor` does: name map, then header.
+        Ok(self
+            .name_mapper
+            .to_hf(name)
+            .is_some_and(|hf| self.files.tensor_info(hf).is_some()))
+    }
+
+    fn streaming_config(&self) -> &StreamingConfig {
+        &self.streaming
+    }
+
+    fn expert_store(&self) -> Option<Arc<ExpertStore>> {
+        self.expert_store.clone()
+    }
+
+    fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
+        if self.is_batched_expert_tensor(name) {
+            // Batched (fused) MoE tensors have no single HF counterpart in
+            // SafeTensors layout — per-expert specs are resolved via
+            // `try_per_expert_spec` instead.
+            return None;
+        }
+        if self.architecture == Architecture::Qwen3Next && !qwen3next_loads_raw(name) {
+            // The loader de-groups, reshapes or transforms these, so the raw
+            // HF bytes are not the tensor `load_tensor` returns.
+            return None;
+        }
+        let hf_name = self.name_mapper.to_hf(name)?;
+        self.streaming_spec(hf_name)
+    }
+
+    fn try_per_expert_spec(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        proj: ExpertProj,
+    ) -> Option<TensorSpec> {
+        let proj_name = expert_proj_hf_suffix(proj);
+        match self.expert_tensor_name(layer_idx, expert_idx, proj_name) {
+            Some(hf_name) => self.streaming_spec(&hf_name),
+            None => self.fused_expert_spec(layer_idx, expert_idx, proj),
+        }
+    }
+}
+
+impl SafeTensorsLoader {
+    /// Streaming spec for one expert's projection inside the transformers-5
+    /// fused expert tensors (`mlp.experts.gate_up_proj` `[E, 2F, H]`, gate
+    /// rows first, and `mlp.experts.down_proj` `[E, H, F]`).
+    ///
+    /// Every per-expert slice of those tensors is one contiguous byte range
+    /// (gate = rows `[0, F)` of expert `e`, up = rows `[F, 2F)`, down = all
+    /// of expert `e`), so it streams exactly like a hub checkpoint's
+    /// separate `mlp.experts.{e}.*_proj.weight`: same dtype, same internal
+    /// `[in, out]` shape, and the per-expert HF name for errors and GPU
+    /// weight-store dispatch. `None` when the checkpoint has no fused
+    /// tensor for this layer, or the pair's headers do not describe dense
+    /// float `[E, 2F, H]` / `[E, H, F]` blocks with matching `E`, `F` and the
+    /// model's `H`.
+    ///
+    /// Only Qwen3Next is read this way: it is the one architecture whose
+    /// fused layout (gate rows before up rows, both `[out, in]`) is pinned
+    /// against its HF reference, so another architecture's fused tensors are
+    /// never sliced on an assumed layout.
+    fn fused_expert_spec(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        proj: ExpertProj,
+    ) -> Option<TensorSpec> {
+        if self.architecture != Architecture::Qwen3Next {
+            return None;
+        }
+        // `tensor_spec` validates the header's byte span against its shape
+        // and dtype and refuses non-float payloads.
+        let layer = format!("model.layers.{layer_idx}.mlp.experts");
+        let gate_up = self.files.tensor_spec(&format!("{layer}.gate_up_proj"))?;
+        let down = self.files.tensor_spec(&format!("{layer}.down_proj"))?;
+        let [experts, two_f, hidden] = gate_up.shape[..] else {
+            return None;
+        };
+        let [down_experts, down_hidden, ff] = down.shape[..] else {
+            return None;
+        };
+        let consistent = ff.checked_mul(2) == Some(two_f)
+            && ff > 0
+            && ff == self.config.expert_intermediate_size
+            && experts == self.config.num_experts
+            && down_experts == experts
+            && hidden == self.config.hidden_size
+            && down_hidden == hidden
+            && gate_up.dtype == down.dtype;
+        if !consistent || expert_idx >= experts {
+            return None;
+        }
+        let whole = match proj {
+            ExpertProj::Gate | ExpertProj::Up => gate_up,
+            ExpertProj::Down => down,
+        };
+        let [_, rows, cols] = whole.shape[..] else {
+            return None;
+        };
+        if whole.dtype.block_size() != 1 {
+            return None;
+        }
+        let es = whole.dtype.size_for_elements(1);
+        let expert_bytes = rows.checked_mul(cols)?.checked_mul(es)?;
+        // The whole tensor must be exactly `E` experts of `expert_bytes`, so
+        // every per-expert slice below stays inside its checked span.
+        if experts.checked_mul(expert_bytes) != Some(whole.len) {
+            return None;
+        }
+        let (row_start, out_rows) = match proj {
+            ExpertProj::Down => (0, rows),
+            ExpertProj::Gate => (0, ff),
+            ExpertProj::Up => (ff, ff),
+        };
+        let offset = expert_idx
+            .checked_mul(expert_bytes)?
+            .checked_add(row_start.checked_mul(cols)?.checked_mul(es)?)?;
+        let len = out_rows.checked_mul(cols)?.checked_mul(es)?;
+        Some(TensorSpec {
+            shard: whole.shard,
+            offset: whole.offset.checked_add(u64::try_from(offset).ok()?)?,
+            len,
+            dtype: whole.dtype,
+            shape: vec![cols, out_rows],
+            name: format!(
+                "model.layers.{layer_idx}.mlp.experts.{expert_idx}.{}",
+                expert_proj_hf_suffix(proj)
+            ),
+            nvfp4: None,
+        })
+    }
+}
+
+impl SafeTensorsLoader {
     /// Load one qwen4exp tensor in GGUF form: split the two fused sources,
     /// apply the `1 + w` / `-exp` transforms, and declare the GGUF dims.
     fn load_qwen4exp_tensor(&self, name: &str) -> ModelResult<Tensor> {
@@ -1140,6 +1183,31 @@ impl SafeTensorsLoader {
                 Ok(t)
             }
         }
+    }
+
+    /// Load a Qwen3.5 tensor that needs more than the generic path: the
+    /// `1 + w` norms, `A_log -> -exp(A_log)`, and the depthwise conv
+    /// `(C, 1, K)` -> GGUF `[K, C]`. `None` for every other tensor, which
+    /// then takes the generic path unchanged.
+    fn load_qwen35_special(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        use super::qwen4exp::Transform;
+
+        let transform = super::names::qwen35_transform_for(name);
+        let is_conv = name.ends_with(".ssm_conv1d.weight");
+        if transform == Transform::Copy && !is_conv {
+            return Ok(None);
+        }
+        let hf = self.mapped_hf_name(name)?;
+        let (dtype, shape, data) = self.checked_source(&hf)?;
+        let f32s = float_to_f32(data, dtype)?;
+        let (out, out_shape): (Vec<f32>, Vec<usize>) = match transform {
+            Transform::AddOne => (f32s.iter().map(|v| v + 1.0).collect(), shape),
+            Transform::NegExp => (f32s.iter().map(|v| -v.exp()).collect(), shape),
+            Transform::Copy => (f32s, qwen4exp_gguf_dims(name, &shape)?),
+        };
+        let mut t = Tensor::from_f32(&out, out_shape)?;
+        t.set_name(name);
+        Ok(Some(t))
     }
 
     /// Load one Qwen3Next tensor in internal form.
@@ -1812,6 +1880,40 @@ pub(crate) mod tests {
 
         let loader = SafeTensorsLoader::load(dir_path).unwrap();
         assert!(loader.load_tensor("nonexistent.weight").is_err());
+    }
+
+    /// `has_tensor` answers from the header alone and agrees with
+    /// `try_load_tensor` on presence and absence.
+    #[test]
+    fn has_tensor_matches_try_load_without_reading() {
+        let dir = TempDir::new().unwrap();
+        write_config_json(dir.path(), "llama");
+        write_safetensors_file(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", vec![8, 64], &vec![0.0; 512]),
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    vec![64, 64],
+                    &vec![0.0; 64 * 64],
+                ),
+            ],
+        );
+        let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+        for name in [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "nonexistent.weight",
+        ] {
+            assert_eq!(
+                loader.has_tensor(name).unwrap(),
+                loader.try_load_tensor(name).unwrap().is_some(),
+                "{name}"
+            );
+        }
+        assert!(loader.has_tensor("blk.0.attn_q.weight").unwrap());
+        assert!(!loader.has_tensor("blk.0.attn_k.weight").unwrap());
     }
 
     #[test]

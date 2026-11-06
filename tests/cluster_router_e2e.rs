@@ -82,7 +82,9 @@ fn spawn_role_reporting(args: &[&str], needles: &[&str]) -> (Role, Vec<String>) 
     // fails the recv immediately instead of hanging. It keeps draining after
     // the last needle so later log lines never hit a closed pipe.
     std::thread::spawn(move || {
+        // Each line is forwarded, so a failing test shows the child's log.
         for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            eprintln!("[llama-rs-server] {line}");
             for (i, needle) in scan.iter().enumerate() {
                 if let Some(rest) = line.split(needle.as_str()).nth(1) {
                     let _ = tx.send((i, rest.trim().to_string()));
@@ -219,7 +221,7 @@ fn spawn_pair(model: &str) -> (Role, Role) {
 fn gateway_role_serves_openai_and_worker_role_serves_grpc() {
     // The tiny synthetic `qwen4exp` fixture every engine-level cluster test
     // loads; the `TempDir` must outlive both processes.
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let (_worker, gateway) = spawn_pair(&model);
 
@@ -243,7 +245,7 @@ fn gateway_role_serves_openai_and_worker_role_serves_grpc() {
 /// client would wait forever on.
 #[test]
 fn gateway_streams_openai_sse() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let (_worker, gateway) = spawn_pair(&model);
 
@@ -275,7 +277,7 @@ fn gateway_streams_openai_sse() {
 /// This is the fix for "the binary only reads flags".
 #[test]
 fn cluster_role_can_come_from_the_config_file() {
-    let (dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
 
     let secret_path = dir.path().join("cluster.secret");
@@ -317,7 +319,7 @@ fn cluster_role_can_come_from_the_config_file() {
 /// (the fused engine's documented tiering), so the load must not fail.
 #[test]
 fn worker_role_accepts_the_gpu_flag() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
 
     let worker = spawn_role(
@@ -347,7 +349,7 @@ fn worker_role_accepts_the_gpu_flag() {
 /// with the shared secret, and the next chat request is served by it.
 #[test]
 fn a_worker_joins_a_seedless_gateway_by_ip_and_serves_it() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let secret = format!("env:{SECRET_ENV}");
 
@@ -408,7 +410,7 @@ fn a_worker_joins_a_seedless_gateway_by_ip_and_serves_it() {
 /// value no peer shares.
 #[test]
 fn a_role_without_a_secret_refuses_to_start() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let out = Command::new(env!("CARGO_BIN_EXE_llama-rs-server"))
         .args([&model, "--role", "worker", "--cluster-peer-port", "0"])
@@ -428,7 +430,7 @@ fn a_role_without_a_secret_refuses_to_start() {
 #[test]
 #[ignore]
 fn a_worker_finds_the_gateway_over_mdns_and_serves_it() {
-    let (_dir, model) = common::write_tiny_qwen4exp_gguf();
+    let (_dir, model) = common::write_tiny_qwen4exp_chat_gguf();
     let model = model.to_string_lossy().into_owned();
     let secret = format!("env:{SECRET_ENV}");
     // A unique discovery name keeps other clusters on the LAN out.

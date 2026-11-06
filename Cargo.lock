@@ -1558,6 +1558,7 @@ dependencies = [
  "hailort-sys",
  "half",
  "hmac",
+ "indexmap",
  "indicatif",
  "mdns-sd",
  "memmap2",

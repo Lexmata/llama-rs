@@ -1487,7 +1487,6 @@ pub fn attention_cached(
     let head_dim = q_shape[2];
     let num_kv_heads = k_shape[0];
     let max_seq_len = k_shape[1];
-
     // Checked: a zero KV-head count is refused below rather than dividing.
     let num_queries_per_kv = num_heads.checked_div(num_kv_heads).unwrap_or(0);
 

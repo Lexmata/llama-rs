@@ -184,6 +184,12 @@ pub struct ModelConfig {
     pub final_logit_softcap: f32,
     /// Sliding window attention size (0 = disabled)
     pub sliding_window: usize,
+    /// The GGUF's `<arch>.pooling_type`, read at load whatever integer type
+    /// it is stored as: how an embedding model's per-token states become
+    /// one vector (see `EmbeddingConfig::for_model`). `None` when the file
+    /// states none (a generative model).
+    #[serde(default)]
+    pub pooling_type: Option<i64>,
     /// Whether this architecture uses combined QKV tensor
     pub has_combined_qkv: bool,
     /// Whether this architecture uses LayerNorm instead of RMSNorm
@@ -519,6 +525,7 @@ impl Default for ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -621,6 +628,7 @@ impl ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -702,6 +710,7 @@ impl ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -858,6 +867,69 @@ impl ModelConfig {
                 }
             })
             .collect()
+    }
+
+    /// Check `kv_source_layer`: one entry per layer, each pointing at a layer
+    /// that owns its own slot (`mapping[src] == src`). Attention indexes the
+    /// mapping and that slot's tensors for every layer, so a malformed
+    /// mapping must be refused at load rather than surface as a zero-length
+    /// slot mid-inference. `None` (no sharing) is always valid.
+    pub fn validate_kv_source_layer(&self) -> Result<(), String> {
+        let Some(mapping) = self.kv_source_layer.as_ref() else {
+            return Ok(());
+        };
+        if mapping.len() != self.num_layers {
+            return Err(format!(
+                "kv_source_layer has {} entries for {} layers",
+                mapping.len(),
+                self.num_layers
+            ));
+        }
+        if let Some(layers) = self.attention_layer_configs.as_ref()
+            && layers.len() != mapping.len()
+        {
+            return Err(format!(
+                "kv_source_layer has {} entries for {} attention layer configs",
+                mapping.len(),
+                layers.len()
+            ));
+        }
+        for (i, &src) in mapping.iter().enumerate() {
+            if src >= mapping.len() || mapping[src] != src {
+                return Err(format!(
+                    "kv_source_layer[{i}] = {src} does not name a layer that owns its KV slot"
+                ));
+            }
+            // A layer reading another layer's slot must agree on its shape.
+            if let Some(layers) = self.attention_layer_configs.as_ref() {
+                let (reader, owner) = (&layers[i], &layers[src]);
+                if (reader.num_kv_heads, reader.head_dim) != (owner.num_kv_heads, owner.head_dim) {
+                    return Err(format!(
+                        "kv_source_layer[{i}] = {src}: layer {i} has {} KV heads of {} dims \
+                         but its source has {} of {}",
+                        reader.num_kv_heads, reader.head_dim, owner.num_kv_heads, owner.head_dim
+                    ));
+                }
+                // Cached keys are stored rotated, so the reader must share the
+                // owner's attention type and RoPE.
+                if reader.layer_type != owner.layer_type
+                    || reader.rope_dims != owner.rope_dims
+                    || reader.rope_freq_base != owner.rope_freq_base
+                {
+                    return Err(format!(
+                        "kv_source_layer[{i}] = {src}: layer {i} ({:?}, rope base {}, {} dims) \
+                         cannot read keys cached by layer {src} ({:?}, rope base {}, {} dims)",
+                        reader.layer_type,
+                        reader.rope_freq_base,
+                        reader.rope_dims,
+                        owner.layer_type,
+                        owner.rope_freq_base,
+                        owner.rope_dims
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Build the CLA (cross-layer attention) KV-source mapping: every
@@ -1530,6 +1602,76 @@ mod tests {
         assert_eq!(mapping[9], 4); // Global -> last global (4)
         assert_eq!(mapping[10], 3); // SWA -> 3
         assert_eq!(mapping[11], 3); // SWA -> 3
+    }
+
+    #[test]
+    fn kv_source_layer_validation() {
+        let mut cfg = ModelConfig {
+            num_layers: 4,
+            ..Default::default()
+        };
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(4, 2));
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(vec![0, 0, 1, 3]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("kv_source_layer[2]")
+        );
+        cfg.kv_source_layer = Some(vec![0, 0, 9, 3]);
+        assert!(cfg.validate_kv_source_layer().is_err());
+        cfg.kv_source_layer = Some(vec![0, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("2 entries for 4")
+        );
+        // Heterogeneous: a shared slot must have the reader's geometry.
+        let layer = |heads, dim| AttentionLayerConfig {
+            layer_type: AttentionLayerType::Global,
+            head_dim: dim,
+            num_kv_heads: heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: dim,
+            sliding_window: 0,
+        };
+        cfg.attention_layer_configs =
+            Some(vec![layer(2, 8), layer(2, 8), layer(1, 4), layer(2, 8)]);
+        cfg.kv_source_layer = Some(vec![0, 0, 2, 0]);
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(vec![0, 0, 0, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("kv_source_layer[2] = 0")
+        );
+        // Same geometry but a different RoPE base: the cached keys were
+        // rotated for the owner, so the reader cannot share them.
+        let mut other_rope = layer(2, 8);
+        other_rope.rope_freq_base = 1_000_000.0;
+        cfg.attention_layer_configs = Some(vec![layer(2, 8), other_rope, layer(1, 4), layer(2, 8)]);
+        cfg.kv_source_layer = Some(vec![0, 0, 2, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("rope base")
+        );
+        let mut sliding = layer(2, 8);
+        sliding.layer_type = AttentionLayerType::Sliding;
+        cfg.attention_layer_configs = Some(vec![layer(2, 8), layer(2, 8), layer(1, 4), sliding]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("Sliding")
+        );
+        cfg.attention_layer_configs = Some(vec![layer(2, 8); 3]);
+        cfg.kv_source_layer = Some(vec![0, 1, 2, 3]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("3 attention layer configs")
+        );
     }
 
     #[test]

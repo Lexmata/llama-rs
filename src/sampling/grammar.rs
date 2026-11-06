@@ -234,11 +234,29 @@ enum NumRes {
 /// `feed` returns `false` when a character makes the accumulated text no longer
 /// a prefix of any valid JSON document; otherwise the state advances and returns
 /// `true`. A mid-string / mid-number position is a valid prefix.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct JsonPrefixState {
     stack: Vec<Container>,
     expect: Expect,
     lex: Lex,
+}
+
+/// Manual so `clone_from` reuses the stack's allocation: the mask pass
+/// resets one scratch state per token instead of allocating a clone.
+impl Clone for JsonPrefixState {
+    fn clone(&self) -> Self {
+        Self {
+            stack: self.stack.clone(),
+            expect: self.expect,
+            lex: self.lex,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        self.stack.clone_from(&source.stack);
+        self.expect = source.expect;
+        self.lex = source.lex;
+    }
 }
 
 impl JsonPrefixState {
@@ -592,6 +610,8 @@ pub struct RegexGrammar {
 struct RegexNfa {
     states: Vec<NfaState>,
     start: usize,
+    /// The accepting state of the Thompson construction.
+    accept: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -680,6 +700,30 @@ impl RegexGrammar {
             }
         }
         true
+    }
+
+    /// Whether, after consuming `text`, any further character is possible
+    /// (some active state has an outgoing transition). Permissive without a
+    /// compiled NFA.
+    fn can_continue_after(&self, text: &str) -> bool {
+        let Some(n) = &self.nfa else {
+            return true;
+        };
+        let mut cur = self.active.clone();
+        for c in text.chars() {
+            cur = n.step(&cur, c);
+        }
+        cur.iter().any(|&s| n.states[s].trans.is_some())
+    }
+
+    /// Whether the input consumed so far matches the whole pattern. A
+    /// pattern outside the supported subset (no compiled NFA) is
+    /// permissive and always matches.
+    pub fn is_accepting(&self) -> bool {
+        match &self.nfa {
+            None => true,
+            Some(n) => self.active.contains(&n.accept),
+        }
     }
 
     /// Advance state after accepting a character
@@ -874,8 +918,12 @@ fn compile_regex(pattern: &str) -> Option<RegexNfa> {
         return None; // trailing unparsed input
     }
     let mut states: Vec<NfaState> = Vec::new();
-    let (start, _accept) = build_nfa(&ast, &mut states);
-    Some(RegexNfa { states, start })
+    let (start, accept) = build_nfa(&ast, &mut states);
+    Some(RegexNfa {
+        states,
+        start,
+        accept,
+    })
 }
 
 fn new_state(states: &mut Vec<NfaState>) -> usize {
@@ -1048,6 +1096,18 @@ impl NormGrammar {
     /// results from consuming one matching char) reachable from `stacks` by
     /// expanding nonterminals/alternatives, and whether any stack can complete.
     fn shifts(&self, stacks: &[Vec<Frame>]) -> Vec<(CharMatcher, Vec<Frame>)> {
+        self.expand(stacks).0
+    }
+
+    /// Whether some derivation from `stacks` is complete: the input so far
+    /// is a full sentence of the grammar.
+    fn can_complete(&self, stacks: &[Vec<Frame>]) -> bool {
+        self.expand(stacks).1
+    }
+
+    /// [`Self::shifts`] plus whether any expanded stack is empty (complete).
+    fn expand(&self, stacks: &[Vec<Frame>]) -> (Vec<(CharMatcher, Vec<Frame>)>, bool) {
+        let mut completes = false;
         let mut work: Vec<Vec<Frame>> = stacks.to_vec();
         let mut seen: HashSet<Vec<Frame>> = HashSet::new();
         let mut shifts: Vec<(CharMatcher, Vec<Frame>)> = Vec::new();
@@ -1064,6 +1124,7 @@ impl NormGrammar {
             match stack.last().copied() {
                 None => {
                     // Empty stack => this derivation can complete. No shift.
+                    completes = true;
                 }
                 Some((r, a, i)) => {
                     let alt = &self.rules[r][a];
@@ -1094,7 +1155,7 @@ impl NormGrammar {
                 }
             }
         }
-        shifts
+        (shifts, completes)
     }
 
     /// Advance the stack-set by consuming one character.
@@ -1382,6 +1443,29 @@ impl GbnfGrammar {
         }
     }
 
+    /// Whether, after consuming `text`, any further character is possible.
+    /// Permissive for a grammar that isn't fully buildable.
+    fn can_continue_after(&self, text: &str) -> bool {
+        let Some(n) = &self.norm else {
+            return true;
+        };
+        let mut cur = self.state.stacks.clone();
+        for c in text.chars() {
+            cur = n.step(&cur, c);
+        }
+        !n.shifts(&cur).is_empty()
+    }
+
+    /// Whether the input consumed so far is a complete sentence of the
+    /// grammar. A grammar that isn't fully buildable is permissive and
+    /// always counts as complete.
+    pub fn is_accepting(&self) -> bool {
+        match &self.norm {
+            None => true,
+            Some(n) => n.can_complete(&self.state.stacks),
+        }
+    }
+
     /// Advance the parse-stack set by one character.
     pub fn step_char(&mut self, c: char) {
         if let Some(n) = &self.norm {
@@ -1413,6 +1497,11 @@ pub struct GrammarSampler {
     /// Token vocabulary for filtering, shared so a long-lived caller can build
     /// it once and hand the same allocation to every sampler it creates.
     vocab: Arc<[String]>,
+    /// Ids that end generation (EOS / end-of-turn). They decode to nothing,
+    /// so the empty-piece rule masks them; they are re-admitted exactly
+    /// when the grammar is in an accepting state, so a constrained run can
+    /// stop on a complete match instead of being forced to `max_tokens`.
+    end_ids: Vec<u32>,
     /// Structural-JSON validator state advanced across `record_token`/`reset`.
     json_state: JsonPrefixState,
     /// Set once a recorded character is rejected by the JSON grammar.
@@ -1421,6 +1510,48 @@ pub struct GrammarSampler {
     /// never be reported complete — even if a later closer happens to leave
     /// `json_state` balanced.
     json_tainted: bool,
+    /// Raw bytes of the pieces that are not complete UTF-8 on their own
+    /// (byte-fallback / byte-level fragments of one character), by token id.
+    /// Masking and recording go through bytes for these, so a character
+    /// split across tokens is checked as the whole character it forms.
+    partial: Arc<HashMap<u32, Box<[u8]>>>,
+    /// Bytes recorded but not yet a complete character.
+    pending: Vec<u8>,
+}
+
+/// A grammar vocabulary: the decoded piece of every id, plus the raw bytes
+/// of the pieces that are only part of a UTF-8 character (see
+/// [`GrammarSampler::from_vocab`]).
+#[derive(Debug, Default)]
+pub struct GrammarVocab {
+    /// Decoded text per id (`""` for ids that are never admissible).
+    pub pieces: Arc<[String]>,
+    /// Raw bytes per id whose decode is not complete UTF-8.
+    pub partial: Arc<HashMap<u32, Box<[u8]>>>,
+}
+
+impl GrammarVocab {
+    /// A vocabulary of whole-text pieces only (no partial-UTF-8 entries).
+    pub fn from_pieces(pieces: impl Into<Arc<[String]>>) -> Self {
+        Self {
+            pieces: pieces.into(),
+            partial: Arc::new(HashMap::new()),
+        }
+    }
+}
+
+/// Split `bytes` into its complete UTF-8 text and an incomplete tail;
+/// `None` when they are not a valid UTF-8 prefix.
+fn split_utf8(bytes: &[u8]) -> Option<(&str, &[u8])> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => Some((text, &[])),
+        Err(e) if e.error_len().is_none() => {
+            let (head, tail) = bytes.split_at(e.valid_up_to());
+            // `head` is valid by construction.
+            Some((std::str::from_utf8(head).ok()?, tail))
+        }
+        Err(_) => None,
+    }
 }
 
 impl GrammarSampler {
@@ -1434,8 +1565,102 @@ impl GrammarSampler {
             grammar,
             generated: String::new(),
             vocab: vocab.into(),
+            end_ids: Vec::new(),
             json_state: JsonPrefixState::new(),
             json_tainted: false,
+            partial: Arc::new(HashMap::new()),
+            pending: Vec::new(),
+        }
+    }
+
+    /// A sampler over a [`GrammarVocab`]: pieces that are only part of a
+    /// UTF-8 character are masked and recorded through their bytes (see
+    /// [`Self::record_token_id`]).
+    pub fn from_vocab(grammar: Grammar, vocab: &GrammarVocab) -> Self {
+        let mut s = Self::new(grammar, Arc::clone(&vocab.pieces));
+        s.partial = Arc::clone(&vocab.partial);
+        s
+    }
+
+    /// Whether appending `text` keeps the grammar viable and, when
+    /// `need_more` (a token leaving an incomplete character pending), the
+    /// grammar can still take at least one more character after it
+    /// (otherwise the pending bytes could only end as U+FFFD). One walk per
+    /// grammar answers both. `scratch` is a caller-held JSON state (reset
+    /// from the current state here), so a pass over the vocabulary does not
+    /// allocate per token.
+    fn viable_in(&self, text: &str, need_more: bool, scratch: &mut JsonPrefixState) -> bool {
+        match &self.grammar {
+            Grammar::None => true,
+            Grammar::Json(_) => {
+                scratch.clone_from(&self.json_state);
+                text.chars().all(|c| scratch.feed(c)) && !(need_more && scratch.is_complete())
+            }
+            Grammar::Regex(r) => r.token_viable(text) && (!need_more || r.can_continue_after(text)),
+            Grammar::Gbnf(g) => g.token_viable(text) && (!need_more || g.can_continue_after(text)),
+            Grammar::Choice(choices) => {
+                let would_be = format!("{}{}", self.generated, text);
+                // The output must stay a prefix of some choice: a token
+                // overshooting one ("yesterday" past "yes") matches nothing
+                // and could never complete.
+                choices
+                    .iter()
+                    .any(|c| c.starts_with(&would_be) && (!need_more || c.len() > would_be.len()))
+            }
+        }
+    }
+
+    /// Record generated token `id` through its bytes: a character split
+    /// across tokens is recorded once, whole, when its last byte arrives
+    /// (the same text the byte-safe streaming decode yields).
+    pub fn record_token_id(&mut self, id: u32) {
+        let i = id as usize;
+        if i >= self.vocab.len() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.pending);
+        match self.partial.get(&id) {
+            Some(bytes) => pending.extend_from_slice(bytes),
+            None => pending.extend_from_slice(self.vocab[i].as_bytes()),
+        }
+        match split_utf8(&pending) {
+            Some((text, tail)) => {
+                // The validated text, copied once before the buffer is
+                // drained down to the incomplete tail.
+                let text = text.to_string();
+                let tail_len = tail.len();
+                if !text.is_empty() {
+                    self.record_token(&text);
+                }
+                pending.drain(..pending.len() - tail_len);
+                self.pending = pending;
+            }
+            None => {
+                let text = String::from_utf8_lossy(&pending).into_owned();
+                self.record_token(&text);
+            }
+        }
+    }
+
+    /// Set the ids that end generation (see the `end_ids` field): they are
+    /// admissible exactly when [`Self::is_accepting`] holds.
+    pub fn with_end_ids(mut self, ids: impl IntoIterator<Item = u32>) -> Self {
+        self.end_ids = ids.into_iter().collect();
+        self
+    }
+
+    /// Whether the output so far is a complete match, so generation may
+    /// stop here: a regex/GBNF accept state, a complete JSON document, an
+    /// exact choice. (Unconstrained output is always acceptable.)
+    pub fn is_accepting(&self) -> bool {
+        match &self.grammar {
+            Grammar::None => true,
+            Grammar::Regex(r) => r.is_accepting(),
+            Grammar::Gbnf(g) => g.is_accepting(),
+            Grammar::Json(_) => self.is_complete(),
+            // Any exact choice may end (the end ids open there), even one
+            // that a longer choice extends ("yes" under "yesterday").
+            Grammar::Choice(choices) => choices.iter().any(|c| c == &self.generated),
         }
     }
 
@@ -1445,14 +1670,23 @@ impl GrammarSampler {
     /// and the cluster gateway's JSON-constrained generation both build the
     /// same `Grammar::Json(allow_any)` sampler here, so a routed tools request
     /// samples under exactly the grammar the direct path uses.
-    pub fn json(vocab: impl Into<Arc<[String]>>) -> Self {
-        Self::new(
-            Grammar::Json(JsonGrammar {
-                allow_any: true,
-                ..Default::default()
-            }),
-            vocab,
-        )
+    pub fn json(vocab: &GrammarVocab) -> Self {
+        Self::from_vocab(Grammar::Json(JsonGrammar::any()), vocab)
+    }
+
+    /// Whether a token whose own bytes are `own`, appended to the pending
+    /// bytes, keeps the output a viable prefix: the complete characters
+    /// must be viable text, and an incomplete tail is admissible only where
+    /// the grammar can still take a character after that text. `scratch`
+    /// and `st` are reused across a whole mask pass.
+    fn bytes_viable(&self, scratch: &mut Vec<u8>, own: &[u8], st: &mut JsonPrefixState) -> bool {
+        scratch.clear();
+        scratch.extend_from_slice(&self.pending);
+        scratch.extend_from_slice(own);
+        match split_utf8(scratch) {
+            Some((text, tail)) => self.viable_in(text, !tail.is_empty(), st),
+            None => false,
+        }
     }
 
     /// Fill `mask` with the allowed-token flags (true = allowed, false =
@@ -1462,6 +1696,30 @@ impl GrammarSampler {
         mask.clear();
         mask.resize(self.vocab.len(), true);
 
+        // A character half written (pending bytes): every token is checked
+        // by the text it completes (pending plus its own bytes), its
+        // incomplete tail being a valid UTF-8 start. Only mid-character, so
+        // the common step takes the per-grammar pass below.
+        if !matches!(self.grammar, Grammar::None) && !self.pending.is_empty() {
+            let mut scratch: Vec<u8> = Vec::with_capacity(self.pending.len() + 16);
+            let mut st = self.json_state.clone();
+            for (i, allowed) in mask.iter_mut().enumerate() {
+                let own: &[u8] = match self.partial.get(&(i as u32)) {
+                    Some(bytes) => bytes,
+                    None => self.vocab[i].as_bytes(),
+                };
+                *allowed = !own.is_empty() && self.bytes_viable(&mut scratch, own, &mut st);
+            }
+            // Never end while a character is half written (it would come
+            // out as U+FFFD, which the grammar never checked), whatever an
+            // end id's own text is.
+            for &id in &self.end_ids {
+                if let Some(allowed) = mask.get_mut(id as usize) {
+                    *allowed = false;
+                }
+            }
+            return;
+        }
         match &self.grammar {
             Grammar::None => {
                 // No filtering
@@ -1479,6 +1737,40 @@ impl GrammarSampler {
                 self.filter_choice_tokens(mask, choices);
             }
         }
+        // An empty piece (a padded id past the tokenizer, or one with no
+        // text) would pass every check without advancing the grammar, so a
+        // constrained run could emit it forever; it is never admissible.
+        if !matches!(self.grammar, Grammar::None) {
+            for (allowed, piece) in mask.iter_mut().zip(self.vocab.iter()) {
+                if piece.is_empty() {
+                    *allowed = false;
+                }
+            }
+            // A token leaving an incomplete character (its own bytes start
+            // one) is decided by those bytes, not its lossy text: only these
+            // ids are re-checked, never the whole vocabulary.
+            if !self.partial.is_empty() {
+                let mut scratch: Vec<u8> = Vec::with_capacity(16);
+                let mut st = self.json_state.clone();
+                for (&id, bytes) in self.partial.iter() {
+                    if let Some(allowed) = mask.get_mut(id as usize) {
+                        *allowed =
+                            !bytes.is_empty() && self.bytes_viable(&mut scratch, bytes, &mut st);
+                    }
+                }
+            }
+            // The end ids are admissible exactly at a complete match, and
+            // blocked anywhere else -- even an end id whose piece is text
+            // the grammar would take (an HF special token that decodes as
+            // `<|endoftext|>` inside a JSON string), which would otherwise
+            // end the turn mid-document.
+            let accepting = self.is_accepting();
+            for &id in &self.end_ids {
+                if let Some(allowed) = mask.get_mut(id as usize) {
+                    *allowed = accepting;
+                }
+            }
+        }
     }
 
     /// Get mask of allowed tokens (true = allowed, false = blocked)
@@ -1489,16 +1781,11 @@ impl GrammarSampler {
     }
 
     fn filter_json_tokens(&self, mask: &mut [bool]) {
+        // One scratch state, reset per token (no per-token allocation).
+        let mut st = self.json_state.clone();
         for (i, token) in self.vocab.iter().enumerate() {
-            let mut st = self.json_state.clone();
-            let mut ok = true;
-            for c in token.chars() {
-                if !st.feed(c) {
-                    ok = false;
-                    break;
-                }
-            }
-            mask[i] = ok;
+            st.clone_from(&self.json_state);
+            mask[i] = token.chars().all(|c| st.feed(c));
         }
     }
 
@@ -1518,32 +1805,58 @@ impl GrammarSampler {
         for (i, token) in self.vocab.iter().enumerate() {
             let would_be = format!("{}{}", self.generated, token);
 
-            // Check if this could lead to any choice
-            let could_match = choices
-                .iter()
-                .any(|choice| choice.starts_with(&would_be) || would_be.starts_with(choice));
+            // Only a prefix of some choice (a token overshooting a choice
+            // matches nothing and could never complete).
+            let could_match = choices.iter().any(|choice| choice.starts_with(&would_be));
 
             mask[i] = could_match;
         }
     }
 
     /// Apply mask to logits (set blocked tokens to -inf)
-    pub fn apply_mask(&self, logits: &mut [f32]) {
+    /// Returns whether any token is still allowed (see
+    /// [`Self::apply_mask_into`]).
+    pub fn apply_mask(&self, logits: &mut [f32]) -> bool {
         let mut mask = Vec::new();
-        self.apply_mask_into(logits, &mut mask);
+        self.apply_mask_into(logits, &mut mask)
     }
 
     /// Apply the mask to `logits`, reusing `mask` as scratch so the hot decode
     /// loop does not allocate a fresh mask per token. Blocked tokens are set
     /// to -inf.
-    pub fn apply_mask_into(&self, logits: &mut [f32], mask: &mut Vec<bool>) {
+    ///
+    /// Returns whether any token in `logits` is still allowed. A grammar
+    /// state that blocks every token must stop generation: sampling a
+    /// fully masked row would pick a token the grammar forbids.
+    pub fn apply_mask_into(&self, logits: &mut [f32], mask: &mut Vec<bool>) -> bool {
         self.get_token_mask_into(mask);
 
-        for (i, &allowed) in mask.iter().enumerate() {
-            if !allowed && i < logits.len() {
-                logits[i] = f32::NEG_INFINITY;
+        // An id past the grammar's vocabulary (a padded LM head) is never
+        // admissible under a grammar; without one nothing is constrained.
+        let beyond_allowed = matches!(self.grammar, Grammar::None);
+        let mut any_allowed = false;
+        let mut any_usable = false;
+        for (i, logit) in logits.iter_mut().enumerate() {
+            if mask.get(i).copied().unwrap_or(beyond_allowed) {
+                any_allowed = true;
+                if !logit.is_nan() && *logit != f32::NEG_INFINITY {
+                    any_usable = true;
+                }
+            } else {
+                *logit = f32::NEG_INFINITY;
             }
         }
+        // Every allowed logit is NaN/-inf (a numerically broken step): make
+        // the allowed ids uniform, so the sampler's degenerate-row fallback
+        // can never pick a token the grammar forbids.
+        if any_allowed && !any_usable {
+            for (i, logit) in logits.iter_mut().enumerate() {
+                if mask.get(i).copied().unwrap_or(beyond_allowed) {
+                    *logit = 0.0;
+                }
+            }
+        }
+        any_allowed
     }
 
     /// Record a generated token
@@ -1587,6 +1900,7 @@ impl GrammarSampler {
     /// Reset the sampler state
     pub fn reset(&mut self) {
         self.generated.clear();
+        self.pending.clear();
         self.json_state = JsonPrefixState::new();
         self.json_tainted = false;
         match &mut self.grammar {
@@ -1596,18 +1910,47 @@ impl GrammarSampler {
         }
     }
 
+    /// Whether a state that admits no further token ends the output as
+    /// complete: a regex or GBNF grammar whose consumed input is a full
+    /// match (its accept state is reached) is done, not failed. A dead end
+    /// short of a match is never complete, nor is an empty mask before any
+    /// output; JSON and choice grammars report completion through
+    /// [`Self::is_complete`].
+    pub fn exhausted_is_complete(&self) -> bool {
+        // Not with a character half written (see the end-id rule).
+        if self.generated.is_empty() || !self.pending.is_empty() {
+            return false;
+        }
+        matches!(
+            self.grammar,
+            Grammar::Regex(_) | Grammar::Gbnf(_) | Grammar::Choice(_)
+        ) && self.is_accepting()
+    }
+
     /// Check if generation is complete according to grammar.
     ///
     /// For `Grammar::Json` completeness is structural: every container closed,
     /// no string/number lexeme mid-flight, and a top-level object or array
     /// consumed — and the document must not have been tainted by rejected
     /// input. Always `false` for `Grammar::None`, `Grammar::Regex`, and
-    /// `Grammar::Gbnf`; for `Grammar::Choice`, exact equality with a choice.
+    /// `Grammar::Gbnf`; for `Grammar::Choice`, exact equality with a choice
+    /// that no longer choice extends.
     pub fn is_complete(&self) -> bool {
         match &self.grammar {
             Grammar::None => false,
             Grammar::Json(_) => !self.json_tainted && self.json_state.is_complete(),
-            Grammar::Choice(choices) => choices.iter().any(|c| c == &self.generated),
+            // Complete -- the decoders stop on their own -- once no longer
+            // choice can still follow: at "yes" under ["yes", "yesterday"]
+            // the model may end (an end id) or go on. With no end ids to end
+            // on, the shorter choice completes outright (else it could never
+            // be produced).
+            Grammar::Choice(choices) => {
+                self.is_accepting()
+                    && (self.end_ids.is_empty()
+                        || !choices.iter().any(|c| {
+                            c.len() > self.generated.len() && c.starts_with(&self.generated)
+                        }))
+            }
             _ => false,
         }
     }
@@ -1846,10 +2189,233 @@ mod tests {
     /// allowed, a letter is not.
     #[test]
     fn json_sampler_constructor_masks_like_the_json_grammar() {
-        let sampler = GrammarSampler::json(vec!["{".to_string(), "x".to_string()]);
+        let sampler = GrammarSampler::json(&GrammarVocab::from_pieces(vec![
+            "{".to_string(),
+            "x".to_string(),
+        ]));
         let mask = sampler.get_token_mask();
         assert!(mask[0], "`{{` must be allowed at the start");
         assert!(!mask[1], "a letter cannot start a JSON document");
+    }
+
+    /// A state that blocks every token reports it (`false`), so callers stop
+    /// instead of sampling a forbidden token from a fully masked row.
+    #[test]
+    fn apply_mask_reports_when_no_token_is_allowed() {
+        let sampler = GrammarSampler::json(&GrammarVocab::from_pieces(vec![
+            "x".to_string(),
+            "y".to_string(),
+        ]));
+        let mut logits = vec![1.0, 2.0];
+        assert!(!sampler.apply_mask(&mut logits));
+        assert!(logits.iter().all(|&l| l == f32::NEG_INFINITY));
+        let sampler = GrammarSampler::json(&GrammarVocab::from_pieces(vec![
+            "{".to_string(),
+            "x".to_string(),
+        ]));
+        let mut logits = vec![1.0, 2.0];
+        assert!(sampler.apply_mask(&mut logits));
+        assert_eq!(logits[1], f32::NEG_INFINITY);
+    }
+
+    /// A regex/GBNF grammar that cannot be extended after some output has
+    /// matched as far as it goes (complete); with no output, or for JSON,
+    /// an empty mask is a dead end.
+    #[test]
+    fn exhausted_grammar_is_complete_only_after_output() {
+        let vocab = vec!["5".to_string(), "a".to_string()];
+        let mut re = GrammarSampler::new(Grammar::Regex(RegexGrammar::new("5")), vocab.clone());
+        assert!(!re.exhausted_is_complete(), "nothing generated yet");
+        re.record_token("5");
+        assert!(re.exhausted_is_complete());
+        // A dead end short of a match is not complete: `ab|ac` after "a".
+        let mut partial =
+            GrammarSampler::new(Grammar::Regex(RegexGrammar::new("ab|ac")), vocab.clone());
+        partial.record_token("a");
+        assert!(
+            !partial.exhausted_is_complete(),
+            "\"a\" does not match ab|ac"
+        );
+        // GBNF: a full sentence completes, a prefix does not.
+        let g = GbnfGrammar::parse(r#"root ::= "yes" | "no""#).expect("gbnf");
+        let mut full = GrammarSampler::new(Grammar::Gbnf(g.clone()), vocab.clone());
+        full.record_token("yes");
+        assert!(full.exhausted_is_complete());
+        let mut prefix = GrammarSampler::new(Grammar::Gbnf(g), vocab.clone());
+        prefix.record_token("ye");
+        assert!(!prefix.exhausted_is_complete());
+        let mut json = GrammarSampler::json(&GrammarVocab::from_pieces(vocab));
+        json.record_token("5");
+        assert!(
+            !json.exhausted_is_complete(),
+            "JSON reports completion itself"
+        );
+    }
+
+    /// End ids (which decode to nothing) are admissible exactly in an
+    /// accepting state, so `[0-9]+` can stop after "42" instead of being
+    /// forced to `max_tokens`.
+    #[test]
+    fn end_ids_are_admissible_only_when_accepting() {
+        let vocab = vec!["4".to_string(), "2".to_string(), String::new()];
+        let mut re = GrammarSampler::new(Grammar::Regex(RegexGrammar::new("[0-9]+")), vocab)
+            .with_end_ids([2]);
+        assert!(!re.get_token_mask()[2], "nothing matched yet: no EOS");
+        re.record_token("4");
+        let mask = re.get_token_mask();
+        assert!(mask[2], "a complete match may end");
+        assert!(mask[0] && mask[1], "and may still continue");
+    }
+
+    /// An end id whose piece is text the grammar would take (an HF special
+    /// token decoding as `<|endoftext|>`) is still blocked mid-document.
+    #[test]
+    fn a_text_end_id_is_blocked_until_the_json_is_complete() {
+        let vocab = GrammarVocab::from_pieces(vec![
+            "{\"a\":\"".to_string(),
+            "<|endoftext|>".to_string(),
+            "\"}".to_string(),
+        ]);
+        let mut js = GrammarSampler::json(&vocab).with_end_ids([1]);
+        js.record_token("{\"a\":\"");
+        let mask = js.get_token_mask();
+        assert!(!mask[1], "inside the string the end id is blocked");
+        assert!(mask[2]);
+    }
+
+    /// A token overshooting a choice ("yesterday" past "yes") is never
+    /// admissible: the output must stay a prefix of some choice, so it can
+    /// complete and the end ids open there.
+    #[test]
+    fn choice_refuses_a_token_that_overshoots_a_choice() {
+        let vocab = vec![
+            "yesterday".to_string(),
+            "yes".to_string(),
+            "</s>".to_string(),
+        ];
+        let mut ch = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "no".to_string()]),
+            vocab,
+        )
+        .with_end_ids([2]);
+        let mask = ch.get_token_mask();
+        assert!(!mask[0], "an overshooting token matches no choice");
+        assert!(mask[1]);
+        ch.record_token("yes");
+        assert!(ch.is_complete());
+    }
+
+    /// A choice that is a prefix of another ("yes" under "yesterday") is
+    /// accepting -- the end ids open there -- but not complete, so the longer
+    /// choice stays reachable; the longer one completes.
+    #[test]
+    fn a_choice_prefix_of_another_is_accepting_not_complete() {
+        let vocab = vec!["yes".to_string(), "terday".to_string(), "</s>".to_string()];
+        let mut ch = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "yesterday".to_string()]),
+            vocab,
+        )
+        .with_end_ids([2]);
+        ch.record_token("yes");
+        assert!(ch.is_accepting() && !ch.is_complete());
+        let mask = ch.get_token_mask();
+        assert!(mask[1] && mask[2], "may continue or end");
+        ch.record_token("terday");
+        assert!(ch.is_complete());
+
+        // With no end ids nothing could end at "yes": it completes there.
+        let mut no_end = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string(), "yesterday".to_string()]),
+            vec!["yes".to_string(), "terday".to_string()],
+        );
+        no_end.record_token("yes");
+        assert!(no_end.is_complete());
+    }
+
+    /// Logits past the grammar vocabulary (a padded head) are masked, and a
+    /// step whose allowed logits are all NaN stays inside the grammar.
+    #[test]
+    fn mask_covers_padded_ids_and_nan_rows() {
+        let sampler = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string()]),
+            vec!["y".to_string(), "x".to_string()],
+        );
+        let mut logits = vec![1.0, 2.0, 9.0, 9.0];
+        assert!(sampler.apply_mask(&mut logits));
+        assert_eq!(&logits[1..], &[f32::NEG_INFINITY; 3]);
+        let mut nan = vec![f32::NAN, f32::NAN, f32::NAN];
+        assert!(sampler.apply_mask(&mut nan));
+        assert_eq!(nan[0], 0.0, "the allowed id is usable");
+        assert_eq!(&nan[1..], &[f32::NEG_INFINITY; 2]);
+        // A dead end over the vocabulary is not hidden by padding.
+        let dead = GrammarSampler::json(&GrammarVocab::from_pieces(vec!["x".to_string()]));
+        let mut logits = vec![1.0, 1.0, 1.0];
+        assert!(!dead.apply_mask(&mut logits));
+    }
+
+    /// A character split across byte tokens is masked and recorded as the
+    /// whole character: a choice of "é" (0xC3 0xA9) is reachable through its
+    /// two byte pieces, and the recorder sees "é" once it completes.
+    #[test]
+    fn byte_split_characters_are_checked_whole() {
+        let vocab = GrammarVocab {
+            pieces: vec![
+                "\u{FFFD}".to_string(),
+                "\u{FFFD}".to_string(),
+                "x".to_string(),
+            ]
+            .into(),
+            partial: Arc::new(
+                [
+                    (0u32, vec![0xC3u8].into_boxed_slice()),
+                    (1, vec![0xA9u8].into_boxed_slice()),
+                ]
+                .into_iter()
+                .collect(),
+            ),
+        };
+        let mut gs = GrammarSampler::from_vocab(Grammar::Choice(vec!["é".to_string()]), &vocab);
+        let mask = gs.get_token_mask();
+        assert!(mask[0], "the first byte of é may start it");
+        assert!(!mask[2], "x is not a prefix of é");
+        gs.record_token_id(0);
+        let mask = gs.get_token_mask();
+        assert!(mask[1], "0xA9 completes é");
+        assert!(!mask[2], "x after a lone lead byte is not valid UTF-8");
+        gs.record_token_id(1);
+        assert!(gs.is_complete(), "the recorder saw the whole character");
+    }
+
+    /// A lone lead byte is refused where the grammar can take no further
+    /// character (it could only end as U+FFFD).
+    #[test]
+    fn lead_byte_needs_room_to_continue() {
+        let vocab = GrammarVocab {
+            pieces: vec!["yes".to_string(), "\u{FFFD}".to_string()].into(),
+            partial: Arc::new(
+                [(1u32, vec![0xC3u8].into_boxed_slice())]
+                    .into_iter()
+                    .collect(),
+            ),
+        };
+        let mut gs = GrammarSampler::from_vocab(Grammar::Choice(vec!["yes".to_string()]), &vocab);
+        gs.record_token_id(0);
+        assert!(
+            !gs.get_token_mask()[1],
+            "nothing may follow a complete choice"
+        );
+    }
+
+    /// An empty piece (a padded id) is never admissible under a grammar.
+    #[test]
+    fn empty_pieces_are_masked() {
+        let sampler = GrammarSampler::new(
+            Grammar::Choice(vec!["yes".to_string()]),
+            vec!["y".to_string(), String::new()],
+        );
+        let mask = sampler.get_token_mask();
+        assert!(mask[0]);
+        assert!(!mask[1]);
     }
 
     #[test]

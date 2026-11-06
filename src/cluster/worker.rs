@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tonic::{Request, Response, Status};
 
 use crate::engine::{Engine, EngineConfig, SamplingParams};
+use crate::server::send_bounded;
 
 use super::auth;
 use super::config::Secret;
@@ -70,6 +71,12 @@ fn last_load_use_gpu() -> Option<bool> {
 #[cfg(not(test))]
 #[inline(always)]
 fn record_load_use_gpu(_use_gpu: bool) {}
+
+/// How long a `Generate` waits for a winding-down previous generation
+/// before refusing as busy.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Poll interval while waiting ([`BUSY_WAIT`]).
+const BUSY_POLL: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// A replica worker: one loaded fused engine behind `Peer.Generate`.
 pub struct WorkerService {
@@ -230,20 +237,17 @@ fn validate_sampling_params(s: &proto::SamplingParams) -> Result<(), Status> {
             "SamplingParams.repetition_penalty must be finite and > 0 (1.0 = none)",
         ));
     }
-    if !s.temperature.is_finite() || s.temperature < 0.0 {
-        return Err(Status::invalid_argument(
-            "SamplingParams.temperature must be finite and >= 0",
-        ));
-    }
-    if !s.top_p.is_finite() || s.top_p <= 0.0 || s.top_p > 1.0 {
-        return Err(Status::invalid_argument(
-            "SamplingParams.top_p must be finite and in (0, 1]",
-        ));
-    }
-    if !s.frequency_penalty.is_finite() || !s.presence_penalty.is_finite() {
-        return Err(Status::invalid_argument(
-            "SamplingParams.frequency_penalty and presence_penalty must be finite",
-        ));
+    // The shared request rules (the gateway and the direct paths apply the
+    // same ones), as a coded client error the gateway maps to a 400.
+    if crate::sampling::validate_sampling(
+        s.temperature,
+        s.top_p,
+        s.frequency_penalty,
+        s.presence_penalty,
+    )
+    .is_err()
+    {
+        return Err(crate::cluster::client_errors::Kind::InvalidSampling.status());
     }
     Ok(())
 }
@@ -356,24 +360,43 @@ impl Peer for WorkerService {
                 "M1 replica workers are single-sequence: sequence_id and position must be 0",
             ));
         }
-        if self.in_flight.fetch_add(1, Ordering::SeqCst) >= 1 {
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            let mut busy = Status::resource_exhausted(
-                "replica worker is single-sequence; a generation is already in flight",
-            );
-            // Marks "busy, retry elsewhere" apart from tonic's own
-            // ResourceExhausted (an over-size message), which must not be
-            // retried.
-            busy.metadata_mut().insert(
-                WORKER_BUSY_METADATA,
-                tonic::metadata::MetadataValue::from_static("1"),
-            );
-            return Err(busy);
+        // A prompt the KV cannot hold with room to generate is the client's
+        // error (a 400 at the gateway), refused before any work.
+        if crate::engine::check_prompt_fits(req.token_ids.len(), self.context_window as usize)
+            .is_err()
+        {
+            return Err(crate::cluster::client_errors::Kind::PromptTooLong.status());
+        }
+        // A malformed request is refused as such before waiting for the
+        // single slot (a busy refusal would read as an outage).
+        let sampling = request_sampling_params(&req)?;
+        // The previous generation may still be winding down (a client that
+        // hung up is noticed at its next token, after the gateway already
+        // released its slot): wait briefly for it before refusing.
+        let deadline = tokio::time::Instant::now() + BUSY_WAIT;
+        while self
+            .in_flight
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            if tokio::time::Instant::now() >= deadline {
+                let mut busy = Status::resource_exhausted(
+                    "replica worker is single-sequence; a generation is already in flight",
+                );
+                // Marks "busy, retry elsewhere" apart from tonic's own
+                // ResourceExhausted (an over-size message), which must not be
+                // retried.
+                busy.metadata_mut().insert(
+                    WORKER_BUSY_METADATA,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+                return Err(busy);
+            }
+            tokio::time::sleep(BUSY_POLL).await;
         }
         let guard = InFlightGuard {
             counter: self.in_flight.clone(),
         };
-        let sampling = request_sampling_params(&req)?;
 
         let engine = self.engine.clone();
         let tokens_generated = self.tokens_generated.clone();
@@ -381,32 +404,64 @@ impl Peer for WorkerService {
             tokio::sync::mpsc::channel::<Result<proto::TokenChunk, Status>>(CHUNK_BUFFER);
 
         tokio::task::spawn_blocking(move || {
+            let guard = guard;
             let mut emit = |id: u32| -> bool {
                 tokens_generated.fetch_add(1, Ordering::Relaxed);
-                tx.blocking_send(Ok(proto::TokenChunk {
-                    token_id: id,
-                    done: false,
-                    stop_reason: String::new(),
-                }))
-                .is_ok()
+                send_bounded(
+                    &tx,
+                    Ok(proto::TokenChunk {
+                        token_id: id,
+                        done: false,
+                        stop_reason: String::new(),
+                    }),
+                )
             };
 
-            let outcome = engine.generate_ids(&req.token_ids, sampling, &mut emit);
-            // Free the single sequence slot BEFORE the final chunk: the
-            // router releases its permit as soon as it sees `done`, so a
-            // guard still held here would refuse the next request it sends.
+            // A gateway that dropped the stream (a stop it found, a hung-up
+            // client) is noticed between steps and prefill chunks, so the
+            // slot frees promptly.
+            let closed = tx.clone();
+            let result =
+                engine.generate_ids_cancellable(&req.token_ids, sampling, &mut emit, &move || {
+                    closed.is_closed()
+                });
+            // Free the single-sequence slot before the final chunk: the
+            // gateway releases its permit on `done`, and a request it routes
+            // here right after must find the worker idle.
             drop(guard);
-            match outcome {
+            match result {
                 Ok(reason) => {
-                    let _ = tx.blocking_send(Ok(proto::TokenChunk {
-                        token_id: 0,
-                        done: true,
-                        stop_reason: reason.finish_reason().to_string(),
-                    }));
+                    send_bounded(
+                        &tx,
+                        Ok(proto::TokenChunk {
+                            token_id: 0,
+                            done: true,
+                            stop_reason: reason.finish_reason().to_string(),
+                        }),
+                    );
+                }
+                // A grammar the request supplied that cannot be served is
+                // the client's problem (a 400 at the gateway), not a peer
+                // outage to retry or eject the peer for.
+                Err(crate::engine::EngineError::PromptTooLong { .. }) => {
+                    send_bounded(
+                        &tx,
+                        Err(crate::cluster::client_errors::Kind::PromptTooLong.status()),
+                    );
+                }
+                Err(crate::engine::EngineError::Grammar(kind)) => {
+                    use crate::cluster::client_errors::Kind;
+                    let kind = match kind {
+                        crate::engine::GrammarError::DeadEnd => Kind::GrammarDeadEnd,
+                        crate::engine::GrammarError::Invalid(_) => Kind::GrammarInvalid,
+                    };
+                    send_bounded(&tx, Err(kind.status()));
                 }
                 Err(e) => {
-                    let _ =
-                        tx.blocking_send(Err(Status::internal(format!("generation failed: {e}"))));
+                    send_bounded(
+                        &tx,
+                        Err(Status::internal(format!("generation failed: {e}"))),
+                    );
                 }
             }
         });
@@ -887,6 +942,26 @@ mod tests {
             Ok(_) => panic!("a second concurrent Generate must be refused"),
         }
         drop(held);
+    }
+
+    /// A prompt the worker's context cannot hold (with room to generate) is
+    /// a client error, refused before any work.
+    #[tokio::test]
+    async fn worker_refuses_a_prompt_over_its_context() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
+        let long: Vec<u32> = (0..64).map(|i| (i % 8) as u32).collect();
+        match svc.generate(authed(&svc, generate_request(&long, 4))).await {
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                assert_eq!(
+                    crate::cluster::client_errors::Kind::of(&status),
+                    Some(crate::cluster::client_errors::Kind::PromptTooLong)
+                );
+            }
+            Ok(_) => panic!("a prompt over the context must be refused"),
+        }
     }
 
     #[tokio::test]

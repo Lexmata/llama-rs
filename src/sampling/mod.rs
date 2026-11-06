@@ -13,7 +13,7 @@ use crate::tensor::Tensor;
 pub use grammar::{GbnfGrammar, Grammar, GrammarSampler, JsonGrammar, RegexGrammar};
 
 /// Mirostat sampling configuration
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct MirostatConfig {
     /// Target surprise value (tau) - higher = more random
     pub tau: f32,
@@ -79,6 +79,13 @@ impl Default for SamplerConfig {
 }
 
 impl SamplerConfig {
+    /// Whether sampling with this config is deterministic argmax
+    /// (temperature 0, or top-k 1, with Mirostat off), as `Sampler::sample`
+    /// treats it.
+    pub fn is_greedy(&self) -> bool {
+        self.mirostat.is_none() && (self.temperature == 0.0 || self.top_k == 1)
+    }
+
     /// Create a greedy sampling config (always picks most likely token)
     pub fn greedy() -> Self {
         Self {
@@ -143,6 +150,87 @@ pub struct Sampler {
     token_counts: Vec<u32>,
     /// Mirostat mu (adaptive parameter)
     mirostat_mu: f32,
+    /// Scratch for the repetition penalty: marks the ids already penalized
+    /// this step (cleared again after), so each distinct id is penalized
+    /// once without a per-step allocation.
+    repeat_seen: Vec<bool>,
+}
+
+/// Index of the largest value, ignoring NaN (a NaN never wins, so one bad
+/// logit cannot steer the pick). On a tie the FIRST maximum wins, matching
+/// `torch.argmax` and the HF references parity tests compare against.
+/// `None` for an empty slice or all-NaN input. The one argmax shared by greedy
+/// sampling, speculative and MTP drafts, the bench loop and parity tests.
+pub fn argmax(values: &[f32]) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for (i, &v) in values.iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|b| v > values[b]) {
+            best = Some(i);
+        }
+    }
+    best
+}
+
+/// The accepted frequency/presence penalty range (OpenAI's documented
+/// [-2, 2]): every request path refuses a value outside it.
+pub const PENALTY_RANGE: std::ops::RangeInclusive<f32> = -2.0..=2.0;
+
+/// The one set of request sampling rules, shared by every path (the OpenAI
+/// and Anthropic handlers, the cluster gateway and its worker): `temperature`
+/// finite and >= 0 (0 = greedy), `top_p` finite and in (0, 1], the frequency
+/// and presence penalties in [`PENALTY_RANGE`]. `Err` names the rule broken.
+pub fn validate_sampling(
+    temperature: f32,
+    top_p: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+) -> Result<(), &'static str> {
+    if !temperature.is_finite() || temperature < 0.0 {
+        return Err("temperature must be finite and >= 0");
+    }
+    if !top_p.is_finite() || top_p <= 0.0 || top_p > 1.0 {
+        return Err("top_p must be finite and in (0, 1]");
+    }
+    if !PENALTY_RANGE.contains(&frequency_penalty) || !PENALTY_RANGE.contains(&presence_penalty) {
+        return Err("frequency_penalty and presence_penalty must be in [-2, 2]");
+    }
+    Ok(())
+}
+
+/// A penalized logit, kept finite: a huge penalty (or count) can overflow
+/// the arithmetic to +/-inf or NaN, after the sampler's +inf and all-masked
+/// checks have run, which would turn the softmax into NaN and the draw into a
+/// fixed (possibly grammar-masked) id. Clamped to the finite range, a
+/// penalized token stays a live candidate and a masked one stays masked.
+fn penalized(logit: f32) -> f32 {
+    if logit.is_nan() {
+        f32::MIN
+    } else {
+        logit.clamp(f32::MIN, f32::MAX)
+    }
+}
+
+/// One multinomial draw: the first candidate whose cumulative probability
+/// passes `r` (uniform in `[0, 1)`). Float rounding can leave the final
+/// cumulative sum just under `r`; the draw then falls back to the last
+/// candidate with nonzero probability, never a masked (-inf, probability 0)
+/// or padded id. `None` only when no candidate has any probability.
+fn multinomial_draw(r: f32, candidates: impl Iterator<Item = (usize, f32)>) -> Option<usize> {
+    let mut cumsum = 0.0f32;
+    let mut last_live = None;
+    for (i, p) in candidates {
+        if p > 0.0 {
+            last_live = Some(i);
+        }
+        cumsum += p;
+        if r < cumsum {
+            return Some(i);
+        }
+    }
+    last_live
 }
 
 impl Sampler {
@@ -165,6 +253,7 @@ impl Sampler {
             rng,
             token_counts: vec![0; vocab_size],
             mirostat_mu,
+            repeat_seen: Vec::new(),
         }
     }
 
@@ -188,14 +277,78 @@ impl Sampler {
     pub fn sample(&mut self, logits: &Tensor, recent_tokens: &[u32]) -> u32 {
         let logits_data = logits.as_f32().expect("Logits must be F32");
         let vocab_size = logits_data.len();
+        // Nothing to choose from (a degenerate head): token 0 rather than an
+        // underflowing index, and say so. It is counted like any pick, so a
+        // caller's `forget` stays balanced.
+        if vocab_size == 0 {
+            tracing::error!("Sampler::sample got an empty logits row; returning token 0");
+            self.count_token(0);
+            return 0;
+        }
 
         // Debug: show top 5 tokens before sampling
         // let mut top5: Vec<(usize, f32)> = logits_data.iter().cloned().enumerate().collect();
         // top5.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
         // eprintln!("Top 5 logits: {:?}", &top5[..5.min(top5.len())]);
 
-        // Copy logits to work with
-        let mut probs: Vec<f32> = logits_data.to_vec();
+        // Copy logits to work with, NaN-safe for every path (a NaN can never
+        // be picked), noting +inf entries in the same pass.
+        let mut first_inf = None;
+        let mut inf_count = 0usize;
+        // Whether any logit is usable (not NaN, not -inf), tracked in this
+        // one pass rather than a second scan of the vocabulary.
+        let mut any_live = false;
+        let mut probs: Vec<f32> = logits_data
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| {
+                if l.is_nan() {
+                    f32::NEG_INFINITY
+                } else {
+                    if l == f32::INFINITY {
+                        first_inf.get_or_insert(i);
+                        inf_count += 1;
+                    }
+                    if l != f32::NEG_INFINITY {
+                        any_live = true;
+                    }
+                    l
+                }
+            })
+            .collect();
+        // A +inf logit (fp16 overflow) outranks every finite one under any
+        // temperature or penalty, and no transform can keep it finite (any
+        // scale-up turns a clamped value back into +inf and the softmax into
+        // NaN). So pick among the +inf entries directly: the first for
+        // greedy, uniformly otherwise.
+        if let Some(first) = first_inf {
+            let token = if self.config.is_greedy() || inf_count == 1 {
+                first
+            } else {
+                let nth = self.rng.random_range(0..inf_count);
+                probs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, l)| **l == f32::INFINITY)
+                    .nth(nth)
+                    .map_or(first, |(i, _)| i)
+            };
+            if let Some(mirostat) = self.config.mirostat {
+                // Keep the controller stepping: the pick had probability
+                // 1/inf_count, so its surprise is log2(inf_count).
+                self.step_mirostat(&mirostat, (inf_count as f32).log2());
+            }
+            self.count_token(token);
+            return token as u32;
+        }
+        // A row with no usable logit at all (a degenerate model output, e.g.
+        // all NaN) becomes uniform. A grammar-masked row never gets here:
+        // the grammar callers stop on an empty mask, and a mask whose allowed
+        // logits are all NaN/-inf makes them uniform itself
+        // (`GrammarSampler::apply_mask_into`), so no forbidden id is drawn.
+        if !any_live {
+            probs.fill(0.0);
+        }
 
         // Apply repetition penalty
         if self.config.repeat_penalty != 1.0 {
@@ -208,35 +361,45 @@ impl Sampler {
         }
 
         // Check if Mirostat is enabled
-        if let Some(ref mirostat) = self.config.mirostat {
-            return self.sample_mirostat(&mut probs, mirostat.clone());
+        if let Some(mirostat) = self.config.mirostat {
+            return self.sample_mirostat(&mut probs, mirostat);
         }
 
+        // A temperature so small that 1/T overflows is greedy in the limit
+        // (and would turn the scaled softmax into NaN): treat it as greedy.
+        let inv_temp = if self.config.temperature > 0.0 {
+            1.0 / self.config.temperature
+        } else {
+            1.0
+        };
         // Greedy decoding: argmax is invariant under temperature scaling and
         // softmax (both monotonic), so pick straight from the penalized logits
         // and skip those transforms entirely.
-        if self.config.temperature == 0.0 || self.config.top_k == 1 {
-            return probs
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+        if self.config.is_greedy() || !inv_temp.is_finite() {
+            let token = argmax(&probs).unwrap_or(0);
+            // Count it like every other path, so frequency/presence
+            // penalties build up under greedy decoding too.
+            self.count_token(token);
+            return token as u32;
         }
 
-        // Apply temperature
-        if self.config.temperature > 0.0 && self.config.temperature != 1.0 {
-            let inv_temp = 1.0 / self.config.temperature;
-            for p in &mut probs {
-                *p *= inv_temp;
-            }
-        }
-
-        // Convert to probabilities with softmax
+        // Temperature and softmax together: the max is subtracted *before*
+        // scaling, so every scaled value is <= 0 and a tiny temperature can
+        // only push a logit toward -inf (probability 0), never overflow it
+        // to +inf (which made the softmax NaN). Same distribution as scaling
+        // first: softmax is shift-invariant.
+        // A masked (-inf) logit is probability 0 before any scaling: an
+        // infinite temperature (inv_temp 0) would otherwise make it
+        // `-inf * 0 = NaN`. That limit is uniform over the live candidates.
         let max_logit = probs.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut sum = 0.0f32;
         for p in &mut probs {
-            *p = (*p - max_logit).exp();
+            let shifted = *p - max_logit;
+            *p = if shifted == f32::NEG_INFINITY {
+                0.0
+            } else {
+                (shifted * inv_temp).exp()
+            };
             sum += *p;
         }
         for p in &mut probs {
@@ -254,16 +417,9 @@ impl Sampler {
             || self.config.top_p < 1.0;
         if !ranked_filter {
             let r: f32 = self.rng.random::<f32>();
-            let mut cumsum = 0.0f32;
-            let mut chosen = vocab_size - 1;
-            for (i, p) in probs.iter().enumerate() {
-                cumsum += *p;
-                if r < cumsum {
-                    chosen = i;
-                    break;
-                }
-            }
-            self.token_counts[chosen] += 1;
+            let chosen =
+                multinomial_draw(r, probs.iter().copied().enumerate()).unwrap_or(vocab_size - 1);
+            self.count_token(chosen);
             return chosen as u32;
         }
 
@@ -335,20 +491,10 @@ impl Sampler {
 
         // Sample from filtered distribution
         let r: f32 = self.rng.random::<f32>();
-        let mut cumsum = 0.0f32;
-        for &i in &indices {
-            cumsum += probs[i];
-            if r < cumsum {
-                let token_id = i as u32;
-                self.token_counts[i] += 1;
-                return token_id;
-            }
-        }
-
-        // Fallback to last token in filtered set
-        let token_id = *indices.last().unwrap() as u32;
-        self.token_counts[token_id as usize] += 1;
-        token_id
+        let token_id = multinomial_draw(r, indices.iter().map(|&i| (i, probs[i])))
+            .unwrap_or(*indices.last().unwrap());
+        self.count_token(token_id);
+        token_id as u32
     }
 
     /// Mirostat v1's candidate count `k`, derived from the distribution's own
@@ -427,7 +573,7 @@ impl Sampler {
 
         // Sort tokens by probability (descending)
         let mut sorted_indices: Vec<usize> = (0..vocab_size).collect();
-        sorted_indices.sort_by(|&a, &b| logits[b].partial_cmp(&logits[a]).unwrap());
+        sorted_indices.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]));
 
         let token_id = if config.version == 1 {
             // Mirostat v1 picks `k` from the distribution's own Zipf slope so
@@ -491,17 +637,14 @@ impl Sampler {
         // Update mu based on the surprise of the selected token
         let selected_prob = logits[token_id];
         let surprise = -selected_prob.log2();
-        self.mirostat_mu -= config.eta * (surprise - config.tau);
+        self.step_mirostat(&config, surprise);
 
-        // Clamp mu to reasonable bounds
-        self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
-
-        self.token_counts[token_id] += 1;
+        self.count_token(token_id);
         token_id as u32
     }
 
     /// Apply repetition penalty to logits
-    fn apply_repetition_penalty(&self, logits: &mut [f32], recent_tokens: &[u32]) {
+    fn apply_repetition_penalty(&mut self, logits: &mut [f32], recent_tokens: &[u32]) {
         let window = if self.config.repeat_window > 0 {
             recent_tokens.len().min(self.config.repeat_window)
         } else {
@@ -509,26 +652,81 @@ impl Sampler {
         };
 
         let start = recent_tokens.len().saturating_sub(window);
-        for &token_id in &recent_tokens[start..] {
+        let recent = &recent_tokens[start..];
+        if self.repeat_seen.len() < logits.len() {
+            self.repeat_seen.resize(logits.len(), false);
+        }
+        // Each distinct id in the window is penalized once, however often it
+        // occurs (a token seen 20 times is scaled by the penalty, not by its
+        // 20th power).
+        for &token_id in recent {
             let idx = token_id as usize;
-            if idx < logits.len() {
-                if logits[idx] > 0.0 {
-                    logits[idx] /= self.config.repeat_penalty;
+            if idx >= logits.len() || self.repeat_seen[idx] {
+                continue;
+            }
+            self.repeat_seen[idx] = true;
+            // Only a finite logit is penalized, and it stays finite (see
+            // `penalized`): a masked -inf is never turned into NaN.
+            if logits[idx].is_finite() {
+                let l = logits[idx];
+                logits[idx] = penalized(if l > 0.0 {
+                    l / self.config.repeat_penalty
                 } else {
-                    logits[idx] *= self.config.repeat_penalty;
-                }
+                    l * self.config.repeat_penalty
+                });
+            }
+        }
+        // Clear only the marks this step set.
+        for &token_id in recent {
+            if let Some(seen) = self.repeat_seen.get_mut(token_id as usize) {
+                *seen = false;
             }
         }
     }
 
+    /// One Mirostat controller step: move `mu` toward the target surprise
+    /// `tau` by `eta`, clamped to reasonable bounds. The only place the
+    /// update rule lives.
+    fn step_mirostat(&mut self, config: &MirostatConfig, surprise: f32) {
+        self.mirostat_mu -= config.eta * (surprise - config.tau);
+        self.mirostat_mu = self.mirostat_mu.clamp(0.0, 20.0);
+    }
+
+    /// Undo the frequency/presence count of a sampled token that was not
+    /// committed to the sequence (an end-of-turn EOS the caller drops), so it
+    /// does not carry a penalty into later turns. Only the count is undone:
+    /// the RNG draw and any Mirostat `mu` update of that sample remain.
+    pub fn forget(&mut self, token: u32) {
+        if let Some(count) = self.token_counts.get_mut(token as usize) {
+            *count = count.saturating_sub(1);
+        }
+    }
+
+    /// Count a sampled token for the frequency/presence penalties. The
+    /// counts grow to fit: logits may be wider than the `vocab_size` the
+    /// sampler was built with (an LM head padded past metadata that is
+    /// stale or defaulted), and every logit stays sampleable.
+    fn count_token(&mut self, token: usize) {
+        if token >= self.token_counts.len() {
+            self.token_counts.resize(token + 1, 0);
+        }
+        self.token_counts[token] += 1;
+    }
+
     /// Apply frequency and presence penalties
     fn apply_frequency_presence_penalty(&self, logits: &mut [f32]) {
-        for (i, &count) in self.token_counts.iter().enumerate() {
-            if count > 0 {
-                // Frequency penalty: scales with count
-                logits[i] -= self.config.frequency_penalty * count as f32;
-                // Presence penalty: constant if present
-                logits[i] -= self.config.presence_penalty;
+        // Counts may cover more ids than these logits (a narrower head);
+        // only penalise the ids present.
+        for (logit, &count) in logits.iter_mut().zip(self.token_counts.iter()) {
+            // A masked (-inf) logit stays masked; a finite one stays finite
+            // (see `penalized`), whatever the penalty and count.
+            if count > 0 && logit.is_finite() {
+                // Frequency penalty scales with the count; presence is constant.
+                *logit = penalized(
+                    *logit
+                        - self.config.frequency_penalty * count as f32
+                        - self.config.presence_penalty,
+                );
             }
         }
     }
@@ -537,6 +735,219 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temperature tiny enough to overflow the scaled logits (or 1/T
+    /// itself) never turns the softmax into NaN: the draw stays on the top
+    /// logit, never the last (padded or masked) id.
+    #[test]
+    fn a_tiny_temperature_never_overflows_the_softmax() {
+        for temperature in [1e-38f32, 1e-45] {
+            let mut s = Sampler::new(
+                SamplerConfig {
+                    temperature,
+                    top_k: 0,
+                    top_p: 1.0,
+                    ..Default::default()
+                },
+                4,
+            );
+            let logits = Tensor::from_f32(&[5.0, 9.0, 1.0, f32::NEG_INFINITY], vec![4]).unwrap();
+            for _ in 0..8 {
+                assert_eq!(s.sample(&logits, &[]), 1, "temperature {temperature}");
+            }
+        }
+    }
+
+    /// An infinite temperature samples uniformly over the live candidates:
+    /// a masked (-inf) logit stays probability 0, never `-inf * 0 = NaN`.
+    #[test]
+    fn an_infinite_temperature_never_draws_a_masked_id() {
+        let mut s = Sampler::new(
+            SamplerConfig {
+                temperature: f32::INFINITY,
+                top_k: 0,
+                top_p: 1.0,
+                ..Default::default()
+            },
+            4,
+        );
+        let logits =
+            Tensor::from_f32(&[1.0, f32::NEG_INFINITY, 2.0, f32::NEG_INFINITY], vec![4]).unwrap();
+        for _ in 0..64 {
+            let id = s.sample(&logits, &[]);
+            assert!(id == 0 || id == 2, "drew masked id {id}");
+        }
+    }
+
+    /// A huge penalty never overflows a logit to +/-inf or NaN: an allowed
+    /// (finite) token stays a candidate and a masked (-inf) one stays masked.
+    #[test]
+    fn huge_penalties_keep_logits_finite_and_masks_intact() {
+        let mut s = Sampler::new(
+            SamplerConfig {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                frequency_penalty: -3e38,
+                presence_penalty: 0.0,
+                ..Default::default()
+            },
+            3,
+        );
+        s.count_token(0);
+        s.count_token(0);
+        s.count_token(2);
+        let logits = Tensor::from_f32(&[1.0, 2.0, f32::NEG_INFINITY], vec![3]).unwrap();
+        for _ in 0..16 {
+            let id = s.sample(&logits, &[]);
+            assert!(id != 2, "drew the masked id");
+        }
+    }
+
+    /// The repetition penalty scales each distinct id in the window once,
+    /// however many times it occurs there.
+    #[test]
+    fn repetition_penalty_applies_once_per_distinct_id() {
+        let mut s = Sampler::new(
+            SamplerConfig {
+                repeat_penalty: 2.0,
+                ..Default::default()
+            },
+            3,
+        );
+        let mut logits = vec![4.0f32, -4.0, 1.0];
+        s.apply_repetition_penalty(&mut logits, &[0, 0, 0, 1, 1]);
+        assert_eq!(logits, vec![2.0, -8.0, 1.0]);
+        // The scratch marks are cleared for the next step.
+        let mut again = vec![4.0f32, -4.0, 1.0];
+        s.apply_repetition_penalty(&mut again, &[0]);
+        assert_eq!(again, vec![2.0, -4.0, 1.0]);
+    }
+
+    /// A draw past the rounded total falls back to the last live candidate,
+    /// never a zero-probability (masked or padded) id after it.
+    #[test]
+    fn multinomial_fallback_is_the_last_live_candidate() {
+        let probs = [0.3f32, 0.69, 0.0, 0.0];
+        assert_eq!(
+            multinomial_draw(0.1, probs.iter().copied().enumerate()),
+            Some(0)
+        );
+        assert_eq!(
+            multinomial_draw(0.5, probs.iter().copied().enumerate()),
+            Some(1)
+        );
+        // r beyond the cumulative sum (0.99): never id 2 or 3.
+        assert_eq!(
+            multinomial_draw(0.995, probs.iter().copied().enumerate()),
+            Some(1)
+        );
+        assert_eq!(multinomial_draw(0.5, [(0, 0.0f32)].into_iter()), None);
+    }
+
+    /// Non-finite logits never panic or pick garbage on any path: NaN is
+    /// never chosen, +inf wins, and a row with no usable logit is uniform.
+    #[test]
+    fn non_finite_logits_are_safe_on_every_path() {
+        let nan_and_inf = Tensor::from_f32(&[0.5, f32::NAN, f32::INFINITY, 1.0], vec![4]).unwrap();
+        let unusable = Tensor::from_f32(&[f32::NAN, f32::NEG_INFINITY, f32::NAN], vec![3]).unwrap();
+        let configs = [
+            SamplerConfig::greedy(),
+            SamplerConfig::creative(),
+            SamplerConfig {
+                top_k: 0,
+                top_p: 1.0,
+                ..SamplerConfig::creative()
+            },
+            SamplerConfig::mirostat_v2(5.0, 0.1),
+            SamplerConfig {
+                temperature: 0.7,
+                repeat_penalty: 0.9,
+                ..SamplerConfig::creative()
+            },
+        ];
+        for config in configs {
+            let mut sampler = Sampler::new(config.clone(), 4);
+            for _ in 0..10 {
+                assert_eq!(sampler.sample(&nan_and_inf, &[]), 2, "{config:?}");
+            }
+            let mut sampler = Sampler::new(config.clone(), 3);
+            for _ in 0..10 {
+                assert!(sampler.sample(&unusable, &[]) < 3, "{config:?}");
+            }
+        }
+    }
+
+    /// `argmax` ignores NaN; `forget` undoes a count.
+    #[test]
+    fn argmax_ignores_nan_and_forget_undoes_a_count() {
+        assert_eq!(argmax(&[1.0, f32::NAN, 0.5]), Some(0));
+        assert_eq!(argmax(&[f32::NAN, 0.5, 2.0]), Some(2));
+        assert_eq!(argmax(&[f32::NAN]), None);
+        assert_eq!(argmax(&[3.0, 1.0, 3.0]), Some(0), "first maximum on a tie");
+        assert_eq!(argmax(&[]), None);
+        let logits = Tensor::from_f32(&[1.0, 0.9], vec![2]).unwrap();
+        let mut greedy = Sampler::new(
+            SamplerConfig {
+                frequency_penalty: 0.5,
+                ..SamplerConfig::greedy()
+            },
+            2,
+        );
+        assert_eq!(greedy.sample(&logits, &[]), 0);
+        greedy.forget(0);
+        assert_eq!(
+            greedy.sample(&logits, &[]),
+            0,
+            "the forgotten pick carries no penalty"
+        );
+    }
+
+    /// Greedy decoding counts its picks, so a frequency penalty moves it off
+    /// a token it keeps choosing; an empty logits row yields token 0.
+    #[test]
+    fn greedy_counts_tokens_for_penalties_and_tolerates_empty_logits() {
+        let logits = Tensor::from_f32(&[1.0, 0.9, 0.0], vec![3]).unwrap();
+        let mut greedy = Sampler::new(
+            SamplerConfig {
+                frequency_penalty: 0.5,
+                ..SamplerConfig::greedy()
+            },
+            3,
+        );
+        assert_eq!(greedy.sample(&logits, &[]), 0);
+        // Token 0 is now penalised by 0.5, below token 1.
+        assert_eq!(greedy.sample(&logits, &[]), 1);
+        let empty = Tensor::from_f32(&[], vec![0]).unwrap();
+        assert_eq!(greedy.sample(&empty, &[]), 0);
+    }
+
+    /// Logits wider than the sampler's `vocab_size` (padded head, stale
+    /// metadata) stay sampleable and never index the counts out of bounds,
+    /// and narrower logits never index the penalties out of bounds.
+    #[test]
+    fn logits_wider_or_narrower_than_the_vocabulary_are_safe() {
+        let wide = Tensor::from_f32(&[0.1, 2.0, 0.3, 50.0, 60.0], vec![5]).unwrap();
+        let mut greedy = Sampler::new(SamplerConfig::greedy(), 3);
+        assert_eq!(greedy.sample(&wide, &[]), 4);
+        let mut creative = Sampler::new(
+            SamplerConfig {
+                frequency_penalty: 0.5,
+                presence_penalty: 0.5,
+                ..SamplerConfig::creative()
+            },
+            3,
+        );
+        for _ in 0..20 {
+            assert!(creative.sample(&wide, &[]) < 5);
+        }
+        let narrow = Tensor::from_f32(&[1.0, 0.5], vec![2]).unwrap();
+        for _ in 0..5 {
+            assert!(creative.sample(&narrow, &[]) < 2);
+        }
+        let mut empty = Sampler::new(SamplerConfig::creative(), 0);
+        assert!(empty.sample(&wide, &[]) < 5);
+    }
 
     #[test]
     fn test_default_config() {

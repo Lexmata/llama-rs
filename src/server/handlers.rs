@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::State;
@@ -14,13 +14,11 @@ use tokio::sync::{OwnedSemaphorePermit, RwLock, Semaphore, mpsc};
 
 #[cfg(feature = "rag")]
 use axum::extract::Path;
-#[cfg(feature = "rag")]
-use std::collections::HashMap;
 
 use crate::engine::ChatTemplate;
 use crate::model::ModelConfig;
 use crate::model::embeddings::{EmbeddingConfig, EmbeddingExtractor};
-use crate::sampling::grammar::{Grammar, GrammarSampler, JsonGrammar};
+use crate::sampling::grammar::GrammarSampler;
 use crate::sampling::{Sampler, SamplerConfig};
 use crate::tokenizer::Tokenizer;
 use crate::{Backend, Model};
@@ -30,13 +28,34 @@ use super::types::*;
 /// JSON grammar over the tokenizer's decoded vocabulary.
 ///
 /// The mask must be built from the same text `GrammarSampler::record_token`
-/// sees, so each piece goes through `Tokenizer::grammar_piece` (decoded for
+/// sees, so the vocabulary comes from `Tokenizer::grammar_vocab` (decoded for
 /// `Normal`/`Byte` tokens).
+#[cfg(test)]
 fn json_grammar_sampler(tokenizer: &Tokenizer, vocab_size: usize) -> GrammarSampler {
-    let vocab: Vec<String> = (0..vocab_size as u32)
-        .map(|id| tokenizer.grammar_piece(id))
-        .collect();
-    GrammarSampler::new(Grammar::Json(JsonGrammar::any()), vocab)
+    GrammarSampler::json(&tokenizer.grammar_vocab(vocab_size))
+}
+
+/// [`json_grammar_sampler`] over the tokenizer's cached grammar vocabulary
+/// (built once per tokenizer, see [`Tokenizer::grammar_vocab`]). The first
+/// build runs off the async runtime; a hot-swap replaces the tokenizer and
+/// with it the cache. `end_ids` (the server's end-of-generation ids) are
+/// given to the sampler, which blocks them until the JSON is complete -- as
+/// the engine's routed path does -- so an end id whose piece is text the
+/// grammar would take never ends a tools turn mid-document.
+async fn cached_json_grammar_sampler(
+    tokenizer: &Arc<Tokenizer>,
+    vocab_size: usize,
+    end_ids: &[u32],
+) -> Result<GrammarSampler, tokio::task::JoinError> {
+    // Warm cache: no blocking-pool handoff for an `Arc` already built.
+    let vocab = match tokenizer.cached_grammar_vocab(vocab_size) {
+        Some(vocab) => vocab,
+        None => {
+            let tok = Arc::clone(tokenizer);
+            tokio::task::spawn_blocking(move || tok.grammar_vocab(vocab_size)).await?
+        }
+    };
+    Ok(GrammarSampler::json(&vocab).with_end_ids(end_ids.iter().copied()))
 }
 
 // =============================================================================
@@ -79,14 +98,12 @@ pub struct AppState {
     /// just at startup) because a hot-swap rebuilds the model and must make
     /// the same choice the first load did.
     pub use_gpu: bool,
-    /// The context cap the server was started with (`0` = the model's own),
-    /// applied again on a hot-swap so a reload allocates what the first
-    /// load did rather than the model's full native context.
+    /// The server's `--max-context-len` (0 = each model's own context):
+    /// kept so a hot-swapped model is clamped exactly as the first load was.
     pub max_context_len: usize,
-    /// Serializes hot-swaps: two concurrent reloads would otherwise
-    /// interleave their field writes and serve one model's weights with the
-    /// other's tokenizer.
-    pub reload_lock: tokio::sync::Mutex<()>,
+    /// Serializes model hot-swaps (see `reload_model_from_path`). An `Arc`
+    /// so the guard can move into the blocking load it covers.
+    pub reload_lock: Arc<tokio::sync::Mutex<()>>,
     /// The cluster TOML this server was started with, when its model runs
     /// across gRPC shards. `None` for a locally loaded model.
     ///
@@ -134,6 +151,24 @@ impl SequenceGuard {
     fn new(model: Arc<dyn Model>, backend: Arc<dyn Backend>) -> Self {
         let ctx = model.create_context(backend);
         Self { model, ctx }
+    }
+
+    /// End this sequence and start a new one in the same context: the
+    /// model's out-of-context state (a distributed model's shard KV) is
+    /// released, the context reset (position 0, empty KV and recurrent
+    /// state) and given a new sequence id, so one allocation of the context
+    /// serves several independent sequences in turn. Self-contained: the
+    /// guard never relies on a caller resetting the context (the reset is
+    /// cheap, and an embedding pass resetting again is harmless).
+    fn restart(&mut self) {
+        if let Err(e) = self.model.release_sequence(&self.ctx) {
+            tracing::warn!(
+                sequence_id = self.ctx.sequence_id,
+                "releasing the sequence failed: {e}"
+            );
+        }
+        self.ctx.reset();
+        self.ctx.sequence_id = crate::model::next_sequence_id();
     }
 }
 
@@ -307,36 +342,6 @@ fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Acquire a queue slot, returning 429 if full, then acquire the inference semaphore.
-// `Response` is axum's own type and is genuinely large, but it IS the error
-// here: these helpers return an already-rendered HTTP response for the
-// failure path. Boxing it to satisfy the lint would add an allocation on
-// every rejected request -- the hot path for the 429 this exists to send --
-// and every caller would have to unbox before returning it to axum.
-#[allow(clippy::result_large_err)]
-async fn acquire_inference_slot(
-    state: &AppState,
-) -> Result<(tokio::sync::OwnedSemaphorePermit, QueueGuard<'_>), Response> {
-    let mut guard = state.request_queue.try_enqueue().map_err(|e| {
-        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
-        (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
-    })?;
-
-    // Wait for a semaphore permit (FIFO by tokio Semaphore fairness)
-    let permit = state
-        .inference_semaphore
-        .clone()
-        .acquire_owned()
-        .await
-        .map_err(|_| {
-            let error = ErrorResponse::new("Server shutting down", "server_error");
-            (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
-        })?;
-
-    guard.promote();
-    Ok((permit, guard))
-}
-
 /// Owned analogue of [`QueueGuard`] that holds an `Arc<AppState>` instead of
 /// borrowing it. Required by the streaming chat path, where the queue slot must
 /// outlive the handler and travel into the `'static` SSE stream. On drop it
@@ -352,11 +357,11 @@ pub struct OwnedQueueGuard {
 }
 
 impl OwnedQueueGuard {
+    /// Join the active set: the queue's own `promote_to_active`, the one
+    /// increment [`QueueGuard::promote`] uses too (paired with the
+    /// `release_active` both guards' `Drop` makes).
     fn promote(&mut self) {
-        self.state
-            .request_queue
-            .active
-            .fetch_add(1, Ordering::AcqRel);
+        self.state.request_queue.promote_to_active();
         self.promoted = true;
     }
 }
@@ -370,30 +375,57 @@ impl Drop for OwnedQueueGuard {
     }
 }
 
-/// Owned counterpart to [`acquire_inference_slot`]: acquires a queue slot and
-/// the inference semaphore, returning an owned permit and an [`OwnedQueueGuard`]
-/// so both can be moved into a `'static` SSE stream that finishes generating
-/// after the handler has returned.
+/// Why an inference slot was not granted: each API surface renders its own
+/// envelope from this (the OpenAI one in [`acquire_inference_slot_owned`]).
+pub(super) enum SlotError {
+    /// The request queue is full (a retryable overload).
+    QueueFull(String),
+    /// The server is shutting down (the semaphore closed): not retryable.
+    ShuttingDown,
+}
+
+/// Acquires a queue slot (429 if full) and the inference semaphore (503 on
+/// shutdown), returning an owned permit and an [`OwnedQueueGuard`] so both
+/// can move into the blocking work (or `'static` SSE stream) they admit,
+/// released when that work ends rather than when the handler returns.
 // `Response` is axum's own type and is genuinely large, but it IS the error
-// here: these helpers return an already-rendered HTTP response for the
-// failure path. Boxing it to satisfy the lint would add an allocation on
-// every rejected request -- the hot path for the 429 this exists to send --
-// and every caller would have to unbox before returning it to axum.
+// here: this returns an already-rendered HTTP response for the failure
+// path. Boxing it to satisfy the lint would add an allocation on every
+// rejected request -- the hot path for the 429 this exists to send -- and
+// every caller would have to unbox before returning it to axum.
 #[allow(clippy::result_large_err)]
 pub(super) async fn acquire_inference_slot_owned(
     state: Arc<AppState>,
 ) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), Response> {
+    acquire_inference_slot_typed(state)
+        .await
+        .map_err(|e| match e {
+            SlotError::QueueFull(why) => {
+                let error =
+                    ErrorResponse::new(format!("Server overloaded: {why}"), "rate_limit_exceeded");
+                (StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response()
+            }
+            SlotError::ShuttingDown => {
+                let error = ErrorResponse::new("Server shutting down", "server_error");
+                (StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response()
+            }
+        })
+}
+
+/// [`acquire_inference_slot_owned`] with a typed refusal.
+pub(super) async fn acquire_inference_slot_typed(
+    state: Arc<AppState>,
+) -> Result<(OwnedSemaphorePermit, OwnedQueueGuard), SlotError> {
     // Enqueue (bounded by max_queue_depth). The guard is constructed from the
     // reservation IMMEDIATELY, before the `.await` below: axum drops the
     // handler future when a client disconnects, and a reservation that is not
     // owned by a guard at that moment is leaked for the lifetime of the
     // process. Enough of those and `max_queue_depth` is exhausted by clients
     // that are no longer connected, so the server 429s everything until it is
-    // restarted. This is why the borrowed sibling returns its `QueueGuard`
-    // before awaiting, and the two paths must stay symmetric.
+    // restarted. (The public `RequestQueue::try_enqueue` returns its
+    // `QueueGuard` before any await for the same reason.)
     if let Err(e) = state.request_queue.reserve_slot() {
-        let error = ErrorResponse::new(format!("Server overloaded: {e}"), "rate_limit_exceeded");
-        return Err((StatusCode::TOO_MANY_REQUESTS, Json(error)).into_response());
+        return Err(SlotError::QueueFull(e.to_string()));
     }
     let mut guard = OwnedQueueGuard {
         state: Arc::clone(&state),
@@ -405,10 +437,7 @@ pub(super) async fn acquire_inference_slot_owned(
     // by hand here would double-release and steal another request's slot.
     let permit = match state.inference_semaphore.clone().acquire_owned().await {
         Ok(p) => p,
-        Err(_) => {
-            let error = ErrorResponse::new("Server shutting down", "server_error");
-            return Err((StatusCode::SERVICE_UNAVAILABLE, Json(error)).into_response());
-        }
+        Err(_) => return Err(SlotError::ShuttingDown),
     };
 
     guard.promote();
@@ -464,13 +493,18 @@ pub async fn embeddings(
     State(state): State<Arc<AppState>>,
     Json(request): Json<EmbeddingRequest>,
 ) -> Response {
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
-        Ok(v) => v,
-        Err(r) => return r,
-    };
-
-    // Validate encoding_format up front: "float" (default) returns raw arrays,
-    // "base64" returns little-endian f32 bytes as base64; anything else is a 400.
+    // An empty batch has nothing to embed: refused before admission.
+    if matches!(&request.input, EmbeddingInput::Batch(v) if v.is_empty()) {
+        let error = ErrorResponse::new(
+            "input must contain at least one string",
+            "invalid_request_error",
+        );
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    // encoding_format is checked before admission (a request-only check: a
+    // malformed request never takes queue depth or waits for a permit).
+    // "float" (default) returns raw arrays, "base64" returns little-endian
+    // f32 bytes as base64; anything else is a 400.
     match request.encoding_format.as_str() {
         "float" | "base64" => {}
         other => {
@@ -482,54 +516,153 @@ pub async fn embeddings(
         }
     }
 
-    let texts = match request.input {
-        EmbeddingInput::Single(ref s) => vec![s.as_str()],
-        EmbeddingInput::Batch(ref v) => v.iter().map(|s| s.as_str()).collect(),
-    };
-
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let model_name = state.model_name.read().await;
-
-    let embed_config = EmbeddingConfig::default();
-    let extractor = EmbeddingExtractor::new(embed_config, &config);
-
-    let mut results = Vec::with_capacity(texts.len());
-    let mut total_prompt_tokens = 0usize;
-
-    for (i, text) in texts.iter().enumerate() {
-        let tokens = match tokenizer.encode(text, true) {
-            Ok(t) => t,
-            Err(e) => {
-                let error = ErrorResponse::new(
-                    format!("Tokenization failed: {}", e),
-                    "invalid_request_error",
-                );
-                return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-            }
-        };
-        total_prompt_tokens += tokens.len();
-
-        // One sequence per text, released as soon as its embedding is out.
-        let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-        match extractor.embed_text(model.as_ref(), &tokenizer, &mut ctx, text) {
-            Ok(embedding) => {
-                results.push(EmbeddingData {
-                    object: "embedding".to_string(),
-                    embedding,
-                    index: i,
-                });
-            }
-            Err(e) => {
-                let error = ErrorResponse::new(format!("Embedding failed: {}", e), "server_error");
-                return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-            }
-        }
+    // A model that does not produce sentence embeddings (per-token
+    // outputs, a reranker) fails every request: said before any request
+    // queues for a slot it could never use.
+    if let Err(e) = EmbeddingConfig::for_model(&*state.config.read().await) {
+        return embeddings_unsupported(&e);
     }
 
-    if request.encoding_format == "base64" {
+    // Owned: the slot moves into the blocking work below and is released
+    // when that work ends, not when the client disconnects.
+    let (permit, guard) = match acquire_inference_slot_owned(Arc::clone(&state)).await {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+
+    // Taken by value: the strings move into the blocking work, never copied
+    // (only `encoding_format` is still needed from the request).
+    let base64 = request.encoding_format == "base64";
+    let texts: Vec<String> = match request.input {
+        EmbeddingInput::Single(s) => vec![s],
+        EmbeddingInput::Batch(v) => v,
+    };
+
+    // One consistent snapshot (the model and its own tokenizer, never a mix
+    // across a hot-swap); values, not guards held across the embedding work.
+    let ServingSnapshot {
+        model,
+        tokenizer,
+        config,
+        model_name,
+        backend,
+        ..
+    } = snapshot(&state).await;
+
+    // The model's own pooling (its GGUF `pooling_type`), as RAG uses: one
+    // model embeds the same way on every route. Checked again on the
+    // snapshot: a hot-swap may have loaded another model since.
+    let embed_config = match EmbeddingConfig::for_model(&config) {
+        Ok(embed_config) => embed_config,
+        Err(e) => return embeddings_unsupported(&e),
+    };
+
+    // Tokenizing and the forward passes are CPU-bound: they run on the
+    // blocking pool (holding the admitted slot), never on a reactor thread.
+    // A client that disconnects drops this future; the flag stops the
+    // blocking loop at the next input (one forward is not interruptible).
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    let joined = tokio::task::spawn_blocking(move || -> Result<_, Box<Response>> {
+        // The admitted slot lives with the work it admitted.
+        let _slot = (permit, guard);
+        // The extractor caps the input length to the model's context (the
+        // server's `--max-context-len` clamp included).
+        let extractor = EmbeddingExtractor::new(embed_config, &config);
+        // One context for the whole batch (see `SequenceGuard::restart`),
+        // created when the first input is embedded: an input refused at
+        // tokenization never pays for a full-context KV allocation.
+        let mut ctx: Option<SequenceGuard> = None;
+        let mut results = Vec::with_capacity(texts.len());
+        let mut total_prompt_tokens = 0usize;
+        for (i, text) in texts.iter().enumerate() {
+            if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                // Nobody reads the reply; the response is discarded.
+                let error = ErrorResponse::new("request cancelled", "server_error");
+                return Err(Box::new(
+                    (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+                ));
+            }
+            // The exact tokens embedded, so usage matches the work done.
+            let tokens = match extractor.tokenize(&tokenizer, text) {
+                Ok(t) => t,
+                // A max_length the template alone fills is the server's
+                // configuration, not the client's input.
+                Err(e @ crate::model::embeddings::EmbeddingError::MaxLengthTooSmall { .. }) => {
+                    tracing::error!("embedding configuration error: {e}");
+                    let error = ErrorResponse::new(
+                        "the server's embedding configuration cannot embed any input".to_string(),
+                        "server_error",
+                    );
+                    return Err(Box::new(
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+                    ));
+                }
+                // The fixed text every path uses; the detail is logged.
+                Err(e) => {
+                    tracing::debug!("embedding input[{i}] could not be tokenized: {e}");
+                    let error = ErrorResponse::new(PROMPT_NOT_TOKENIZABLE, "invalid_request_error");
+                    return Err(Box::new(
+                        (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+                    ));
+                }
+            };
+            total_prompt_tokens += tokens.len();
+
+            // One sequence per text, in the request's one context: the
+            // previous text's sequence is released and the context reset
+            // (never a fresh KV cache allocation per input).
+            let ctx = match ctx.as_mut() {
+                Some(c) => {
+                    c.restart();
+                    c
+                }
+                None => ctx.insert(SequenceGuard::new(model.clone(), backend.clone())),
+            };
+            match extractor.embed_tokens(model.as_ref(), ctx, &tokens) {
+                Ok(embedding) => {
+                    results.push(EmbeddingData {
+                        object: "embedding".to_string(),
+                        embedding,
+                        index: i,
+                    });
+                }
+                // An input with no tokens is the client's mistake, not ours.
+                Err(crate::model::embeddings::EmbeddingError::EmptyInput) => {
+                    let error = ErrorResponse::new(
+                        format!(
+                            "input[{i}] tokenizes to no tokens; embeddings need non-empty input"
+                        ),
+                        "invalid_request_error",
+                    );
+                    return Err(Box::new(
+                        (StatusCode::BAD_REQUEST, Json(error)).into_response(),
+                    ));
+                }
+                // A server fault: logged in full, a fixed text to the client.
+                Err(e) => {
+                    tracing::error!("embedding failed: {e}");
+                    let error = ErrorResponse::new("embedding failed", "server_error");
+                    return Err(Box::new(
+                        (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response(),
+                    ));
+                }
+            }
+        }
+        Ok((results, total_prompt_tokens))
+    })
+    .await;
+    let (results, total_prompt_tokens) = match joined {
+        Ok(Ok(v)) => v,
+        Ok(Err(response)) => return *response,
+        Err(e) => {
+            tracing::error!("embedding task failed: {e}");
+            let error = ErrorResponse::new("embedding failed", "server_error");
+            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+        }
+    };
+
+    if base64 {
         // base64 format: the `embedding` field becomes a base64 string of the
         // little-endian f32 bytes instead of a JSON number array. Built as a
         // serde_json::Value since EmbeddingData::embedding is typed Vec<f32>.
@@ -609,6 +742,14 @@ pub async fn chat_completions(
     State(state): State<Arc<AppState>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> Response {
+    if let Some(refusal) = invalid_sampling(
+        request.temperature,
+        request.top_p,
+        request.frequency_penalty,
+        request.presence_penalty,
+    ) {
+        return refusal;
+    }
     // Real per-token streaming lives on its own path: it acquires an *owned*
     // queue slot and drives generation inside a blocking task, emitting SSE
     // deltas as each token is produced (rather than generating to completion
@@ -620,7 +761,9 @@ pub async fn chat_completions(
         };
     }
 
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    // The slot travels into the generation, which runs on the blocking pool:
+    // it is released when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(state.clone()).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -628,10 +771,15 @@ pub async fn chat_completions(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    let chat_template = state.chat_template.read().await;
-    let model_name = state.model_name.read().await;
-
-    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
+    // One consistent snapshot (values, not guards held across the
+    // generation, so a hot-swap writer never waits behind a long reply).
+    let snap = snapshot(&state).await;
+    let prompt = render_chat_prompt(
+        &request.messages,
+        &snap.chat_template,
+        request.tools.as_deref(),
+    );
+    let model_name = snap.model_name.clone();
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -645,7 +793,8 @@ pub async fn chat_completions(
     let forced_function = forced_function(&request.tool_choice);
 
     match generate_response(
-        &state,
+        snap,
+        slot,
         &prompt,
         request.max_tokens,
         sampler_config,
@@ -708,10 +857,7 @@ pub async fn chat_completions(
             };
             Json(response).into_response()
         }
-        Err(e) => {
-            let error = ErrorResponse::new(e.to_string(), "server_error");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-        }
+        Err(e) => generation_error_response(e.as_ref()),
     }
 }
 
@@ -734,15 +880,22 @@ pub async fn completions(
         );
         return (StatusCode::BAD_REQUEST, Json(error)).into_response();
     }
+    if let Some(refusal) = invalid_sampling(request.temperature, request.top_p, 0.0, 0.0) {
+        return refusal;
+    }
 
-    let (_permit, _guard) = match acquire_inference_slot(&state).await {
+    // The slot travels into the generation, which runs on the blocking pool:
+    // it is released when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(state.clone()).await {
         Ok(v) => v,
         Err(r) => return r,
     };
 
     let created = now_secs();
     let request_id = format!("cmpl-{}", created);
-    let model_name = state.model_name.read().await;
+    // One consistent snapshot (see chat).
+    let snap = snapshot(&state).await;
+    let model_name = snap.model_name.clone();
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -751,7 +904,8 @@ pub async fn completions(
     };
 
     match generate_response(
-        &state,
+        snap,
+        slot,
         &request.prompt,
         request.max_tokens,
         sampler_config,
@@ -779,10 +933,7 @@ pub async fn completions(
             };
             Json(response).into_response()
         }
-        Err(e) => {
-            let error = ErrorResponse::new(e.to_string(), "server_error");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-        }
+        Err(e) => generation_error_response(e.as_ref()),
     }
 }
 
@@ -831,8 +982,11 @@ pub async fn load_model(
             context_size: ctx_size,
         })
         .into_response(),
+        // The detail (paths, OS and parser errors) is logged; this
+        // unauthenticated endpoint answers with a fixed text, as everywhere.
         Err(e) => {
-            let error = ErrorResponse::new(format!("Model load failed: {}", e), "server_error");
+            tracing::error!(model_path = %request.model_path, "model load failed: {e}");
+            let error = ErrorResponse::new("model load failed", "server_error");
             (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
         }
     }
@@ -852,10 +1006,25 @@ pub async fn reload_model_from_path(
     state: &AppState,
     model_path: &str,
 ) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
-    use crate::engine::ChatTemplate;
-    use crate::gguf::GgufFile;
-    use crate::model::ModelLoader;
+    reload_model(state, Some(model_path)).await
+}
 
+/// Reload the checkpoint currently served (SIGHUP). Its path is read only
+/// once the reload lock is held, so a reload queued behind a running
+/// `/v1/models/load` reloads the model that load installed -- never the
+/// path it read beforehand, which would revert the swap.
+pub async fn reload_current_model(
+    state: &AppState,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
+    reload_model(state, None).await
+}
+
+/// [`reload_model_from_path`] / [`reload_current_model`]: `model_path`
+/// `None` reloads the current path, read under the reload lock.
+async fn reload_model(
+    state: &AppState,
+    model_path: Option<&str>,
+) -> Result<(String, usize), Box<dyn std::error::Error + Send + Sync>> {
     if let Some(cluster) = &state.distributed_cluster {
         tracing::warn!(
             cluster = %cluster,
@@ -864,60 +1033,64 @@ pub async fn reload_model_from_path(
         return Err(distributed_reload_refusal().into());
     }
 
-    let gguf = GgufFile::open(model_path)?;
-    let tokenizer = Tokenizer::from_gguf(&gguf)?;
-    let chat_template = ChatTemplate::detect(&gguf);
-    let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    // One reload at a time, held until the swap below completes.
-    let _reload = state.reload_lock.lock().await;
-    let mut loader = ModelLoader::load(model_path)?;
-    // The same context cap the first load applied.
-    if state.max_context_len > 0 {
-        let native = loader.config().max_seq_len;
-        loader.config_mut().max_seq_len = state.max_context_len.min(native);
-    }
-    // Architectures with their own builder (qwen4exp) have no `build_model`
-    // arm; route them through `Engine::load` as the first load does.
-    let (gpu_model, backend, model_config) =
-        if loader.architecture() == crate::model::Architecture::Qwen4Exp {
-            let parts = crate::engine::Engine::load(crate::engine::EngineConfig {
-                model_path: model_path.to_string(),
-                use_gpu: state.use_gpu,
-                max_context_len: (state.max_context_len > 0).then_some(state.max_context_len),
-                ..crate::engine::EngineConfig::default()
-            })
-            .map_err(|e| e.to_string())?
-            .into_parts();
-            (parts.model, parts.backend, parts.config)
-        } else {
-            let model_config = loader.config().clone();
-            let model = loader.build_model()?;
-            let (gpu_model, backend) =
-                super::api::select_model_and_backend(model, &model_config, state.use_gpu)?;
-            (gpu_model, backend, model_config)
-        };
+    // One reload at a time, for the whole load and swap: concurrent loads
+    // would hold several extra models at once, and the one that finished
+    // last (not the one requested last) would end up installed. The owned
+    // guard moves into the blocking load and comes back with its result:
+    // a client that disconnects mid-load drops this future, but the guard
+    // stays held by the load still running, so no second load can start.
+    let reloading = Arc::clone(&state.reload_lock).lock_owned().await;
+    let model_path = match model_path {
+        Some(p) => p.to_string(),
+        None => state.model_path.read().await.clone(),
+    };
+    let model_path = model_path.as_str();
 
-    let name = std::path::Path::new(model_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("llama")
-        .to_string();
+    // The startup loader itself (context clamp, qwen4exp engine route, GPU
+    // tier choice), run on the blocking pool: opening and building a
+    // multi-GB checkpoint never occupies a reactor thread.
+    let (path, max_context_len, use_gpu) =
+        (model_path.to_string(), state.max_context_len, state.use_gpu);
+    let (loaded, _reloading) = tokio::task::spawn_blocking(move || {
+        let loaded = super::api::load_local_checkpoint(&path, max_context_len, use_gpu);
+        (loaded, reloading)
+    })
+    .await?;
+    let loaded = loaded?;
+    let model_config = loaded.config;
+    let chat_setup = loaded.chat_setup;
+
+    let name = super::api::model_name_for(model_path);
     let ctx_size = model_config.max_seq_len;
 
-    // Swap under `reload_lock` (no other reload interleaves). A request that
-    // starts mid-swap can still read a mix of old and new fields; the fields
-    // are separate locks.
-    *state.model.write().await = gpu_model;
-    *state.tokenizer.write().await = Arc::new(tokenizer);
-    *state.config.write().await = model_config;
-    *state.model_name.write().await = name.clone();
-    *state.model_path.write().await = model_path.to_string();
-    *state.chat_template.write().await = chat_template;
-    *state.backend.write().await = backend;
-    *state.renderer.write().await = chat_setup.renderer;
-    *state.tool_format.write().await = chat_setup.tool_format;
-    *state.eog_ids.write().await = chat_setup.eog_ids;
-    *state.add_bos.write().await = chat_setup.add_bos;
+    // Swap atomically: every write lock is taken (in `snapshot`'s order)
+    // before anything is assigned, so a reader sees either the whole old
+    // model state or the whole new one, never a mix (the new model with the
+    // old tokenizer).
+    {
+        let mut model_w = state.model.write().await;
+        let mut tokenizer_w = state.tokenizer.write().await;
+        let mut config_w = state.config.write().await;
+        let mut model_name_w = state.model_name.write().await;
+        let mut model_path_w = state.model_path.write().await;
+        let mut chat_template_w = state.chat_template.write().await;
+        let mut backend_w = state.backend.write().await;
+        let mut renderer_w = state.renderer.write().await;
+        let mut tool_format_w = state.tool_format.write().await;
+        let mut eog_ids_w = state.eog_ids.write().await;
+        let mut add_bos_w = state.add_bos.write().await;
+        *model_w = loaded.model;
+        *tokenizer_w = Arc::new(loaded.tokenizer);
+        *config_w = model_config;
+        *model_name_w = name.clone();
+        *model_path_w = model_path.to_string();
+        *chat_template_w = loaded.chat_template;
+        *backend_w = loaded.backend;
+        *renderer_w = chat_setup.renderer;
+        *tool_format_w = chat_setup.tool_format;
+        *eog_ids_w = chat_setup.eog_ids;
+        *add_bos_w = chat_setup.add_bos;
+    }
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -927,16 +1100,59 @@ pub async fn reload_model_from_path(
 // Internal helpers
 // =============================================================================
 
-/// The BOS policy a direct OpenAI request encodes with.
-///
-/// The server's handlers call `tokenizer.encode(prompt, true)` unconditionally
-/// rather than consulting `state.add_bos`: the `tokenizer.ggml.add_bos_token`
-/// key is already folded into `Tokenizer::encode`'s byte-level-BPE / explicit
-/// BOS handling, so the handler's literal `true` is the effective policy. The
-/// cluster router shares this constant so its parity with the direct path is
-/// real rather than test-only configuration.
-#[cfg(feature = "cluster")]
-pub(crate) const OPENAI_ADD_BOS: bool = true;
+/// A consistent view of the loaded model for one request: everything a
+/// generation or embedding needs, cloned out of [`AppState`].
+pub(crate) struct ServingSnapshot {
+    pub(crate) model: Arc<dyn Model>,
+    pub(crate) tokenizer: Arc<Tokenizer>,
+    pub(crate) config: ModelConfig,
+    pub(crate) model_name: String,
+    pub(crate) chat_template: ChatTemplate,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) renderer: Option<Arc<crate::chat::PromptRenderer>>,
+    pub(crate) tool_format: crate::chat::ToolFormat,
+    pub(crate) eog_ids: Vec<u32>,
+    pub(crate) add_bos: bool,
+}
+
+/// The answer when the served model cannot produce sentence embeddings: a
+/// property of the server's model, not of the request -- 501, the same for
+/// every request until another model is loaded.
+fn embeddings_unsupported(e: &crate::model::EmbeddingError) -> Response {
+    let error = ErrorResponse::new(
+        format!("the served model cannot produce embeddings: {e}"),
+        "not_supported_error",
+    );
+    (StatusCode::NOT_IMPLEMENTED, Json(error)).into_response()
+}
+
+/// Take a [`ServingSnapshot`]: every read lock is held together while the
+/// values are cloned, in the hot-swap's lock order (a subsequence of it, so
+/// no deadlock), so a request never mixes the old and the new model.
+pub(crate) async fn snapshot(state: &AppState) -> ServingSnapshot {
+    let model = state.model.read().await;
+    let tokenizer = state.tokenizer.read().await;
+    let config = state.config.read().await;
+    let model_name = state.model_name.read().await;
+    let chat_template = state.chat_template.read().await;
+    let backend = state.backend.read().await;
+    let renderer = state.renderer.read().await;
+    let tool_format = state.tool_format.read().await;
+    let eog_ids = state.eog_ids.read().await;
+    let add_bos = state.add_bos.read().await;
+    ServingSnapshot {
+        model: Arc::clone(&model),
+        tokenizer: Arc::clone(&tokenizer),
+        config: config.clone(),
+        model_name: model_name.clone(),
+        chat_template: chat_template.clone(),
+        backend: Arc::clone(&backend),
+        renderer: renderer.clone(),
+        tool_format: *tool_format,
+        eog_ids: eog_ids.clone(),
+        add_bos: *add_bos,
+    }
+}
 
 /// Render a chat request exactly as the direct OpenAI handler does, so the
 /// gateway router and `POST /v1/chat/completions` cannot drift: the gateway
@@ -1126,125 +1342,314 @@ fn extract_json_from_text(text: &str) -> Option<String> {
     None
 }
 
-/// Generate text response using the model
+/// Generate a whole (non-streaming) reply from a consistent
+/// [`ServingSnapshot`]. The prompt is encoded and checked off the async
+/// runtime, the grammar (if any) is built after the checks, and the prefill
+/// and decode loop run on the blocking pool with the inference slot moved
+/// into them (released when the work ends, not when the client goes away;
+/// a client that goes away only sets the cancel flag the loop checks).
 async fn generate_response(
-    state: &AppState,
+    snap: ServingSnapshot,
+    slot: (OwnedSemaphorePermit, OwnedQueueGuard),
     prompt: &str,
     max_tokens: usize,
     sampler_config: SamplerConfig,
     stop_sequences: Option<&[String]>,
     use_json_grammar: bool,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
-    let model = state.model.read().await;
-    let tokenizer = state.tokenizer.read().await;
-    let config = state.config.read().await;
-    let backend = state.backend.read().await;
-    let chat_template = state.chat_template.read().await;
-    let eog_ids = state.eog_ids.read().await;
+    let ServingSnapshot {
+        model,
+        tokenizer,
+        config,
+        chat_template,
+        backend,
+        eog_ids,
+        ..
+    } = snap;
+    let (vocab_size, max_seq_len) = (config.vocab_size, config.max_seq_len);
 
-    let mut ctx = SequenceGuard::new(model.clone(), backend.clone());
-    let mut sampler = Sampler::new(sampler_config, config.vocab_size);
+    // The model's BOS policy, as for every other entry point, encoded off
+    // the async runtime (CPU work proportional to the prompt). A prompt that
+    // cannot be tokenized is the client's error (a 400), as when streaming.
+    let prompt_tokens = tokio::task::spawn_blocking({
+        let tokenizer = Arc::clone(&tokenizer);
+        let prompt = prompt.to_string();
+        move || tokenizer.encode(&prompt, tokenizer.default_add_bos())
+    })
+    .await?
+    // The same fixed text on every path; the detail stays in the log.
+    .map_err(|e| {
+        tracing::debug!("prompt tokenization failed: {e}");
+        Box::new(RequestRefused(PROMPT_NOT_TOKENIZABLE.to_string()))
+    })?;
+    // A prompt with no tokens is refused (as the gateway refuses it), never
+    // generated from an arbitrary seed token; one the context cannot hold
+    // is refused, never prefilled with a silently skipped middle.
+    if prompt_tokens.is_empty() {
+        return Err(Box::new(RequestRefused(EMPTY_PROMPT.to_string())));
+    }
+    if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
+        return Err(Box::new(RequestRefused(msg)));
+    }
+    // Never decode past the context: the reply ends with "length" there.
+    let max_tokens = max_tokens.min(max_seq_len - prompt_tokens.len());
 
-    // Optional grammar sampler for structured JSON output
-    let mut grammar_sampler = if use_json_grammar {
-        Some(json_grammar_sampler(&tokenizer, config.vocab_size))
+    // Optional grammar sampler for structured JSON output, built only for a
+    // prompt that passed its checks (a cold cache decodes the whole vocab).
+    let grammar = if use_json_grammar {
+        Some(cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await?)
     } else {
         None
     };
 
-    let prompt_tokens = tokenizer.encode(prompt, true)?;
-    let prompt_len = prompt_tokens.len();
-    let mut all_tokens = prompt_tokens.clone();
+    // Chat-template patterns plus the caller's `stop`. A tools (JSON
+    // grammar) turn is not cut by stop sequences: its JSON is parsed whole,
+    // exactly as on the streaming path.
+    let stops: Vec<String> = if use_json_grammar {
+        Vec::new()
+    } else {
+        chat_template
+            .stop_patterns()
+            .iter()
+            .map(|p| p.to_string())
+            .chain(stop_sequences.unwrap_or(&[]).iter().cloned())
+            .collect()
+    };
 
-    // Prefill: run a single batched forward pass over every prompt token except
-    // the last one so the KV cache advances correctly. Errors are propagated
-    // (previously each token was forwarded individually with `let _ =`, which
-    // swallowed errors and could mis-advance the cache).
-    if prompt_tokens.len() > 1 {
-        let prefill_len = (prompt_tokens.len() - 1).min(config.max_seq_len);
-        if prefill_len > 0 {
-            model.forward(&prompt_tokens[..prefill_len], &mut ctx)?;
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        generate_blocking(
+            model,
+            backend,
+            &tokenizer,
+            prompt_tokens,
+            max_tokens,
+            Sampler::new(sampler_config, vocab_size),
+            grammar,
+            &stops,
+            &eog_ids,
+            &cancelled,
+        )
+    })
+    .await?
+}
+
+/// Sets its flag when dropped: the handler future is gone (a client that
+/// disconnected), so detached work it started should stop. Shared by the
+/// OpenAI handlers and `/v1/systemone`.
+pub(super) struct CancelOnDrop(pub(super) Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// A server-side failure: the detail is logged, the client gets a fixed
+/// message (never engine internals such as device errors or addresses).
+fn server_fault(what: &str, e: &dyn std::fmt::Display) -> StepEnd {
+    tracing::error!("{what} failed: {e}");
+    StepEnd::Fail {
+        message: "generation failed".to_string(),
+        client: false,
+    }
+}
+
+/// How one server decode step ended (see [`ServerDecoder::step`]).
+pub(crate) enum StepEnd {
+    /// The reply is over normally (end id, stop sequence, grammar done).
+    Stop,
+    /// The consumer went away: nobody reads the reply.
+    Cancelled,
+    /// Generation failed; `client` marks a failure the request caused.
+    Fail { message: String, client: bool },
+}
+
+/// The one per-token decode step of the OpenAI server's generation loops
+/// (non-streaming and streaming): forward the last token, mask the logits
+/// in place with the grammar (one reused mask buffer), sample, stop on an
+/// end-of-turn id, render the token (byte-safe decode, stop hold-back), and
+/// record it in the grammar. Both loops drive this, so a grammar, stop or
+/// decode rule cannot reach one path and miss the other.
+pub(crate) struct ServerDecoder<'a> {
+    model: Arc<dyn Model>,
+    ctx: SequenceGuard,
+    sampler: Sampler,
+    grammar: Option<GrammarSampler>,
+    render: crate::engine::ReplyRenderer,
+    tokenizer: &'a Tokenizer,
+    stop_refs: Vec<&'a str>,
+    eog_ids: &'a [u32],
+    all_tokens: Vec<u32>,
+    mask: Vec<bool>,
+    /// Generated tokens so far (the one completing a stop sequence counts).
+    pub(crate) completion_tokens: usize,
+    /// The token the last [`Self::step`] sampled and kept (`None` when the
+    /// step sampled nothing, or an end id that ends the reply).
+    pub(crate) sampled: Option<u32>,
+}
+
+impl<'a> ServerDecoder<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        model: Arc<dyn Model>,
+        backend: Arc<dyn Backend>,
+        tokenizer: &'a Tokenizer,
+        prompt_tokens: Vec<u32>,
+        sampler: Sampler,
+        grammar: Option<GrammarSampler>,
+        stops: &'a [String],
+        eog_ids: &'a [u32],
+    ) -> Self {
+        let ctx = SequenceGuard::new(model.clone(), backend);
+        Self {
+            model,
+            ctx,
+            sampler,
+            grammar,
+            render: crate::engine::ReplyRenderer::default(),
+            tokenizer,
+            stop_refs: stops.iter().map(String::as_str).collect(),
+            eog_ids,
+            all_tokens: prompt_tokens,
+            mask: Vec::new(),
+            completion_tokens: 0,
+            sampled: None,
         }
     }
 
-    let stop_patterns = chat_template.stop_patterns();
-    let user_stops: &[String] = stop_sequences.unwrap_or(&[]);
-
-    // Earliest index at which any stop sequence (chat-template pattern or
-    // caller-supplied `stop`) occurs in `text`, if any.
-    let earliest_stop = |text: &str| -> Option<usize> {
-        stop_patterns
-            .iter()
-            .map(|p| &**p)
-            .chain(user_stops.iter().map(|s| s.as_str()))
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| text.find(p))
-            .min()
-    };
-
-    let mut response_text = String::new();
-    let mut completion_tokens = 0;
-    // Defaults to "length": if the loop exhausts `max_tokens` without hitting
-    // EOS or a stop sequence, the response was truncated by the token budget.
-    let mut finish_reason = "length";
-
-    for _ in 0..max_tokens {
-        let last_token = *all_tokens
-            .last()
-            .unwrap_or(&tokenizer.special_tokens.bos_token_id);
-
-        let logits = model.forward(&[last_token], &mut ctx)?;
-
-        // Apply grammar constraint if active, otherwise sample directly.
-        let next_token = if let Some(ref gs) = grammar_sampler {
-            let mut logit_data = logits.as_f32()?.to_vec();
-            gs.apply_mask(&mut logit_data);
-            let masked_logits =
-                crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
-                    .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { Box::new(e) })?;
-            sampler.sample(&masked_logits, &all_tokens)
-        } else {
-            sampler.sample(&logits, &all_tokens)
+    /// One token: the text it releases goes to `out`; `Some` ends the reply.
+    /// The first step forwards the whole prompt (chunked, and abandoned at a
+    /// chunk boundary once `cancelled` is set).
+    pub(crate) fn step(
+        &mut self,
+        out: &mut String,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<StepEnd> {
+        self.sampled = None;
+        // Tokens that already end in EOS have nothing more to generate, as in
+        // the engine's decode loop (a routed request), so the two paths
+        // agree. Checked every step, like the engine's: it is O(1) (the last
+        // token only), and besides the prompt it also ends a turn on a
+        // sampled EOS that the end-id set does not list.
+        if crate::engine::ends_in_eos(self.tokenizer, &self.all_tokens) {
+            return Some(StepEnd::Stop);
+        }
+        let core = crate::engine::constrained_step(
+            self.model.as_ref(),
+            &mut self.ctx,
+            &self.all_tokens,
+            &mut self.sampler,
+            self.grammar.as_ref(),
+            &mut self.mask,
+            cancelled,
+        );
+        let next = match core {
+            Ok(crate::engine::CoreStep::Token(t)) => t,
+            // Nobody reads the reply any more: end quietly.
+            Ok(crate::engine::CoreStep::Cancelled) => return Some(StepEnd::Cancelled),
+            Ok(crate::engine::CoreStep::GrammarComplete) => return Some(StepEnd::Stop),
+            Err(crate::engine::EngineError::Grammar(crate::engine::GrammarError::DeadEnd)) => {
+                return Some(StepEnd::Fail {
+                    message: "the grammar admits no next token; generation cannot continue"
+                        .to_string(),
+                    client: true,
+                });
+            }
+            Err(e) => return Some(server_fault("generation step", &e)),
         };
-
         // Every id that ends a turn for this model, not just `eos`: Llama 3
         // ends on `<|eot_id|>`, GLM on `<|user|>`, Gemma on `<end_of_turn>`,
         // and those decode to "" so no stop *pattern* can catch them either.
-        if eog_ids.contains(&next_token) {
-            finish_reason = "stop";
-            break;
+        if self.eog_ids.contains(&next) {
+            return Some(StepEnd::Stop);
         }
-
-        if let Ok(text) = tokenizer.decode(&[next_token]) {
-            if let Some(ref mut gs) = grammar_sampler {
-                gs.record_token(&text);
-            }
-            let combined = format!("{}{}", response_text, text);
-            if let Some(idx) = earliest_stop(&combined) {
-                response_text = combined[..idx].to_string();
-                return Ok((
-                    response_text.trim().to_string(),
-                    prompt_len,
-                    completion_tokens,
-                    "stop".to_string(),
-                ));
-            }
-            response_text.push_str(&text);
+        self.all_tokens.push(next);
+        self.completion_tokens += 1;
+        self.sampled = Some(next);
+        // An undecodable token is an error, never silently dropped text.
+        let stopped = match self.render.push(self.tokenizer, next, &self.stop_refs, out) {
+            Ok(stopped) => stopped,
+            Err(e) => return Some(server_fault("decode", &e)),
+        };
+        // Recorded by id: a split character is checked and recorded whole.
+        if let Some(gs) = self.grammar.as_mut() {
+            gs.record_token_id(next);
         }
-
-        all_tokens.push(next_token);
-        completion_tokens += 1;
-
-        if grammar_sampler.as_ref().is_some_and(|gs| gs.is_complete()) {
-            finish_reason = "stop";
-            break;
+        if stopped || self.grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
+            return Some(StepEnd::Stop);
         }
+        None
     }
 
+    /// Held-back text and a character the generation ended inside (as
+    /// U+FFFD); nothing after a stop sequence or an undecodable token.
+    pub(crate) fn finish(&mut self) -> Option<String> {
+        self.render.finish(&self.stop_refs)
+    }
+}
+
+/// The generation loop of [`generate_response`], run on the blocking pool.
+#[allow(clippy::too_many_arguments)]
+fn generate_blocking(
+    model: Arc<dyn Model>,
+    backend: Arc<dyn Backend>,
+    tokenizer: &Tokenizer,
+    prompt_tokens: Vec<u32>,
+    max_tokens: usize,
+    sampler: Sampler,
+    grammar: Option<GrammarSampler>,
+    stops: &[String],
+    eog_ids: &[u32],
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
+    let prompt_len = prompt_tokens.len();
+    let mut dec = ServerDecoder::new(
+        model,
+        backend,
+        tokenizer,
+        prompt_tokens,
+        sampler,
+        grammar,
+        stops,
+        eog_ids,
+    );
+    let mut response_text = String::new();
+    let is_cancelled = || cancelled.load(std::sync::atomic::Ordering::Acquire);
+    // Defaults to "length": the loop exhausted `max_tokens` without an end.
+    let mut finish_reason = "length";
+    for _ in 0..max_tokens {
+        // A client that went away ends the step (`StepEnd::Cancelled`).
+        match dec.step(&mut response_text, &is_cancelled) {
+            None => {}
+            Some(StepEnd::Stop) => {
+                finish_reason = "stop";
+                break;
+            }
+            // The client went away: nobody reads the reply.
+            Some(StepEnd::Cancelled) => break,
+            Some(StepEnd::Fail {
+                message,
+                client: true,
+            }) => {
+                return Err(Box::new(RequestRefused(message)));
+            }
+            // Already logged in full by `server_fault`.
+            Some(StepEnd::Fail {
+                message,
+                client: false,
+            }) => return Err(Box::new(LoggedFault(message))),
+        }
+    }
+    if let Some(rest) = dec.finish() {
+        response_text.push_str(&rest);
+    }
     Ok((
         response_text.trim().to_string(),
         prompt_len,
-        completion_tokens,
+        dec.completion_tokens,
         finish_reason.to_string(),
     ))
 }
@@ -1269,6 +1674,103 @@ enum StreamMsg {
     Delta(String),
     /// Terminal metadata: finish reason, any post-hoc tool calls, and usage.
     Final(StreamFinal),
+    /// Generation failed mid-stream: sent as an OpenAI-style `error` event,
+    /// then the `[DONE]` sentinel. `client` marks a failure the request
+    /// caused (a grammar dead end): `invalid_request_error`, as the
+    /// non-streaming path and the gateway report it, not `server_error`.
+    Error { message: String, client: bool },
+}
+
+/// A request the server cannot serve as asked (a prompt over the context,
+/// a grammar with no admissible next token): the client's request, not a
+/// server fault, so it is answered with a 4xx.
+#[derive(Debug)]
+struct RequestRefused(String);
+
+impl std::fmt::Display for RequestRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RequestRefused {}
+
+/// The HTTP response for a failed `generate_response`: a 400
+/// `invalid_request_error` for a [`RequestRefused`], else a 500.
+fn generation_error_response(e: &(dyn std::error::Error + Send + Sync + 'static)) -> Response {
+    if let Some(refused) = e.downcast_ref::<RequestRefused>() {
+        let error = ErrorResponse::new(refused.0.clone(), "invalid_request_error");
+        return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+    }
+    // A failed helper task (tokenization, grammar setup): its panic text
+    // stays in the log, the client gets a fixed message.
+    if e.downcast_ref::<tokio::task::JoinError>().is_some() {
+        tracing::error!("generation helper task failed: {e}");
+        let error = ErrorResponse::new("internal task failed", "server_error");
+        return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
+    }
+    // Any other failure is the server's: logged in full (once: a
+    // `LoggedFault` was logged where it happened), answered with a fixed
+    // message (never device errors, addresses or paths).
+    if e.downcast_ref::<LoggedFault>().is_none() {
+        tracing::error!("generation failed: {e}");
+    }
+    let error = ErrorResponse::new("generation failed", "server_error");
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+}
+
+/// A 500 with a fixed client-facing `message` for a server-side fault; the
+/// `detail` (store errors carrying hosts, connection strings or SQL) is
+/// logged, never returned -- the rule every handler follows.
+#[cfg_attr(not(feature = "rag"), allow(dead_code))]
+fn fault_response(
+    message: &'static str,
+    error_type: &'static str,
+    detail: &dyn std::fmt::Display,
+) -> Response {
+    tracing::error!("{message}: {detail}");
+    let error = ErrorResponse::new(message, error_type);
+    (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+}
+
+/// The refusal for a request that renders to no prompt tokens: the one text
+/// every path (OpenAI, Anthropic, the cluster gateway) answers with.
+pub(crate) const EMPTY_PROMPT: &str = "the request rendered to an empty prompt";
+
+/// The refusal for a prompt that cannot be tokenized: the one text every
+/// path (OpenAI, Anthropic, the cluster gateway, `/v1/systemone`) answers
+/// with ([`crate::tokenizer::NOT_TOKENIZABLE`]).
+pub(crate) const PROMPT_NOT_TOKENIZABLE: &str = crate::tokenizer::NOT_TOKENIZABLE;
+
+/// A server fault whose detail was already logged where it happened; its
+/// message is the fixed client-facing one.
+#[derive(Debug)]
+struct LoggedFault(String);
+
+impl std::fmt::Display for LoggedFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LoggedFault {}
+
+/// `Some(message)` when a `prompt_len`-token prompt does not fit a
+/// `max_seq_len` context with room for at least one generated token (the
+/// engine's [`crate::engine::check_prompt_fits`] rule and message).
+pub(crate) fn prompt_overflow(prompt_len: usize, max_seq_len: usize) -> Option<String> {
+    crate::engine::check_prompt_fits(prompt_len, max_seq_len)
+        .err()
+        .map(|e| e.to_string())
+}
+
+/// The data of a mid-stream error event: the OpenAI error envelope, so a
+/// client can tell a failed generation from a normal `finish_reason`.
+fn stream_error_body(message: &str, error_type: &str) -> String {
+    serde_json::json!({
+        "error": {"message": message, "type": error_type, "code": null}
+    })
+    .to_string()
 }
 
 /// Build one `chat.completion.chunk` SSE event.
@@ -1305,57 +1807,6 @@ pub(crate) fn chunk_event(
     Event::default().data(data)
 }
 
-/// Decide how much of the not-yet-flushed buffer is safe to emit now given the
-/// active stop sequences.
-///
-/// Returns `(emit_end, full_stop)`:
-/// - if `full_stop` is `Some(idx)`, a stop sequence completed at byte `idx`;
-///   emit `buf[..idx]` and end generation.
-/// - otherwise emit `buf[..emit_end]` and retain `buf[emit_end..]`, which is the
-///   longest suffix that could still become the start of a stop sequence on the
-///   next token. `emit_end` is always a UTF-8 char boundary.
-///
-/// This buffering is what makes streaming stop-sequence handling correct: unlike
-/// the non-stream path (which can retro-actively truncate its accumulated
-/// string), an emitted delta cannot be recalled, so any suffix that might be a
-/// partial stop match must be held back until it is disambiguated.
-pub(crate) fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>) {
-    // Earliest full stop-sequence occurrence, if any.
-    let mut full: Option<usize> = None;
-    for p in stops {
-        if p.is_empty() {
-            continue;
-        }
-        if let Some(i) = buf.find(p) {
-            full = Some(full.map_or(i, |e| e.min(i)));
-        }
-    }
-    if let Some(i) = full {
-        return (i, Some(i));
-    }
-
-    // Longest suffix of `buf` that is a proper prefix of some stop pattern.
-    let mut hold = 0usize;
-    for p in stops {
-        if p.is_empty() {
-            continue;
-        }
-        // A full match was already excluded above, so only prefixes shorter
-        // than the whole pattern matter here.
-        let max_k = (p.len() - 1).min(buf.len());
-        let mut k = max_k;
-        while k > 0 {
-            let split = buf.len() - k;
-            if buf.is_char_boundary(split) && buf.as_bytes()[split..] == p.as_bytes()[..k] {
-                hold = hold.max(k);
-                break;
-            }
-            k -= 1;
-        }
-    }
-    (buf.len() - hold, None)
-}
-
 /// Real per-token streaming chat completion.
 ///
 /// Lifetime/threading: `Engine::generate_streaming` yields `GenerationStream<'_>`
@@ -1366,9 +1817,10 @@ pub(crate) fn stop_boundary(buf: &str, stops: &[&str]) -> (usize, Option<usize>)
 /// `mpsc` channel. The model/tokenizer/backend are cloned out of the
 /// `RwLock`s as `Arc`s (all `Send + Sync`), so no lock guard crosses into the
 /// blocking thread and a concurrent hot-swap cannot invalidate an in-flight
-/// generation. The owned semaphore permit + queue guard travel inside the SSE
-/// stream state and are released when the stream ends (or is dropped on client
-/// disconnect, which also unblocks the worker via a failed `blocking_send`).
+/// generation. The owned semaphore permit + queue guard move into the blocking
+/// worker and are released when the generation ends; a client that
+/// disconnects drops the stream, which the worker sees at its next step (the
+/// closed channel) and stops.
 // `Response` is axum's own type and is genuinely large, but it IS the error
 // here: these helpers return an already-rendered HTTP response for the
 // failure path. Boxing it to satisfy the lint would add an allocation on
@@ -1384,34 +1836,27 @@ async fn stream_chat_completion(
     let created = now_secs();
     let request_id = format!("chatcmpl-{}", created);
 
-    // Clone everything the worker needs out of the shared state up front so no
-    // lock guard has to cross into the blocking thread.
-    let prompt = {
-        let chat_template = state.chat_template.read().await;
-        render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref())
-    };
-    let stops: Vec<String> = {
-        let chat_template = state.chat_template.read().await;
-        let mut v: Vec<String> = chat_template
-            .stop_patterns()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        if let Some(user) = request.stop.as_ref() {
-            v.extend(user.iter().cloned());
-        }
-        v
-    };
-
-    let model = state.model.read().await.clone();
-    let tokenizer = state.tokenizer.read().await.clone();
-    let backend = state.backend.read().await.clone();
-    let model_name = state.model_name.read().await.clone();
-    let eog_ids = state.eog_ids.read().await.clone();
-    let (vocab_size, max_seq_len) = {
-        let config = state.config.read().await;
-        (config.vocab_size, config.max_seq_len)
-    };
+    // One consistent snapshot of the loaded model (never the new model with
+    // the old tokenizer across a hot-swap); no lock guard crosses into the
+    // blocking thread.
+    let ServingSnapshot {
+        model,
+        tokenizer,
+        config,
+        model_name,
+        chat_template,
+        backend,
+        eog_ids,
+        ..
+    } = snapshot(&state).await;
+    let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
+    let stops: Vec<String> = chat_template
+        .stop_patterns()
+        .iter()
+        .map(|s| s.to_string())
+        .chain(request.stop.iter().flatten().cloned())
+        .collect();
+    let (vocab_size, max_seq_len) = (config.vocab_size, config.max_seq_len);
 
     let sampler_config = SamplerConfig {
         temperature: request.temperature,
@@ -1430,147 +1875,171 @@ async fn stream_chat_completion(
         .map(|o| o.include_usage)
         .unwrap_or(false);
 
-    // Bounded channel applies backpressure: the worker's `blocking_send` parks
-    // when the client is slow, so generation cannot outrun consumption.
-    let (tx, rx) = mpsc::channel::<StreamMsg>(32);
+    // Tokenize and check the prompt before the response is committed, so an
+    // invalid prompt is a 400 here exactly as on the non-streaming path,
+    // not a 200 followed by an error event.
+    // The encode is CPU work proportional to the prompt (up to the whole
+    // context), so it runs off the async runtime's worker threads.
+    let encoded = tokio::task::spawn_blocking({
+        let tokenizer = tokenizer.clone();
+        move || tokenizer.encode(&prompt, tokenizer.default_add_bos())
+    })
+    .await;
+    let prompt_tokens = match encoded {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => {
+            tracing::debug!("prompt tokenization failed: {e}");
+            let error = ErrorResponse::new(PROMPT_NOT_TOKENIZABLE, "invalid_request_error");
+            return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+        }
+        Err(e) => {
+            tracing::error!("tokenization task failed: {e}");
+            let error = ErrorResponse::new("tokenization failed", "server_error");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
+        }
+    };
+    if prompt_tokens.is_empty() {
+        let error = ErrorResponse::new(EMPTY_PROMPT, "invalid_request_error");
+        return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+    }
+    if let Some(msg) = prompt_overflow(prompt_tokens.len(), max_seq_len) {
+        let error = ErrorResponse::new(msg, "invalid_request_error");
+        return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+    }
+    // Never decode past the context: the reply ends with "length" there.
+    let max_tokens = max_tokens.min(max_seq_len - prompt_tokens.len());
 
-    tokio::task::spawn_blocking(move || {
-        // The guard releases the shards' sequence on EVERY exit from this
-        // worker: a finished answer, a stop sequence, a failed forward, or a
-        // client that hung up (which makes `emit` return false and the worker
-        // return early).
-        let mut ctx = SequenceGuard::new(model.clone(), backend);
-        let mut sampler = Sampler::new(sampler_config, vocab_size);
-
-        // Optional JSON grammar for tool calling (mirrors `generate_response`).
-        let mut grammar: Option<GrammarSampler> = if has_tools {
-            Some(json_grammar_sampler(&tokenizer, vocab_size))
-        } else {
-            None
-        };
-
-        let prompt_tokens = tokenizer.encode(&prompt, true).unwrap_or_default();
-        let prompt_len = prompt_tokens.len();
-        let mut all_tokens = prompt_tokens.clone();
-
-        // Prefill every prompt token except the last so the KV cache advances.
-        if prompt_tokens.len() > 1 {
-            let prefill_len = (prompt_tokens.len() - 1).min(max_seq_len);
-            if prefill_len > 0
-                && model
-                    .forward(&prompt_tokens[..prefill_len], &mut ctx)
-                    .is_err()
-            {
-                let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
-                    finish_reason: "stop".to_string(),
-                    tool_calls: None,
-                    prompt_tokens: prompt_len,
-                    completion_tokens: 0,
-                }));
-                return;
+    // Optional JSON grammar for tool calling (mirrors `generate_response`),
+    // over the state's cached grammar vocabulary.
+    let grammar: Option<GrammarSampler> = if has_tools {
+        match cached_json_grammar_sampler(&tokenizer, vocab_size, &eog_ids).await {
+            Ok(g) => Some(g),
+            Err(e) => {
+                // The panic text stays in the log; the client gets a fixed message.
+                tracing::error!("grammar setup task failed: {e}");
+                let error = ErrorResponse::new("grammar setup failed", "server_error");
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response());
             }
         }
+    } else {
+        None
+    };
 
-        let stop_refs: Vec<&str> = stops.iter().map(|s| s.as_str()).collect();
-        let bos = tokenizer.special_tokens.bos_token_id;
+    // Bounded channel applies backpressure: the worker's send waits when the
+    // client is slow, so generation cannot outrun consumption, and gives up
+    // (freeing the slot) on a client that stops reading entirely.
+    let (tx, rx) = mpsc::channel::<StreamMsg>(32);
+    // Set when the worker gives up on a send (a stalled or gone client), so
+    // the stream reports a stream that ends early as abandoned, not a crash.
+    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_abandoned = Arc::clone(&abandoned);
+    let dec_prompt_len = prompt_tokens.len();
 
-        let mut pending_bytes: Vec<u8> = Vec::new();
-        // Text generated but not yet flushed: it may be the start of a stop seq.
-        let mut leftover = String::new();
+    tokio::task::spawn_blocking(move || {
+        // The inference slot lives here, with the work: it is released when
+        // the generation ends, not when the SSE stream (the client) does.
+        let _slot = (permit, guard);
+        // Tool-call turns are not cut by stop sequences: their JSON is parsed
+        // whole after generation.
+        let stops: Vec<String> = if has_tools { Vec::new() } else { stops };
+        // The shared decode step (forward, in-place grammar mask, sample, end
+        // ids, render, grammar record); the sequence guard inside releases
+        // the shards' sequence on every exit.
+        let mut dec = ServerDecoder::new(
+            model,
+            backend,
+            &tokenizer,
+            prompt_tokens,
+            Sampler::new(sampler_config, vocab_size),
+            grammar,
+            &stops,
+            &eog_ids,
+        );
+        let prompt_len = dec_prompt_len;
+        let gone = || tx.is_closed();
+        // One text buffer for the whole reply (cleared each step).
+        let mut out = String::new();
+
         // Full generated text, used to resolve tool calls post-generation.
         let mut full_text = String::new();
-        let mut completion_tokens = 0usize;
         let mut finish_reason = "length";
-        let mut first_emit = true;
+        // Set when generation fails mid-stream: the client gets the text
+        // produced so far, then an error event instead of a normal finish.
+        let mut failure: Option<(String, bool)> = None;
 
+        // Every message goes out through this: false (and the abandoned flag
+        // set for the stream) when the client is gone or stopped reading.
+        let send = |msg: StreamMsg| send_or_abandon(&tx, msg, &worker_abandoned);
         // Send a content delta, returning false if the client has gone away.
-        let mut emit = |tx: &mpsc::Sender<StreamMsg>, text: String| -> bool {
-            let out = if first_emit {
-                first_emit = false;
-                text.trim_start().to_string()
-            } else {
-                text
-            };
+        // Trimmed as the non-streaming reply is (`trim()`): leading
+        // whitespace dropped, trailing whitespace held until more text
+        // follows (and never sent at the end).
+        let mut trim = crate::engine::ReplyTrim::default();
+        let mut emit = |text: &str| -> bool {
+            let out = trim.push(text);
             if out.is_empty() {
                 return true;
             }
-            tx.blocking_send(StreamMsg::Delta(out)).is_ok()
+            send(StreamMsg::Delta(out))
         };
 
         for _ in 0..max_tokens {
-            let last = *all_tokens.last().unwrap_or(&bos);
-            let logits = match model.forward(&[last], &mut ctx) {
-                Ok(l) => l,
-                Err(e) => {
-                    tracing::error!("streaming forward pass failed: {}", e);
+            // A client that went away (the SSE stream dropped its receiver)
+            // ends the step: checked every step inside `step`, since a tools
+            // turn sends nothing until the end and would otherwise decode to
+            // max_tokens unobserved.
+            out.clear();
+            let end = dec.step(&mut out, &gone);
+            // Tool-call turns accumulate silently; the JSON is parsed and
+            // surfaced as `tool_calls` in the final chunk (below) rather than
+            // streamed as content deltas.
+            if has_tools {
+                full_text.push_str(&out);
+            } else if !out.is_empty() && !emit(&out) {
+                return; // client disconnected
+            }
+            match end {
+                None => {}
+                Some(StepEnd::Stop) => {
                     finish_reason = "stop";
                     break;
                 }
-            };
-
-            // Sample, applying the grammar mask when tool calling is active.
-            let next_token = if let Some(ref gs) = grammar {
-                match logits.as_f32() {
-                    Ok(ld) => {
-                        let mut logit_data = ld.to_vec();
-                        gs.apply_mask(&mut logit_data);
-                        match crate::tensor::Tensor::from_f32(&logit_data, logits.shape().to_vec())
-                        {
-                            Ok(masked) => sampler.sample(&masked, &all_tokens),
-                            Err(_) => sampler.sample(&logits, &all_tokens),
-                        }
-                    }
-                    Err(_) => sampler.sample(&logits, &all_tokens),
+                // The client went away: nobody reads the stream.
+                Some(StepEnd::Cancelled) => return,
+                Some(StepEnd::Fail { message, client }) => {
+                    failure = Some((message, client));
+                    break;
                 }
-            } else {
-                sampler.sample(&logits, &all_tokens)
-            };
-
-            if eog_ids.contains(&next_token) {
-                finish_reason = "stop";
-                break;
-            }
-
-            let piece = tokenizer
-                .decode_token_streaming(next_token, &mut pending_bytes)
-                .unwrap_or_default();
-
-            all_tokens.push(next_token);
-            completion_tokens += 1;
-
-            if !piece.is_empty() {
-                if let Some(ref mut gs) = grammar {
-                    gs.record_token(&piece);
-                }
-                full_text.push_str(&piece);
-
-                // Tool-call turns accumulate silently; the JSON is parsed and
-                // surfaced as `tool_calls` in the final chunk (below) rather
-                // than streamed as content deltas.
-                if !has_tools {
-                    let mut buf = std::mem::take(&mut leftover);
-                    buf.push_str(&piece);
-                    let (emit_end, full_stop) = stop_boundary(&buf, &stop_refs);
-                    if emit_end > 0 && !emit(&tx, buf[..emit_end].to_string()) {
-                        return; // client disconnected
-                    }
-                    if full_stop.is_some() {
-                        finish_reason = "stop";
-                        leftover.clear();
-                        break;
-                    }
-                    leftover = buf[emit_end..].to_string();
-                }
-            }
-
-            if grammar.as_ref().is_some_and(|gs| gs.is_complete()) {
-                finish_reason = "stop";
-                break;
             }
         }
+        let completion_tokens = dec.completion_tokens;
 
-        // Flush any held-back tail that never became a stop sequence.
-        if !has_tools && !leftover.is_empty() && !emit(&tx, leftover.clone()) {
+        // Held-back text and a character the generation ended inside (as
+        // U+FFFD) — at max_tokens, an end id, grammar completion or before an
+        // error event alike (it is real output); nothing after a stop
+        // sequence or an undecodable token (the renderer was aborted).
+        if let Some(rest) = dec.finish() {
+            if has_tools {
+                full_text.push_str(&rest);
+            } else if !emit(&rest) {
+                return;
+            }
+        }
+        if let Some(message) = failure {
+            // The text produced so far is real output: a tools turn, which
+            // streamed nothing yet, sends it as content (as its no-tool-call
+            // finish does) before the error. A tool-call body is incomplete
+            // by definition, so it is not resolved.
+            if has_tools {
+                let content = full_text.trim();
+                if !content.is_empty() && !emit(content) {
+                    return;
+                }
+            }
+            send(StreamMsg::Error {
+                message: message.0,
+                client: message.1,
+            });
             return;
         }
 
@@ -1582,7 +2051,7 @@ async fn stream_chat_completion(
                     // No tool call was produced: emit the accumulated text as a
                     // single content delta so the client still sees the reply.
                     let content = full_text.trim().to_string();
-                    if !content.is_empty() && !emit(&tx, content) {
+                    if !content.is_empty() && !emit(&content) {
                         return;
                     }
                     (None, finish_reason.to_string())
@@ -1592,7 +2061,7 @@ async fn stream_chat_completion(
             (None, finish_reason.to_string())
         };
 
-        let _ = tx.blocking_send(StreamMsg::Final(StreamFinal {
+        send(StreamMsg::Final(StreamFinal {
             finish_reason: final_reason,
             tool_calls,
             prompt_tokens: prompt_len,
@@ -1606,10 +2075,80 @@ async fn stream_chat_completion(
         created,
         include_usage,
         rx,
-        permit,
-        guard,
+        abandoned,
     );
     Ok(Sse::new(stream).into_response())
+}
+
+/// A client that keeps its connection open but stops reading fills a
+/// streaming worker's channel and would park the worker's blocking thread --
+/// holding an inference slot -- for as long as the socket lives. A send that
+/// stalls this long abandons the generation.
+pub(crate) const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A streaming worker's send: waits for channel room (waking as soon as the
+/// consumer drains it, no polling) for at most [`SEND_STALL_TIMEOUT`].
+/// Returns false when the receiver is gone or has stopped consuming, which is
+/// the worker's cue to stop.
+///
+/// Called from the blocking pool (every streaming worker runs under
+/// `spawn_blocking`), where blocking on the runtime handle is allowed; with
+/// no runtime at all it falls back to an unbounded `blocking_send`.
+pub(crate) fn send_bounded<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(send_with_stall_timeout(tx, msg)),
+        Err(_) => tx.blocking_send(msg).is_ok(),
+    }
+}
+
+/// The one stall policy for every stream send, async (the cluster
+/// gateway awaits it; [`send_bounded`] blocks on it): wait for channel room
+/// for at most [`SEND_STALL_TIMEOUT`]. False when the receiver is gone or
+/// has stopped consuming.
+pub(crate) async fn send_with_stall_timeout<T>(tx: &mpsc::Sender<T>, msg: T) -> bool {
+    match tokio::time::timeout(SEND_STALL_TIMEOUT, tx.send(msg)).await {
+        Ok(sent) => sent.is_ok(),
+        Err(_) => {
+            tracing::warn!("client stopped reading; abandoning generation");
+            false
+        }
+    }
+}
+
+/// What a stream tells its client when the worker gave up on it (see
+/// [`send_or_abandon`]): one text for every streaming surface.
+pub(crate) const ABANDONED_STREAM: &str =
+    "generation was abandoned because the client stopped reading";
+
+/// [`send_bounded`], recording a failed send in `abandoned`: the stream that
+/// later finds the channel closed without a final message then reports the
+/// abandonment ([`ABANDONED_STREAM`]) rather than a worker failure.
+pub(crate) fn send_or_abandon<T>(
+    tx: &mpsc::Sender<T>,
+    msg: T,
+    abandoned: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let sent = send_bounded(tx, msg);
+    if !sent {
+        abandoned.store(true, Ordering::Release);
+    }
+    sent
+}
+
+/// A 400 for sampling parameters the sampler cannot use, checked before
+/// admission by the one shared rule set ([`crate::sampling::validate_sampling`]),
+/// which the cluster gateway and worker apply to a routed request too.
+fn invalid_sampling(
+    temperature: f32,
+    top_p: f32,
+    frequency_penalty: f32,
+    presence_penalty: f32,
+) -> Option<Response> {
+    let message =
+        crate::sampling::validate_sampling(temperature, top_p, frequency_penalty, presence_penalty)
+            .err()?;
+    let error = ErrorResponse::new(message, "invalid_request_error");
+    Some((StatusCode::BAD_REQUEST, Json(error)).into_response())
 }
 
 /// SSE emission phases.
@@ -1620,49 +2159,46 @@ enum SseStage {
     Body,
     /// Emit the closing `[DONE]` sentinel.
     Sentinel,
-    /// Stream exhausted; yield `None` (dropping the permit + queue guard).
+    /// Stream exhausted; yield `None` (the worker, not the stream, holds the inference slot).
     Ended,
 }
 
-/// State threaded through the SSE `unfold`. Owns the semaphore permit and queue
-/// guard so the inference slot is held for exactly the lifetime of the stream.
+/// State threaded through the SSE `unfold`. It holds no inference slot: the
+/// generation worker owns it, for exactly as long as the work runs.
 struct SseState {
     stage: SseStage,
     rx: mpsc::Receiver<StreamMsg>,
+    /// Set by the worker when it gave up on a send (see `send_bounded`).
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
     id: String,
     model: String,
     created: u64,
     include_usage: bool,
     // Any terminal usage chunk queued after the finish chunk.
     pending_usage: Option<Event>,
-    _permit: OwnedSemaphorePermit,
-    _guard: OwnedQueueGuard,
 }
 
 /// Build the OpenAI-compatible SSE stream: a leading role chunk, per-token
 /// content deltas, a terminal finish chunk (with `tool_calls`/usage), an
 /// optional usage-only chunk when `stream_options.include_usage` is set, and
 /// the closing `[DONE]` sentinel.
-#[allow(clippy::too_many_arguments)]
 fn build_sse_stream(
     id: String,
     model: String,
     created: u64,
     include_usage: bool,
     rx: mpsc::Receiver<StreamMsg>,
-    permit: OwnedSemaphorePermit,
-    guard: OwnedQueueGuard,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     let init = SseState {
         stage: SseStage::Role,
         rx,
+        abandoned,
         id,
         model,
         created,
         include_usage,
         pending_usage: None,
-        _permit: permit,
-        _guard: guard,
     };
 
     stream::unfold(init, |mut st| async move {
@@ -1705,6 +2241,16 @@ fn build_sse_stream(
                             None,
                         );
                         Some((Ok(ev), st))
+                    }
+                    Some(StreamMsg::Error { message, client }) => {
+                        st.stage = SseStage::Sentinel;
+                        let error_type = if client {
+                            "invalid_request_error"
+                        } else {
+                            "server_error"
+                        };
+                        let body = stream_error_body(&message, error_type);
+                        Some((Ok(Event::default().data(body)), st))
                     }
                     Some(StreamMsg::Final(f)) => {
                         let usage = Usage {
@@ -1752,11 +2298,20 @@ fn build_sse_stream(
                         Some((Ok(ev), st))
                     }
                     None => {
-                        // Worker dropped the sender without a Final message
-                        // (e.g. an early return / client disconnect). Emit the
-                        // sentinel and end.
-                        st.stage = SseStage::Ended;
-                        Some((Ok(Event::default().data("[DONE]")), st))
+                        // Worker dropped the sender without a Final message:
+                        // either it gave up on a send (a client that stopped
+                        // reading past the stall timeout -- already logged)
+                        // or it failed (a panic). Either way the reply is cut
+                        // off, so say so rather than make it look complete.
+                        st.stage = SseStage::Sentinel;
+                        let message = if st.abandoned.load(std::sync::atomic::Ordering::Acquire) {
+                            ABANDONED_STREAM
+                        } else {
+                            tracing::error!("streaming generation worker ended without finishing");
+                            "generation ended unexpectedly"
+                        };
+                        let body = stream_error_body(message, "server_error");
+                        Some((Ok(Event::default().data(body)), st))
                     }
                 }
             }
@@ -1775,16 +2330,375 @@ fn build_sse_stream(
 
 #[cfg(feature = "rag")]
 pub struct RagState {
-    pub knowledge_bases: tokio::sync::RwLock<HashMap<String, crate::rag::KnowledgeBaseConfig>>,
-    pub rag_config: crate::rag::RagConfig,
+    /// The declared knowledge bases, in declared order. Fixed at startup
+    /// (declared ahead of time; a change is a config edit and a restart),
+    /// so the map needs no lock.
+    entries: indexmap::IndexMap<String, KbEntry>,
+    /// The connection settings the one shared store is opened with.
+    base: crate::rag::RagConfig,
+    /// The one connection pool every knowledge base's store shares, opened
+    /// on first use (a database down at startup is retried by the next
+    /// request) and kept: no request pays for a new pool or connection.
+    store: tokio::sync::OnceCell<crate::rag::RagStore>,
+    /// Caps the index builds running at once, server-wide.
+    index_builds: Arc<tokio::sync::Semaphore>,
+    /// When opening the shared pool last failed: requests within
+    /// [`CONNECT_BACKOFF`] of it fail at once instead of each waiting out
+    /// its own connect timeout in turn behind the pool's init.
+    connect_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The one loaded embedding model every knowledge base embeds with.
+    embedder: Arc<dyn crate::rag::TextEmbedder>,
+    /// Caps the embedding jobs (query or ingest batches) running at once,
+    /// server-wide: more wait, so a burst of RAG requests cannot take every
+    /// core from chat inference.
+    embed_permits: Arc<tokio::sync::Semaphore>,
+}
+
+/// How many embedding jobs run at once, server-wide (see
+/// `RagState::embed_permits`): the one value the embedder's context pool is
+/// sized from too.
+#[cfg(feature = "rag")]
+use crate::rag::MAX_EMBEDDING_JOBS;
+
+/// How long a failed open of the shared pool answers requests at once.
+#[cfg(feature = "rag")]
+const CONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(5);
+/// How often every opened knowledge base's indexes are checked again, so a
+/// threshold crossed by another replica's (or the CLI's) ingest, or a
+/// build that failed, is acted on here too.
+#[cfg(feature = "rag")]
+pub const INDEX_RECHECK: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Index builds that may run at once, server-wide (each on a connection of
+/// its own): enough to make progress, few enough not to load the database.
+#[cfg(feature = "rag")]
+const MAX_INDEX_BUILDS: usize = 2;
+/// How often, and how long apart, a build waits on a table another session
+/// is building before leaving it to that session (about ten minutes).
+#[cfg(feature = "rag")]
+const BUSY_RETRIES: u32 = 20;
+#[cfg(feature = "rag")]
+const BUSY_RETRY_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// One declared knowledge base: its config; its store on its own table,
+/// built once from the shared pool with the table checked (a `OnceCell`:
+/// concurrent first requests and the startup task wait for the one check,
+/// and every later request takes the uncontended fast path); and whether
+/// an index build is running for it (one at a time, in the background).
+#[cfg(feature = "rag")]
+struct KbEntry {
+    config: Arc<crate::rag::KnowledgeBaseConfig>,
+    store: tokio::sync::OnceCell<crate::rag::RagStore>,
+    indexing: Arc<std::sync::atomic::AtomicBool>,
+    /// Asks the running index build to look once more.
+    rerun: Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(feature = "rag")]
 impl RagState {
-    pub fn new(rag_config: crate::rag::RagConfig) -> Self {
-        Self {
-            knowledge_bases: tokio::sync::RwLock::new(HashMap::new()),
-            rag_config,
+    /// The knowledge bases `rag_config` declares (or the single
+    /// [`crate::rag::DEFAULT_KNOWLEDGE_BASE`]), each registered under its id
+    /// with its own table (`RagConfig::for_knowledge_base`): documents
+    /// ingested into one are never seen by another. Every route resolves an
+    /// id through [`Self::open`]; an undeclared id is a 404, never a
+    /// fallback onto some shared table.
+    ///
+    /// Refused unless every id (the implicit `default` included) can name
+    /// its own table, checked on the final settings -- after any
+    /// environment override of the base table name -- so no two knowledge
+    /// bases can ever resolve to one Postgres relation -- and unless
+    /// `embedder`'s vectors are the tables' `embeddings.dimension` long.
+    pub fn new(
+        rag_config: crate::rag::RagConfig,
+        embedder: Arc<dyn crate::rag::TextEmbedder>,
+    ) -> Result<Self, crate::rag::RagError> {
+        rag_config.validate_knowledge_bases()?;
+        crate::rag::check_dimension(embedder.as_ref(), &rag_config)?;
+        let entries = rag_config
+            .knowledge_base_ids()
+            .into_iter()
+            .map(|id| {
+                let storage = rag_config.for_knowledge_base(&id);
+                let config = Arc::new(crate::rag::KnowledgeBaseConfig {
+                    name: id.clone(),
+                    retrieval: crate::rag::RetrievalConfig::for_store(&storage),
+                    storage,
+                    ..Default::default()
+                });
+                let entry = KbEntry {
+                    config,
+                    store: tokio::sync::OnceCell::new(),
+                    indexing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    rerun: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                };
+                (id, entry)
+            })
+            .collect();
+        Ok(Self {
+            entries,
+            base: rag_config,
+            store: tokio::sync::OnceCell::new(),
+            index_builds: Arc::new(tokio::sync::Semaphore::new(MAX_INDEX_BUILDS)),
+            connect_failed_at: std::sync::Mutex::new(None),
+            embedder,
+            embed_permits: Arc::new(tokio::sync::Semaphore::new(MAX_EMBEDDING_JOBS)),
+        })
+    }
+
+    /// A knowledge base over an opened store (see [`Self::open`]), with the
+    /// shared embedder attached.
+    fn knowledge_base(
+        &self,
+        config: Arc<crate::rag::KnowledgeBaseConfig>,
+        store: crate::rag::RagStore,
+    ) -> crate::rag::KnowledgeBase {
+        crate::rag::KnowledgeBase::with_store(config, store)
+            .with_embedder(Arc::clone(&self.embedder))
+            .with_embedding_limit(Arc::clone(&self.embed_permits))
+    }
+
+    /// The declared knowledge bases, in declared order.
+    pub fn knowledge_bases(
+        &self,
+    ) -> impl Iterator<Item = (&String, &crate::rag::KnowledgeBaseConfig)> {
+        self.entries.iter().map(|(id, entry)| (id, &*entry.config))
+    }
+
+    /// Whether `kb_id` is declared.
+    pub fn is_declared(&self, kb_id: &str) -> bool {
+        self.entries.contains_key(kb_id)
+    }
+
+    /// A retrieval request's settings for knowledge base `kb_id`, checked
+    /// before any work -- no store, no embedding: the knowledge base's own
+    /// search settings with the request's overrides (`vs_config`), refused
+    /// as a 404 (undeclared id) or 400 (bad overrides or filter, an empty
+    /// query, too many results, hybrid on a semantic store).
+    // `Response` is axum's own (large) type and IS the error: the rendered
+    // 404/400 the handler returns as is; boxing it would only add an
+    // allocation on every refused request and an unbox at every caller.
+    #[allow(clippy::result_large_err)]
+    fn retrieval_request(
+        &self,
+        kb_id: &str,
+        query: &str,
+        vs_config: Option<&VectorSearchConfiguration>,
+    ) -> Result<crate::rag::CheckedRetrieval, Response> {
+        let entry = self
+            .entries
+            .get(kb_id)
+            .ok_or_else(|| Self::not_found(kb_id))?;
+        let storage = &entry.config.storage;
+        let mut retrieval_config = crate::rag::RetrievalConfig::for_store(storage);
+        if let Some(vs_config) = vs_config {
+            apply_vector_search(&mut retrieval_config, vs_config)?;
+        }
+        crate::rag::validate_retrieval(storage, query, retrieval_config)
+            .map_err(|e| rag_error_response(e, "retrieval failed", "retrieval_error"))
+    }
+
+    /// The 404 for an undeclared knowledge base.
+    fn not_found(kb_id: &str) -> Response {
+        let error = ErrorResponse::new(format!("knowledge base '{kb_id}' not found"), "not_found");
+        (StatusCode::NOT_FOUND, Json(error)).into_response()
+    }
+
+    /// The shared store, connected on first use.
+    async fn shared_store(&self) -> crate::rag::RagResult<crate::rag::RagStore> {
+        self.store
+            .get_or_try_init(|| async {
+                let recent = self
+                    .connect_failed_at
+                    .lock()
+                    .ok()
+                    .and_then(|at| *at)
+                    .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
+                if recent {
+                    return Err(crate::rag::RagError::ConnectionFailed(
+                        "the RAG database was unreachable moments ago; retrying shortly".into(),
+                    ));
+                }
+                let opened = crate::rag::RagStore::connect(self.base.clone()).await;
+                if opened.is_err()
+                    && let Ok(mut at) = self.connect_failed_at.lock()
+                {
+                    *at = Some(std::time::Instant::now());
+                }
+                opened
+            })
+            .await
+            .cloned()
+    }
+
+    /// Knowledge base `kb_id`'s config and its store (a cheap clone of one
+    /// built once over the shared pool), its table checked -- created if
+    /// missing, once per process -- so an empty declared knowledge base
+    /// answers empty rather than failing; or the response to answer: 404
+    /// for an undeclared id, 500 when the database cannot be reached.
+    // `Response` is axum's own (large) type and IS the error here: the
+    // rendered answer each handler returns as is; boxing it would only add
+    // an allocation on the error path and an unbox at every caller.
+    #[allow(clippy::result_large_err)]
+    async fn open(
+        &self,
+        kb_id: &str,
+    ) -> Result<(Arc<crate::rag::KnowledgeBaseConfig>, crate::rag::RagStore), Response> {
+        let entry = self
+            .entries
+            .get(kb_id)
+            .ok_or_else(|| Self::not_found(kb_id))?;
+        let fault = |e: &crate::rag::RagError| {
+            fault_response(
+                "failed to open the knowledge base",
+                "knowledge_base_error",
+                e,
+            )
+        };
+        let store = self.entry_store(entry).await.map_err(|e| fault(&e))?;
+        Ok((Arc::clone(&entry.config), store))
+    }
+
+    /// `entry`'s store (built once from the shared pool), its table checked
+    /// once in this process. A failed check leaves the cell empty, so the
+    /// next request retries it.
+    async fn entry_store(&self, entry: &KbEntry) -> crate::rag::RagResult<crate::rag::RagStore> {
+        let mut opened_now = false;
+        let store = entry
+            .store
+            .get_or_try_init(|| async {
+                let store = self
+                    .shared_store()
+                    .await?
+                    .for_table_config(entry.config.storage.clone());
+                store.ensure_table().await?;
+                opened_now = true;
+                Ok::<_, crate::rag::RagError>(store)
+            })
+            .await?
+            .clone();
+        // Its indexes, in the background, once the table is first opened
+        // (a table just created has none; one left half-built is repaired).
+        if opened_now {
+            self.after_ingest(&entry.config.name, &store);
+        }
+        Ok(store)
+    }
+
+    /// After an ingest that wrote rows, at startup, and once a table is
+    /// first opened: build any index missing on a table the server created
+    /// (an IVFFlat one once it has rows enough, or one whose build failed
+    /// before) -- decided from the database, so it holds across restarts
+    /// and replicas; an operator's own table is untouched. Always in the
+    /// background (no request waits on a build; the build is concurrent and
+    /// on a connection of its own, so inserts and the pool carry on), at
+    /// most [`MAX_INDEX_BUILDS`] at once server-wide, one at a time per
+    /// knowledge base: a call while one runs asks it to look once more, and
+    /// a table another session is building is retried after a pause.
+    fn after_ingest(&self, kb_id: &str, store: &crate::rag::RagStore) {
+        use std::sync::atomic::Ordering;
+        let Some(entry) = self.entries.get(kb_id) else {
+            return;
+        };
+        entry.rerun.store(true, Ordering::Release);
+        if entry.indexing.swap(true, Ordering::AcqRel) {
+            return; // the running build will look again
+        }
+        /// Clears the busy flag however the task ends (a panic included),
+        /// so a knowledge base never stops building indexes for good.
+        struct Busy(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Busy {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let indexing = Arc::clone(&entry.indexing);
+        let rerun = Arc::clone(&entry.rerun);
+        let builds = Arc::clone(&self.index_builds);
+        let store = store.clone();
+        let kb_id = kb_id.to_string();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let _busy = Busy(Arc::clone(&indexing));
+                    while rerun.swap(false, Ordering::AcqRel) {
+                        let mut busy_tries = 0;
+                        loop {
+                            // A permit per attempt, never held across the
+                            // pause below: a table another session builds
+                            // must not keep other knowledge bases waiting.
+                            let Ok(permit) = builds.acquire().await else {
+                                return; // shutting down
+                            };
+                            let outcome = store.ensure_indexes().await;
+                            drop(permit);
+                            match outcome {
+                                // Another session builds it now: look again
+                                // once it may have finished (bounded).
+                                Ok(crate::rag::IndexState::Busy) if busy_tries < BUSY_RETRIES => {
+                                    busy_tries += 1;
+                                    tokio::time::sleep(BUSY_RETRY_PAUSE).await;
+                                }
+                                Ok(_) => break,
+                                Err(e) => {
+                                    tracing::warn!(
+                                        knowledge_base = %kb_id,
+                                        "building the knowledge base's indexes failed \
+                                         (retried after the next ingest): {e}"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                // The flag is clear: a request that arrived between the last
+                // look and here (it saw the flag still set and left the work
+                // to this task) is picked up rather than lost.
+                if !rerun.load(Ordering::Acquire) || indexing.swap(true, Ordering::AcqRel) {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Every [`INDEX_RECHECK`], look again at each opened knowledge base's
+    /// indexes (cheap when nothing is missing: catalog lookups on a pooled
+    /// connection), so a replica that never ingests still builds an index
+    /// once another replica or the CLI has filled the table.
+    pub async fn watch_indexes(self: Arc<Self>) {
+        let mut tick = tokio::time::interval(INDEX_RECHECK);
+        tick.tick().await; // the first tick is immediate; startup covers it
+        loop {
+            tick.tick().await;
+            for (id, entry) in &self.entries {
+                if let Some(store) = entry.store.get() {
+                    self.after_ingest(id, store);
+                }
+            }
+        }
+    }
+
+    /// Check every declared knowledge base's table at startup (in the
+    /// background). A database that cannot be reached is logged, not
+    /// fatal: each request retries, and a table still missing is created by
+    /// the first request that opens its knowledge base.
+    pub async fn ensure_tables(&self) {
+        for (id, entry) in &self.entries {
+            match self.entry_store(entry).await {
+                // Opening it also starts its index check (a build that
+                // crashed mid-way, or a threshold crossed before a restart,
+                // is repaired at startup).
+                Ok(_) => {
+                    tracing::info!(
+                        knowledge_base = %id,
+                        table = entry.config.storage.table_name(),
+                        "RAG knowledge base ready"
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(knowledge_base = %id, "RAG knowledge base not ready yet: {e}");
+                }
+            }
         }
     }
 }
@@ -1794,64 +2708,25 @@ pub async fn retrieve(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<RetrieveRequest>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+    // The store's own search settings (its max_results, min_similarity and
+    // search type) with the request's overrides, all checked before the
+    // store is opened.
+    let vs_config = request
+        .retrieval_configuration
+        .as_ref()
+        .and_then(|config| config.vector_search_configuration.as_ref());
+    let checked =
+        match rag_state.retrieval_request(&request.knowledge_base_id, &request.query, vs_config) {
+            Ok(config) => config,
+            Err(refusal) => return refusal,
+        };
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&request.knowledge_base_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: request.knowledge_base_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    let kb = match rag_state.open(&request.knowledge_base_id).await {
+        Ok((config, store)) => rag_state.knowledge_base(config, store),
+        Err(response) => return response,
     };
 
-    let kb = match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => kb,
-        Err(e) => {
-            let error = ErrorResponse::new(
-                format!("Failed to connect to knowledge base: {}", e),
-                "knowledge_base_error",
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
-    };
-
-    let mut retrieval_config = RetrievalConfig::default();
-
-    if let Some(ref config) = request.retrieval_configuration
-        && let Some(ref vs_config) = config.vector_search_configuration
-    {
-        retrieval_config.max_results = vs_config.number_of_results;
-
-        // Map overrideSearchType onto the retrieval config's search strategy.
-        // The engine supports semantic/vector and hybrid; anything else
-        // (including keyword-only, which has no backing variant) is rejected.
-        if let Some(ref st) = vs_config.override_search_type {
-            match st.to_ascii_lowercase().as_str() {
-                "semantic" | "vector" => {
-                    retrieval_config.search_type = crate::rag::SearchType::Semantic;
-                }
-                "hybrid" => {
-                    retrieval_config.search_type = crate::rag::SearchType::Hybrid;
-                }
-                other => {
-                    let error = ErrorResponse::new(
-                        format!("Unsupported overrideSearchType: {}", other),
-                        "invalid_request_error",
-                    );
-                    return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-                }
-            }
-        }
-
-        if let Some(ref filter) = vs_config.filter {
-            retrieval_config.filter = convert_filter(filter);
-        }
-    }
-
-    match kb.retrieve(&request.query, Some(retrieval_config)).await {
+    match kb.retrieve_checked(&request.query, checked).await {
         Ok(response) => {
             let results: Vec<RetrievalResult> = response
                 .chunks
@@ -1878,10 +2753,7 @@ pub async fn retrieve(
             })
             .into_response()
         }
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Retrieval failed: {}", e), "retrieval_error");
-            (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-        }
+        Err(e) => rag_error_response(e, "retrieval failed", "retrieval_error"),
     }
 }
 
@@ -1890,45 +2762,45 @@ pub async fn retrieve_and_generate(
     State((app_state, rag_state)): State<(Arc<AppState>, Arc<RagState>)>,
     Json(request): Json<RetrieveAndGenerateRequest>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+    // The sampling values come from the request alone: checked first, so a
+    // request refused for them never connects to the store or retrieves.
+    // The request's text inference settings, or the one set of defaults
+    // when any level of the configuration is absent.
+    let (temperature, top_p, max_tokens) = request
+        .retrieve_and_generate_configuration
+        .knowledge_base_configuration
+        .generation_configuration
+        .as_ref()
+        .and_then(|g| g.inference_config.as_ref())
+        .and_then(|i| i.text_inference_config.as_ref())
+        .map_or((0.7, 0.9, 256), |t| (t.temperature, t.top_p, t.max_tokens));
+    if let Some(refusal) = invalid_sampling(temperature, top_p, 0.0, 0.0) {
+        return refusal;
+    }
 
     let kb_id = &request
         .retrieve_and_generate_configuration
         .knowledge_base_configuration
         .knowledge_base_id;
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(kb_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: kb_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
-    };
-
-    let kb = match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => kb,
-        Err(e) => {
-            let error = ErrorResponse::new(
-                format!("Failed to connect to knowledge base: {}", e),
-                "knowledge_base_error",
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
-    };
-
-    let mut retrieval_config = RetrievalConfig::default();
-
-    if let Some(ref config) = request
+    // The knowledge base's search settings with the same overrides as
+    // `/retrieve` (result count, search type, filter), all checked -- an
+    // undeclared id a 404, a bad request a 400 -- before any work.
+    let vs_config = request
         .retrieve_and_generate_configuration
         .knowledge_base_configuration
         .retrieval_configuration
-        && let Some(ref vs_config) = config.vector_search_configuration
-    {
-        retrieval_config.max_results = vs_config.number_of_results;
-    }
+        .as_ref()
+        .and_then(|config| config.vector_search_configuration.as_ref());
+    let mut checked = match rag_state.retrieval_request(kb_id, &request.input.text, vs_config) {
+        Ok(config) => config,
+        Err(refusal) => return refusal,
+    };
+
+    let kb = match rag_state.open(kb_id).await {
+        Ok((config, store)) => rag_state.knowledge_base(config, store),
+        Err(response) => return response,
+    };
 
     if let Some(ref gen_config) = request
         .retrieve_and_generate_configuration
@@ -1936,47 +2808,34 @@ pub async fn retrieve_and_generate(
         .generation_configuration
         && let Some(ref template) = gen_config.prompt_template
     {
+        // Bedrock's placeholders are `$query$` / `$search_results$`; the
+        // template's own braces are escaped (`{{`, `}}`) first, so text
+        // that happens to read `{context}` or `{question}` -- or JSON --
+        // stays as written.
         let converted = template
             .text_prompt_template
+            .replace('{', "{{")
+            .replace('}', "}}")
             .replace("$query$", "{query}")
             .replace("$search_results$", "{context}");
-        retrieval_config.prompt_template = Some(converted);
+        checked = checked.with_prompt_template(converted);
     }
 
+    // Retrieval (embedding the query, searching) runs under the embedding
+    // limit, not an inference slot: chat requests are not held up while it
+    // waits for an embedding permit.
     let rag_response = match kb
-        .retrieve_and_generate(&request.input.text, Some(retrieval_config))
+        .retrieve_and_generate_checked(&request.input.text, checked)
         .await
     {
         Ok(resp) => resp,
-        Err(e) => {
-            let error = ErrorResponse::new(format!("RAG failed: {}", e), "rag_error");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
+        Err(e) => return rag_error_response(e, "retrieval failed", "rag_error"),
     };
 
-    let (temperature, top_p, max_tokens) = if let Some(ref gen_config) = request
-        .retrieve_and_generate_configuration
-        .knowledge_base_configuration
-        .generation_configuration
-    {
-        if let Some(ref inf_config) = gen_config.inference_config {
-            if let Some(ref text_config) = inf_config.text_inference_config {
-                (
-                    text_config.temperature,
-                    text_config.top_p,
-                    text_config.max_tokens,
-                )
-            } else {
-                (0.7, 0.9, 256)
-            }
-        } else {
-            (0.7, 0.9, 256)
-        }
-    } else {
-        (0.7, 0.9, 256)
-    };
-
-    let (_permit, _guard) = match acquire_inference_slot(&app_state).await {
+    // Admission for the generation, as on the chat paths. The slot travels
+    // into the generation, which runs on the blocking pool: it is released
+    // when the work ends, not when the client goes away.
+    let slot = match acquire_inference_slot_owned(app_state.clone()).await {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -1988,7 +2847,8 @@ pub async fn retrieve_and_generate(
     };
 
     let generated_text = match generate_response(
-        &app_state,
+        snapshot(&app_state).await,
+        slot,
         &rag_response.output,
         max_tokens,
         sampler_config,
@@ -1998,10 +2858,10 @@ pub async fn retrieve_and_generate(
     .await
     {
         Ok((text, _, _, _)) => text,
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Generation failed: {}", e), "generation_error");
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
+        // The same mapping as the chat paths: a refused prompt (one the
+        // retrieved context pushed past the context window, an empty or
+        // untokenizable one) is a 400, a server fault a fixed 500.
+        Err(e) => return generation_error_response(e.as_ref()),
     };
 
     let citations: Vec<Citation> = rag_response
@@ -2036,29 +2896,17 @@ pub async fn ingest(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<IngestRequest>,
 ) -> Response {
-    use crate::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
+    use crate::rag::DataSource;
 
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&request.knowledge_base_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: request.knowledge_base_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    // `open` creates the knowledge base's table if it is missing (a store
+    // that was down at startup), once per process: an existing table gets
+    // no DDL, so a role that may only read and write rows works.
+    let request_kb_id = request.knowledge_base_id.clone();
+    let (kb_config, store) = match rag_state.open(&request_kb_id).await {
+        Ok(opened) => opened,
+        Err(response) => return response,
     };
-
-    let kb = match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => kb,
-        Err(e) => {
-            let error = ErrorResponse::new(
-                format!("Failed to connect to knowledge base: {}", e),
-                "knowledge_base_error",
-            );
-            return (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response();
-        }
-    };
+    let kb = rag_state.knowledge_base(kb_config, store.clone());
 
     let mut total_docs = 0;
     let mut total_chunks = 0;
@@ -2072,23 +2920,32 @@ pub async fn ingest(
         };
 
         match kb.ingest(source).await {
+            // Per-document failures are reported with a fixed text; the
+            // detail (store or embedding errors) is logged, never returned.
             Ok(result) => {
                 total_docs += result.documents_processed;
                 total_chunks += result.chunks_created;
                 for (id, err) in result.failures {
+                    tracing::warn!(document_id = %id, "ingesting a document failed: {err}");
                     failures.push(IngestFailure {
                         document_id: id,
-                        error_message: err,
+                        error_message: "ingestion failed".to_string(),
                     });
                 }
             }
             Err(e) => {
+                tracing::warn!(document_id = %doc.document_id, "ingesting a document failed: {e}");
                 failures.push(IngestFailure {
                     document_id: doc.document_id,
-                    error_message: e.to_string(),
+                    error_message: "ingestion failed".to_string(),
                 });
             }
         }
+    }
+    // An IVFFlat index this server deferred on a table it created is built
+    // once the table has rows.
+    if total_chunks > 0 {
+        rag_state.after_ingest(&request_kb_id, &store);
     }
 
     Json(IngestResponse {
@@ -2104,10 +2961,8 @@ pub async fn list_knowledge_bases(
     State(rag_state): State<Arc<RagState>>,
     Json(_request): Json<ListKnowledgeBasesRequest>,
 ) -> Response {
-    let kbs = rag_state.knowledge_bases.read().await;
-
-    let summaries: Vec<KnowledgeBaseSummary> = kbs
-        .iter()
+    let summaries: Vec<KnowledgeBaseSummary> = rag_state
+        .knowledge_bases()
         .map(|(id, config)| KnowledgeBaseSummary {
             knowledge_base_id: id.clone(),
             name: config.name.clone(),
@@ -2129,47 +2984,32 @@ pub async fn get_knowledge_base(
     State(rag_state): State<Arc<RagState>>,
     Path(kb_id): Path<String>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig};
-
-    let kb_config = {
-        let kbs = rag_state.knowledge_bases.read().await;
-        kbs.get(&kb_id)
-            .cloned()
-            .unwrap_or_else(|| KnowledgeBaseConfig {
-                name: kb_id.clone(),
-                storage: rag_state.rag_config.clone(),
-                ..Default::default()
-            })
+    let (kb_config, store) = match rag_state.open(&kb_id).await {
+        Ok(opened) => opened,
+        Err(response) => return response,
     };
 
-    match KnowledgeBase::connect(kb_config.clone()).await {
-        Ok(kb) => match kb.stats().await {
-            Ok(stats) => Json(GetKnowledgeBaseResponse {
-                knowledge_base: KnowledgeBaseDetail {
-                    knowledge_base_id: kb_id,
-                    name: stats.name,
-                    description: kb_config.description,
-                    status: "ACTIVE".to_string(),
-                    storage_configuration: StorageConfigurationResponse {
-                        storage_type: "PGVECTOR".to_string(),
-                        vector_dimension: stats.embedding_dimension,
-                    },
-                    updated_at: current_timestamp(),
+    let kb = rag_state.knowledge_base(kb_config.clone(), store);
+    match kb.stats().await {
+        Ok(stats) => Json(GetKnowledgeBaseResponse {
+            knowledge_base: KnowledgeBaseDetail {
+                knowledge_base_id: kb_id,
+                name: stats.name,
+                description: kb_config.description.clone(),
+                status: "ACTIVE".to_string(),
+                storage_configuration: StorageConfigurationResponse {
+                    storage_type: "PGVECTOR".to_string(),
+                    vector_dimension: stats.embedding_dimension,
                 },
-            })
-            .into_response(),
-            Err(e) => {
-                let error = ErrorResponse::new(
-                    format!("Failed to get stats: {}", e),
-                    "knowledge_base_error",
-                );
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
-            }
-        },
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Knowledge base not found: {}", e), "not_found");
-            (StatusCode::NOT_FOUND, Json(error)).into_response()
-        }
+                updated_at: current_timestamp(),
+            },
+        })
+        .into_response(),
+        Err(e) => fault_response(
+            "failed to get knowledge base stats",
+            "knowledge_base_error",
+            &e,
+        ),
     }
 }
 
@@ -2178,83 +3018,235 @@ pub async fn delete_knowledge_base(
     State(rag_state): State<Arc<RagState>>,
     Path(kb_id): Path<String>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, KnowledgeBaseConfig};
-
-    let kb_config = {
-        let mut kbs = rag_state.knowledge_bases.write().await;
-        kbs.remove(&kb_id).unwrap_or_else(|| KnowledgeBaseConfig {
-            name: kb_id.clone(),
-            storage: rag_state.rag_config.clone(),
-            ..Default::default()
-        })
+    // Only a registered knowledge base is deleted (an unknown id is a 404,
+    // never the shared store). Deleting clears its documents; it stays
+    // registered -- it is the server's own store -- so a later ingest
+    // repopulates it.
+    let (kb_config, store) = match rag_state.open(&kb_id).await {
+        Ok(opened) => opened,
+        Err(response) => return response,
     };
+    match rag_state.knowledge_base(kb_config, store).delete().await {
+        Ok(_) => Json(serde_json::json!({
+            "knowledgeBaseId": kb_id,
+            "status": "DELETING"
+        }))
+        .into_response(),
+        Err(e) => fault_response("failed to delete the knowledge base", "delete_error", &e),
+    }
+}
 
-    match KnowledgeBase::connect(kb_config).await {
-        Ok(kb) => match kb.delete().await {
-            Ok(_) => Json(serde_json::json!({
-                "knowledgeBaseId": kb_id,
-                "status": "DELETING"
-            }))
-            .into_response(),
-            Err(e) => {
-                let error = ErrorResponse::new(format!("Failed to delete: {}", e), "delete_error");
-                (StatusCode::INTERNAL_SERVER_ERROR, Json(error)).into_response()
+/// A request's `vectorSearchConfiguration` applied to the store's retrieval
+/// defaults -- the one parser for `/retrieve` and `/retrieveAndGenerate`:
+/// `numberOfResults` (omitted, the store's own), `overrideSearchType`
+/// (`semantic`/`vector` or `hybrid`; anything else is a 400) and the
+/// metadata filter. Whether the knowledge base supports the search asked
+/// for is `crate::rag::validate_retrieval`'s to judge (see
+/// [`RagState::retrieval_request`]).
+#[cfg(feature = "rag")]
+// `Response` is axum's own (large) type and IS the error: the rendered 400
+// returned as is; boxing it would only add an allocation per refusal.
+#[allow(clippy::result_large_err)]
+fn apply_vector_search(
+    retrieval_config: &mut crate::rag::RetrievalConfig,
+    vs_config: &VectorSearchConfiguration,
+) -> Result<(), Response> {
+    if let Some(n) = vs_config.number_of_results {
+        retrieval_config.max_results = n;
+    }
+    if let Some(ref st) = vs_config.override_search_type {
+        retrieval_config.search_type = match st.to_ascii_lowercase().as_str() {
+            "semantic" | "vector" => Some(crate::rag::SearchType::Semantic),
+            "hybrid" => Some(crate::rag::SearchType::Hybrid),
+            other => {
+                let error = ErrorResponse::new(
+                    format!("Unsupported overrideSearchType: {other}"),
+                    "invalid_request_error",
+                );
+                return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
             }
-        },
-        Err(e) => {
-            let error = ErrorResponse::new(format!("Knowledge base not found: {}", e), "not_found");
-            (StatusCode::NOT_FOUND, Json(error)).into_response()
+        };
+    }
+    if let Some(ref filter) = vs_config.filter {
+        match convert_filter(filter) {
+            Ok(filter) => retrieval_config.filter = Some(filter),
+            Err(message) => {
+                let error = ErrorResponse::new(
+                    format!("Invalid filter: {message}"),
+                    "invalid_request_error",
+                );
+                return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+            }
         }
+    }
+    Ok(())
+}
+
+/// A retrieval error as an answer: a request the knowledge base cannot
+/// serve (`RagError::Unsupported`, e.g. hybrid search on a semantic one) is
+/// the client's 400; anything else a fixed-text 500.
+#[cfg(feature = "rag")]
+fn rag_error_response(
+    e: crate::rag::RagError,
+    message: &'static str,
+    error_type: &'static str,
+) -> Response {
+    match e {
+        crate::rag::RagError::Unsupported(reason) => {
+            let error = ErrorResponse::new(reason, "invalid_request_error");
+            (StatusCode::BAD_REQUEST, Json(error)).into_response()
+        }
+        e => fault_response(message, error_type, &e),
     }
 }
 
 #[cfg(feature = "rag")]
-fn convert_filter(filter: &RetrievalFilter) -> Option<crate::rag::MetadataFilter> {
+/// The most nodes (operators and `andAll` / `orAll` groups) one retrieval
+/// filter may have, and how deep its groups may nest: each node is a SQL
+/// predicate, so a request stays bounded.
+#[cfg(feature = "rag")]
+const MAX_FILTER_NODES: usize = 64;
+#[cfg(feature = "rag")]
+const MAX_FILTER_DEPTH: usize = 8;
+/// The most values all of a filter's `in` / `notIn` lists may hold
+/// together: each is a bind parameter (Postgres takes at most 65535).
+#[cfg(feature = "rag")]
+const MAX_FILTER_VALUES: usize = 1000;
+
+/// A request's retrieval filter as a store filter. Each node must hold
+/// exactly one operator, groups must be non-empty, a string operator needs
+/// a string (a list operator an array, a comparison a number) and every key
+/// must be a valid field name; anything else is an error, never dropped --
+/// dropping a condition would widen what is returned.
+#[cfg(feature = "rag")]
+fn convert_filter(filter: &RetrievalFilter) -> Result<crate::rag::MetadataFilter, String> {
+    let mut budget = FilterBudget::default();
+    let converted = convert_filter_node(filter, 0, &mut budget)?;
+    // The store's own SQL rendering validates what this does not model:
+    // field names and comparison values. Its refusal is the client's 400
+    // here, before any query runs.
+    converted.to_sql(0).map_err(|e| match e {
+        crate::rag::RagError::Unsupported(reason) => reason,
+        other => other.to_string(),
+    })?;
+    Ok(converted)
+}
+
+/// What a filter has used of [`MAX_FILTER_NODES`] / [`MAX_FILTER_VALUES`].
+#[cfg(feature = "rag")]
+#[derive(Default)]
+struct FilterBudget {
+    nodes: usize,
+    values: usize,
+}
+
+#[cfg(feature = "rag")]
+fn convert_filter_node(
+    filter: &RetrievalFilter,
+    depth: usize,
+    budget: &mut FilterBudget,
+) -> Result<crate::rag::MetadataFilter, String> {
     use crate::rag::MetadataFilter;
 
-    if let Some(ref and_filters) = filter.and_all {
-        let converted: Vec<_> = and_filters.iter().filter_map(convert_filter).collect();
-        if !converted.is_empty() {
-            return Some(MetadataFilter::and(converted));
+    budget.nodes += 1;
+    if budget.nodes > MAX_FILTER_NODES {
+        return Err(format!(
+            "filter has more than {MAX_FILTER_NODES} conditions"
+        ));
+    }
+    if depth >= MAX_FILTER_DEPTH {
+        return Err(format!(
+            "filter nests deeper than {MAX_FILTER_DEPTH} levels"
+        ));
+    }
+    let string = |cond: &FilterCondition, op: &str| -> Result<String, String> {
+        cond.value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("filter operator {op} needs a string value"))
+    };
+    let list = |cond: &FilterCondition,
+                op: &str,
+                budget: &mut FilterBudget|
+     -> Result<Vec<serde_json::Value>, String> {
+        let values = cond
+            .value
+            .as_array()
+            .ok_or_else(|| format!("filter operator {op} needs an array value"))?;
+        budget.values += values.len();
+        if budget.values > MAX_FILTER_VALUES {
+            return Err(format!(
+                "filter lists hold more than {MAX_FILTER_VALUES} values"
+            ));
         }
-    }
-
-    if let Some(ref or_filters) = filter.or_all {
-        let converted: Vec<_> = or_filters.iter().filter_map(convert_filter).collect();
-        if !converted.is_empty() {
-            return Some(MetadataFilter::or(converted));
+        Ok(values.clone())
+    };
+    let group = |filters: &[RetrievalFilter],
+                 op: &str,
+                 budget: &mut FilterBudget|
+     -> Result<Vec<MetadataFilter>, String> {
+        if filters.is_empty() {
+            return Err(format!("filter operator {op} needs at least one condition"));
         }
-    }
+        filters
+            .iter()
+            .map(|f| convert_filter_node(f, depth + 1, budget))
+            .collect()
+    };
 
-    if let Some(ref cond) = filter.equals {
-        return Some(MetadataFilter::eq(&cond.key, cond.value.clone()));
+    let mut converted = Vec::new();
+    if let Some(ref fs) = filter.and_all {
+        converted.push(MetadataFilter::and(group(fs, "andAll", budget)?));
     }
-
-    if let Some(ref cond) = filter.not_equals {
-        return Some(MetadataFilter::ne(&cond.key, cond.value.clone()));
+    if let Some(ref fs) = filter.or_all {
+        converted.push(MetadataFilter::or(group(fs, "orAll", budget)?));
     }
-
-    if let Some(ref cond) = filter.greater_than {
-        return Some(MetadataFilter::gt(&cond.key, cond.value.clone()));
+    if let Some(ref c) = filter.equals {
+        converted.push(MetadataFilter::eq(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.less_than {
-        return Some(MetadataFilter::lt(&cond.key, cond.value.clone()));
+    if let Some(ref c) = filter.not_equals {
+        converted.push(MetadataFilter::ne(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.string_contains
-        && let Some(s) = cond.value.as_str()
-    {
-        return Some(MetadataFilter::contains(&cond.key, s));
+    if let Some(ref c) = filter.greater_than {
+        converted.push(MetadataFilter::gt(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.starts_with
-        && let Some(s) = cond.value.as_str()
-    {
-        return Some(MetadataFilter::starts_with(&cond.key, s));
+    if let Some(ref c) = filter.greater_than_or_equals {
+        converted.push(MetadataFilter::gte(&c.key, c.value.clone()));
     }
-
-    None
+    if let Some(ref c) = filter.less_than {
+        converted.push(MetadataFilter::lt(&c.key, c.value.clone()));
+    }
+    if let Some(ref c) = filter.less_than_or_equals {
+        converted.push(MetadataFilter::lte(&c.key, c.value.clone()));
+    }
+    if let Some(ref c) = filter.in_list {
+        converted.push(MetadataFilter::in_values(&c.key, list(c, "in", budget)?));
+    }
+    if let Some(ref c) = filter.not_in {
+        converted.push(MetadataFilter::not_in(&c.key, list(c, "notIn", budget)?));
+    }
+    if let Some(ref c) = filter.list_contains {
+        converted.push(MetadataFilter::in_array(&c.key, string(c, "listContains")?));
+    }
+    if let Some(ref c) = filter.string_contains {
+        converted.push(MetadataFilter::contains(
+            &c.key,
+            string(c, "stringContains")?,
+        ));
+    }
+    if let Some(ref c) = filter.starts_with {
+        converted.push(MetadataFilter::starts_with(
+            &c.key,
+            string(c, "startsWith")?,
+        ));
+    }
+    let Some(only) = converted.pop() else {
+        return Err("filter condition has no operator".into());
+    };
+    if !converted.is_empty() {
+        return Err("filter condition has more than one operator; combine with andAll".into());
+    }
+    Ok(only)
 }
 
 #[cfg(feature = "rag")]
@@ -2279,6 +3271,98 @@ pub(in crate::server) mod tests {
     use axum::routing::post;
     use tower::ServiceExt; // for `oneshot`
 
+    /// `apply_vector_search` keeps the store's defaults for omitted fields,
+    /// maps the override names, and rejects an unknown override with a 400.
+    #[cfg(feature = "rag")]
+    #[test]
+    fn apply_vector_search_overrides_only_what_is_given() {
+        let vs = |json: &str| -> VectorSearchConfiguration {
+            serde_json::from_str(json).expect("valid vector search config")
+        };
+        let mut config = crate::rag::RetrievalConfig {
+            max_results: 7,
+            ..Default::default()
+        };
+        assert!(apply_vector_search(&mut config, &vs("{}")).is_ok());
+        assert_eq!(config.max_results, 7);
+        assert_eq!(config.search_type, None);
+
+        assert!(
+            apply_vector_search(
+                &mut config,
+                &vs(r#"{"numberOfResults": 3, "overrideSearchType": "HYBRID"}"#)
+            )
+            .is_ok()
+        );
+        assert_eq!(config.max_results, 3);
+        assert_eq!(config.search_type, Some(crate::rag::SearchType::Hybrid));
+
+        assert!(
+            apply_vector_search(&mut config, &vs(r#"{"overrideSearchType": "vector"}"#)).is_ok()
+        );
+        assert_eq!(config.search_type, Some(crate::rag::SearchType::Semantic));
+
+        let Err(response) =
+            apply_vector_search(&mut config, &vs(r#"{"overrideSearchType": "fuzzy"}"#))
+        else {
+            panic!("an unknown override must be rejected");
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A filter converts only when every node holds exactly one known
+    /// operator: nothing is ever dropped (which would widen the results).
+    #[cfg(feature = "rag")]
+    #[test]
+    fn convert_filter_refuses_what_it_cannot_express() {
+        let filter = |json: &str| -> Result<RetrievalFilter, serde_json::Error> {
+            serde_json::from_str(json)
+        };
+        let ok = filter(
+            r#"{"andAll": [{"equals": {"key": "tenant", "value": "a"}},
+                           {"in": {"key": "tag", "value": ["x", "y"]}},
+                           {"greaterThanOrEquals": {"key": "v", "value": 2}}]}"#,
+        )
+        .expect("valid filter");
+        assert!(convert_filter(&ok).is_ok());
+
+        // An unknown operator is a parse error, not a dropped condition.
+        assert!(filter(r#"{"fuzzy": {"key": "k", "value": "v"}}"#).is_err());
+
+        for bad in [
+            r#"{}"#,
+            r#"{"andAll": []}"#,
+            r#"{"equals": {"key": "a", "value": 1}, "notEquals": {"key": "b", "value": 2}}"#,
+            r#"{"stringContains": {"key": "a", "value": 3}}"#,
+            r#"{"in": {"key": "a", "value": "x"}}"#,
+            r#"{"greaterThan": {"key": "year", "value": "abc"}}"#,
+            r#"{"equals": {"key": "bad\u0000key", "value": "a"}}"#,
+        ] {
+            let parsed = filter(bad).expect("parses");
+            assert!(convert_filter(&parsed).is_err(), "{bad} must be refused");
+        }
+
+        let mut deep = String::from(r#"{"equals": {"key": "a", "value": 1}}"#);
+        for _ in 0..MAX_FILTER_DEPTH {
+            deep = format!(r#"{{"andAll": [{deep}]}}"#);
+        }
+        let parsed = filter(&deep).expect("parses");
+        assert!(convert_filter(&parsed).is_err(), "too deep must be refused");
+
+        let values: Vec<String> = (0..=MAX_FILTER_VALUES)
+            .map(|i| format!("\"v{i}\""))
+            .collect();
+        let parsed = filter(&format!(
+            r#"{{"in": {{"key": "tag", "value": [{}]}}}}"#,
+            values.join(",")
+        ))
+        .expect("parses");
+        assert!(
+            convert_filter(&parsed).is_err(),
+            "too many list values must be refused"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Tool-call JSON grammar
     // -------------------------------------------------------------------------
@@ -2294,7 +3378,7 @@ pub(in crate::server) mod tests {
     /// has. It does not run the model.
     #[test]
     fn a_nested_tool_call_is_not_complete_until_balanced_and_then_parses() {
-        use crate::sampling::grammar::{JsonGrammar, NESTED_TOOL_CALL_TOKENS};
+        use crate::sampling::grammar::{Grammar, JsonGrammar, NESTED_TOOL_CALL_TOKENS};
 
         let mut gs = GrammarSampler::new(Grammar::Json(JsonGrammar::any()), Vec::new());
         let mut text = String::new();
@@ -2309,6 +3393,29 @@ pub(in crate::server) mod tests {
             }
         }
         panic!("grammar never reported completion for {text}");
+    }
+
+    #[test]
+    fn prompt_overflow_refuses_a_prompt_with_no_room_to_generate() {
+        assert!(prompt_overflow(10, 16).is_none());
+        assert!(
+            prompt_overflow(15, 16).is_none(),
+            "one token of room is enough"
+        );
+        assert!(prompt_overflow(16, 16).is_some());
+        assert!(prompt_overflow(40, 16).unwrap().contains("40 tokens"));
+    }
+
+    #[test]
+    fn stream_error_body_is_an_openai_error_envelope() {
+        let v: serde_json::Value = serde_json::from_str(&stream_error_body(
+            "grammar dead end",
+            "invalid_request_error",
+        ))
+        .unwrap();
+        assert_eq!(v["error"]["message"], "grammar dead end");
+        assert_eq!(v["error"]["type"], "invalid_request_error");
+        assert!(v.get("choices").is_none(), "not a completion chunk");
     }
 
     #[test]
@@ -2658,44 +3765,6 @@ pub(in crate::server) mod tests {
         out
     }
 
-    /// `stop_boundary` must report the earliest byte at which a full stop
-    /// sequence completes so the caller emits only the text before it.
-    #[test]
-    fn stop_boundary_reports_earliest_full_match() {
-        let (emit_end, full_stop) = stop_boundary("hello<end>world", &["<end>"]);
-        assert_eq!(full_stop, Some(5));
-        assert_eq!(emit_end, 5);
-        // With two candidates, the earliest wins.
-        let (emit_end, full_stop) = stop_boundary("aXbYc", &["Y", "X"]);
-        assert_eq!(full_stop, Some(1)); // "X" at index 1 is earlier than "Y" at 3
-        assert_eq!(emit_end, 1);
-    }
-
-    /// A trailing partial prefix of a stop sequence must be held back (not
-    /// emitted yet) because the next token could complete the stop sequence.
-    #[test]
-    fn stop_boundary_holds_back_partial_suffix() {
-        // "<e" is a proper prefix of "<end>" — hold those 2 bytes.
-        let (emit_end, full_stop) = stop_boundary("hello<e", &["<end>"]);
-        assert_eq!(full_stop, None);
-        assert_eq!(emit_end, "hello".len()); // 5 -> holds "<e"
-        // The held-back tail is exactly the partial-match suffix.
-        assert_eq!(&"hello<e"[emit_end..], "<e");
-    }
-
-    /// No stop sequence and no partial suffix means the whole buffer is safe to
-    /// emit immediately.
-    #[test]
-    fn stop_boundary_emits_all_when_no_match() {
-        let (emit_end, full_stop) = stop_boundary("just some text", &["<end>"]);
-        assert_eq!(full_stop, None);
-        assert_eq!(emit_end, "just some text".len());
-        // Empty stop patterns never truncate.
-        let (emit_end, full_stop) = stop_boundary("abc", &[""]);
-        assert_eq!(full_stop, None);
-        assert_eq!(emit_end, 3);
-    }
-
     // -------------------------------------------------------------------------
     // Shared chat render helper (the gateway router and the OpenAI handler)
     // -------------------------------------------------------------------------
@@ -2896,6 +3965,16 @@ pub(in crate::server) mod tests {
         eos_id: u32,
         dominant: Option<(usize, f32)>,
     ) -> (Arc<AppState>, tempfile::TempDir) {
+        build_state_with_ctx(eos_id, dominant, 0)
+    }
+
+    /// [`build_state`] for a server started with `--max-context-len
+    /// max_context_len` (0 = the model's own).
+    fn build_state_with_ctx(
+        eos_id: u32,
+        dominant: Option<(usize, f32)>,
+        max_context_len: usize,
+    ) -> (Arc<AppState>, tempfile::TempDir) {
         use crate::gguf::GgufFile;
         use crate::model::ModelLoader;
 
@@ -2919,8 +3998,8 @@ pub(in crate::server) mod tests {
             chat_template: RwLock::new(chat_template),
             backend: RwLock::new(Arc::new(crate::backend::cpu::CpuBackend::new())),
             use_gpu: false,
-            max_context_len: 0,
-            reload_lock: tokio::sync::Mutex::new(()),
+            max_context_len,
+            reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             distributed_cluster: None,
             inference_semaphore: Arc::new(Semaphore::new(1)),
             request_queue: RequestQueue::new(8, 1),
@@ -3002,6 +4081,168 @@ pub(in crate::server) mod tests {
                 .contains("protobuf"),
             "error should name the bad format"
         );
+    }
+
+    /// Sampling values the sampler cannot use are a 400 before admission
+    /// on the direct paths, as the cluster worker refuses them when routed.
+    #[tokio::test]
+    async fn invalid_sampling_values_are_refused_before_admission() {
+        let (state, _dir) = build_state(2, None);
+        for (path, body) in [
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "temperature": -0.5}),
+            ),
+            (
+                "/v1/chat/completions",
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "top_p": 0.0}),
+            ),
+            (
+                "/v1/completions",
+                serde_json::json!({"prompt": "hi", "top_p": 5.0}),
+            ),
+        ] {
+            let resp = openai_router(Arc::clone(&state))
+                .oneshot(post_json(path, body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+        }
+        assert_eq!(state.request_queue.queued_count(), 0);
+    }
+
+    /// An embedder of `dim`-long constant vectors, for registry tests.
+    #[cfg(feature = "rag")]
+    fn test_embedder(dim: usize) -> Arc<dyn crate::rag::TextEmbedder> {
+        struct Constant(usize);
+        impl crate::rag::TextEmbedder for Constant {
+            fn embed(&self, _text: &str) -> crate::rag::RagResult<Vec<f32>> {
+                Ok(vec![0.5; self.0])
+            }
+            fn dimension(&self) -> usize {
+                self.0
+            }
+        }
+        Arc::new(Constant(dim))
+    }
+
+    /// Each declared knowledge base is registered with its own table; an
+    /// undeclared id is a 404; with none declared there is one, `default`.
+    #[cfg(feature = "rag")]
+    #[tokio::test]
+    async fn rag_state_isolates_each_declared_knowledge_base() {
+        let config = crate::rag::RagConfig {
+            knowledge_bases: vec!["hr".to_string(), "public".to_string()],
+            ..Default::default()
+        };
+        let rag = RagState::new(config, test_embedder(384)).unwrap();
+        let tables: Vec<(&str, &str)> = rag
+            .knowledge_bases()
+            .map(|(id, kb)| (id.as_str(), kb.storage.table_name()))
+            .collect();
+        assert_eq!(
+            tables,
+            [("hr", "embeddings_hr"), ("public", "embeddings_public")],
+            "each with its own table, in declared order"
+        );
+        assert!(!rag.is_declared("typo"));
+        let Err(missing) = rag.open("typo").await else {
+            panic!("an undeclared id must be refused");
+        };
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let bad = crate::rag::RagConfig {
+            knowledge_bases: vec!["Bad-Id".to_string()],
+            ..Default::default()
+        };
+        assert!(
+            RagState::new(bad, test_embedder(384)).is_err(),
+            "an invalid declaration is refused"
+        );
+
+        let single = RagState::new(crate::rag::RagConfig::default(), test_embedder(384)).unwrap();
+        let only: Vec<&str> = single
+            .knowledge_bases()
+            .map(|(_, kb)| kb.storage.table_name())
+            .collect();
+        assert_eq!(only, ["embeddings_default"]);
+    }
+
+    /// Against a real store (when `RAG_TEST_DATABASE_URL` or
+    /// `TEST_DATABASE_URL` names one; skipped
+    /// otherwise): startup creates each declared knowledge base's table
+    /// through the one shared pool, and a document in one is never counted
+    /// in another.
+    #[cfg(feature = "rag")]
+    #[tokio::test]
+    async fn rag_state_against_a_store_keeps_knowledge_bases_apart() {
+        let Ok(url) =
+            std::env::var("RAG_TEST_DATABASE_URL").or_else(|_| std::env::var("TEST_DATABASE_URL"))
+        else {
+            return;
+        };
+        let mut config = crate::rag::RagConfig::new(url);
+        config.knowledge_bases = vec!["st_hr".to_string(), "st_public".to_string()];
+        config.embeddings.dimension = 4;
+        let rag = RagState::new(config, test_embedder(4)).unwrap();
+        let (_, hr) = rag.open("st_hr").await.unwrap();
+        let (_, public) = rag.open("st_public").await.unwrap();
+        let _ = hr.clear().await;
+        let _ = public.clear().await;
+        rag.ensure_tables().await;
+        hr.insert(crate::rag::NewDocument {
+            content: "salary bands".to_string(),
+            embedding: vec![0.5; 4],
+            metadata: None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(hr.count().await.unwrap(), 1);
+        assert_eq!(public.count().await.unwrap(), 0, "kept apart");
+        assert!(rag.open("undeclared").await.is_err());
+        hr.clear().await.unwrap();
+    }
+
+    /// An empty batch is refused with a 400 before admission.
+    #[tokio::test]
+    async fn embeddings_refuses_an_empty_batch() {
+        let (state, _dir) = build_state(2, None);
+        let app = openai_router(Arc::clone(&state));
+        let resp = app
+            .oneshot(post_json(
+                "/v1/embeddings",
+                serde_json::json!({ "input": [] }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.request_queue.queued_count(), 0);
+    }
+
+    /// A hot-swap loads through the startup loader: the server's
+    /// `--max-context-len` clamps the swapped-in model as it did the first,
+    /// and a failed load answers with a fixed message.
+    #[tokio::test]
+    async fn hot_swap_applies_the_context_clamp_and_hides_load_errors() {
+        let (state, dir) = build_state_with_ctx(2, None, 8);
+        let path = state.model_path.read().await.clone();
+        let (_, ctx) = reload_model_from_path(&state, &path).await.unwrap();
+        assert_eq!(ctx, 8);
+        assert_eq!(state.config.read().await.max_seq_len, 8);
+
+        let app = Router::new()
+            .route("/v1/models/load", post(load_model))
+            .with_state(Arc::clone(&state));
+        let missing = dir.path().join("missing.gguf");
+        let resp = app
+            .oneshot(post_json(
+                "/v1/models/load",
+                serde_json::json!({ "model_path": missing.to_string_lossy() }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+        assert_eq!(body["error"]["message"], "model load failed");
     }
 
     /// A streaming chat completion emits real SSE: a leading role chunk, at

@@ -913,10 +913,10 @@ impl HfConfig {
                     if let Some(theta) = full.get("rope_theta").and_then(|v| v.as_f64()) {
                         config.rope_theta = Some(theta as f32);
                     }
-                    if config.partial_rotary_factor.is_none()
-                        && let Some(prf) =
-                            full.get("partial_rotary_factor").and_then(|v| v.as_f64())
-                    {
+                    // `rope_parameters` is the authoritative home in
+                    // current HF configs; it wins over a legacy top-level
+                    // `partial_rotary_factor`.
+                    if let Some(prf) = full.get("partial_rotary_factor").and_then(|v| v.as_f64()) {
                         config.partial_rotary_factor = Some(prf);
                     }
                 }
@@ -934,16 +934,17 @@ impl HfConfig {
                 config.rope_theta = Some(theta as f32);
             }
 
-            // Qwen4Exp: `rope_parameters` is likewise flat, but carries
-            // `partial_rotary_factor` (the Gemma 4 nested arm above never
-            // sees it, so read it here). `rope.dimension_count` is
-            // `head_dim * partial_rotary_factor`.
-            if config.partial_rotary_factor.is_none()
-                && let Some(prf) = obj
-                    .get("rope_parameters")
-                    .and_then(|v| v.as_object())
-                    .and_then(|rp| rp.get("partial_rotary_factor"))
-                    .and_then(|v| v.as_f64())
+            // Qwen4Exp / Qwen3.5: `rope_parameters` is likewise flat, but
+            // carries `partial_rotary_factor` (the Gemma 4 nested arm above
+            // never sees it, so read it here). `rope.dimension_count` is
+            // `head_dim * partial_rotary_factor`. As above, the
+            // `rope_parameters` value wins over a top-level one (which may
+            // be absent, null, or a stale legacy copy).
+            if let Some(prf) = obj
+                .get("rope_parameters")
+                .and_then(|v| v.as_object())
+                .and_then(|rp| rp.get("partial_rotary_factor"))
+                .and_then(|v| v.as_f64())
             {
                 config.partial_rotary_factor = Some(prf);
             }
@@ -1005,6 +1006,10 @@ impl HfConfig {
             // `qwen4_exp_text`; a multimodal wrapper reports `qwen4_exp`, so
             // accept both.
             Some("qwen4_exp") | Some("qwen4_exp_text") => Architecture::Qwen4Exp,
+            // Qwen3.5 dense hybrid (Gated DeltaNet + gated full attention).
+            // The text config reports `qwen3_5_text`; the multimodal wrapper
+            // reports `qwen3_5` (`from_json` keeps the outer model_type).
+            Some("qwen3_5") | Some("qwen3_5_text") => Architecture::Qwen35,
             Some("gemma4") | Some("gemma4_text") => Architecture::Gemma4,
             Some("gemma2") | Some("gemma2_text") => Architecture::Gemma2,
             Some("gemma") => Architecture::Gemma,
@@ -1317,6 +1322,7 @@ impl HfConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: self.final_logit_softcapping.unwrap_or(0.0),
             sliding_window,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu,
@@ -1385,19 +1391,25 @@ impl HfConfig {
             config.rope_config.n_dims = self.partial_rope_dims(config.head_dim, 0.25)?;
         }
 
-        if self.architecture() == Architecture::Qwen4Exp {
-            // The canonical ssm.* keys come from these generic fields.
+        if matches!(
+            self.architecture(),
+            Architecture::Qwen4Exp | Architecture::Qwen35
+        ) {
+            // The canonical ssm.* keys come from these generic fields
+            // (GGUF semantics: inner_size = v_heads * v_dim, state_size =
+            // head_k_dim, group_count = k_heads, time_step_rank = v_heads).
             let v_heads = self.linear_num_value_heads.unwrap_or(0);
             config.ssm_conv_kernel = self.linear_conv_kernel_dim.unwrap_or(0);
             config.ssm_d_inner = v_heads.saturating_mul(self.linear_value_head_dim.unwrap_or(0));
             config.ssm_d_state = self.linear_key_head_dim.unwrap_or(0);
             config.ssm_n_group = self.linear_num_key_heads.unwrap_or(0);
             config.ssm_dt_rank = v_heads;
-            // Qwen4Exp renormalizes top-k (HF's router does). Its own GGUF
-            // emitter reads this flag from `deepseek_moe.norm_topk_prob`;
-            // the generic emitter writes `moe_renormalize_topk` for non-MLA
-            // families, and both are true here.
-            config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+            // The generic MoE emitter sources `expert_weights_norm` from
+            // `deepseek_moe.norm_topk_prob`; Qwen4Exp renormalizes top-k
+            // (HF's router does), so carry the flag there.
+            if self.architecture() == Architecture::Qwen4Exp {
+                config.deepseek_moe.norm_topk_prob = self.norm_topk_prob.unwrap_or(true);
+            }
             // Partial RoPE: the runtime reads `rope.dimension_count` into
             // `n_dims`, so it must carry the rotated dims, not the head dim.
             config.rope_config.n_dims = self.partial_rope_dims(config.head_dim, 1.0)?;
@@ -1465,6 +1477,10 @@ impl HfConfig {
                 cla_share_factor,
             ));
         }
+
+        config
+            .validate_kv_source_layer()
+            .map_err(ModelError::ConfigError)?;
 
         // GLM-5.2 declares experts unconditionally (unlike V2-Lite, which can
         // be dense) — a config claiming this architecture without the two

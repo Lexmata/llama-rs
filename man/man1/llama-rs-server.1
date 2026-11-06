@@ -7,6 +7,10 @@ llama-rs-server \- standalone HTTP server with OpenAI-compatible API
 .B llama-rs-server
 [\fIOPTIONS\fR]
 \fIMODEL\fR
+.br
+.B llama-rs-server
+\fB\-\-jev\fR [\fIREPO_OR_DIR\fR]
+[\fIOPTIONS\fR]
 .SH DESCRIPTION
 Start an HTTP server that provides an OpenAI-compatible API for inference.
 This allows other applications and tools to interact with the model using
@@ -35,6 +39,24 @@ Path to TOML configuration file. Can also be set via the
 \fBLLAMA_CONFIG\fR environment variable. Without an explicit path,
 \fBllama-rs.toml\fR, \fBconfig/llama-rs.toml\fR, and \fB.llama-rs.toml\fR
 are searched in order.
+.TP
+.BR \-\-jev " [" \fIREPO_OR_DIR\fR ]
+Serve the Jev-compatible \fBPOST /v1/systemone\fR classification endpoint
+(and \fBGET /health\fR) instead of the chat API; no \fIMODEL\fR is needed.
+The optional value is a Hugging Face repo id or a local checkpoint
+directory; the default is \fBautotrust/JEV-9B\fR, downloaded (about 18 GB)
+into the llama-rs cache on first use and verified against the published
+sizes and sha256 digests; a fully cached checkpoint starts without network
+access. \fB--gpu\fR runs the backbone on CUDA
+(streamed bf16 layers, no LM head); without it, the server checks the
+available RAM (Linux, Windows) before loading and exits suggesting \fB--gpu\fR when
+the CPU backbone would not fit. \fB--ctx-len\fR (or
+\fB[generation].max_context_len\fR) sets the inference context (default
+2048); the smaller of it and the model's maximum must be at least 1024.
+\fB--max-queue-depth\fR sets how many requests may wait (default 8 in this
+mode). Conflicts with \fIMODEL\fR and \fB--distributed\fR; chat-only flags
+such as \fB--max-concurrent\fR are ignored with a warning. See
+\fBJEV ENDPOINT\fR below.
 .TP
 .BR \-\-distributed " " \fICLUSTER_TOML\fR
 Serve the model pipeline-parallel across the gRPC shards named in
@@ -137,6 +159,39 @@ holds it. The model cannot be swapped afterwards: \fBPOST
 rather than silently doing nothing, because re-pointing a live cluster at
 a different checkpoint means re-loading every shard. Restart the server
 with a different cluster TOML or model instead.
+.SH JEV ENDPOINT
+With \fB--jev\fR the server loads a JEV checkpoint (Qwen3.5 base, PEFT
+adapter merged at load, 24-slot decision head) and answers
+\fBPOST /v1/systemone\fR requests: a \fBstate\fR and 1\(en10 named
+\fBquestions\fR of type \fBnoul\fR, \fBchoice\fR (2\(en16 options) or
+\fBscore\fR (2\(en10 levels), one prefill pass per question.
+JEV-9B is an independent community distillation, not TypeSafe's Jev.
+Score questions with a level count other than 6 are rescaled from the
+model's 6 levels, which is an approximation. Answers are returned both
+nested under \fBanswers\fR and copied to the top level under each question
+name, so the names \fBid\fR, \fBobject\fR, \fBcreated\fR, \fBmodel\fR,
+\fBanswers\fR and \fBusage\fR are reserved (400 invalid_request_error).
+Any API key is accepted. Prompts over 1024 tokens are truncated in the
+state only (first 60%, last 40%), with the state's edges tokenized as in the
+untruncated prompt. Line breaks in \fBinstructions\fR, \fBnoul\fR
+criteria and choice option names and descriptions are folded to spaces in
+the prompt (response labels keep the caller's text).
+.PP
+Duplicate keys (question names, choice options, fields) and unknown fields
+are rejected with 400 invalid_request_error. Request bodies over 4 MiB get
+413 in the same JSON error envelope. No CORS headers are sent, and a
+request carrying an \fBOrigin\fR header (one a browser sent) is refused
+with 403 permission_error. Responses list answers in question order and
+probabilities in option order.
+.PP
+One request runs at a time; up to \fB--max-queue-depth\fR more wait, and
+further requests get an immediate 503 with error type
+\fBoverloaded_error\fR. A request whose client disconnects stops before its
+next question. \fBGET /health\fR never waits for a running request; it
+returns 503 with \fB"status":"error"\fR after a request panicked, until a
+later request's encoder pass completes (even one that then fails or is
+cancelled). Load progress (loading or downloading, load time,
+listening address) is printed to standard error.
 .SH API ENDPOINTS
 .TP
 .B POST /v1/chat/completions
@@ -164,7 +219,12 @@ List available models.
 .B GET /health
 Health check endpoint.
 .PP
-When RAG is enabled, additional endpoints are available under \fB/v1/rag/\fR:
+When RAG is enabled, additional endpoints are available under \fB/v1/rag/\fR.
+The server serves the knowledge bases the \fB--rag-config\fR file declares
+(\fBknowledge_bases = ["hr", "public"]\fR; none declared means one,
+\fBdefault\fR), each in its own table \fItable_name\fR_\fIid\fR of the same
+database, created at startup if missing. An undeclared knowledge-base id is
+answered with 404; a DELETE clears that knowledge base's documents.
 .TP
 .B POST /v1/rag/retrieve
 Retrieve relevant documents for a query.
@@ -212,6 +272,19 @@ Use with curl:
 curl http://localhost:8080/v1/chat/completions \\
   -H "Content-Type: application/json" \\
   -d '{"messages":[{"role":"user","content":"Hello!"}]}'
+.fi
+.RE
+.PP
+Serve the local Jev endpoint on the GPU:
+.PP
+.RS
+.nf
+llama-rs-server --jev --gpu --port 8787
+curl http://127.0.0.1:8787/v1/systemone \\
+  -H "Content-Type: application/json" \\
+  -d '{"state":"Customer wants a refund.",
+       "questions":{"refund":{"type":"noul",
+       "instructions":"Is the customer asking for a refund?"}}}'
 .fi
 .RE
 .SH SEE ALSO

@@ -54,9 +54,120 @@ pub use run::{RoleOptions, run_gateway, run_worker};
 pub use transport::{ClusterError, PeerTransport, TokenStream};
 pub use worker::WorkerService;
 
+/// The client errors a peer (or the router) answers `InvalidArgument`
+/// with. Each travels as a stable code in the status details, and the
+/// gateway answers with the locally defined message for that code: a peer's
+/// status text is never relayed, and nothing depends on matching it.
+pub(crate) mod client_errors {
+    /// A client-error kind.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Kind {
+        /// The request rendered to no prompt tokens.
+        EmptyPrompt,
+        /// The prompt leaves no room in the peer's context to generate.
+        PromptTooLong,
+        /// The request's grammar does not parse.
+        GrammarInvalid,
+        /// The grammar admits no next token.
+        GrammarDeadEnd,
+        /// The prompt could not be tokenized.
+        TokenizationFailed,
+        /// A sampling value is out of range (`crate::sampling::validate_sampling`).
+        InvalidSampling,
+    }
+
+    pub(crate) const KINDS: [Kind; 6] = [
+        Kind::EmptyPrompt,
+        Kind::PromptTooLong,
+        Kind::GrammarInvalid,
+        Kind::GrammarDeadEnd,
+        Kind::TokenizationFailed,
+        Kind::InvalidSampling,
+    ];
+
+    /// Any other `InvalidArgument` (one without a known code).
+    pub const OTHER: &str = "the model peer rejected the request as invalid";
+
+    impl Kind {
+        /// The stable wire code (status details).
+        pub fn code(self) -> &'static str {
+            match self {
+                Kind::EmptyPrompt => "empty_prompt",
+                Kind::PromptTooLong => "prompt_too_long",
+                Kind::GrammarInvalid => "grammar_invalid",
+                Kind::GrammarDeadEnd => "grammar_dead_end",
+                Kind::TokenizationFailed => "tokenization_failed",
+                Kind::InvalidSampling => "invalid_sampling",
+            }
+        }
+
+        /// The locally defined client-facing message.
+        pub fn message(self) -> &'static str {
+            match self {
+                Kind::EmptyPrompt => crate::server::EMPTY_PROMPT,
+                Kind::PromptTooLong => {
+                    "the prompt does not fit the model's context with room to generate"
+                }
+                Kind::GrammarInvalid => "the request's grammar does not parse",
+                Kind::GrammarDeadEnd => {
+                    "the grammar admits no next token; generation cannot continue"
+                }
+                Kind::TokenizationFailed => crate::server::PROMPT_NOT_TOKENIZABLE,
+                // The rules themselves live only in
+                // `crate::sampling::validate_sampling`.
+                Kind::InvalidSampling => {
+                    "a sampling value (temperature, top_p, frequency_penalty or \
+                     presence_penalty) is out of range"
+                }
+            }
+        }
+
+        /// The `InvalidArgument` status carrying this kind.
+        pub fn status(self) -> tonic::Status {
+            tonic::Status::with_details(
+                tonic::Code::InvalidArgument,
+                self.message(),
+                self.code().as_bytes().to_vec().into(),
+            )
+        }
+
+        /// The kind a status carries, from its details code.
+        pub fn of(status: &tonic::Status) -> Option<Kind> {
+            KINDS
+                .into_iter()
+                .find(|k| status.details() == k.code().as_bytes())
+        }
+    }
+
+    /// The client-facing message for an `InvalidArgument` status: its
+    /// kind's local message, else [`OTHER`].
+    pub fn local_message(status: &tonic::Status) -> &'static str {
+        Kind::of(status).map_or(OTHER, Kind::message)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A client error travels as a stable code and maps back to its local
+    /// message; a status without a known code (whatever its text, which
+    /// could carry peer internals) gets the generic message.
+    #[test]
+    fn peer_client_errors_map_to_local_messages() {
+        use client_errors::*;
+        // Every kind (the array the decoder searches), so a new one is
+        // covered without editing this test.
+        for kind in KINDS {
+            let status = kind.status();
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(Kind::of(&status), Some(kind));
+            assert_eq!(local_message(&status), kind.message());
+        }
+        let raw = tonic::Status::invalid_argument(Kind::GrammarDeadEnd.message());
+        assert_eq!(Kind::of(&raw), None, "text alone carries no code");
+        assert_eq!(local_message(&raw), OTHER);
+    }
 
     #[test]
     fn peer_protocol_version_is_pinned() {

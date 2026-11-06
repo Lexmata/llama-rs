@@ -44,8 +44,27 @@ pub struct ServerConfig {
     /// and final norm, the shards deciding for themselves via the cluster
     /// TOML's `use_gpu`.
     pub use_gpu: bool,
+    /// Serve the Jev `POST /v1/systemone` route instead of the chat API. The
+    /// value is a Hugging Face repo id or a local directory; `model_path` is
+    /// ignored. `max_context_len` and `use_gpu` feed the Jev runtime.
+    pub jev: Option<String>,
+    /// Requests allowed to wait behind the running one in Jev mode. `None`
+    /// means [`crate::config::DEFAULT_JEV_QUEUE_DEPTH`] and `0` means none
+    /// (503 while busy); the chat queue's `max_queue_depth` does not apply.
+    pub jev_max_queue_depth: Option<usize>,
     #[cfg(feature = "rag")]
     pub rag_database_url: Option<String>,
+    /// The RAG settings from a `--rag-config` (or discovered) file: its
+    /// declared knowledge bases and table settings. The connection string
+    /// is always `rag_database_url`'s; `None` means the defaults (one
+    /// knowledge base, [`crate::rag::DEFAULT_KNOWLEDGE_BASE`]).
+    #[cfg(feature = "rag")]
+    pub rag_config: Option<crate::rag::RagConfig>,
+    /// The embedding model the knowledge bases embed with. `None` with RAG
+    /// on loads the one `rag_config`'s `embeddings.model` names (before the
+    /// chat model, so a bad one fails fast).
+    #[cfg(feature = "rag")]
+    pub rag_embedder: Option<Arc<dyn crate::rag::TextEmbedder>>,
 }
 
 impl Default for ServerConfig {
@@ -63,8 +82,14 @@ impl Default for ServerConfig {
             max_context_len: 0,
             distributed: None,
             use_gpu: false,
+            jev: None,
+            jev_max_queue_depth: None,
             #[cfg(feature = "rag")]
             rag_database_url: None,
+            #[cfg(feature = "rag")]
+            rag_config: None,
+            #[cfg(feature = "rag")]
+            rag_embedder: None,
         }
     }
 }
@@ -83,45 +108,117 @@ pub struct DistributedServing {
 }
 
 /// The model-side state of a server, however it was loaded.
-struct LoadedModel {
-    model: Arc<dyn Model>,
-    tokenizer: Tokenizer,
-    config: ModelConfig,
-    backend: Arc<dyn Backend>,
-    chat_template: ChatTemplate,
+pub(crate) struct LoadedModel {
+    pub(crate) model: Arc<dyn Model>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) config: ModelConfig,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) chat_template: ChatTemplate,
     /// Jinja renderer, tool-call format and end-of-turn ids from the
     /// checkpoint. Carried here rather than rebuilt in `build_app_state`
     /// because only the load paths hold the `GgufFile` it comes from.
-    chat_setup: crate::chat::ChatSetup,
+    pub(crate) chat_setup: crate::chat::ChatSetup,
     /// The shards' per-sequence KV cap, when this is a distributed model:
     /// the server must not admit more concurrent requests than the cluster
     /// can hold sequences for, or the extra ones evict each other mid-answer.
-    max_sequences: Option<usize>,
+    pub(crate) max_sequences: Option<usize>,
 }
 
 /// Load the checkpoint on this node, exactly as the server always has.
 fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::error::Error>> {
-    let gguf = GgufFile::open(&config.model_path)?;
+    load_local_checkpoint(&config.model_path, config.max_context_len, config.use_gpu)
+        .map_err(|e| -> Box<dyn std::error::Error> { e })
+}
+
+/// The served model's name for a checkpoint path: its file name less a
+/// `.gguf` extension (any case), `llama` when there is none -- one rule for
+/// startup and the hot-swap alike. Only that extension is stripped: a
+/// dotted version in an extensionless name (`qwen2.5-7b-instruct`) is kept
+/// whole, not cut at its last dot.
+pub(crate) fn model_name_for(model_path: &str) -> String {
+    let file = std::path::Path::new(model_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let name = match file.len().checked_sub(".gguf".len()) {
+        Some(cut) if file.is_char_boundary(cut) && file[cut..].eq_ignore_ascii_case(".gguf") => {
+            &file[..cut]
+        }
+        _ => file,
+    };
+    if name.is_empty() {
+        "llama".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// Load `model_path` on this node: the one local loader, shared by startup
+/// and the hot-swap (`reload_model_from_path`), so a swapped-in model gets
+/// the same `max_context_len` clamp (0 = the model's own), the qwen4exp
+/// engine route and the same GPU tier choice as the first load.
+pub(crate) fn load_local_checkpoint(
+    model_path: &str,
+    max_context_len: usize,
+    use_gpu: bool,
+) -> Result<LoadedModel, Box<dyn std::error::Error + Send + Sync>> {
+    let gguf = GgufFile::open(model_path)?;
+    let log_chat_setup = |chat_setup: &crate::chat::ChatSetup| {
+        tracing::info!(
+            "Jinja chat template: {}, tool-call format: {:?}",
+            if chat_setup.renderer.is_some() {
+                "yes"
+            } else {
+                "no (legacy formats)"
+            },
+            chat_setup.tool_format
+        );
+    };
+
+    // Architectures with their own builder and engine tiers (qwen4exp) have
+    // no `build_model` arm; route them through `Engine::load`, which
+    // dispatches to the arch's builder and picks fused/per-op/CPU exactly as
+    // the CLI does, instead of failing here with a generic tensor lookup.
+    // Decided from the header already open, before building a tokenizer:
+    // the engine builds (and returns) its own.
+    let arch = gguf
+        .data
+        .get_string("general.architecture")
+        .map(crate::model::Architecture::from_gguf_str);
+    if arch == Some(crate::model::Architecture::Qwen4Exp) {
+        let engine_config = EngineConfig {
+            model_path: model_path.to_string(),
+            use_gpu,
+            max_context_len: (max_context_len > 0).then_some(max_context_len),
+            ..EngineConfig::default()
+        };
+        let parts = Engine::load(engine_config)?.into_parts();
+        tracing::info!("Model loaded successfully (qwen4exp engine path)");
+        let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &parts.tokenizer);
+        log_chat_setup(&chat_setup);
+        return Ok(LoadedModel {
+            model: parts.model,
+            tokenizer: parts.tokenizer,
+            config: parts.config,
+            backend: parts.backend,
+            chat_template: parts.chat_template,
+            chat_setup,
+            max_sequences: parts.cluster_max_sequences,
+        });
+    }
+
     let tokenizer = Tokenizer::from_gguf(&gguf)?;
     tracing::info!("Tokenizer loaded: {} tokens", tokenizer.vocab_size);
 
     let chat_template = ChatTemplate::detect(&gguf);
     tracing::info!("Chat template: {:?}", chat_template);
     let chat_setup = crate::chat::ChatSetup::from_gguf(&gguf, &tokenizer);
-    tracing::info!(
-        "Jinja chat template: {}, tool-call format: {:?}",
-        if chat_setup.renderer.is_some() {
-            "yes"
-        } else {
-            "no (legacy formats)"
-        },
-        chat_setup.tool_format
-    );
+    log_chat_setup(&chat_setup);
 
-    let mut loader = ModelLoader::load(&config.model_path)?;
+    let mut loader = ModelLoader::load(model_path)?;
 
-    if config.max_context_len > 0 {
-        let ctx_len = config.max_context_len;
+    if max_context_len > 0 {
+        let ctx_len = max_context_len;
         let native = loader.config().max_seq_len;
         let clamped = ctx_len.min(native);
         loader.config_mut().max_seq_len = clamped;
@@ -136,34 +233,10 @@ fn load_local_model(config: &ServerConfig) -> Result<LoadedModel, Box<dyn std::e
         model_config.hidden_size
     );
 
-    // Architectures with their own builder and engine tiers (qwen4exp) have
-    // no `build_model` arm; route them through `Engine::load`, which
-    // dispatches to the arch's builder and picks fused/per-op/CPU exactly as
-    // the CLI does, instead of failing here with a generic tensor lookup.
-    if loader.architecture() == crate::model::Architecture::Qwen4Exp {
-        let engine_config = EngineConfig {
-            model_path: config.model_path.clone(),
-            use_gpu: config.use_gpu,
-            max_context_len: (config.max_context_len > 0).then_some(config.max_context_len),
-            ..EngineConfig::default()
-        };
-        let parts = Engine::load(engine_config)?.into_parts();
-        tracing::info!("Model loaded successfully (qwen4exp engine path)");
-        return Ok(LoadedModel {
-            model: parts.model,
-            tokenizer: parts.tokenizer,
-            config: parts.config,
-            backend: parts.backend,
-            chat_template: parts.chat_template,
-            chat_setup,
-            max_sequences: parts.cluster_max_sequences,
-        });
-    }
-
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, config.use_gpu)?;
+    let (model, backend) = select_model_and_backend(model, &model_config, use_gpu)?;
     Ok(LoadedModel {
         model,
         tokenizer,
@@ -267,11 +340,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         None => load_local_model(config)?,
     };
 
-    let model_name = std::path::Path::new(&config.model_path)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("llama")
-        .to_string();
+    let model_name = model_name_for(&config.model_path);
 
     // `config.max_concurrent`/`max_queue_depth` arrive already resolved --
     // `resolve_max_concurrent`/`resolve_max_queue_depth` in `crate::config`
@@ -333,7 +402,7 @@ pub fn build_app_state(config: &ServerConfig) -> Result<Arc<AppState>, Box<dyn s
         backend: RwLock::new(loaded.backend),
         use_gpu: config.use_gpu,
         max_context_len: config.max_context_len,
-        reload_lock: tokio::sync::Mutex::new(()),
+        reload_lock: Arc::new(tokio::sync::Mutex::new(())),
         distributed_cluster: config.distributed.as_ref().map(|d| d.cluster_path.clone()),
         inference_semaphore: Arc::new(Semaphore::new(max_concurrent)),
         request_queue: RequestQueue::new(max_queue_depth, max_concurrent),
@@ -393,6 +462,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
 
 /// Run the HTTP server
 pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(source) = config.jev.clone() {
+        return super::jev::run_jev_server(source, &config).await;
+    }
+    // The RAG embedding model first: it is small next to the chat model,
+    // and a missing or mismatched one must stop the server before the long
+    // load.
+    #[cfg(feature = "rag")]
+    let rag_embedder = match (&config.rag_database_url, &config.rag_embedder) {
+        (None, _) => None,
+        (Some(_), Some(embedder)) => Some(Arc::clone(embedder)),
+        (Some(_), None) => {
+            // The same settings the RAG state is built from below.
+            let settings = match &config.rag_config {
+                Some(settings) => settings.clone(),
+                None => crate::rag::RagConfig::from_env()?,
+            };
+            tracing::info!("Loading the RAG embedding model");
+            Some(tokio::task::spawn_blocking(move || crate::rag::load_embedder(&settings)).await??)
+        }
+    };
     let app_state = build_app_state(&config)?;
     let max_concurrent = app_state.request_queue.max_concurrent;
     let max_queue_depth = app_state.request_queue.max_queue_depth;
@@ -415,8 +504,9 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
             loop {
                 stream.recv().await;
                 tracing::info!("SIGHUP received: reloading model...");
-                let path = state_for_signal.model_path.read().await.clone();
-                match handlers::reload_model_from_path(&state_for_signal, &path).await {
+                // The current path is read under the reload lock (see
+                // `reload_current_model`), never ahead of a running swap.
+                match handlers::reload_current_model(&state_for_signal).await {
                     Ok((name, ctx)) => {
                         tracing::info!("Model reloaded via SIGHUP: {} (ctx={})", name, ctx);
                     }
@@ -449,8 +539,27 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 
         tracing::info!("RAG enabled with database connection");
 
-        let rag_config = RagConfig::new(db_url);
-        let rag_state = Arc::new(RagState::new(rag_config));
+        // The file's settings (declared knowledge bases, table settings) with
+        // the resolved connection string.
+        // Without a file, the defaults with the RAG_* environment applied
+        // (as the embedding model above was found).
+        let mut rag_config = match &config.rag_config {
+            Some(settings) => settings.clone(),
+            None => RagConfig::from_env()?,
+        };
+        rag_config.database.connection_string = db_url.clone();
+        // A declaration that cannot name its tables (checked on the final
+        // settings) stops the server, as a bad config file does.
+        let embedder = rag_embedder.ok_or("RAG is on but no embedding model was loaded")?;
+        let rag_state = Arc::new(RagState::new(rag_config, embedder)?);
+        // Each declared knowledge base's own table, created if missing, in
+        // the background: a slow or unreachable store never delays binding
+        // the port (every connect can wait out its timeout). A store that is
+        // down is not fatal: the RAG routes answer 500 until it is
+        // reachable, and an ingest creates a table still missing.
+        let tables = Arc::clone(&rag_state);
+        tokio::spawn(async move { tables.ensure_tables().await });
+        tokio::spawn(Arc::clone(&rag_state).watch_indexes());
 
         let rag_routes = Router::new()
             .route("/knowledgebases", post(handlers::list_knowledge_bases))
@@ -741,4 +850,24 @@ pub(crate) fn select_model_and_backend(
     tracing::warn!("no GPU-only engine took the model; using the per-op backend");
     let backend = crate::engine::Engine::select_gpu_backend(&model);
     Ok((Arc::new(model), backend))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a `.gguf` extension is stripped from the served name.
+    #[test]
+    fn model_name_strips_only_a_gguf_extension() {
+        assert_eq!(
+            model_name_for("/m/Qwen2.5-7B.Q4_K_M.gguf"),
+            "Qwen2.5-7B.Q4_K_M"
+        );
+        assert_eq!(
+            model_name_for("/m/qwen2.5-7b-instruct"),
+            "qwen2.5-7b-instruct"
+        );
+        assert_eq!(model_name_for("/m/x.GGUF"), "x");
+        assert_eq!(model_name_for("/"), "llama");
+    }
 }

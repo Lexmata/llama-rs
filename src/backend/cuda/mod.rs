@@ -1069,6 +1069,8 @@ impl Backend for CudaBackend {
         let head_dim = q_shape[2];
         let num_kv_heads = k_shape[0];
         let max_seq_len = k_shape[1];
+        // Value heads may be narrower or wider than key heads.
+        let v_dim = v_cache.shape().get(2).copied().unwrap_or(head_dim);
 
         let q_data = q.as_f32()?;
         let k_data = k_cache.as_f32()?;
@@ -1078,11 +1080,11 @@ impl Backend for CudaBackend {
         let q_gpu = self.to_device(q_data)?;
         let k_gpu = self.to_device(k_data)?;
         let v_gpu = self.to_device(v_data)?;
-        let mut out_gpu = self.alloc_gpu(num_heads * head_dim)?;
+        let mut out_gpu = self.alloc_gpu(num_heads * v_dim)?;
 
-        // Flash Attention — O(head_dim) shared memory, supports any kv_len
+        // Flash Attention — O(v_dim) shared memory, supports any kv_len
         let block_size = 256u32;
-        let shared_bytes = (head_dim + 256 + 4) * 4;
+        let shared_bytes = (v_dim + 256 + 4) * 4;
         let config = LaunchConfig {
             grid_dim: (num_heads as u32, 1, 1),
             block_dim: (block_size, 1, 1),
@@ -1100,6 +1102,7 @@ impl Backend for CudaBackend {
             &(num_heads as i32),
             &(num_kv_heads as i32),
             &(head_dim as i32),
+            &(v_dim as i32),
             &(max_seq_len as i32),
             &(kv_len as i32),
             &scale,

@@ -3719,7 +3719,13 @@ fn glm52_real_gpu_mtp_matches_plain_decode() {
     let mut ctx = mtp_engine.create_inference_context();
     let (mtp_tokens, stats) = mtp_engine
         .model()
-        .mtp_generate(&tokens, &mut ctx, GLM52_MTP_MAX_TOKENS, eos, &mut sampler)
+        .mtp_generate(
+            &tokens,
+            &mut ctx,
+            GLM52_MTP_MAX_TOKENS,
+            &[eos],
+            &mut sampler,
+        )
         .expect("--mtp --gpu on a GLM-5.2 checkpoint with an MTP head must run MTP, not fall back")
         .expect("MTP decode on the real checkpoint must succeed");
 
@@ -3994,7 +4000,7 @@ fn gpu_mtp_decode(
         &mut gpu,
         GPU_MTP_PROMPT,
         GPU_MTP_MAX_TOKENS,
-        GPU_MTP_EOS,
+        &[GPU_MTP_EOS],
         &mut sampler,
     )
     .expect("GPU MTP speculative decode must succeed")
@@ -4428,7 +4434,7 @@ fn gpu_mtp_streamed_experts_reach_the_draft_block() {
         &mut gpu,
         GPU_MTP_PROMPT,
         GPU_MTP_MAX_TOKENS,
-        GPU_MTP_EOS,
+        &[GPU_MTP_EOS],
         &mut sampler,
     )
     .expect("streamed GPU MTP decode must succeed");

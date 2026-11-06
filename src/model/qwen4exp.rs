@@ -1356,6 +1356,17 @@ pub struct Qwen4ExpCache {
 }
 
 impl Qwen4ExpCache {
+    /// Bytes one cache cell (sequence position) takes across `k`, `v` and
+    /// `indexer_k`, all f32: the geometry [`Self::new`] allocates.
+    pub fn bytes_per_position(
+        num_kv_heads: usize,
+        key_length: usize,
+        value_length: usize,
+        index_head_dim: usize,
+    ) -> u64 {
+        (num_kv_heads * (key_length + value_length) + index_head_dim) as u64 * 4
+    }
+
     /// Allocate caches for one sequence. `max_seq_len` fixes the number of
     /// cells; `n_kv` starts at zero.
     pub fn new(
@@ -1416,6 +1427,37 @@ impl Qwen4ExpCache {
     pub fn reset(&mut self) {
         self.n_kv = 0;
     }
+}
+
+/// Bytes per sequence position of every [`Qwen4ExpCache`] a `qwen4exp`
+/// model with `config` allocates: one per attention (non-recurrent) layer,
+/// with QSA indexer keys `qsa.index_head_dim` wide on a compressed layer
+/// (`compress_ratios[i] != 0`, the layers that carry an indexer) and the
+/// 1-wide placeholder on a dense one. `0` for any other architecture.
+pub fn kv_bytes_per_position(config: &ModelConfig) -> u64 {
+    let Some(q) = config.qwen4exp.as_ref() else {
+        return 0;
+    };
+    let index_head_dim = config
+        .qsa
+        .as_ref()
+        .map_or(1, |qsa| qsa.index_head_dim.max(1));
+    (0..config.num_layers)
+        .filter(|&i| !q.recurrent_layers.get(i).copied().unwrap_or(false))
+        .map(|i| {
+            let idx = if q.compress_ratios.get(i).copied().unwrap_or(0) != 0 {
+                index_head_dim
+            } else {
+                1
+            };
+            Qwen4ExpCache::bytes_per_position(
+                config.num_kv_heads,
+                config.key_length,
+                config.value_length,
+                idx,
+            )
+        })
+        .sum()
 }
 
 /// The QSA indexer for one attention layer: the query/key projections and
@@ -5297,6 +5339,22 @@ pub(crate) mod tests {
         }
     }
 
+    /// [`Qwen4ExpCache::bytes_per_position`] is exactly what
+    /// [`Qwen4ExpCache::new`] allocates per cell.
+    #[test]
+    fn cache_bytes_per_position_matches_the_allocation() {
+        let seq = 8;
+        let cache = Qwen4ExpCache::new(2, 4, 6, 3, seq).unwrap();
+        let allocated: u64 = [&cache.k, &cache.v, &cache.indexer_k]
+            .iter()
+            .map(|t| t.data().len() as u64)
+            .sum();
+        assert_eq!(
+            Qwen4ExpCache::bytes_per_position(2, 4, 6, 3) * seq as u64,
+            allocated
+        );
+    }
+
     /// The cached indexer key is the raw projection: no norm, no RoPE. The
     /// norm weight is 10 (not 1) and RoPE is on, so a cache that stored a
     /// normed or rotated key could not hold the raw `[1, 2, 3, 4]`.
@@ -6344,6 +6402,88 @@ pub(crate) mod tests {
         write_qwen4exp_model_gguf_with_scale(path, ple_rows, table_seed, ratio, None);
     }
 
+    /// How a fixture's tokenizer serves the text-chat tests.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ChatFixture {
+        /// The ID-parity fixture as is (`<tokN>` pieces, no BOS).
+        Plain,
+        /// An explicit BOS, so a rendered prompt is non-empty.
+        // Only the `cluster`-gated chat fixtures construct it; without that
+        // feature the variant is still matched by the shared writer.
+        #[cfg_attr(not(feature = "cluster"), allow(dead_code))]
+        Bos,
+        /// [`Self::Bos`] plus JSON pieces in the low ids, so a tools turn
+        /// can produce (and finish) a JSON document.
+        BosJson,
+    }
+
+    /// Ids 2.. of the [`ChatFixture::BosJson`] vocabulary (0 and 1 stay
+    /// `<tok0>`/`<tok1>`; 1 is the BOS): enough to spell a tool call.
+    const JSON_PIECES: [&str; 14] = [
+        "<tok0>",
+        "<tok1>",
+        "{",
+        "}",
+        "\"",
+        ":",
+        ",",
+        "[",
+        "]",
+        "a",
+        "name",
+        "tool_calls",
+        " ",
+        "1",
+    ];
+
+    /// As [`write_qwen4exp_model_gguf_for_chat`], with JSON pieces in the
+    /// vocabulary ([`ChatFixture::BosJson`]).
+    #[cfg(feature = "cluster")]
+    pub(crate) fn write_qwen4exp_model_gguf_for_json_chat(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        write_qwen4exp_model_gguf_inner_meta(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            false,
+            QE_HEAD_DIM,
+            1,
+            None,
+            ChatFixture::BosJson,
+        );
+    }
+
+    /// As [`write_qwen4exp_model_gguf`], plus an explicit BOS (`<tok1>`,
+    /// `add_bos_token = true`) so a chat prompt over the `<tokN>` vocabulary
+    /// is non-empty. Only the cluster tests, which drive the text chat path,
+    /// use it.
+    #[cfg(feature = "cluster")]
+    pub(crate) fn write_qwen4exp_model_gguf_for_chat(
+        path: &std::path::Path,
+        ple_rows: u64,
+        table_seed: u32,
+        ratio: u32,
+    ) {
+        write_qwen4exp_model_gguf_inner_meta(
+            path,
+            ple_rows,
+            table_seed,
+            ratio,
+            None,
+            false,
+            QE_HEAD_DIM,
+            1,
+            None,
+            ChatFixture::Bos,
+        );
+    }
+
     /// As [`write_qwen4exp_model_gguf`], plus a real `tokenizer.chat_template`
     /// and the special-token metadata a Jinja-rendering caller needs. Separate
     /// from the ID-parity fixture so nothing that loads the plain checkpoint
@@ -6368,6 +6508,7 @@ pub(crate) mod tests {
                 "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n\
                  {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}",
             ),
+            ChatFixture::Bos,
         );
     }
 
@@ -6464,6 +6605,7 @@ pub(crate) mod tests {
             1,
             Some(geometry),
             None,
+            ChatFixture::Plain,
         );
     }
 
@@ -6495,6 +6637,7 @@ pub(crate) mod tests {
         rope_dims: usize,
         expert_used: usize,
         chat_template: Option<&str>,
+        chat: ChatFixture,
     ) {
         write_qwen4exp_model_gguf_override(
             path,
@@ -6507,6 +6650,7 @@ pub(crate) mod tests {
             expert_used,
             None,
             chat_template,
+            chat,
         )
     }
 
@@ -6531,6 +6675,7 @@ pub(crate) mod tests {
             rope_dims,
             expert_used,
             None,
+            ChatFixture::Plain,
         )
     }
 
@@ -6546,6 +6691,7 @@ pub(crate) mod tests {
         expert_used: usize,
         geometry: Option<GeometryOverride>,
         chat_template: Option<&str>,
+        chat: ChatFixture,
     ) {
         // Only the *metadata* value is perturbed; every tensor keeps its
         // well-formed shape, so the loaded tensors disagree with the declared
@@ -6583,7 +6729,16 @@ pub(crate) mod tests {
                 MetadataValue::Uint32(QE_N_EMBD as u32),
             )
             .metadata("qwen4exp.block_count", MetadataValue::Uint32(4))
-            .metadata("qwen4exp.context_length", MetadataValue::Uint32(64))
+            // A JSON-vocabulary chat fixture encodes real prompt text (a
+            // tools prompt runs past 64 tokens), so it gets a longer context.
+            .metadata(
+                "qwen4exp.context_length",
+                MetadataValue::Uint32(if chat == ChatFixture::BosJson {
+                    512
+                } else {
+                    64
+                }),
+            )
             .metadata(
                 "qwen4exp.attention.head_count",
                 MetadataValue::Uint32(QE_N_HEAD as u32),
@@ -6703,7 +6858,13 @@ pub(crate) mod tests {
                 "tokenizer.ggml.tokens",
                 MetadataValue::Array(MetadataArray {
                     values: (0..QE_VOCAB)
-                        .map(|i| MetadataValue::String(format!("<tok{i}>")))
+                        .map(|i| {
+                            let piece = match chat {
+                                ChatFixture::BosJson => JSON_PIECES.get(i).map(|p| p.to_string()),
+                                _ => None,
+                            };
+                            MetadataValue::String(piece.unwrap_or_else(|| format!("<tok{i}>")))
+                        })
                         .collect(),
                 }),
             );
@@ -6718,6 +6879,13 @@ pub(crate) mod tests {
                 "tokenizer.chat_template",
                 MetadataValue::String(template.to_string()),
             );
+        }
+        // The chat fixtures' vocabulary (`<tokN>` pieces) encodes no text,
+        // so a rendered prompt is only non-empty through its BOS: name one.
+        if chat != ChatFixture::Plain {
+            b = b
+                .metadata("tokenizer.ggml.bos_token_id", MetadataValue::Uint32(1))
+                .metadata("tokenizer.ggml.add_bos_token", MetadataValue::Bool(true));
         }
 
         let hc_dim = (QE_HC * QE_N_EMBD) as u64;
@@ -7160,13 +7328,7 @@ pub(crate) mod tests {
             worst
         }
         fn argmax(v: &[f32]) -> usize {
-            let mut best = 0usize;
-            for i in 1..v.len() {
-                if v[i] > v[best] {
-                    best = i;
-                }
-            }
-            best
+            crate::sampling::argmax(v).unwrap_or(0)
         }
 
         // Both sides run in fp32; only accumulation order differs. The tiny

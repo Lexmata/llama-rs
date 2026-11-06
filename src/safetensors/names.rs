@@ -31,6 +31,97 @@ fn uses_deepseek_style_expert_naming(architecture: Architecture) -> bool {
         )
 }
 
+/// Whether a Qwen3.5 checkpoint tensor is outside the text backbone and is
+/// deliberately not loaded: the multi-token-prediction draft stage (`mtp.*`)
+/// and the vision tower (`visual.*`, under any wrapper prefix).
+fn is_qwen35_skipped(hf_name: &str) -> bool {
+    hf_name.starts_with("mtp.")
+        || hf_name.starts_with("visual.")
+        || hf_name.contains(".visual.")
+        || hf_name.contains(".mtp.")
+}
+
+/// Map one HuggingFace tensor name to its internal (GGUF-style) name for
+/// `architecture`, or `None` when the tensor is not loaded.
+///
+/// This is the single-name form of [`TensorNameMapper::from_tensor_names`]
+/// (which is built on it), usable for keys that are not in the checkpoint
+/// itself, such as the base-model names inside a PEFT adapter. For the
+/// per-expert MoE tensors it returns the batched internal name they collapse
+/// into; for qwen4exp's two fused sources it returns the primary half.
+pub fn hf_to_internal(hf_name: &str, architecture: Architecture) -> Option<String> {
+    match architecture {
+        // V4.1's `layers.N.*` scheme overlaps nothing else, and its component
+        // names (wq_a/wkv/wo_a, compressor.*, indexer.*) would be misread by
+        // the generic patterns. Unmapped V4.1 names (vision tower, mtp draft
+        // stages, scale companions, batched experts) must not fall through
+        // to the generic matcher, which could map them onto an unrelated
+        // internal slot.
+        Architecture::DeepSeekV41 => return TensorNameMapper::map_v41_tensor(hf_name),
+        // Qwen4Exp has its own flat naming; unmapped names (the PLE hash
+        // buffers, any vision tower) are likewise not passed on.
+        Architecture::Qwen4Exp => return crate::safetensors::qwen4exp::map_hf_to_internal(hf_name),
+        Architecture::Qwen35 if is_qwen35_skipped(hf_name) => return None,
+        _ => {}
+    }
+
+    // Qwen3Next's DeltaNet block and transformers-5 fused experts; the hub's
+    // per-expert names fall through to the DeepSeek arm below.
+    if architecture == Architecture::Qwen3Next
+        && let Some(internal) = crate::safetensors::qwen3next::map_hf_to_internal(hf_name)
+    {
+        return Some(internal);
+    }
+
+    // MLA family (DeepSeek V2/V3 + Kimi K2) plus the specific non-MLA
+    // Qwen-MoE variants that share the same HF expert/router/shared-expert
+    // naming `map_deepseek_expert` parses (see
+    // `uses_deepseek_style_expert_naming`).
+    if uses_deepseek_style_expert_naming(architecture)
+        && let Some(internal) = TensorNameMapper::map_deepseek_expert(hf_name)
+    {
+        return Some(internal);
+    }
+    // Hunyuan-v1-MoE and Hy3 reuse DeepSeek's routed-expert batching shape
+    // but have their own router/shared-expert naming.
+    if matches!(architecture, Architecture::HunyuanMoe | Architecture::Hy3)
+        && let Some(internal) = TensorNameMapper::map_hunyuan_moe_expert(hf_name)
+    {
+        return Some(internal);
+    }
+    TensorNameMapper::map_hf_to_internal(
+        hf_name,
+        architecture.is_gemma(),
+        architecture == Architecture::Qwen35,
+    )
+}
+
+/// Element transform the SafeTensors loader applies to a Qwen3.5 tensor
+/// (keyed on the internal name).
+///
+/// HF Qwen3.5 stores zero-centred RMSNorm gammas for the decoder norms, the
+/// final norm and the per-head q/k norms (the forward computes
+/// `x_hat * (1 + w)`), while the port's `RMSNorm` computes `x_hat * w`, so
+/// those load as `1 + w`. The gated DeltaNet output norm (`ssm_norm`) is a
+/// plain gamma and is used as is. `A_log` loads as `-exp(A_log)`, the decay
+/// rate the DeltaNet forward expects (the GGUF `ssm_a` convention).
+pub(crate) fn qwen35_transform_for(internal: &str) -> crate::safetensors::qwen4exp::Transform {
+    use crate::safetensors::qwen4exp::Transform;
+    const ADD_ONE: &[&str] = &[
+        ".attn_norm.weight",
+        ".ffn_norm.weight",
+        ".attn_q_norm.weight",
+        ".attn_k_norm.weight",
+    ];
+    if internal == "output_norm.weight" || ADD_ONE.iter().any(|s| internal.ends_with(s)) {
+        return Transform::AddOne;
+    }
+    if internal.ends_with(".ssm_a") {
+        return Transform::NegExp;
+    }
+    Transform::Copy
+}
+
 /// Bidirectional mapper between HuggingFace and internal tensor names.
 pub struct TensorNameMapper {
     /// HuggingFace name → internal name
@@ -45,34 +136,20 @@ impl TensorNameMapper {
     /// `hf_names` is the list of all tensor names found in the SafeTensors file(s).
     /// The mapper matches each against known patterns and builds the bidirectional mapping.
     pub fn from_tensor_names(hf_names: &[String], architecture: Architecture) -> Self {
-        let mut hf_to_internal = HashMap::new();
+        let mut forward = HashMap::new();
         let mut internal_to_hf = HashMap::new();
 
-        let is_gemma = architecture.is_gemma();
-        // MLA family (DeepSeek V2/V3 + Kimi K2) plus the specific non-MLA
-        // Qwen-MoE variants that share the same HF expert/router/shared-expert
-        // naming `map_deepseek_expert` parses. Deliberately NOT `is_moe()`:
-        // that set also includes Mixtral, Dbrx, GLM4Moe, and others with
-        // their own HF naming conventions that `map_deepseek_expert` was
-        // never written for.
-        let uses_deepseek_naming = uses_deepseek_style_expert_naming(architecture);
-        // Hunyuan-v1-MoE (and Hy3) reuse DeepSeek's routed-expert batching
-        // shape but have their own router/shared-expert naming.
-        // Hunyuan-v1-MoE and Hy3 both reuse this expert-tensor-naming path
-        // (routed/shared-expert naming is identical between them; the
-        // router and expert-bias arms inside map_hunyuan_moe_expert
-        // disambiguate the rest).
-        let is_hunyuan_moe = matches!(architecture, Architecture::HunyuanMoe | Architecture::Hy3);
-
-        let is_v41 = matches!(architecture, Architecture::DeepSeekV41);
-
         for hf_name in hf_names {
-            // V4.1 first: its `layers.N.*` scheme overlaps nothing else, and
-            // its component names (wq_a/wkv/wo_a, compressor.*, indexer.*)
-            // would be misread by the generic patterns below.
-            if is_v41 {
-                if let Some(internal) = Self::map_v41_tensor(hf_name) {
-                    hf_to_internal.insert(hf_name.clone(), internal.clone());
+            // Unmapped names (vision towers, MTP draft stages, scale
+            // companions, the qwen4exp PLE hash buffers, ...) are skipped
+            // here; `hf_to_internal` decides per architecture which names
+            // are deliberately left out.
+            let Some(internal) = hf_to_internal(hf_name, architecture) else {
+                continue;
+            };
+            forward.insert(hf_name.clone(), internal.clone());
+            match architecture {
+                Architecture::DeepSeekV41 => {
                     // Register BOTH spellings. The V4.1 builder asks for bare
                     // names (`token_embd`, `blk.2.attn_q_a`) while the mapping
                     // produces the `.weight`-suffixed form, exactly the
@@ -85,80 +162,42 @@ impl TensorNameMapper {
                     }
                     internal_to_hf.insert(internal, hf_name.clone());
                 }
-                // Unmapped V4.1 names (vision tower, mtp draft stages, scale
-                // companions, batched experts) are intentionally skipped
-                // rather than falling through to the generic matcher, which
-                // could map them onto an unrelated internal slot.
-                continue;
-            }
-
-            // Qwen4Exp (`qwen4_exp`) has its own flat naming; map it here
-            // rather than letting the generic patterns below near-miss. The
-            // two fused sources register their split companion against the
-            // same HF name, so `to_hf` resolves either half back to the
-            // fused source the loader slices.
-            if architecture == Architecture::Qwen4Exp {
-                if let Some(internal) = crate::safetensors::qwen4exp::map_hf_to_internal(hf_name) {
+                Architecture::Qwen4Exp => {
+                    // The two fused sources register their split companion
+                    // against the same HF name, so `to_hf` resolves either
+                    // half back to the fused source the loader slices.
                     if let Some(extra) = crate::safetensors::qwen4exp::companion(&internal) {
                         internal_to_hf.insert(extra, hf_name.clone());
                     }
-                    hf_to_internal.insert(hf_name.clone(), internal.clone());
                     internal_to_hf.insert(internal, hf_name.clone());
                 }
-                // Unmapped names (the PLE hash buffers, any vision tower) are
-                // deliberately skipped rather than falling through to the
-                // generic matcher, which could map them onto an unrelated
-                // internal slot.
-                continue;
-            }
-
-            // Qwen3Next's DeltaNet block and transformers-5 fused experts.
-            // The fused sources register their split companion against the
-            // same HF name so `to_hf` resolves either half; the hub's
-            // per-expert names fall through to the DeepSeek arm below.
-            if architecture == Architecture::Qwen3Next
-                && let Some(internal) = crate::safetensors::qwen3next::map_hf_to_internal(hf_name)
-            {
-                if let Some(extra) = crate::safetensors::qwen3next::companion(&internal) {
-                    internal_to_hf.insert(extra, hf_name.clone());
-                }
-                hf_to_internal.insert(hf_name.clone(), internal.clone());
-                internal_to_hf.insert(internal, hf_name.clone());
-                continue;
-            }
-
-            // Try DeepSeek-shaped expert/router patterns first (also covers
-            // non-MLA MoE families with the same per-expert tensor layout).
-            if uses_deepseek_naming && let Some(internal) = Self::map_deepseek_expert(hf_name) {
-                hf_to_internal.insert(hf_name.clone(), internal.clone());
-                // Per-expert tensors all collapse to the same batched internal
-                // name (blk.L.ffn_*_exps.weight), so the reverse direction is
-                // ambiguous and the loader builds those tensors directly. All
-                // other DeepSeek mappings (MLA projections, router, shared
-                // experts) are 1:1 and need a reverse entry.
-                if !is_batched_expert_internal(&internal) {
+                Architecture::Qwen3Next
+                    if crate::safetensors::qwen3next::map_hf_to_internal(hf_name).is_some() =>
+                {
+                    // The DeltaNet block and the transformers-5 fused experts
+                    // are single HF tensors (never the ambiguous per-expert
+                    // collapse below), and each fused source registers its
+                    // split companion against the same HF name, so `to_hf`
+                    // resolves either half.
+                    if let Some(extra) = crate::safetensors::qwen3next::companion(&internal) {
+                        internal_to_hf.insert(extra, hf_name.clone());
+                    }
                     internal_to_hf.insert(internal, hf_name.clone());
                 }
-                continue;
-            }
-
-            if is_hunyuan_moe && let Some(internal) = Self::map_hunyuan_moe_expert(hf_name) {
-                hf_to_internal.insert(hf_name.clone(), internal.clone());
-                if !is_batched_expert_internal(&internal) {
-                    internal_to_hf.insert(internal, hf_name.clone());
+                _ => {
+                    // Per-expert tensors all collapse to the same batched
+                    // internal name (blk.L.ffn_*_exps.weight), so the reverse
+                    // direction is ambiguous and the loader builds those
+                    // tensors directly. Every other mapping is 1:1.
+                    if !is_batched_expert_internal(&internal) {
+                        internal_to_hf.insert(internal, hf_name.clone());
+                    }
                 }
-                continue;
-            }
-
-            // Standard mapping for non-expert tensors
-            if let Some(internal) = Self::map_hf_to_internal(hf_name, is_gemma) {
-                hf_to_internal.insert(hf_name.clone(), internal.clone());
-                internal_to_hf.insert(internal, hf_name.clone());
             }
         }
 
         Self {
-            hf_to_internal,
+            hf_to_internal: forward,
             internal_to_hf,
         }
     }
@@ -280,7 +319,9 @@ impl TensorNameMapper {
         Some(format!("{blk}.{internal_suffix}"))
     }
 
-    fn map_hf_to_internal(hf_name: &str, is_gemma: bool) -> Option<String> {
+    /// `is_qwen35` gates the Gated DeltaNet `linear_attn.*` names, which
+    /// are Qwen3.5's spelling only (and carry Qwen3.5's element transforms).
+    fn map_hf_to_internal(hf_name: &str, is_gemma: bool, is_qwen35: bool) -> Option<String> {
         // Strip common prefixes to normalize across model types.
         // Gemma 4 multimodal uses "model.language_model." prefix;
         // standard models use "model." prefix.
@@ -318,6 +359,14 @@ impl TensorNameMapper {
             let dot_pos = rest.find('.')?;
             let layer_num: usize = rest[..dot_pos].parse().ok()?;
             let suffix = &rest[dot_pos + 1..];
+
+            // `linear_attn.*` is Qwen3.5's Gated DeltaNet spelling. Another
+            // architecture using that prefix (Qwen3-Next's fused
+            // `in_proj_qkvz`, say) must not be read as Qwen3.5 tensors: the
+            // loader applies Qwen3.5's `A_log` / norm transforms only there.
+            if !is_qwen35 && suffix.starts_with("linear_attn.") {
+                return None;
+            }
 
             let internal_suffix = match suffix {
                 // Attention projections
@@ -365,6 +414,19 @@ impl TensorNameMapper {
                     "post_norm.weight"
                 }
                 "layer_scalar" | "layer_output_scale" => "layer_output_scale.weight",
+
+                // Gated DeltaNet linear attention (Qwen3.5 `linear_attn.*`),
+                // spelled as the GGUF DeltaNet tensors `load_deltanet_layer`
+                // reads.
+                "linear_attn.in_proj_qkv.weight" => "attn_qkv.weight",
+                "linear_attn.in_proj_z.weight" => "attn_gate.weight",
+                "linear_attn.in_proj_b.weight" => "ssm_beta.weight",
+                "linear_attn.in_proj_a.weight" => "ssm_alpha.weight",
+                "linear_attn.conv1d.weight" => "ssm_conv1d.weight",
+                "linear_attn.A_log" => "ssm_a",
+                "linear_attn.dt_bias" => "ssm_dt.bias",
+                "linear_attn.norm.weight" => "ssm_norm.weight",
+                "linear_attn.out_proj.weight" => "ssm_out.weight",
 
                 _ => return None,
             };
@@ -716,6 +778,111 @@ mod tests {
             "vision tower, DSpark mtp stages, batched experts and engram tables \
              must not enter the main stack namespace; got {} entries",
             m.len()
+        );
+    }
+
+    /// The generic `linear_attn.*` arm belongs to Qwen3.5 alone (Qwen3Next
+    /// maps its own DeltaNet names through `qwen3next::map_hf_to_internal`).
+    #[test]
+    fn linear_attn_names_are_qwen35_only() {
+        for arch in [Architecture::Llama, Architecture::Qwen2] {
+            for hf in [
+                "model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.layers.0.linear_attn.A_log",
+                "model.layers.0.linear_attn.out_proj.weight",
+            ] {
+                assert_eq!(hf_to_internal(hf, arch), None, "{arch:?} {hf}");
+            }
+            // The ordinary names still map for those architectures.
+            assert_eq!(
+                hf_to_internal("model.layers.0.self_attn.q_proj.weight", arch).as_deref(),
+                Some("blk.0.attn_q.weight"),
+                "{arch:?}"
+            );
+        }
+        assert_eq!(
+            hf_to_internal("model.layers.0.linear_attn.A_log", Architecture::Qwen35).as_deref(),
+            Some("blk.0.ssm_a")
+        );
+    }
+
+    #[test]
+    fn qwen35_linear_attn_and_skips() {
+        let a = Architecture::Qwen35;
+        for (hf, want) in [
+            (
+                "model.layers.0.linear_attn.in_proj_qkv.weight",
+                "blk.0.attn_qkv.weight",
+            ),
+            (
+                "model.layers.0.linear_attn.in_proj_z.weight",
+                "blk.0.attn_gate.weight",
+            ),
+            (
+                "model.layers.0.linear_attn.in_proj_b.weight",
+                "blk.0.ssm_beta.weight",
+            ),
+            (
+                "model.layers.0.linear_attn.in_proj_a.weight",
+                "blk.0.ssm_alpha.weight",
+            ),
+            (
+                "model.layers.0.linear_attn.conv1d.weight",
+                "blk.0.ssm_conv1d.weight",
+            ),
+            ("model.layers.0.linear_attn.A_log", "blk.0.ssm_a"),
+            ("model.layers.0.linear_attn.dt_bias", "blk.0.ssm_dt.bias"),
+            (
+                "model.layers.0.linear_attn.norm.weight",
+                "blk.0.ssm_norm.weight",
+            ),
+            (
+                "model.layers.0.linear_attn.out_proj.weight",
+                "blk.0.ssm_out.weight",
+            ),
+            (
+                "model.layers.3.self_attn.q_proj.weight",
+                "blk.3.attn_q.weight",
+            ),
+            (
+                "model.language_model.layers.1.mlp.up_proj.weight",
+                "blk.1.ffn_up.weight",
+            ),
+            ("model.norm.weight", "output_norm.weight"),
+            ("lm_head.weight", "output.weight"),
+        ] {
+            assert_eq!(hf_to_internal(hf, a).as_deref(), Some(want), "{hf}");
+        }
+        for hf in [
+            "mtp.layers.0.self_attn.q_proj.weight",
+            "mtp.fc.weight",
+            "model.visual.blocks.0.attn.qkv.weight",
+            "visual.merger.mlp.0.weight",
+        ] {
+            assert_eq!(hf_to_internal(hf, a), None, "{hf}");
+        }
+    }
+
+    #[test]
+    fn qwen35_transforms() {
+        use crate::safetensors::qwen4exp::Transform;
+        for n in [
+            "blk.0.attn_norm.weight",
+            "blk.0.ffn_norm.weight",
+            "output_norm.weight",
+            "blk.3.attn_q_norm.weight",
+            "blk.3.attn_k_norm.weight",
+        ] {
+            assert_eq!(qwen35_transform_for(n), Transform::AddOne, "{n}");
+        }
+        assert_eq!(qwen35_transform_for("blk.0.ssm_a"), Transform::NegExp);
+        assert_eq!(
+            qwen35_transform_for("blk.0.ssm_norm.weight"),
+            Transform::Copy
+        );
+        assert_eq!(
+            qwen35_transform_for("blk.0.attn_qkv.weight"),
+            Transform::Copy
         );
     }
 

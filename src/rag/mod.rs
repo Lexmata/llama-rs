@@ -63,10 +63,13 @@
 //!    
 //!    [embeddings]
 //!    dimension = 384
+//!    model = "models/all-MiniLM-L6-v2.gguf"
 //!    ```
 
 #[cfg(feature = "rag")]
 mod config;
+#[cfg(feature = "rag")]
+mod embedder;
 #[cfg(feature = "rag")]
 mod embedding;
 #[cfg(feature = "rag")]
@@ -99,6 +102,8 @@ pub use config::example_config;
 #[cfg(feature = "rag")]
 pub use config::*;
 #[cfg(feature = "rag")]
+pub use embedder::*;
+#[cfg(feature = "rag")]
 pub use embedding::*;
 #[cfg(feature = "rag")]
 pub use knowledge_base::*;
@@ -127,6 +132,11 @@ pub enum RagError {
 
     #[error("Embedding error: {0}")]
     EmbeddingError(String),
+
+    /// The request asks for something this knowledge base cannot do (hybrid
+    /// search on one not configured for it): the caller's error.
+    #[error("Unsupported request: {0}")]
+    Unsupported(String),
 }
 
 pub type RagResult<T> = Result<T, RagError>;

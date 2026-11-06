@@ -21,20 +21,25 @@ pub struct EmbeddingGenerator {
 }
 
 impl EmbeddingGenerator {
-    /// Create a new embedding generator with default [`EmbeddingConfig`]
+    /// Create a new embedding generator pooling as the model states
+    /// ([`EmbeddingConfig::for_model`]). A model that does not produce
+    /// sentence embeddings (per-token outputs, a reranker) is refused, as
+    /// on every other embedding path; [`Self::with_config`] chooses the
+    /// pooling explicitly.
     pub fn new(
         model: Arc<LlamaModel>,
         tokenizer: Arc<Tokenizer>,
         backend: Arc<dyn Backend>,
-    ) -> Self {
-        let config = EmbeddingConfig::default();
+    ) -> RagResult<Self> {
+        let config = EmbeddingConfig::for_model(model.config())
+            .map_err(|e| RagError::EmbeddingError(e.to_string()))?;
         let extractor = EmbeddingExtractor::new(config, model.config());
-        Self {
+        Ok(Self {
             model,
             tokenizer,
             backend,
             extractor,
-        }
+        })
     }
 
     /// Create a new embedding generator with a custom [`EmbeddingConfig`]
@@ -152,6 +157,12 @@ impl TextChunker {
 
             if !chunk_words.is_empty() {
                 chunks.push(chunk_words.join(&self.separator));
+                // The chunk that reaches the end of the text is the last:
+                // stepping back by the overlap from there would only emit
+                // ever-shorter tails of it.
+                if i + chunk_words.len() >= words.len() {
+                    break;
+                }
 
                 // Move forward, accounting for overlap. `chunk_overlap` is a
                 // character count; convert it to a word count using this
@@ -174,6 +185,19 @@ impl TextChunker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_text_shorter_than_the_overlap_is_one_chunk() {
+        let chunker = TextChunker::new(1200).with_overlap(240);
+        assert_eq!(
+            chunker.chunk("postgres database tables"),
+            ["postgres database tables"]
+        );
+        // A longer text still overlaps, and ends at its last word once.
+        let chunker = TextChunker::new(12).with_overlap(6);
+        let chunks = chunker.chunk("aa bb cc dd ee ff");
+        assert_eq!(chunks, ["aa bb cc dd", "cc dd ee ff"]);
+    }
 
     #[test]
     fn test_chunker() {

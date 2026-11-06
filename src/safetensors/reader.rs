@@ -290,6 +290,44 @@ impl SafeTensorsFile {
         })
     }
 
+    /// Drop this process's mapping of `name`'s bytes (`MADV_DONTNEED`) once
+    /// they have been copied out, so a streaming load does not accumulate
+    /// the whole checkpoint as file-backed resident memory. The file stays
+    /// mapped: a later read faults the pages back in from the page cache
+    /// with the same contents. A no-op for unknown names and on platforms
+    /// without `madvise`.
+    pub fn release_pages(&self, name: &str) {
+        let Some(info) = self.tensors.get(name) else {
+            return;
+        };
+        let (Some(start), Some(end)) = (
+            self.data_offset.checked_add(info.data_start),
+            self.data_offset.checked_add(info.data_end),
+        ) else {
+            return;
+        };
+        if start >= end || end > self.mmap.len() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: the mapping is a read-only, shared mapping of a file
+            // opened read-only, so MADV_DONTNEED cannot discard data: it only
+            // unmaps the pages from this process, and any later access
+            // (including through a slice still borrowed from `tensor_data`)
+            // refaults the identical file contents. memmap2 rounds the range
+            // out to page boundaries; a neighbouring tensor sharing a page
+            // just refaults too.
+            let _ = unsafe {
+                self.mmap.unchecked_advise_range(
+                    memmap2::UncheckedAdvice::DontNeed,
+                    start,
+                    end - start,
+                )
+            };
+        }
+    }
+
     /// Get the raw bytes for a tensor
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
         let info = self.tensors.get(name)?;
@@ -426,6 +464,17 @@ impl ShardedSafeTensors {
         shard.tensor_data(name)
     }
 
+    /// [`SafeTensorsFile::release_pages`] on the shard holding `name`.
+    pub fn release_pages(&self, name: &str) {
+        if let Some(shard) = self
+            .tensor_to_shard
+            .get(name)
+            .and_then(|&i| self.shards.get(i))
+        {
+            shard.release_pages(name);
+        }
+    }
+
     /// Get tensor metadata
     pub fn tensor_info(&self, name: &str) -> Option<&SafeTensorInfo> {
         let shard_idx = self.tensor_to_shard.get(name)?;
@@ -436,6 +485,14 @@ impl ShardedSafeTensors {
     /// Get all tensor names across all shards
     pub fn tensor_names(&self) -> Vec<String> {
         self.tensor_to_shard.keys().cloned().collect()
+    }
+
+    /// Every tensor's name and header across all shards, borrowed from the
+    /// already-parsed headers (no clone, no re-parse).
+    pub fn tensor_infos(&self) -> impl Iterator<Item = (&str, &SafeTensorInfo)> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.tensors.iter().map(|(n, i)| (n.as_str(), i)))
     }
 
     /// Get the number of tensors across all shards
@@ -1161,6 +1218,66 @@ mod tests {
         );
         let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
         assert_eq!(st.tensor_data("scale"), Some([127u8, 128].as_slice()));
+    }
+
+    /// Resident kB of this process's mappings of `path` (Linux smaps).
+    #[cfg(target_os = "linux")]
+    fn mapped_rss_kb(path: &Path) -> u64 {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let want = path.to_string_lossy().into_owned();
+        let mut in_map = false;
+        let mut total = 0;
+        for line in smaps.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if first.contains('-') && first.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                in_map = line.trim_end().ends_with(want.as_str());
+            } else if in_map && let Some(rest) = line.strip_prefix("Rss:") {
+                total += rest
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap();
+            }
+        }
+        total
+    }
+
+    /// `release_pages` drops a tensor's pages from this process's RSS and
+    /// the bytes read back unchanged afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_pages_drops_resident_pages_keeps_contents() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let n = 8 << 20;
+        let big: Vec<u8> = (0..n).map(|i| (i * 31 % 251) as u8).collect();
+        write_test_safetensors(
+            dir.path(),
+            &[("big", vec![n], SafeTensorsDtype::U8, big.clone())],
+        );
+        let path = dir.path().join("model.safetensors");
+        let st = SafeTensorsFile::open(&path).unwrap();
+
+        assert_eq!(st.tensor_data("big").unwrap(), big.as_slice());
+        let touched = mapped_rss_kb(&path);
+        assert!(
+            touched >= 7 * 1024,
+            "reading 8 MiB left only {touched} kB resident"
+        );
+
+        st.release_pages("big");
+        let released = mapped_rss_kb(&path);
+        assert!(
+            released < 1024,
+            "after release_pages {released} kB of the mapping is still resident"
+        );
+        assert_eq!(
+            st.tensor_data("big").unwrap(),
+            big.as_slice(),
+            "contents changed after release_pages"
+        );
+        // Unknown names are a no-op.
+        st.release_pages("missing");
     }
 
     /// A header whose shape product overflows must not wrap to a small
