@@ -2755,7 +2755,11 @@ async fn reconfigured_vector_index_is_rebuilt_on_request() {
     assert_eq!(rebuilt, again, "as configured now: not rebuilt again");
     let temporaries: i64 = admin
         .query_one(
-            "SELECT count(*) FROM pg_class WHERE relname LIKE 'llama\\_rs\\_%'",
+            // This table's indexes only: other tests make their own.
+            &format!(
+                "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid \
+                 WHERE i.indrelid = '{table}'::regclass AND c.relname LIKE 'llama\\_rs\\_%'"
+            ),
             &[],
         )
         .await

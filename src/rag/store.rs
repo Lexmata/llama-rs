@@ -976,7 +976,7 @@ pub struct RagStore {
     source_locks: SourceLocks,
     /// Whether an index built for another configuration was reported
     /// already (said once per store, not every recheck).
-    outdated_warned: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    outdated_warned: Warned,
 }
 
 /// [`RagStore::keyword_column`]: the table has the keyword column.
@@ -1083,6 +1083,21 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// format both the in-process queue and the database lock use.
 fn source_lock_key(table: &str, origin: &str, source: &str) -> String {
     format!("llama-rs source: {table}: {origin}: {source}")
+}
+
+/// The index warnings a store has given: each said once (per index and
+/// kind), not on every recheck -- and one never silencing another.
+#[derive(Clone, Default)]
+struct Warned(std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>);
+
+impl Warned {
+    /// Whether `key` is warned about for the first time (and now marked).
+    fn first(&self, key: &str) -> bool {
+        match self.0.lock() {
+            Ok(mut warned) => warned.insert(key.to_string()),
+            Err(poisoned) => poisoned.into_inner().insert(key.to_string()),
+        }
+    }
 }
 
 /// See [`RagStore::stray_indexes`].
@@ -1387,9 +1402,9 @@ impl RagStore {
         if !stray.obsolete.is_empty() {
             if force {
                 needed = true;
-            } else if !self
+            } else if self
                 .outdated_warned
-                .swap(true, std::sync::atomic::Ordering::Relaxed)
+                .first(&format!("obsolete: {}", stray.obsolete.join(", ")))
             {
                 tracing::warn!(
                     indexes = ?stray.obsolete,
@@ -1474,9 +1489,9 @@ impl RagStore {
                     .all(|group| group.iter().any(|text| definition.contains(text.as_str())));
                 if current || !(index.auto_rebuild || force) {
                     if !current
-                        && !self
+                        && self
                             .outdated_warned
-                            .swap(true, std::sync::atomic::Ordering::Relaxed)
+                            .first(&format!("outdated: {}", index.qualified_name))
                     {
                         tracing::warn!(
                             index = %index.qualified_name,
@@ -3151,6 +3166,19 @@ mod tests {
             MetadataFilter::parse("v=1e-5000").unwrap(),
             MetadataFilter::Eq { .. }
         ));
+    }
+
+    /// Each warning is given once, and one never silences another.
+    #[test]
+    fn warnings_are_once_per_key() {
+        let warned = Warned::default();
+        assert!(warned.first("outdated: a"));
+        assert!(!warned.first("outdated: a"));
+        assert!(warned.first("obsolete: b"), "another warning still fires");
+        assert!(
+            !warned.clone().first("obsolete: b"),
+            "clones share the record"
+        );
     }
 
     #[test]

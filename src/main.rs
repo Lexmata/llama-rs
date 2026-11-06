@@ -2771,7 +2771,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         }
 
         RagAction::KbReindex { name, config } => {
-            use llama_rs::rag::IndexState;
+            use llama_rs::rag::{IndexState, SearchType};
             rt.block_on(async {
                 // Read-only for a missing table: nothing to reindex.
                 let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
@@ -2782,6 +2782,20 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 // the outdated index in place -- an error, so a script
                 // never takes it for done.
                 match kb.reindex().await? {
+                    // A hybrid configuration on a table created as
+                    // semantic: its keyword index cannot exist (no keyword
+                    // column), so the indexes do not match it.
+                    IndexState::Complete
+                        if kb.config().storage.search_type() == SearchType::Hybrid
+                            && !kb.supports_keyword_search().await? =>
+                    {
+                        Err(format!(
+                            "knowledge base '{name}' is configured for hybrid search but its \
+                             table was created for semantic search and has no keyword column: \
+                             its keyword index cannot be built (recreate the table as hybrid)"
+                        )
+                        .into())
+                    }
                     IndexState::Complete => {
                         println!("Knowledge base '{name}': indexes match the configuration.");
                         Ok::<_, Box<dyn std::error::Error>>(())

@@ -505,6 +505,13 @@ impl KnowledgeBase {
         self.store.reindex().await
     }
 
+    /// Whether this knowledge base can serve hybrid search: a hybrid store
+    /// whose table has the keyword column (one created as semantic has
+    /// none, and is never altered to add it).
+    pub async fn supports_keyword_search(&self) -> RagResult<bool> {
+        self.store.supports_keyword_search().await
+    }
+
     /// Build any index missing on this knowledge base's table, if the
     /// table is one a store created (see `RagStore::ensure_indexes`): what
     /// a CLI ingest calls when done, as the server does after each ingest.
