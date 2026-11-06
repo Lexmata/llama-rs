@@ -715,6 +715,10 @@ fn numeric_comparison(
     ))
 }
 
+/// The most digits, and the largest exponent, a numeric filter bound may
+/// have (see [`is_decimal_literal`]).
+const MAX_LITERAL_DIGITS: u32 = 1000;
+
 /// Whether `text` is a plain decimal literal Postgres `numeric` reads
 /// exactly: an optional sign, digits with an optional fraction (or a bare
 /// fraction), an optional exponent. No `NaN` / `Infinity`, no spaces.
@@ -732,11 +736,16 @@ fn is_decimal_literal(text: &str) -> bool {
     let mantissa_ok = digits(whole)
         && fraction.is_none_or(digits)
         && !(whole.is_empty() && fraction.is_none_or(str::is_empty));
+    // Bounded so every accepted literal is one Postgres `numeric` holds
+    // (up to 131072 digits before the point, 16383 after): at most
+    // MAX_LITERAL_DIGITS digits and an exponent of at most that size, so
+    // an out-of-range bound is the client's 400 here, never a query error.
     let exponent_ok = exponent.is_none_or(|e| {
         let e = e.strip_prefix(['+', '-']).unwrap_or(e);
-        !e.is_empty() && digits(e)
+        !e.is_empty() && digits(e) && e.parse::<u32>().is_ok_and(|e| e <= MAX_LITERAL_DIGITS)
     });
-    mantissa_ok && exponent_ok
+    let digit_count = whole.len() + fraction.map_or(0, str::len);
+    mantissa_ok && exponent_ok && digit_count <= MAX_LITERAL_DIGITS as usize
 }
 
 /// The equality a filter-text `field=value` means. A number whose text
@@ -1774,8 +1783,17 @@ impl RagStore {
     ) -> RagResult<(u64, Vec<i64>)> {
         let table = self.config.table_name();
         let lock_key = format!("llama-rs source: {table}: {origin}: {source}");
+        // One deadline for the whole wait -- the in-process queue and the
+        // database lock together -- so a request queued behind others never
+        // waits more than REPLACE_LOCK_WAIT in all.
+        let started = std::time::Instant::now();
         let local = self.source_locks.lock_for(&lock_key);
-        let _queued = local.lock().await;
+        let Ok(_queued) = tokio::time::timeout(REPLACE_LOCK_WAIT, local.lock()).await else {
+            return Err(RagError::QueryFailed(format!(
+                "other ingests of source {source:?} kept it busy for over {}s",
+                REPLACE_LOCK_WAIT.as_secs()
+            )));
+        };
         let delete = if origin == ORIGIN_FILE {
             format!(
                 "DELETE FROM {table} WHERE metadata->>'source' = $1 \
@@ -1786,7 +1804,6 @@ impl RagStore {
                 "DELETE FROM {table} WHERE metadata->>'source' = $1 AND metadata->>'origin' = $2"
             )
         };
-        let started = std::time::Instant::now();
         let mut pause = std::time::Duration::from_millis(20);
         let mut docs = Some(docs);
         loop {
@@ -2552,7 +2569,8 @@ mod tests {
             assert!(is_decimal_literal(good), "{good}");
         }
         for bad in [
-            "", ".", "e3", "1e", "1e+", "NaN", "Infinity", "1 2", "0x10", "--1",
+            "", ".", "e3", "1e", "1e+", "NaN", "Infinity", "1 2", "0x10", "--1", "1e200000",
+            "1e-20000",
         ] {
             assert!(!is_decimal_literal(bad), "{bad}");
         }

@@ -571,7 +571,8 @@ impl KnowledgeBase {
 
         match source {
             DataSource::File { path } => {
-                self.ingest_file(&path, &mut result).await?;
+                self.ingest_file(&path, file_source_id(&path), &mut result)
+                    .await?;
             }
             DataSource::Directory {
                 path,
@@ -759,34 +760,56 @@ impl KnowledgeBase {
     /// Delete the chunks of one source, each under the lock a re-ingest
     /// takes (so a removal and a concurrent re-ingest never interleave):
     ///
-    /// - a path that exists is resolved as ingest stores it (its canonical
-    ///   path, see `file_source_id`) -- a directory meaning every file
-    ///   ingested from under it, as `kb-ingest` of a directory stored them;
-    /// - anything else is a source as stored: a document id, or a file
-    ///   path that no longer exists, from both origins.
+    /// - an existing file is resolved as ingest stores it (its canonical
+    ///   path, see `file_source_id`);
+    /// - a directory, existing or not, means every file ingested from
+    ///   under it (its prefix, see `directory_prefix`), as `kb-ingest` of a
+    ///   directory stored them;
+    /// - a path that does not exist is also a source as stored: a document
+    ///   id, or a deleted file's path, from both origins.
+    ///
+    /// Each source is removed in its own transaction; a failure part-way
+    /// reports how much was already removed.
     ///
     /// Returns how many chunks were removed.
     pub async fn delete_source(&self, source: &str) -> RagResult<u64> {
         let path = std::path::Path::new(source);
-        if path.is_dir() {
-            let mut prefix = file_source_id(path);
-            if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
-                prefix.push(std::path::MAIN_SEPARATOR);
+        // (source, origin) pairs to remove, each under its own lock.
+        let mut targets: Vec<(String, &str)> = Vec::new();
+        if path.exists() && !path.is_dir() {
+            targets.push((file_source_id(path), ORIGIN_FILE));
+        } else {
+            if !path.exists() {
+                // A document id, or a file or directory deleted from disk
+                // since: its exact source from either origin, and every
+                // file once ingested from under it.
+                targets.push((source.to_string(), ORIGIN_FILE));
+                targets.push((source.to_string(), ORIGIN_DOCUMENT));
             }
-            let mut removed = 0;
-            for file in self.store.sources_with_prefix(&prefix).await? {
-                removed += self.store.remove_source(&file, ORIGIN_FILE).await?;
-            }
-            return Ok(removed);
-        }
-        if path.exists() {
-            return self
+            for file in self
                 .store
-                .remove_source(&file_source_id(path), ORIGIN_FILE)
-                .await;
+                .sources_with_prefix(&directory_prefix(path))
+                .await?
+            {
+                targets.push((file, ORIGIN_FILE));
+            }
         }
-        Ok(self.store.remove_source(source, ORIGIN_FILE).await?
-            + self.store.remove_source(source, ORIGIN_DOCUMENT).await?)
+        let total = targets.len();
+        let mut removed = 0;
+        for (done, (target, origin)) in targets.iter().enumerate() {
+            match self.store.remove_source(target, origin).await {
+                Ok(count) => removed += count,
+                // Each source is its own transaction: on a failure, say what
+                // was already removed, so a partial delete is never silent.
+                Err(e) => {
+                    return Err(RagError::QueryFailed(format!(
+                        "removing source {target:?} failed after {removed} chunks of {done} of \
+                         {total} sources were removed: {e}"
+                    )));
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// Get statistics about the knowledge base
@@ -824,11 +847,11 @@ impl KnowledgeBase {
     async fn ingest_file(
         &self,
         path: &std::path::Path,
+        source_id: String,
         result: &mut IngestionResult,
     ) -> RagResult<()> {
         match std::fs::read_to_string(path) {
             Ok(content) => {
-                let source_id = file_source_id(path);
                 let metadata = serde_json::json!({
                     "source": source_id,
                     "source_type": "file",
@@ -861,8 +884,27 @@ impl KnowledgeBase {
             self.walk_directory_flat(path, pattern)?
         };
 
+        // Each file under the directory's canonical path plus its path in
+        // the walk -- not its own canonical path, which for a symlink is
+        // the target, outside the directory -- so everything a directory
+        // ingest stores lives under the directory's prefix, where a
+        // re-ingest and `delete_source` of the directory find it.
+        let prefix = directory_prefix(path);
+        let mut ingested = std::collections::HashSet::new();
         for entry in entries {
-            self.ingest_file(&entry, result).await?;
+            let source = member_source_id(&prefix, path, &entry);
+            ingested.insert(source.clone());
+            self.ingest_file(&entry, source, result).await?;
+        }
+
+        // A re-ingest replaces the directory: chunks of files that were
+        // deleted from it since are removed too. (A file that still exists
+        // but this walk skipped -- another pattern, not recursive -- is
+        // kept: it was ingested on purpose by another ingest.)
+        for stale in self.store.sources_with_prefix(&prefix).await? {
+            if !ingested.contains(&stale) && !std::path::Path::new(&stale).exists() {
+                self.store.remove_source(&stale, ORIGIN_FILE).await?;
+            }
         }
 
         Ok(())
@@ -1397,12 +1439,41 @@ const ORIGIN_DOCUMENT: &str = "document";
 /// be resolved is kept as given.
 fn file_source_id(path: &std::path::Path) -> String {
     let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let text = resolved.to_string_lossy();
+    displayed_path(&resolved)
+}
+
+/// `path` as a user would write it: Windows' verbatim prefix dropped from
+/// a drive path (a `\\?\UNC\server\share` path keeps it: stripped, it
+/// would name a different path).
+fn displayed_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy();
     match text.strip_prefix(r"\\?\") {
-        // `\\?\UNC\server\share` keeps its prefix: stripped, it would
-        // name a different path.
         Some(rest) if !rest.starts_with(r"UNC\") => rest.to_string(),
         _ => text.into_owned(),
+    }
+}
+
+/// The prefix every source a directory ingest stores starts with: the
+/// directory's canonical path (or, when it no longer exists, its absolute
+/// path) and a separator.
+fn directory_prefix(dir: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(dir)
+        .or_else(|_| std::path::absolute(dir))
+        .unwrap_or_else(|_| dir.to_path_buf());
+    let mut prefix = displayed_path(&resolved);
+    if !prefix.ends_with(std::path::MAIN_SEPARATOR) {
+        prefix.push(std::path::MAIN_SEPARATOR);
+    }
+    prefix
+}
+
+/// The source of `file`, found under `dir` by a directory walk: the
+/// directory's prefix plus the file's path below it (see
+/// [`KnowledgeBase::ingest_directory`]).
+fn member_source_id(prefix: &str, dir: &std::path::Path, file: &std::path::Path) -> String {
+    match file.strip_prefix(dir) {
+        Ok(relative) => format!("{prefix}{}", relative.to_string_lossy()),
+        Err(_) => file_source_id(file),
     }
 }
 

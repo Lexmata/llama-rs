@@ -2304,3 +2304,54 @@ async fn filter_text_numbers_and_booleans_match_as_written() {
     );
     drop_table_direct(table).await;
 }
+
+/// A directory's sources all live under its prefix: a re-ingest drops the
+/// chunks of files deleted since, a symlinked file is stored under the
+/// directory (not its target), and deleting a directory that is gone from
+/// disk still removes everything ingested from it.
+#[tokio::test]
+async fn directory_sources_follow_the_directory() {
+    let table = "test_kb_directory_sources";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-dirsrc-{}", std::process::id()));
+    let dir = base.join("docs");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.md"), "alpha text").unwrap();
+    std::fs::write(dir.join("b.md"), "beta text").unwrap();
+    let outside = base.join("shared.md");
+    std::fs::write(&outside, "shared text").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, dir.join("link.md")).unwrap();
+    let ingest_dir = || {
+        kb.ingest(llama_rs::rag::DataSource::Directory {
+            path: dir.clone(),
+            pattern: None,
+            recursive: true,
+        })
+    };
+    ingest_dir().await.unwrap();
+    let expected = if cfg!(unix) { 3 } else { 2 };
+    assert_eq!(kb.stats().await.unwrap().document_count, expected);
+
+    std::fs::remove_file(dir.join("b.md")).unwrap();
+    ingest_dir().await.unwrap();
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        expected - 1,
+        "the deleted file's chunks went with the re-ingest"
+    );
+
+    let dir_text = std::fs::canonicalize(&dir)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    std::fs::remove_dir_all(&base).unwrap();
+    assert_eq!(
+        kb.delete_source(&dir_text).await.unwrap(),
+        (expected - 1) as u64,
+        "a vanished directory's chunks (the symlinked one included)"
+    );
+    assert_eq!(kb.stats().await.unwrap().document_count, 0);
+    drop_table_direct(table).await;
+}
