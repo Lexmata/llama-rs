@@ -550,25 +550,9 @@ enum RagAction {
         /// Knowledge base id, as declared in the config file
         name: String,
 
-        /// Description
-        #[arg(short, long)]
-        description: Option<String>,
-
         /// Path to TOML config file
         #[arg(short, long)]
         config: Option<String>,
-
-        /// Chunking strategy: none, fixed, semantic, hierarchical
-        #[arg(long, default_value = "fixed")]
-        chunking: String,
-
-        /// Max tokens per chunk (for fixed/semantic chunking)
-        #[arg(long, default_value = "300")]
-        max_tokens: usize,
-
-        /// Overlap percentage (for fixed/hierarchical chunking)
-        #[arg(long, default_value = "20")]
-        overlap: u8,
     },
 
     /// Ingest data into a knowledge base
@@ -592,6 +576,18 @@ enum RagAction {
         /// Recursive directory search
         #[arg(long, default_value = "true")]
         recursive: bool,
+
+        /// Chunking strategy: none, fixed, semantic, hierarchical
+        #[arg(long, default_value = "fixed")]
+        chunking: String,
+
+        /// Max tokens per chunk (for fixed/semantic chunking)
+        #[arg(long, default_value = "300")]
+        max_tokens: usize,
+
+        /// Overlap percentage (for fixed/hierarchical chunking)
+        #[arg(long, default_value = "20")]
+        overlap: u8,
     },
 
     /// Query a knowledge base (retrieve only)
@@ -2289,11 +2285,9 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 // data that looks indexed but is not.
                 Err::<(), Box<dyn std::error::Error>>(
                     llama_rs::rag::RagError::EmbeddingError(format!(
-                        "rag index cannot generate embeddings for '{}': no embedding model is \
-                         wired into this command (it takes no --model argument). Indexing with \
-                         placeholder zero vectors would make every later `rag search` result \
-                         meaningless. Load a real EmbeddingGenerator (see \
-                         src/rag/embedding.rs) and pass it into this command before indexing.",
+                        "rag index cannot generate embeddings for '{}': this raw-table command \
+                         has no embedding model. Use `llama-rs rag kb-ingest`, which embeds with \
+                         the config file's embeddings.model.",
                         path
                     ))
                     .into(),
@@ -2328,12 +2322,9 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 // without a real query vector.
                 Err::<(), Box<dyn std::error::Error>>(
                     llama_rs::rag::RagError::EmbeddingError(format!(
-                        "rag search cannot generate an embedding for query '{}': no embedding \
-                         model is wired into this command (it takes no --model argument). \
-                         Comparing against a placeholder zero vector would produce distances \
-                         that look like similarity scores but are meaningless. Load a real \
-                         EmbeddingGenerator (see src/rag/embedding.rs) and pass it into this \
-                         command before searching.",
+                        "rag search cannot generate an embedding for query '{}': this raw-table \
+                         command has no embedding model. Use `llama-rs rag kb-retrieve`, which \
+                         embeds with the config file's embeddings.model.",
                         query
                     ))
                     .into(),
@@ -2492,21 +2483,48 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         // =====================================================================
         // Knowledge Base Commands
         // =====================================================================
-        RagAction::KbCreate {
+        RagAction::KbCreate { name, config } => {
+            rt.block_on(async {
+                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
+
+                let storage =
+                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
+                // The table and its indexes (an IVFFlat one waits for rows
+                // enough and is built by a later ingest).
+                let kb = KnowledgeBase::create(KnowledgeBaseConfig {
+                    name: name.clone(),
+                    storage,
+                    ..Default::default()
+                })
+                .await?;
+
+                println!("Created knowledge base: {}", kb.name());
+                println!("  Embedding dim: {}", kb.config().storage.embedding_dim());
+                println!("\nNext steps:");
+                println!("  llama-rs rag kb-ingest -n {} <path>", name);
+
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+
+        RagAction::KbIngest {
             name,
-            description,
+            path,
             config,
+            pattern,
+            recursive,
             chunking,
             max_tokens,
             overlap,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{ChunkingStrategy, KnowledgeBaseBuilder};
+                use llama_rs::rag::{
+                    ChunkingStrategy, DataSource, KnowledgeBase, KnowledgeBaseConfig,
+                };
+                use std::path::Path;
 
-                // Load base config
                 let storage =
                     RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
-
                 // Parse chunking strategy
                 let chunking_strategy = match chunking.to_lowercase().as_str() {
                     "none" => ChunkingStrategy::None,
@@ -2523,60 +2541,29 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                         child_max_tokens: max_tokens,
                         child_overlap_percentage: overlap.min(50),
                     },
-                    _ => {
-                        eprintln!("Unknown chunking strategy: {}. Using 'fixed'.", chunking);
-                        ChunkingStrategy::FixedSize {
-                            max_tokens,
-                            overlap_percentage: overlap.min(50),
-                        }
+                    other => {
+                        return Err(format!(
+                            "unknown chunking strategy {other:?}; use none, fixed, semantic \
+                             or hierarchical"
+                        )
+                        .into());
                     }
                 };
 
-                let mut builder = KnowledgeBaseBuilder::new(&name)
-                    .storage(storage)
-                    .chunking(chunking_strategy);
-
-                if let Some(desc) = description {
-                    builder = builder.description(desc);
-                }
-
-                let kb = builder.create().await?;
-                // Its indexes now (the CLI may wait on them; an IVFFlat one
-                // waits for rows enough and is built by a later ingest).
-                if let Err(e) = kb.ensure_indexes().await {
-                    tracing::warn!("building the knowledge base's indexes failed: {e}");
-                }
-
-                println!("Created knowledge base: {}", kb.name());
-                println!("  Chunking: {:?}", kb.config().chunking);
-                println!("  Embedding dim: {}", kb.config().storage.embedding_dim());
-                println!("\nNext steps:");
-                println!("  llama-rs rag kb-ingest -n {} <path>", name);
-
-                Ok::<_, Box<dyn std::error::Error>>(())
-            })?;
-        }
-
-        RagAction::KbIngest {
-            name,
-            path,
-            config,
-            pattern,
-            recursive,
-        } => {
-            rt.block_on(async {
-                use llama_rs::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
-                use std::path::Path;
-
-                let storage =
-                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,
+                    chunking: chunking_strategy,
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::create(kb_config).await?;
+                // The embedding model before any DDL: a missing one stops
+                // the command before it creates a table.
+                llama_rs::rag::configured_model(&kb_config.storage)?;
+                let embedder = load_cli_embedder(&kb_config.storage).await?;
+                let kb = KnowledgeBase::create(kb_config)
+                    .await?
+                    .with_embedder(embedder);
 
                 let source_path = Path::new(&path);
                 let source = if source_path.is_file() {
@@ -2631,7 +2618,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), true).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
 
@@ -2685,7 +2672,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), true).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
 
@@ -2729,7 +2716,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             rt.block_on(async {
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
                 let stats = kb.stats().await?;
@@ -2760,7 +2747,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             rt.block_on(async {
                 // Read-only: a declared knowledge base whose table does not
                 // exist yet is reported as empty, never created (no DDL).
-                let Some(kb) = open_declared_kb(&name, config.as_deref()).await? else {
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
                 let stats = kb.stats().await?;
@@ -3129,13 +3116,20 @@ fn parse_size(spec: &str) -> Result<u64, Box<dyn std::error::Error>> {
 /// A declared knowledge base for a read-only `llama-rs rag kb-*` command,
 /// opened without DDL: `None` (after saying so) when its table does not
 /// exist yet -- the knowledge base is empty -- so no read ever creates one.
+/// `embed`: attach the configured embedding model (a command that embeds
+/// a query), loaded only once the table is known to exist.
 #[cfg(feature = "rag")]
 async fn open_declared_kb(
     name: &str,
     config: Option<&str>,
+    embed: bool,
 ) -> Result<Option<llama_rs::rag::KnowledgeBase>, Box<dyn std::error::Error>> {
     use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RagConfig};
     let storage = RagConfig::load_cli(config)?.declared_knowledge_base(name)?;
+    if embed {
+        // A missing setting is reported before connecting to anything.
+        llama_rs::rag::configured_model(&storage)?;
+    }
     let retrieval = llama_rs::rag::RetrievalConfig::for_store(&storage);
     let kb = KnowledgeBase::connect(KnowledgeBaseConfig {
         name: name.to_string(),
@@ -3148,5 +3142,18 @@ async fn open_declared_kb(
         println!("Knowledge base '{name}' has no documents yet.");
         return Ok(None);
     }
+    if embed {
+        let embedder = load_cli_embedder(&kb.config().storage).await?;
+        return Ok(Some(kb.with_embedder(embedder)));
+    }
     Ok(Some(kb))
+}
+
+/// The embedding model `storage` names, loaded on the blocking pool.
+#[cfg(feature = "rag")]
+async fn load_cli_embedder(
+    storage: &llama_rs::rag::RagConfig,
+) -> Result<std::sync::Arc<dyn llama_rs::rag::TextEmbedder>, Box<dyn std::error::Error>> {
+    let storage = storage.clone();
+    Ok(tokio::task::spawn_blocking(move || llama_rs::rag::load_embedder(&storage)).await??)
 }

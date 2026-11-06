@@ -55,7 +55,7 @@ use crate::tokenizer::Tokenizer;
 
 use super::{
     Document, EmbeddingGenerator, MetadataFilter, NewDocument, RagConfig, RagError, RagResult,
-    RagStore, SearchType, TextChunker,
+    RagStore, SearchType, TextChunker, TextEmbedder,
 };
 
 // =============================================================================
@@ -84,7 +84,11 @@ pub struct KnowledgeBaseConfig {
     #[serde(default)]
     pub retrieval: RetrievalConfig,
 
-    /// Whether to enable hybrid search (semantic + keyword)
+    /// Whether to enable hybrid search (semantic + keyword): `true` makes
+    /// [`KnowledgeBase::create`] / [`KnowledgeBase::connect`] use a hybrid
+    /// store (`storage.search.search_type = hybrid`), whose table has the
+    /// keyword column hybrid retrieval reads. `false` leaves the storage's
+    /// own search type.
     #[serde(default)]
     pub hybrid_search: bool,
 
@@ -104,6 +108,17 @@ impl Default for KnowledgeBaseConfig {
             hybrid_search: false,
             reranking: None,
         }
+    }
+}
+
+impl KnowledgeBaseConfig {
+    /// `hybrid_search` applied to the storage: a hybrid store when it is
+    /// set, so the flag is what retrieval and the table's columns follow.
+    fn with_hybrid_storage(mut self) -> Self {
+        if self.hybrid_search {
+            self.storage.search.search_type = SearchType::Hybrid;
+        }
+        self
     }
 }
 
@@ -432,22 +447,29 @@ pub struct KnowledgeBase {
     /// not the config tree.
     config: Arc<KnowledgeBaseConfig>,
     store: RagStore,
-    embedding_gen: Option<EmbeddingGenerator>,
+    /// What embeds chunks and queries. Without one, ingesting and
+    /// retrieving are errors (never a made-up vector).
+    embedder: Option<Arc<dyn TextEmbedder>>,
 }
 
 impl KnowledgeBase {
     /// Create a new knowledge base: its table only if missing
     /// (`RagStore::ensure_table`, the server's own rule: an existing table
-    /// gets no DDL, a created one is marked and indexed -- an IVFFlat index
-    /// once it has rows to train on).
+    /// gets no DDL, a created one is marked as the store's own), then its
+    /// indexes (`RagStore::ensure_indexes`). An IVFFlat index waits until
+    /// the table has rows to train on, so after ingesting into one call
+    /// [`Self::ensure_indexes`] again (the server does this after each
+    /// ingest).
     pub async fn create(config: KnowledgeBaseConfig) -> RagResult<Self> {
+        let config = config.with_hybrid_storage();
         let store = RagStore::connect(config.storage.clone()).await?;
         store.ensure_table().await?;
+        store.ensure_indexes().await?;
 
         Ok(Self {
             config: Arc::new(config),
             store,
-            embedding_gen: None,
+            embedder: None,
         })
     }
 
@@ -471,23 +493,31 @@ impl KnowledgeBase {
         Self {
             config,
             store,
-            embedding_gen: None,
+            embedder: None,
         }
     }
 
     /// Connect to an existing knowledge base
     pub async fn connect(config: KnowledgeBaseConfig) -> RagResult<Self> {
+        let config = config.with_hybrid_storage();
         let store = RagStore::connect(config.storage.clone()).await?;
         Ok(Self {
             config: Arc::new(config),
             store,
-            embedding_gen: None,
+            embedder: None,
         })
     }
 
     /// Attach an embedding generator to this knowledge base
-    pub fn with_embedding_generator(mut self, emb_gen: EmbeddingGenerator) -> Self {
-        self.embedding_gen = Some(emb_gen);
+    pub fn with_embedding_generator(self, emb_gen: EmbeddingGenerator) -> Self {
+        self.with_embedder(Arc::new(emb_gen))
+    }
+
+    /// Attach the embedder that embeds this knowledge base's chunks and
+    /// queries (shared: one loaded model serves every knowledge base). Its
+    /// vectors must be `storage.embeddings.dimension` long.
+    pub fn with_embedder(mut self, embedder: Arc<dyn TextEmbedder>) -> Self {
+        self.embedder = Some(embedder);
         self
     }
 
@@ -558,13 +588,19 @@ impl KnowledgeBase {
     /// Retrieve relevant chunks for a query.
     ///
     /// Returns [`RagError::Unsupported`] for a hybrid request on a knowledge
-    /// base whose store is not hybrid.
+    /// base whose store is not hybrid, or for `max_results` outside
+    /// `1..=`[`MAX_RETRIEVAL_RESULTS`].
     pub async fn retrieve(
         &self,
         query: &str,
         config: Option<RetrievalConfig>,
     ) -> RagResult<RetrievalResponse> {
         let config = config.unwrap_or_else(|| self.config.retrieval.clone());
+        if !(1..=MAX_RETRIEVAL_RESULTS).contains(&config.max_results) {
+            return Err(RagError::Unsupported(format!(
+                "the number of results must be between 1 and {MAX_RETRIEVAL_RESULTS}"
+            )));
+        }
 
         // Dispatch to hybrid or semantic search: the request's override, else
         // the store's own type. Hybrid needs the keyword column only a
@@ -581,7 +617,7 @@ impl KnowledgeBase {
             ));
         }
 
-        let query_embedding = self.embed_query(query)?;
+        let query_embedding = self.embed_query(query).await?;
         let docs = if search_type == SearchType::Hybrid {
             self.store
                 .search_hybrid(
@@ -593,7 +629,12 @@ impl KnowledgeBase {
                 .await?
         } else {
             self.store
-                .search_with_filter(&query_embedding, Some(config.max_results), config.filter)
+                .search_with_threshold(
+                    &query_embedding,
+                    Some(config.max_results),
+                    config.filter,
+                    config.min_score,
+                )
                 .await?
         };
 
@@ -686,10 +727,9 @@ impl KnowledgeBase {
             document_count,
             embedding_dimension: self.config.storage.embedding_dim(),
             chunking_strategy: format!("{:?}", self.config.chunking),
-            // What retrieval actually runs: the store's search type (or the
-            // builder's explicit flag).
-            hybrid_search_enabled: self.config.hybrid_search
-                || self.config.storage.search_type() == SearchType::Hybrid,
+            // What retrieval actually runs: the store's search type (which
+            // `hybrid_search` sets at create / connect).
+            hybrid_search_enabled: self.config.storage.search_type() == SearchType::Hybrid,
         })
     }
 
@@ -830,8 +870,7 @@ impl KnowledgeBase {
 
         // Embed every chunk in a single batch (one reused model context),
         // then persist all chunks with one pipelined batch insert.
-        let chunk_refs: Vec<&str> = chunks.iter().map(|s| s.as_str()).collect();
-        let embeddings = self.embed_texts(&chunk_refs)?;
+        let (chunks, embeddings) = self.embed_texts(chunks).await?;
 
         // Create documents for each chunk, preserving per-chunk metadata.
         let total_chunks = chunks.len();
@@ -939,26 +978,53 @@ impl KnowledgeBase {
         }
     }
 
-    fn embed_texts(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
-        if let Some(emb) = &self.embedding_gen {
-            // One batch call reuses a single model context for all chunks.
-            emb.embed_batch(texts)
-        } else {
-            // Fallback: zero vectors (for testing without a model)
-            Ok(vec![
-                vec![0.0f32; self.config.storage.embedding_dim()];
-                texts.len()
-            ])
-        }
+    /// The attached embedder, or the error a knowledge base without one
+    /// gives instead of embedding.
+    fn embedder(&self) -> RagResult<Arc<dyn TextEmbedder>> {
+        self.embedder.clone().ok_or_else(|| {
+            RagError::EmbeddingError(
+                "no embedding model is attached to this knowledge base (set embeddings.model)"
+                    .into(),
+            )
+        })
     }
 
-    fn embed_query(&self, query: &str) -> RagResult<Vec<f32>> {
-        if let Some(emb) = &self.embedding_gen {
-            emb.embed(query)
-        } else {
-            // Fallback: zero vector (for testing without a model)
-            Ok(vec![0.0f32; self.config.storage.embedding_dim()])
+    /// Embed `texts` on the blocking pool (a model forward pass per text
+    /// must never stall the async runtime), handing them back beside their
+    /// vectors; each vector must be the table's dimension.
+    async fn embed_texts(&self, texts: Vec<String>) -> RagResult<(Vec<String>, Vec<Vec<f32>>)> {
+        let embedder = self.embedder()?;
+        let (texts, vectors) = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+            let vectors = embedder.embed_batch(&refs);
+            (texts, vectors)
+        })
+        .await
+        .map_err(|e| RagError::EmbeddingError(format!("embedding task failed: {e}")))?;
+        let vectors = vectors?;
+        if vectors.len() != texts.len() {
+            return Err(RagError::EmbeddingError(format!(
+                "the embedder returned {} vectors for {} texts",
+                vectors.len(),
+                texts.len()
+            )));
         }
+        let dim = self.config.storage.embedding_dim();
+        if let Some(bad) = vectors.iter().find(|v| v.len() != dim) {
+            return Err(RagError::DimensionMismatch {
+                expected: dim,
+                actual: bad.len(),
+            });
+        }
+        Ok((texts, vectors))
+    }
+
+    /// Embed one query (see [`Self::embed_texts`]).
+    async fn embed_query(&self, query: &str) -> RagResult<Vec<f32>> {
+        let (_, mut vectors) = self.embed_texts(vec![query.to_string()]).await?;
+        vectors.pop().ok_or_else(|| {
+            RagError::EmbeddingError("the embedder returned no vector for the query".into())
+        })
     }
 
     fn doc_to_chunk(&self, doc: Document) -> RetrievedChunk {
@@ -1154,7 +1220,7 @@ impl KnowledgeBaseBuilder {
         if let (Some(model), Some(tokenizer), Some(backend)) =
             (self.model, self.tokenizer, self.backend)
         {
-            kb.embedding_gen = Some(EmbeddingGenerator::new(model, tokenizer, backend));
+            kb.embedder = Some(Arc::new(EmbeddingGenerator::new(model, tokenizer, backend)));
         }
 
         Ok(kb)
@@ -1164,6 +1230,10 @@ impl KnowledgeBaseBuilder {
 // =============================================================================
 // Tests
 // =============================================================================
+
+/// The most results one retrieval may ask for: each is a row read, scored
+/// and returned whole, so a request is bounded rather than reading a table.
+pub const MAX_RETRIEVAL_RESULTS: usize = 1000;
 
 /// Whether a search result clears the retrieval's `min_score`.
 ///

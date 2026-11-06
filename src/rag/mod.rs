@@ -63,10 +63,13 @@
 //!    
 //!    [embeddings]
 //!    dimension = 384
+//!    model = "models/all-MiniLM-L6-v2.gguf"
 //!    ```
 
 #[cfg(feature = "rag")]
 mod config;
+#[cfg(feature = "rag")]
+mod embedder;
 #[cfg(feature = "rag")]
 mod embedding;
 #[cfg(feature = "rag")]
@@ -98,6 +101,8 @@ pub use multimodal::*;
 pub use config::example_config;
 #[cfg(feature = "rag")]
 pub use config::*;
+#[cfg(feature = "rag")]
+pub use embedder::*;
 #[cfg(feature = "rag")]
 pub use embedding::*;
 #[cfg(feature = "rag")]

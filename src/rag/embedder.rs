@@ -1,0 +1,167 @@
+//! Text embedders: what turns a knowledge base's chunks and queries into
+//! vectors.
+//!
+//! A knowledge base never stores or searches with a made-up vector: without
+//! an embedder, ingesting and retrieving are errors. The server and the CLI
+//! load the GGUF embedding model `embeddings.model` names
+//! ([`load_embedder`]), checked against `embeddings.dimension` once at load.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use super::{EmbeddingGenerator, RagConfig, RagError, RagResult};
+use crate::engine::{Engine, EngineConfig};
+
+/// Something that embeds text into fixed-size vectors. Shared across
+/// requests (`Send + Sync`); calls are CPU-bound and blocking, so async
+/// callers run them on the blocking pool.
+pub trait TextEmbedder: Send + Sync {
+    /// Embed one text.
+    fn embed(&self, text: &str) -> RagResult<Vec<f32>>;
+
+    /// Embed several texts, in order.
+    fn embed_batch(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
+        texts.iter().map(|text| self.embed(text)).collect()
+    }
+
+    /// The length of every vector this embedder produces.
+    fn dimension(&self) -> usize;
+}
+
+impl TextEmbedder for EmbeddingGenerator {
+    fn embed(&self, text: &str) -> RagResult<Vec<f32>> {
+        EmbeddingGenerator::embed(self, text)
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
+        EmbeddingGenerator::embed_batch(self, texts)
+    }
+
+    fn dimension(&self) -> usize {
+        self.dim()
+    }
+}
+
+/// An embedding model loaded from a GGUF file (pooled, L2-normalized final
+/// hidden states, through [`Engine::embed`]).
+pub struct GgufEmbedder {
+    engine: Engine,
+    dimension: usize,
+}
+
+impl std::fmt::Debug for GgufEmbedder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GgufEmbedder")
+            .field("dimension", &self.dimension)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GgufEmbedder {
+    /// Load the GGUF embedding model at `path`.
+    pub fn load(path: impl AsRef<Path>) -> RagResult<Self> {
+        let path = path.as_ref();
+        let engine = Engine::load(EngineConfig {
+            model_path: path.to_string_lossy().into_owned(),
+            ..EngineConfig::default()
+        })
+        .map_err(|e| {
+            RagError::EmbeddingError(format!("loading embedding model {}: {e}", path.display()))
+        })?;
+        let dimension = engine.model_config().hidden_size;
+        Ok(Self { engine, dimension })
+    }
+}
+
+impl TextEmbedder for GgufEmbedder {
+    fn embed(&self, text: &str) -> RagResult<Vec<f32>> {
+        self.engine
+            .embed(text)
+            .map_err(|e| RagError::EmbeddingError(e.to_string()))
+    }
+
+    fn dimension(&self) -> usize {
+        self.dimension
+    }
+}
+
+/// The embedding model `config` names (`embeddings.model`), loaded and
+/// checked: its vectors must be `embeddings.dimension` long, or every
+/// insert and search would fail. Not set is an error -- RAG cannot work
+/// without one.
+pub fn load_embedder(config: &RagConfig) -> RagResult<Arc<dyn TextEmbedder>> {
+    let path = configured_model(config)?;
+    let embedder = GgufEmbedder::load(path)?;
+    check_dimension(&embedder, config)?;
+    Ok(Arc::new(embedder))
+}
+
+/// The embedding model path `config` names, which must exist: what a
+/// server checks before loading anything else, so a missing setting stops
+/// it at once.
+pub fn configured_model(config: &RagConfig) -> RagResult<&str> {
+    let Some(path) = config.embeddings.model.as_deref() else {
+        return Err(RagError::ConfigError(
+            "embeddings.model is not set: RAG needs an embedding model (a GGUF file) to turn \
+             text into vectors (or set RAG_EMBEDDING_MODEL)"
+                .into(),
+        ));
+    };
+    if !Path::new(path).exists() {
+        return Err(RagError::ConfigError(format!(
+            "embedding model {path} does not exist"
+        )));
+    }
+    Ok(path)
+}
+
+/// `embedder`'s vectors must match the table's `embeddings.dimension`.
+pub fn check_dimension(embedder: &dyn TextEmbedder, config: &RagConfig) -> RagResult<()> {
+    if embedder.dimension() != config.embedding_dim() {
+        return Err(RagError::ConfigError(format!(
+            "the embedding model produces {}-dimensional vectors but embeddings.dimension is {}",
+            embedder.dimension(),
+            config.embedding_dim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixed(usize);
+
+    impl TextEmbedder for Fixed {
+        fn embed(&self, _text: &str) -> RagResult<Vec<f32>> {
+            Ok(vec![1.0; self.0])
+        }
+
+        fn dimension(&self) -> usize {
+            self.0
+        }
+    }
+
+    #[test]
+    fn a_missing_or_absent_model_is_a_config_error() {
+        let mut config = RagConfig::default();
+        assert!(matches!(
+            configured_model(&config),
+            Err(RagError::ConfigError(_))
+        ));
+        config.embeddings.model = Some("/nonexistent/embedder.gguf".into());
+        assert!(matches!(
+            configured_model(&config),
+            Err(RagError::ConfigError(_))
+        ));
+    }
+
+    #[test]
+    fn the_dimension_must_match_the_table() {
+        let config = RagConfig::default().with_dim(4);
+        assert!(check_dimension(&Fixed(4), &config).is_ok());
+        assert!(check_dimension(&Fixed(8), &config).is_err());
+        assert_eq!(Fixed(3).embed_batch(&["a", "b"]).unwrap().len(), 2);
+    }
+}

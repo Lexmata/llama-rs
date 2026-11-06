@@ -117,6 +117,13 @@ pub struct EmbeddingsConfig {
     /// IVF-Flat parameter: number of inverted lists
     #[serde(default = "default_ivfflat_lists")]
     pub ivfflat_lists: u16,
+
+    /// The GGUF embedding model that turns chunks and queries into vectors
+    /// (see [`super::load_embedder`]); its output size must equal
+    /// `dimension`. A relative path in a settings file is resolved against
+    /// the file's directory. Required to ingest or retrieve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Search configuration
@@ -228,6 +235,7 @@ impl Default for EmbeddingsConfig {
             hnsw_m: default_hnsw_m(),
             hnsw_ef_construction: default_hnsw_ef_construction(),
             ivfflat_lists: default_ivfflat_lists(),
+            model: None,
         }
     }
 }
@@ -382,8 +390,18 @@ impl RagConfig {
         // dropped -- which would leave only `default` served.
         let raw: toml::Value = toml::from_str(&content)
             .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
-        raw.try_into()
-            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))
+        let mut config: Self = raw
+            .try_into()
+            .map_err(|e| super::RagError::ConfigError(format!("Failed to parse TOML: {}", e)))?;
+        // The embedding model's path is the file's, not the working
+        // directory's: the same file works wherever a command is run.
+        if let Some(model) = &config.embeddings.model
+            && Path::new(model).is_relative()
+            && let Some(dir) = path.as_ref().parent()
+        {
+            config.embeddings.model = Some(dir.join(model).to_string_lossy().into_owned());
+        }
+        Ok(config)
     }
 
     /// The store configuration of the declared knowledge base `id` (see
@@ -424,9 +442,29 @@ impl RagConfig {
         config
     }
 
-    /// An IVFFlat index needs at least one list (`WITH (lists = 0)` is
-    /// refused by Postgres, so every build would fail).
-    pub fn validate_index(&self) -> Result<(), super::RagError> {
+    /// Check the settings a store needs, apart from the connection string:
+    /// a non-zero embedding dimension, `max_results` within
+    /// `1..=`[`MAX_RETRIEVAL_RESULTS`](super::MAX_RETRIEVAL_RESULTS),
+    /// `min_similarity` within `[-1, 1]`, and at least one IVFFlat list (`WITH (lists = 0)` is refused by
+    /// Postgres, so every build would fail). Run at load, so a bad file
+    /// stops a server at startup rather than failing its first request.
+    pub fn validate_settings(&self) -> Result<(), super::RagError> {
+        if self.embeddings.dimension == 0 {
+            return Err(super::RagError::ConfigError(
+                "Embedding dimension must be greater than 0".into(),
+            ));
+        }
+        if !(1..=super::knowledge_base::MAX_RETRIEVAL_RESULTS).contains(&self.search.max_results) {
+            return Err(super::RagError::ConfigError(format!(
+                "search.max_results must be between 1 and {}",
+                super::knowledge_base::MAX_RETRIEVAL_RESULTS
+            )));
+        }
+        if !(-1.0..=1.0).contains(&self.search.min_similarity) {
+            return Err(super::RagError::ConfigError(
+                "min_similarity must be between -1.0 and 1.0".into(),
+            ));
+        }
         if self.embeddings.index_type.eq_ignore_ascii_case("ivfflat")
             && self.embeddings.ivfflat_lists == 0
         {
@@ -442,8 +480,9 @@ impl RagConfig {
     /// into SQL as part of an identifier), unique, and short enough that
     /// `<table_name>_<id>` (with its index-name suffixes) fits Postgres's
     /// 63-byte identifier limit.
+    /// The store settings are checked too ([`Self::validate_settings`]).
     pub fn validate_knowledge_bases(&self) -> Result<(), super::RagError> {
-        self.validate_index()?;
+        self.validate_settings()?;
         let mut seen = std::collections::HashSet::new();
         // The final id list: the implicit `default` too (its table name must
         // fit as well), built once.
@@ -517,6 +556,7 @@ impl RagConfig {
     /// - RAG_POOL_SIZE - Connection pool size
     /// - RAG_STATEMENT_TIMEOUT - Statement timeout in seconds (0 disables)
     /// - RAG_TABLE_NAME - Embeddings table name
+    /// - RAG_EMBEDDING_MODEL - Embedding model (GGUF path)
     /// - RAG_EMBEDDING_DIM - Embedding dimension
     /// - RAG_MAX_RESULTS - Maximum search results
     /// - RAG_MIN_SIMILARITY - Minimum similarity threshold
@@ -546,6 +586,10 @@ impl RagConfig {
         // Embeddings
         if let Ok(table) = std::env::var("RAG_TABLE_NAME") {
             config.embeddings.table_name = table;
+        }
+
+        if let Ok(model) = std::env::var("RAG_EMBEDDING_MODEL") {
+            config.embeddings.model = Some(model);
         }
 
         if let Ok(dim) = std::env::var("RAG_EMBEDDING_DIM") {
@@ -617,6 +661,32 @@ impl RagConfig {
         }
     }
 
+    /// The settings file found in the default locations (`rag.toml`,
+    /// `config/rag.toml`, `.rag.toml`), with environment overrides applied,
+    /// beside the URL that file states itself -- `None` when no file is
+    /// found or it states none. Like [`Self::load_explicit`], only the
+    /// file's own URL is returned: a `DATABASE_URL` set for some other
+    /// application must never switch on (and create tables in) RAG.
+    pub fn discover() -> Result<(Self, Option<String>), super::RagError> {
+        Self::discover_among(&[
+            Path::new("rag.toml"),
+            Path::new("config/rag.toml"),
+            Path::new(".rag.toml"),
+        ])
+    }
+
+    /// [`Self::discover`] over the given candidate paths, first found wins.
+    fn discover_among(candidates: &[&Path]) -> Result<(Self, Option<String>), super::RagError> {
+        let found = candidates.iter().find(|path| path.exists());
+        let mut config = match found {
+            Some(path) => Self::from_file(path)?,
+            None => Self::default(),
+        };
+        let own_url = Some(config.connection_string().to_string()).filter(|u| !u.is_empty());
+        config.apply_env()?;
+        Ok((config, own_url))
+    }
+
     /// Load configuration with precedence: file -> env -> defaults
     ///
     /// If a config file path is provided and exists, it's loaded first.
@@ -676,6 +746,10 @@ impl RagConfig {
             self.embeddings.table_name = table;
         }
 
+        if let Ok(model) = std::env::var("RAG_EMBEDDING_MODEL") {
+            self.embeddings.model = Some(model);
+        }
+
         if let Ok(dim) = std::env::var("RAG_EMBEDDING_DIM") {
             self.embeddings.dimension = dim
                 .parse()
@@ -719,21 +793,7 @@ impl RagConfig {
             ));
         }
 
-        if self.embeddings.dimension == 0 {
-            return Err(super::RagError::ConfigError(
-                "Embedding dimension must be greater than 0".into(),
-            ));
-        }
-
-        self.validate_index()?;
-
-        if self.search.min_similarity < -1.0 || self.search.min_similarity > 1.0 {
-            return Err(super::RagError::ConfigError(
-                "min_similarity must be between -1.0 and 1.0".into(),
-            ));
-        }
-
-        Ok(())
+        self.validate_settings()
     }
 
     /// Save configuration to a TOML file
@@ -879,7 +939,12 @@ statement_timeout_secs = 300
 # raw-table `llama-rs rag` tools use the name as is)
 table_name = "embeddings"
 
-# Dimension of embedding vectors (auto-detected from model if not set)
+# The GGUF embedding model that embeds chunks and queries (required to
+# ingest or retrieve; relative to this file). Its output size must equal
+# `dimension`. Can also be set via RAG_EMBEDDING_MODEL.
+# model = "models/all-MiniLM-L6-v2.gguf"
+
+# Dimension of embedding vectors: the embedding model's output size
 # Common values:
 #   - 384: all-MiniLM-L6-v2, all-MiniLM-L12-v2
 #   - 768: all-mpnet-base-v2, BERT-base
@@ -925,6 +990,77 @@ text_search_language = "english"
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a URL the discovered file states itself is returned (never an
+    /// environment `DATABASE_URL`, which may be another application's);
+    /// with no file found there is none.
+    #[test]
+    fn discover_returns_only_the_files_own_url() {
+        let dir = std::env::temp_dir().join(format!("llama-rs-discover-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let with_url = dir.join("with_url.toml");
+        std::fs::write(
+            &with_url,
+            "[database]\nconnection_string = \"postgres://file/db\"\n",
+        )
+        .unwrap();
+        let without_url = dir.join("without_url.toml");
+        std::fs::write(&without_url, "knowledge_bases = [\"hr\"]\n").unwrap();
+        let missing = dir.join("missing.toml");
+
+        let (_, url) = RagConfig::discover_among(&[&missing, &with_url]).unwrap();
+        assert_eq!(url.as_deref(), Some("postgres://file/db"));
+        let (config, url) = RagConfig::discover_among(&[&without_url]).unwrap();
+        assert_eq!(url, None);
+        assert_eq!(config.knowledge_bases, ["hr"]);
+        let (_, url) = RagConfig::discover_among(&[&missing]).unwrap();
+        assert_eq!(url, None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A relative embedding model path is the settings file's, not the
+    /// working directory's.
+    #[test]
+    fn a_relative_embedding_model_is_resolved_against_the_file() {
+        let dir = std::env::temp_dir().join(format!("llama-rs-model-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rag.toml");
+        std::fs::write(&file, "[embeddings]\nmodel = \"models/e.gguf\"\n").unwrap();
+        let config = RagConfig::from_file(&file).unwrap();
+        assert_eq!(
+            config.embeddings.model.as_deref().map(Path::new),
+            Some(dir.join("models/e.gguf").as_path())
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Store settings are checked at load: dimension, result count and
+    /// similarity bounds.
+    #[test]
+    fn validate_settings_refuses_unusable_values() {
+        assert!(RagConfig::default().validate_settings().is_ok());
+        assert!(
+            RagConfig::default()
+                .with_dim(0)
+                .validate_settings()
+                .is_err()
+        );
+        assert!(
+            RagConfig::default()
+                .with_max_results(0)
+                .validate_settings()
+                .is_err()
+        );
+        assert!(
+            RagConfig::default()
+                .with_max_results(super::super::MAX_RETRIEVAL_RESULTS + 1)
+                .validate_settings()
+                .is_err()
+        );
+        let mut out_of_range = RagConfig::default();
+        out_of_range.search.min_similarity = 1.5;
+        assert!(out_of_range.validate_settings().is_err());
+    }
 
     /// Declared knowledge-base ids map to their own tables, and only ids
     /// that can safely name one are accepted.

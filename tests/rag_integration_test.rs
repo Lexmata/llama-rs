@@ -1378,3 +1378,163 @@ async fn test_index_build_defers_to_the_lock_holder() {
     assert!(relation_exists(&format!("{table}_embedding_idx")).await);
     drop_table_direct(table).await;
 }
+
+// =============================================================================
+// Knowledge bases with an embedder
+// =============================================================================
+
+/// A deterministic bag-of-words embedder: each word adds to one of `DIM`
+/// buckets, then the vector is L2-normalized -- texts sharing words score
+/// close, unrelated ones far.
+struct WordBuckets;
+
+impl llama_rs::rag::TextEmbedder for WordBuckets {
+    fn embed(&self, text: &str) -> llama_rs::rag::RagResult<Vec<f32>> {
+        let mut v = vec![0.0f32; DIM];
+        for word in text.split_whitespace() {
+            let word = word.to_lowercase();
+            let bucket = word
+                .bytes()
+                .fold(7u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+            v[bucket as usize % DIM] += 1.0;
+        }
+        let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt().max(1e-6);
+        Ok(v.into_iter().map(|x| x / norm).collect())
+    }
+
+    fn dimension(&self) -> usize {
+        DIM
+    }
+}
+
+fn embedder() -> std::sync::Arc<dyn llama_rs::rag::TextEmbedder> {
+    std::sync::Arc::new(WordBuckets)
+}
+
+async fn kb_over(config: RagConfig, with_embedder: bool) -> llama_rs::rag::KnowledgeBase {
+    let kb = llama_rs::rag::KnowledgeBase::create(llama_rs::rag::KnowledgeBaseConfig {
+        name: config.table_name().to_string(),
+        retrieval: llama_rs::rag::RetrievalConfig::for_store(&config),
+        storage: config,
+        ..Default::default()
+    })
+    .await
+    .expect("create knowledge base");
+    if with_embedder {
+        kb.with_embedder(embedder())
+    } else {
+        kb
+    }
+}
+
+async fn ingest_text(kb: &llama_rs::rag::KnowledgeBase, content: &str, source: &str) {
+    let result = kb
+        .ingest(llama_rs::rag::DataSource::Text {
+            content: content.to_string(),
+            source_id: source.to_string(),
+            metadata: None,
+        })
+        .await
+        .expect("ingest");
+    assert!(result.failures.is_empty(), "{:?}", result.failures);
+    assert_eq!(result.chunks_created, 1);
+}
+
+/// Ingest and retrieve embed for real: the matching document ranks first,
+/// and a retrieval's own `min_score` can widen past the store's threshold.
+#[tokio::test]
+async fn knowledge_base_embeds_and_retrieves() {
+    let table = "test_kb_embedder";
+    drop_table_direct(table).await;
+    // A store threshold no unrelated text reaches.
+    let kb = kb_over(test_config(table).with_min_similarity(0.99), true).await;
+    ingest_text(&kb, "postgres database tables", "pg").await;
+    ingest_text(&kb, "redis cache memory", "redis").await;
+
+    let hits = kb.retrieve("postgres database tables", None).await.unwrap();
+    assert_eq!(hits.chunks.len(), 1, "only the exact match clears 0.99");
+    assert!(hits.chunks[0].content.contains("postgres"));
+
+    let wide = llama_rs::rag::RetrievalConfig {
+        min_score: -1.0,
+        ..llama_rs::rag::RetrievalConfig::for_store(&kb.config().storage)
+    };
+    let all = kb
+        .retrieve("postgres database tables", Some(wide))
+        .await
+        .unwrap();
+    assert_eq!(
+        all.chunks.len(),
+        2,
+        "the request's min_score widens the search"
+    );
+    assert!(all.chunks[0].content.contains("postgres"));
+
+    let too_many = llama_rs::rag::RetrievalConfig {
+        max_results: llama_rs::rag::MAX_RETRIEVAL_RESULTS + 1,
+        ..llama_rs::rag::RetrievalConfig::for_store(&kb.config().storage)
+    };
+    assert!(matches!(
+        kb.retrieve("postgres", Some(too_many)).await,
+        Err(llama_rs::rag::RagError::Unsupported(_))
+    ));
+    drop_table_direct(table).await;
+}
+
+/// Without an embedder nothing is stored or searched with a made-up vector.
+#[tokio::test]
+async fn knowledge_base_without_embedder_refuses() {
+    let table = "test_kb_no_embedder";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), false).await;
+    let ingest = kb
+        .ingest(llama_rs::rag::DataSource::Text {
+            content: "some text".into(),
+            source_id: "s".into(),
+            metadata: None,
+        })
+        .await;
+    let failed = match ingest {
+        Err(_) => true,
+        Ok(result) => !result.failures.is_empty() && result.chunks_created == 0,
+    };
+    assert!(failed, "ingest must not store zero vectors");
+    assert!(matches!(
+        kb.retrieve("anything", None).await,
+        Err(llama_rs::rag::RagError::EmbeddingError(_))
+    ));
+    assert_eq!(kb.stats().await.unwrap().document_count, 0);
+    drop_table_direct(table).await;
+}
+
+/// Hybrid results are rank-fusion scores, never filtered by a similarity
+/// threshold; a hybrid request on a table created as semantic is refused
+/// as unsupported (a 400 on the server), not a database error.
+#[tokio::test]
+async fn hybrid_retrieval_scores_and_semantic_tables() {
+    let table = "test_kb_hybrid_embedder";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config_hybrid(table), true).await;
+    ingest_text(&kb, "postgres database tables", "pg").await;
+    let strict = llama_rs::rag::RetrievalConfig {
+        min_score: 0.9,
+        ..llama_rs::rag::RetrievalConfig::for_store(&kb.config().storage)
+    };
+    let hits = kb
+        .retrieve("postgres database", Some(strict))
+        .await
+        .unwrap();
+    assert_eq!(hits.chunks.len(), 1, "a fused score is not held to 0.9");
+    drop_table_direct(table).await;
+
+    let table = "test_kb_semantic_then_hybrid";
+    drop_table_direct(table).await;
+    let semantic = kb_over(test_config(table), true).await;
+    ingest_text(&semantic, "postgres database tables", "pg").await;
+    let hybrid = kb_over(test_config_hybrid(table), true).await;
+    assert!(matches!(
+        hybrid.retrieve("postgres", None).await,
+        Err(llama_rs::rag::RagError::Unsupported(_))
+    ));
+    drop_table_direct(table).await;
+}

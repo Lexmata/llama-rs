@@ -614,6 +614,27 @@ fn query_failed(e: tokio_postgres::Error) -> RagError {
     RagError::QueryFailed(format!("{}", e))
 }
 
+/// Why a hybrid search or keyword index is refused on a table without the
+/// `content_tsv` column (one created while the store was semantic).
+const NO_KEYWORD_COLUMN: &str = "this knowledge base's table was created for semantic search and \
+     has no keyword column; hybrid search needs the table created as hybrid";
+
+/// Whether `table` has the generated `content_tsv` column hybrid search
+/// reads. A table created while the store was semantic has none, and is
+/// never altered to add it (that rewrites the whole table under an
+/// exclusive lock).
+async fn has_keyword_column(client: &tokio_postgres::Client, table: &str) -> RagResult<bool> {
+    let row = client
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass($1) \
+             AND attname = 'content_tsv' AND NOT attisdropped)",
+            &[&table],
+        )
+        .await
+        .map_err(query_failed)?;
+    Ok(row.get(0))
+}
+
 /// What one index needs (see [`RagStore::index_action`]).
 enum IndexAction {
     Present,
@@ -625,6 +646,9 @@ enum IndexAction {
 struct IndexStatement {
     /// The `CREATE INDEX ... IF NOT EXISTS` statement.
     sql: String,
+    /// Whether it indexes the keyword column (hybrid search's GIN index),
+    /// which a table created as semantic lacks.
+    keyword: bool,
     /// The index's name, schema-qualified like its table (for lookups).
     qualified_name: String,
     /// The IVFFlat list count, for an IVFFlat vector index.
@@ -792,6 +816,14 @@ impl RagStore {
     pub async fn ensure_table(&self) -> RagResult<bool> {
         let mut client = self.client().await?;
         if Self::relation_exists(&client, self.config.table_name()).await? {
+            if self.config.search_type() == super::SearchType::Hybrid
+                && !has_keyword_column(&client, self.config.table_name()).await?
+            {
+                tracing::warn!(
+                    table = self.config.table_name(),
+                    "{NO_KEYWORD_COLUMN}; hybrid requests on it are refused"
+                );
+            }
             return Ok(false);
         }
         // A plain CREATE TABLE (not IF NOT EXISTS) and the marker that makes
@@ -896,7 +928,7 @@ impl RagStore {
         client: &tokio_postgres::Client,
     ) -> RagResult<(bool, IndexState)> {
         let mut state = IndexState::Complete;
-        for index in self.index_statements(true) {
+        for index in self.buildable_index_statements(client).await? {
             match self.index_action(client, &index).await? {
                 IndexAction::Present => {}
                 IndexAction::Wait => state = IndexState::Waiting,
@@ -982,7 +1014,7 @@ impl RagStore {
     ) -> RagResult<IndexState> {
         let mut state = IndexState::Complete;
         let mut failures = Vec::new();
-        for index in self.index_statements(true) {
+        for index in self.buildable_index_statements(client).await? {
             let replace = match self.index_action(client, &index).await? {
                 IndexAction::Present => continue,
                 IndexAction::Wait => {
@@ -1025,6 +1057,23 @@ impl RagStore {
     /// source for [`Self::create_index`] and [`Self::ensure_indexes`]. Index
     /// names are unqualified (Postgres puts an index in its table's schema
     /// and refuses a schema on the name); the qualified name is for lookups.
+    /// [`Self::index_statements`] (concurrent) that can be built on this
+    /// table: without the keyword column (a table created as semantic, see
+    /// [`has_keyword_column`]) the GIN index is left out instead of failing
+    /// every check; [`Self::ensure_table`] warns about it once.
+    async fn buildable_index_statements(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> RagResult<Vec<IndexStatement>> {
+        let mut statements = self.index_statements(true);
+        if statements.iter().any(|index| index.keyword)
+            && !has_keyword_column(client, self.config.table_name()).await?
+        {
+            statements.retain(|index| !index.keyword);
+        }
+        Ok(statements)
+    }
+
     fn index_statements(&self, concurrently: bool) -> Vec<IndexStatement> {
         let table = self.config.table_name();
         let (schema, bare) = match table.rsplit_once('.') {
@@ -1051,6 +1100,7 @@ impl RagStore {
                     "CREATE INDEX {how} {name} ON {table} USING {method} (embedding {ops_class}) {with_clause}"
                 ),
                 qualified_name: qualify(&name),
+                keyword: false,
                 ivfflat_lists: match index_type {
                     super::IndexType::IvfFlat { lists } => Some(lists),
                     _ => None,
@@ -1062,6 +1112,7 @@ impl RagStore {
             statements.push(IndexStatement {
                 sql: format!("CREATE INDEX {how} {name} ON {table} USING gin (content_tsv)"),
                 qualified_name: qualify(&name),
+                keyword: true,
                 ivfflat_lists: None,
             });
         }
@@ -1282,7 +1333,21 @@ impl RagStore {
         limit: Option<usize>,
         filter: Option<MetadataFilter>,
     ) -> RagResult<Vec<Document>> {
-        self.search_vector_inner(query_embedding, limit, filter)
+        self.search_vector_inner(query_embedding, limit, filter, self.config.min_similarity())
+            .await
+    }
+
+    /// As [`Self::search_with_filter`], with the caller's similarity floor
+    /// in place of the store's `search.min_similarity` -- so a retrieval's
+    /// own `min_score` can widen the results as well as narrow them.
+    pub async fn search_with_threshold(
+        &self,
+        query_embedding: &[f32],
+        limit: Option<usize>,
+        filter: Option<MetadataFilter>,
+        min_similarity: f32,
+    ) -> RagResult<Vec<Document>> {
+        self.search_vector_inner(query_embedding, limit, filter, min_similarity)
             .await
     }
 
@@ -1292,6 +1357,7 @@ impl RagStore {
         query_embedding: &[f32],
         limit: Option<usize>,
         filter: Option<MetadataFilter>,
+        min_similarity: f32,
     ) -> RagResult<Vec<Document>> {
         if query_embedding.len() != self.config.embedding_dim() {
             return Err(RagError::DimensionMismatch {
@@ -1303,7 +1369,7 @@ impl RagStore {
         let client = self.client().await?;
 
         let embedding = Vector::from(query_embedding.to_vec());
-        let limit = limit.unwrap_or(self.config.max_results()) as i64;
+        let limit = i64::try_from(limit.unwrap_or(self.config.max_results())).unwrap_or(i64::MAX);
         let operator = self.config.distance_metric().operator();
 
         // For cosine distance, convert to similarity (1 - distance)
@@ -1315,7 +1381,7 @@ impl RagStore {
 
         // Cast to f64 so tokio-postgres sends float8 (double precision),
         // matching the return type of pgvector distance operators.
-        let min_sim = self.config.min_similarity() as f64;
+        let min_sim = min_similarity as f64;
 
         // Build the WHERE clause
         let (filter_clause, filter_params) = if let Some(f) = filter {
@@ -1385,7 +1451,7 @@ impl RagStore {
             (String::new(), Vec::new())
         };
 
-        let limit_i64 = limit as i64;
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
 
         let query = format!(
             r#"
@@ -1407,7 +1473,15 @@ impl RagStore {
             params.push(p);
         }
 
-        let rows = client.query(&query, &params).await.map_err(query_failed)?;
+        let rows = client.query(&query, &params).await.map_err(|e| {
+            // A table created for semantic search has no keyword column: a
+            // hybrid search on it is a request this store cannot serve.
+            if e.code() == Some(&tokio_postgres::error::SqlState::UNDEFINED_COLUMN) {
+                RagError::Unsupported(NO_KEYWORD_COLUMN.into())
+            } else {
+                query_failed(e)
+            }
+        })?;
 
         let results = rows
             .iter()
@@ -1435,11 +1509,16 @@ impl RagStore {
         filter: Option<MetadataFilter>,
     ) -> RagResult<Vec<Document>> {
         let limit = limit.unwrap_or(self.config.max_results());
-        let oversampled = limit * self.config.hybrid_oversampling() as usize;
+        let oversampled = limit.saturating_mul(self.config.hybrid_oversampling() as usize);
 
         // Run vector search (oversampled)
         let vec_docs = self
-            .search_vector_inner(query_embedding, Some(oversampled), filter.clone())
+            .search_vector_inner(
+                query_embedding,
+                Some(oversampled),
+                filter.clone(),
+                self.config.min_similarity(),
+            )
             .await?;
         let vector_results: Vec<(i64, f32)> = vec_docs
             .iter()

@@ -328,8 +328,8 @@ fn main() {
         // settings file can be among these.)
         let url_elsewhere = cli.rag_database_url.is_some() || cfg.server.rag_database_url.is_some();
         let discovered = if rag_file.is_none() {
-            match llama_rs::rag::RagConfig::load(None::<&str>) {
-                Ok(config) => Some(config),
+            match llama_rs::rag::RagConfig::discover() {
+                Ok(found) => Some(found),
                 Err(e) if url_elsewhere => {
                     tracing::error!("Error loading the discovered RAG config: {e}");
                     std::process::exit(1);
@@ -342,10 +342,13 @@ fn main() {
         } else {
             None
         };
-        let discovered_url = discovered
-            .as_ref()
-            .map(|config| config.connection_string().to_string())
-            .filter(|url| !url.is_empty());
+        // Only a URL the discovered file states itself switches RAG on
+        // (`discover` never returns `DATABASE_URL`, which may belong to some
+        // other application); `RAG_DATABASE_URL` arrives as the flag.
+        let (discovered, discovered_url) = match discovered {
+            Some((config, own_url)) => (Some(config), own_url),
+            None => (None, None),
+        };
 
         let url = resolve_rag_url(
             cli.rag_database_url,
@@ -381,9 +384,17 @@ fn main() {
         // discovered rag.toml stops the server at startup, as an explicit
         // file's does.
         let settings = rag_file.or(discovered);
+        // An embedding model is required too: without one nothing could be
+        // ingested or retrieved.
+        let check = |settings: &llama_rs::rag::RagConfig| {
+            settings.validate_knowledge_bases()?;
+            llama_rs::rag::configured_model(settings).map(|_| ())
+        };
         if url.is_some()
-            && let Some(settings) = &settings
-            && let Err(e) = settings.validate_knowledge_bases()
+            && let Err(e) = match &settings {
+                Some(settings) => check(settings),
+                None => check(&llama_rs::rag::RagConfig::default()),
+            }
         {
             tracing::error!("Invalid RAG config: {e}");
             std::process::exit(1);

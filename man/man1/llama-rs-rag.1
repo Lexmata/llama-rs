@@ -88,11 +88,23 @@ Generate an example configuration file.
 These actions provide a higher-level interface similar to AWS Bedrock:
 .TP
 .BR kb-create " " \fINAME\fR
-Create a new knowledge base.
+Create a declared knowledge base's table and indexes. \fINAME\fR is an id
+listed in the config file's \fBknowledge_bases\fR (or \fBdefault\fR when
+none are listed); each lives in its own table,
+\fItable_name\fR_\fINAME\fR.
+.TP
+.BR kb-ingest " " \fIPATH\fR
+Ingest data into a knowledge base.
 .RS
 .TP
-.BR \-d ", " \-\-description " " \fITEXT\fR
-Knowledge base description.
+.BR \-n ", " \-\-name " " \fINAME\fR
+Knowledge base id (required).
+.TP
+.BR \-\-pattern " " \fIPATTERN\fR
+File pattern for directories (e.g., "*.md").
+.TP
+.BR \-\-recursive
+Recursive directory search. Default: true.
 .TP
 .BR \-\-chunking " " \fISTRATEGY\fR
 Chunking strategy: none, fixed, semantic, hierarchical. Default: fixed.
@@ -104,20 +116,6 @@ Maximum tokens per chunk. Default: 300.
 Overlap percentage. Default: 20.
 .RE
 .TP
-.BR kb-ingest " " \fIPATH\fR
-Ingest data into a knowledge base.
-.RS
-.TP
-.BR \-n ", " \-\-name " " \fINAME\fR
-Knowledge base name (required).
-.TP
-.BR \-\-pattern " " \fIPATTERN\fR
-File pattern for directories (e.g., "*.md").
-.TP
-.BR \-\-recursive
-Recursive directory search. Default: true.
-.RE
-.TP
 .BR kb-retrieve " " \fIQUERY\fR
 Query a knowledge base (retrieve only).
 .RS
@@ -126,10 +124,12 @@ Query a knowledge base (retrieve only).
 Knowledge base name (required).
 .TP
 .BR \-l ", " \-\-limit " " \fIN\fR
-Maximum results. Default: 5.
+Maximum results (1 to 1000). Default: the config file's
+\fBsearch.max_results\fR.
 .TP
 .BR \-\-min-score " " \fISCORE\fR
-Minimum similarity score. Default: 0.5.
+Minimum similarity score. Default: the config file's
+\fBsearch.min_similarity\fR.
 .RE
 .TP
 .BR kb-rag " " \fIQUERY\fR
@@ -199,19 +199,19 @@ Search with filter:
 Create knowledge base:
 .PP
 .RS
-.B llama-rs rag kb-create legal-docs -d "Legal documents" --chunking semantic
+.B llama-rs rag kb-create legal_docs
 .RE
 .PP
 Ingest into knowledge base:
 .PP
 .RS
-.B llama-rs rag kb-ingest ./contracts -n legal-docs --pattern "*.pdf"
+.B llama-rs rag kb-ingest ./contracts -n legal_docs --pattern "*.pdf" --chunking semantic
 .RE
 .PP
 Query knowledge base:
 .PP
 .RS
-.B llama-rs rag kb-retrieve "breach of contract" -n legal-docs
+.B llama-rs rag kb-retrieve "breach of contract" -n legal_docs
 .RE
 .SH ENVIRONMENT
 .TP

@@ -2307,6 +2307,8 @@ pub struct RagState {
     /// [`CONNECT_BACKOFF`] of it fail at once instead of each waiting out
     /// its own connect timeout in turn behind the pool's init.
     connect_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The one loaded embedding model every knowledge base embeds with.
+    embedder: Arc<dyn crate::rag::TextEmbedder>,
 }
 
 /// How long a failed open of the shared pool answers requests at once.
@@ -2355,9 +2357,14 @@ impl RagState {
     /// Refused unless every id (the implicit `default` included) can name
     /// its own table, checked on the final settings -- after any
     /// environment override of the base table name -- so no two knowledge
-    /// bases can ever resolve to one Postgres relation.
-    pub fn new(rag_config: crate::rag::RagConfig) -> Result<Self, crate::rag::RagError> {
+    /// bases can ever resolve to one Postgres relation -- and unless
+    /// `embedder`'s vectors are the tables' `embeddings.dimension` long.
+    pub fn new(
+        rag_config: crate::rag::RagConfig,
+        embedder: Arc<dyn crate::rag::TextEmbedder>,
+    ) -> Result<Self, crate::rag::RagError> {
         rag_config.validate_knowledge_bases()?;
+        crate::rag::check_dimension(embedder.as_ref(), &rag_config)?;
         let entries = rag_config
             .knowledge_base_ids()
             .into_iter()
@@ -2384,7 +2391,19 @@ impl RagState {
             store: tokio::sync::OnceCell::new(),
             index_builds: Arc::new(tokio::sync::Semaphore::new(MAX_INDEX_BUILDS)),
             connect_failed_at: std::sync::Mutex::new(None),
+            embedder,
         })
+    }
+
+    /// A knowledge base over an opened store (see [`Self::open`]), with the
+    /// shared embedder attached.
+    fn knowledge_base(
+        &self,
+        config: Arc<crate::rag::KnowledgeBaseConfig>,
+        store: crate::rag::RagStore,
+    ) -> crate::rag::KnowledgeBase {
+        crate::rag::KnowledgeBase::with_store(config, store)
+            .with_embedder(Arc::clone(&self.embedder))
     }
 
     /// The declared knowledge bases, in declared order.
@@ -2610,10 +2629,10 @@ pub async fn retrieve(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<RetrieveRequest>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, RetrievalConfig};
+    use crate::rag::RetrievalConfig;
 
     let kb = match rag_state.open(&request.knowledge_base_id).await {
-        Ok((config, store)) => KnowledgeBase::with_store(config, store),
+        Ok((config, store)) => rag_state.knowledge_base(config, store),
         Err(response) => return response,
     };
 
@@ -2663,7 +2682,7 @@ pub async fn retrieve_and_generate(
     State((app_state, rag_state)): State<(Arc<AppState>, Arc<RagState>)>,
     Json(request): Json<RetrieveAndGenerateRequest>,
 ) -> Response {
-    use crate::rag::{KnowledgeBase, RetrievalConfig};
+    use crate::rag::RetrievalConfig;
 
     // The sampling values come from the request alone: checked first, so a
     // request refused for them never connects to the store or retrieves.
@@ -2701,7 +2720,7 @@ pub async fn retrieve_and_generate(
     };
 
     let kb = match rag_state.open(kb_id).await {
-        Ok((config, store)) => KnowledgeBase::with_store(config, store),
+        Ok((config, store)) => rag_state.knowledge_base(config, store),
         Err(response) => return response,
     };
 
@@ -2796,7 +2815,7 @@ pub async fn ingest(
     State(rag_state): State<Arc<RagState>>,
     Json(request): Json<IngestRequest>,
 ) -> Response {
-    use crate::rag::{DataSource, KnowledgeBase};
+    use crate::rag::DataSource;
 
     // `open` creates the knowledge base's table if it is missing (a store
     // that was down at startup), once per process: an existing table gets
@@ -2806,7 +2825,7 @@ pub async fn ingest(
         Ok(opened) => opened,
         Err(response) => return response,
     };
-    let kb = KnowledgeBase::with_store(kb_config, store.clone());
+    let kb = rag_state.knowledge_base(kb_config, store.clone());
 
     let mut total_docs = 0;
     let mut total_chunks = 0;
@@ -2884,14 +2903,12 @@ pub async fn get_knowledge_base(
     State(rag_state): State<Arc<RagState>>,
     Path(kb_id): Path<String>,
 ) -> Response {
-    use crate::rag::KnowledgeBase;
-
     let (kb_config, store) = match rag_state.open(&kb_id).await {
         Ok(opened) => opened,
         Err(response) => return response,
     };
 
-    let kb = KnowledgeBase::with_store(kb_config.clone(), store);
+    let kb = rag_state.knowledge_base(kb_config.clone(), store);
     match kb.stats().await {
         Ok(stats) => Json(GetKnowledgeBaseResponse {
             knowledge_base: KnowledgeBaseDetail {
@@ -2920,8 +2937,6 @@ pub async fn delete_knowledge_base(
     State(rag_state): State<Arc<RagState>>,
     Path(kb_id): Path<String>,
 ) -> Response {
-    use crate::rag::KnowledgeBase;
-
     // Only a registered knowledge base is deleted (an unknown id is a 404,
     // never the shared store). Deleting clears its documents; it stays
     // registered -- it is the server's own store -- so a later ingest
@@ -2930,7 +2945,7 @@ pub async fn delete_knowledge_base(
         Ok(opened) => opened,
         Err(response) => return response,
     };
-    match KnowledgeBase::with_store(kb_config, store).delete().await {
+    match rag_state.knowledge_base(kb_config, store).delete().await {
         Ok(_) => Json(serde_json::json!({
             "knowledgeBaseId": kb_id,
             "status": "DELETING"
@@ -2969,7 +2984,16 @@ fn apply_vector_search(
         };
     }
     if let Some(ref filter) = vs_config.filter {
-        retrieval_config.filter = convert_filter(filter);
+        match convert_filter(filter) {
+            Ok(filter) => retrieval_config.filter = Some(filter),
+            Err(message) => {
+                let error = ErrorResponse::new(
+                    format!("Invalid filter: {message}"),
+                    "invalid_request_error",
+                );
+                return Err((StatusCode::BAD_REQUEST, Json(error)).into_response());
+            }
+        }
     }
     Ok(())
 }
@@ -2993,52 +3017,121 @@ fn rag_error_response(
 }
 
 #[cfg(feature = "rag")]
-fn convert_filter(filter: &RetrievalFilter) -> Option<crate::rag::MetadataFilter> {
+/// The most nodes (operators and `andAll` / `orAll` groups) one retrieval
+/// filter may have, and how deep its groups may nest: each node is a SQL
+/// predicate, so a request stays bounded.
+#[cfg(feature = "rag")]
+const MAX_FILTER_NODES: usize = 64;
+#[cfg(feature = "rag")]
+const MAX_FILTER_DEPTH: usize = 8;
+
+/// A request's retrieval filter as a store filter. Each node must hold
+/// exactly one operator, groups must be non-empty, and a string operator
+/// needs a string (a list operator an array); anything else is an error,
+/// never dropped -- dropping a condition would widen what is returned.
+#[cfg(feature = "rag")]
+fn convert_filter(filter: &RetrievalFilter) -> Result<crate::rag::MetadataFilter, String> {
+    let mut nodes = 0;
+    convert_filter_node(filter, 0, &mut nodes)
+}
+
+#[cfg(feature = "rag")]
+fn convert_filter_node(
+    filter: &RetrievalFilter,
+    depth: usize,
+    nodes: &mut usize,
+) -> Result<crate::rag::MetadataFilter, String> {
     use crate::rag::MetadataFilter;
 
-    if let Some(ref and_filters) = filter.and_all {
-        let converted: Vec<_> = and_filters.iter().filter_map(convert_filter).collect();
-        if !converted.is_empty() {
-            return Some(MetadataFilter::and(converted));
+    *nodes += 1;
+    if *nodes > MAX_FILTER_NODES {
+        return Err(format!(
+            "filter has more than {MAX_FILTER_NODES} conditions"
+        ));
+    }
+    if depth >= MAX_FILTER_DEPTH {
+        return Err(format!(
+            "filter nests deeper than {MAX_FILTER_DEPTH} levels"
+        ));
+    }
+    let string = |cond: &FilterCondition, op: &str| -> Result<String, String> {
+        cond.value
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| format!("filter operator {op} needs a string value"))
+    };
+    let list = |cond: &FilterCondition, op: &str| -> Result<Vec<serde_json::Value>, String> {
+        cond.value
+            .as_array()
+            .cloned()
+            .ok_or_else(|| format!("filter operator {op} needs an array value"))
+    };
+    let group = |filters: &[RetrievalFilter],
+                 op: &str,
+                 nodes: &mut usize|
+     -> Result<Vec<MetadataFilter>, String> {
+        if filters.is_empty() {
+            return Err(format!("filter operator {op} needs at least one condition"));
         }
-    }
+        filters
+            .iter()
+            .map(|f| convert_filter_node(f, depth + 1, nodes))
+            .collect()
+    };
 
-    if let Some(ref or_filters) = filter.or_all {
-        let converted: Vec<_> = or_filters.iter().filter_map(convert_filter).collect();
-        if !converted.is_empty() {
-            return Some(MetadataFilter::or(converted));
-        }
+    let mut converted = Vec::new();
+    if let Some(ref fs) = filter.and_all {
+        converted.push(MetadataFilter::and(group(fs, "andAll", nodes)?));
     }
-
-    if let Some(ref cond) = filter.equals {
-        return Some(MetadataFilter::eq(&cond.key, cond.value.clone()));
+    if let Some(ref fs) = filter.or_all {
+        converted.push(MetadataFilter::or(group(fs, "orAll", nodes)?));
     }
-
-    if let Some(ref cond) = filter.not_equals {
-        return Some(MetadataFilter::ne(&cond.key, cond.value.clone()));
+    if let Some(ref c) = filter.equals {
+        converted.push(MetadataFilter::eq(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.greater_than {
-        return Some(MetadataFilter::gt(&cond.key, cond.value.clone()));
+    if let Some(ref c) = filter.not_equals {
+        converted.push(MetadataFilter::ne(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.less_than {
-        return Some(MetadataFilter::lt(&cond.key, cond.value.clone()));
+    if let Some(ref c) = filter.greater_than {
+        converted.push(MetadataFilter::gt(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.string_contains
-        && let Some(s) = cond.value.as_str()
-    {
-        return Some(MetadataFilter::contains(&cond.key, s));
+    if let Some(ref c) = filter.greater_than_or_equals {
+        converted.push(MetadataFilter::gte(&c.key, c.value.clone()));
     }
-
-    if let Some(ref cond) = filter.starts_with
-        && let Some(s) = cond.value.as_str()
-    {
-        return Some(MetadataFilter::starts_with(&cond.key, s));
+    if let Some(ref c) = filter.less_than {
+        converted.push(MetadataFilter::lt(&c.key, c.value.clone()));
     }
-
-    None
+    if let Some(ref c) = filter.less_than_or_equals {
+        converted.push(MetadataFilter::lte(&c.key, c.value.clone()));
+    }
+    if let Some(ref c) = filter.in_list {
+        converted.push(MetadataFilter::in_values(&c.key, list(c, "in")?));
+    }
+    if let Some(ref c) = filter.not_in {
+        converted.push(MetadataFilter::not_in(&c.key, list(c, "notIn")?));
+    }
+    if let Some(ref c) = filter.list_contains {
+        converted.push(MetadataFilter::in_array(&c.key, string(c, "listContains")?));
+    }
+    if let Some(ref c) = filter.string_contains {
+        converted.push(MetadataFilter::contains(
+            &c.key,
+            string(c, "stringContains")?,
+        ));
+    }
+    if let Some(ref c) = filter.starts_with {
+        converted.push(MetadataFilter::starts_with(
+            &c.key,
+            string(c, "startsWith")?,
+        ));
+    }
+    let Some(only) = converted.pop() else {
+        return Err("filter condition has no operator".into());
+    };
+    if !converted.is_empty() {
+        return Err("filter condition has more than one operator; combine with andAll".into());
+    }
+    Ok(only)
 }
 
 #[cfg(feature = "rag")]
@@ -3100,6 +3193,44 @@ pub(in crate::server) mod tests {
             panic!("an unknown override must be rejected");
         };
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A filter converts only when every node holds exactly one known
+    /// operator: nothing is ever dropped (which would widen the results).
+    #[cfg(feature = "rag")]
+    #[test]
+    fn convert_filter_refuses_what_it_cannot_express() {
+        let filter = |json: &str| -> Result<RetrievalFilter, serde_json::Error> {
+            serde_json::from_str(json)
+        };
+        let ok = filter(
+            r#"{"andAll": [{"equals": {"key": "tenant", "value": "a"}},
+                           {"in": {"key": "tag", "value": ["x", "y"]}},
+                           {"greaterThanOrEquals": {"key": "v", "value": 2}}]}"#,
+        )
+        .expect("valid filter");
+        assert!(convert_filter(&ok).is_ok());
+
+        // An unknown operator is a parse error, not a dropped condition.
+        assert!(filter(r#"{"fuzzy": {"key": "k", "value": "v"}}"#).is_err());
+
+        for bad in [
+            r#"{}"#,
+            r#"{"andAll": []}"#,
+            r#"{"equals": {"key": "a", "value": 1}, "notEquals": {"key": "b", "value": 2}}"#,
+            r#"{"stringContains": {"key": "a", "value": 3}}"#,
+            r#"{"in": {"key": "a", "value": "x"}}"#,
+        ] {
+            let parsed = filter(bad).expect("parses");
+            assert!(convert_filter(&parsed).is_err(), "{bad} must be refused");
+        }
+
+        let mut deep = String::from(r#"{"equals": {"key": "a", "value": 1}}"#);
+        for _ in 0..MAX_FILTER_DEPTH {
+            deep = format!(r#"{{"andAll": [{deep}]}}"#);
+        }
+        let parsed = filter(&deep).expect("parses");
+        assert!(convert_filter(&parsed).is_err(), "too deep must be refused");
     }
 
     // -------------------------------------------------------------------------
@@ -3850,6 +3981,21 @@ pub(in crate::server) mod tests {
         assert_eq!(state.request_queue.queued_count(), 0);
     }
 
+    /// An embedder of `dim`-long constant vectors, for registry tests.
+    #[cfg(feature = "rag")]
+    fn test_embedder(dim: usize) -> Arc<dyn crate::rag::TextEmbedder> {
+        struct Constant(usize);
+        impl crate::rag::TextEmbedder for Constant {
+            fn embed(&self, _text: &str) -> crate::rag::RagResult<Vec<f32>> {
+                Ok(vec![0.5; self.0])
+            }
+            fn dimension(&self) -> usize {
+                self.0
+            }
+        }
+        Arc::new(Constant(dim))
+    }
+
     /// Each declared knowledge base is registered with its own table; an
     /// undeclared id is a 404; with none declared there is one, `default`.
     #[cfg(feature = "rag")]
@@ -3859,7 +4005,7 @@ pub(in crate::server) mod tests {
             knowledge_bases: vec!["hr".to_string(), "public".to_string()],
             ..Default::default()
         };
-        let rag = RagState::new(config).unwrap();
+        let rag = RagState::new(config, test_embedder(384)).unwrap();
         let tables: Vec<(&str, &str)> = rag
             .knowledge_bases()
             .map(|(id, kb)| (id.as_str(), kb.storage.table_name()))
@@ -3879,11 +4025,11 @@ pub(in crate::server) mod tests {
             ..Default::default()
         };
         assert!(
-            RagState::new(bad).is_err(),
+            RagState::new(bad, test_embedder(384)).is_err(),
             "an invalid declaration is refused"
         );
 
-        let single = RagState::new(crate::rag::RagConfig::default()).unwrap();
+        let single = RagState::new(crate::rag::RagConfig::default(), test_embedder(384)).unwrap();
         let only: Vec<&str> = single
             .knowledge_bases()
             .map(|(_, kb)| kb.storage.table_name())
@@ -3907,7 +4053,7 @@ pub(in crate::server) mod tests {
         let mut config = crate::rag::RagConfig::new(url);
         config.knowledge_bases = vec!["st_hr".to_string(), "st_public".to_string()];
         config.embeddings.dimension = 4;
-        let rag = RagState::new(config).unwrap();
+        let rag = RagState::new(config, test_embedder(4)).unwrap();
         let (_, hr) = rag.open("st_hr").await.unwrap();
         let (_, public) = rag.open("st_public").await.unwrap();
         let _ = hr.clear().await;

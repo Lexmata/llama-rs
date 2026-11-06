@@ -60,6 +60,11 @@ pub struct ServerConfig {
     /// knowledge base, [`crate::rag::DEFAULT_KNOWLEDGE_BASE`]).
     #[cfg(feature = "rag")]
     pub rag_config: Option<crate::rag::RagConfig>,
+    /// The embedding model the knowledge bases embed with. `None` with RAG
+    /// on loads the one `rag_config`'s `embeddings.model` names (before the
+    /// chat model, so a bad one fails fast).
+    #[cfg(feature = "rag")]
+    pub rag_embedder: Option<Arc<dyn crate::rag::TextEmbedder>>,
 }
 
 impl Default for ServerConfig {
@@ -83,6 +88,8 @@ impl Default for ServerConfig {
             rag_database_url: None,
             #[cfg(feature = "rag")]
             rag_config: None,
+            #[cfg(feature = "rag")]
+            rag_embedder: None,
         }
     }
 }
@@ -458,6 +465,23 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     if let Some(source) = config.jev.clone() {
         return super::jev::run_jev_server(source, &config).await;
     }
+    // The RAG embedding model first: it is small next to the chat model,
+    // and a missing or mismatched one must stop the server before the long
+    // load.
+    #[cfg(feature = "rag")]
+    let rag_embedder = match (&config.rag_database_url, &config.rag_embedder) {
+        (None, _) => None,
+        (Some(_), Some(embedder)) => Some(Arc::clone(embedder)),
+        (Some(_), None) => {
+            // The same settings the RAG state is built from below.
+            let settings = config
+                .rag_config
+                .clone()
+                .unwrap_or_else(|| crate::rag::RagConfig::new(""));
+            tracing::info!("Loading the RAG embedding model");
+            Some(tokio::task::spawn_blocking(move || crate::rag::load_embedder(&settings)).await??)
+        }
+    };
     let app_state = build_app_state(&config)?;
     let max_concurrent = app_state.request_queue.max_concurrent;
     let max_queue_depth = app_state.request_queue.max_queue_depth;
@@ -524,7 +548,8 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         rag_config.database.connection_string = db_url.clone();
         // A declaration that cannot name its tables (checked on the final
         // settings) stops the server, as a bad config file does.
-        let rag_state = Arc::new(RagState::new(rag_config)?);
+        let embedder = rag_embedder.ok_or("RAG is on but no embedding model was loaded")?;
+        let rag_state = Arc::new(RagState::new(rag_config, embedder)?);
         // Each declared knowledge base's own table, created if missing, in
         // the background: a slow or unreachable store never delays binding
         // the port (every connect can wait out its timeout). A store that is

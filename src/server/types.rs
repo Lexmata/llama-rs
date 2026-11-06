@@ -401,9 +401,10 @@ pub struct VectorSearchConfiguration {
     pub filter: Option<RetrievalFilter>,
 }
 
-/// Retrieval filter
+/// Retrieval filter: exactly one operator per node. An unknown operator
+/// is refused (never dropped, which would widen the filter).
 #[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RetrievalFilter {
     /// AND conditions
     #[serde(default)]
@@ -420,9 +421,24 @@ pub struct RetrievalFilter {
     /// Greater than condition
     #[serde(default)]
     pub greater_than: Option<FilterCondition>,
+    /// Greater than or equals condition
+    #[serde(default)]
+    pub greater_than_or_equals: Option<FilterCondition>,
     /// Less than condition
     #[serde(default)]
     pub less_than: Option<FilterCondition>,
+    /// Less than or equals condition
+    #[serde(default)]
+    pub less_than_or_equals: Option<FilterCondition>,
+    /// Value is one of a list (`value` is an array)
+    #[serde(default, rename = "in")]
+    pub in_list: Option<FilterCondition>,
+    /// Value is none of a list (`value` is an array)
+    #[serde(default)]
+    pub not_in: Option<FilterCondition>,
+    /// A list-valued key contains a string (`value` is a string)
+    #[serde(default)]
+    pub list_contains: Option<FilterCondition>,
     /// String contains condition
     #[serde(default)]
     pub string_contains: Option<FilterCondition>,
@@ -433,8 +449,11 @@ pub struct RetrievalFilter {
 
 /// Filter condition with key and value
 #[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FilterCondition {
+    /// The metadata key compared.
     pub key: String,
+    /// The value it is compared with.
     pub value: serde_json::Value,
 }
 
