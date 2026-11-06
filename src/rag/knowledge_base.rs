@@ -661,11 +661,12 @@ impl KnowledgeBase {
         let query_embedding = self.embed_query(query).await?;
         let docs = if search_type == SearchType::Hybrid {
             self.store
-                .search_hybrid(
+                .search_hybrid_with_threshold(
                     &query_embedding,
                     query,
                     Some(config.max_results),
                     config.filter,
+                    config.min_score,
                 )
                 .await?
         } else {
@@ -1269,9 +1270,9 @@ fn walk_directory(
     pattern: Option<&str>,
     recursive: bool,
 ) -> RagResult<(Vec<PathBuf>, Vec<Unreadable>)> {
-    struct Walk<'p> {
+    struct Walk {
         recursive: bool,
-        pattern: Option<&'p str>,
+        pattern: Option<glob::Pattern>,
         files: std::collections::HashSet<PathBuf>,
         found: Vec<PathBuf>,
         /// Symlinks to follow in pass 2, each with the canonical chain of
@@ -1280,7 +1281,7 @@ fn walk_directory(
         failures: Vec<Unreadable>,
     }
 
-    impl Walk<'_> {
+    impl Walk {
         /// Walk `dir`, whose canonical path is not already in `chain`.
         fn dir(&mut self, dir: &std::path::Path, mut chain: Vec<PathBuf>) {
             let canonical = match std::fs::canonicalize(dir) {
@@ -1326,7 +1327,8 @@ fn walk_directory(
         fn file(&mut self, path: PathBuf, identity: PathBuf) {
             let matches = self
                 .pattern
-                .is_none_or(|pattern| matches_glob_pattern(&path.to_string_lossy(), pattern));
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(&path.to_string_lossy()));
             if matches && self.files.insert(identity) {
                 self.found.push(path);
             }
@@ -1348,6 +1350,12 @@ fn walk_directory(
         }
     }
 
+    // Compiled once; an invalid pattern is refused, never "matches
+    // nothing".
+    let pattern = pattern
+        .map(glob::Pattern::new)
+        .transpose()
+        .map_err(|e| RagError::ConfigError(format!("invalid file pattern: {e}")))?;
     let mut walk = Walk {
         recursive,
         pattern,
@@ -1366,6 +1374,9 @@ fn walk_directory(
     Ok((walk.found, walk.failures))
 }
 
+/// Whether `path` matches the glob `pattern` (an invalid one matches
+/// nothing). The walk compiles its pattern once instead.
+#[cfg(test)]
 fn matches_glob_pattern(path: &str, pattern: &str) -> bool {
     glob::Pattern::new(pattern)
         .map(|p| p.matches(path))
@@ -1675,8 +1686,8 @@ pub const MAX_RETRIEVAL_RESULTS: usize = 1000;
 ///
 /// `min_score` is a similarity, so it applies to a semantic search's scores.
 /// A hybrid search's scores are rank-fusion values (around 0.03 at most) that
-/// no similarity threshold fits -- its vector leg already applied the store's
-/// `min_similarity` -- so they are not filtered again.
+/// no similarity threshold fits -- its vector leg already applied the
+/// retrieval's `min_score` -- so they are not filtered again.
 fn passes_min_score(search_type: SearchType, score: Option<f32>, min_score: f32) -> bool {
     search_type == SearchType::Hybrid || score.unwrap_or(0.0) >= min_score
 }

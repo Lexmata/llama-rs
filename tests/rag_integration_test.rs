@@ -4,7 +4,7 @@
 //! Set the `RAG_TEST_DATABASE_URL` environment variable to the connection string.
 //!
 //! Example:
-//!   RAG_TEST_DATABASE_URL="postgres://postgres:testpass@localhost:5434/ragtest" \
+//!   RAG_TEST_DATABASE_URL="postgres://postgres:testpass@localhost:5434/llama_rag_test" \
 //!     cargo test --features rag --test rag_integration_test -- --test-threads=1
 //!
 //! The tests use unique table names and clean up after themselves.
@@ -24,7 +24,9 @@ use serde_json::json;
 fn test_db_url() -> String {
     std::env::var("RAG_TEST_DATABASE_URL")
         .or_else(|_| std::env::var("TEST_DATABASE_URL"))
-        .unwrap_or_else(|_| "postgres://postgres:testpass@localhost:5434/ragtest".to_string())
+        .unwrap_or_else(|_| {
+            "postgres://postgres:testpass@localhost:5434/llama_rag_test".to_string()
+        })
 }
 
 /// Dimension used for test embeddings.
@@ -2621,5 +2623,43 @@ async fn outdated_source_index_is_rebuilt() {
         .unwrap()
         .get(0);
     assert!(definition.contains("text_pattern_ops"), "{definition}");
+    drop_table_direct(table).await;
+}
+
+/// A hybrid search's vector leg follows the request's `min_score`, not the
+/// store's: lowering it lets vector-only candidates into the fusion. An
+/// invalid file pattern is refused, never "matches nothing".
+#[tokio::test]
+async fn hybrid_vector_leg_follows_the_request_threshold() {
+    let table = "test_kb_hybrid_threshold";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config_hybrid(table).with_min_similarity(0.99), true).await;
+    ingest_text(&kb, "alpha beta gamma", "one").await;
+    ingest_text(&kb, "delta epsilon", "two").await;
+    let with = |min_score: f32| llama_rs::rag::RetrievalConfig {
+        min_score,
+        ..llama_rs::rag::RetrievalConfig::for_store(&kb.config().storage)
+    };
+    // No keyword overlap with either document: only the vector leg can
+    // contribute.
+    let strict = kb.retrieve("omega", Some(with(0.99))).await.unwrap();
+    let open = kb.retrieve("omega", Some(with(-1.0))).await.unwrap();
+    assert!(
+        open.chunks.len() > strict.chunks.len(),
+        "{} vs {}",
+        open.chunks.len(),
+        strict.chunks.len()
+    );
+    assert_eq!(open.chunks.len(), 2);
+
+    let invalid = kb
+        .ingest(llama_rs::rag::DataSource::Directory {
+            path: std::env::temp_dir(),
+            pattern: Some("[".into()),
+            recursive: false,
+            prune: false,
+        })
+        .await;
+    assert!(invalid.is_err(), "an invalid pattern is refused");
     drop_table_direct(table).await;
 }

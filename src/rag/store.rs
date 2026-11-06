@@ -996,10 +996,14 @@ impl Scope {
         }
     }
 
-    fn origin_condition(self) -> &'static str {
+    /// The rows this scope takes, the origin bound as `$<origin_param>`:
+    /// the one statement of the rule, for deletes and lookups alike.
+    fn origin_condition(self, origin_param: usize) -> String {
         match self {
-            Self::Only => "metadata->>'origin' = $2",
-            Self::OrNone => "(metadata->>'origin' = $2 OR NOT (metadata ? 'origin'))",
+            Self::Only => format!("metadata->>'origin' = ${origin_param}"),
+            Self::OrNone => {
+                format!("(metadata->>'origin' = ${origin_param} OR NOT (metadata ? 'origin'))")
+            }
         }
     }
 
@@ -1007,7 +1011,7 @@ impl Scope {
     fn delete_one(self, table: &str) -> String {
         format!(
             "DELETE FROM {table} WHERE metadata->>'source' = $1 AND {}",
-            self.origin_condition()
+            self.origin_condition(2)
         )
     }
 
@@ -1015,14 +1019,17 @@ impl Scope {
     fn delete_any(self, table: &str) -> String {
         format!(
             "DELETE FROM {table} WHERE metadata->>'source' = ANY($1) AND {}",
-            self.origin_condition()
+            self.origin_condition(2)
         )
     }
 }
 
 /// How many sources one batched removal transaction takes (see
-/// [`RagStore::remove_sources`]).
-const REMOVE_BATCH: usize = 500;
+/// [`RagStore::remove_sources`]): each holds one advisory lock until the
+/// transaction ends, and every lock is a slot in Postgres's shared lock
+/// table (`max_locks_per_transaction` per connection, 64 by default) --
+/// kept well under it so a removal can never exhaust the table.
+const REMOVE_BATCH: usize = 50;
 
 /// How long a replacement of one source waits for another process's
 /// replacement of it to finish before giving up.
@@ -1878,7 +1885,23 @@ impl RagStore {
             RagError::QueryFailed(format!("{e} (after removing {removed} chunks)"))
         };
         for batch in sources.chunks(REMOVE_BATCH) {
-            let keys: Vec<String> = batch
+            // A source an in-process re-ingest holds or is queued for is
+            // left to the fair queue (removed afterwards, alone); the rest
+            // are held in-process for the transaction, then tried in the
+            // database.
+            let mut held = Vec::new();
+            let mut candidates: Vec<&String> = Vec::new();
+            for source in batch {
+                let key = format!("llama-rs source: {table}: {origin}: {source}");
+                match self.source_locks.lock_for(&key).try_lock_owned() {
+                    Ok(guard) => {
+                        held.push(guard);
+                        candidates.push(source);
+                    }
+                    Err(_) => busy.push(source.clone()),
+                }
+            }
+            let keys: Vec<String> = candidates
                 .iter()
                 .map(|source| format!("llama-rs source: {table}: {origin}: {source}"))
                 .collect();
@@ -1890,36 +1913,37 @@ impl RagStore {
                     .start()
                     .await
                     .map_err(query_failed)?;
-                // The locks this transaction got, as indexes into `batch`.
-                let locked: Vec<i32> = tx
+                // The locks this transaction got, as 1-based indexes into
+                // `candidates`.
+                let locked: std::collections::HashSet<usize> = tx
                     .query(
                         "SELECT i::int4 FROM unnest($1::text[]) WITH ORDINALITY AS k(key, i) \
-                         WHERE pg_try_advisory_xact_lock(hashtext(key)) ORDER BY i",
+                         WHERE pg_try_advisory_xact_lock(hashtext(key))",
                         &[&keys],
                     )
                     .await
                     .map_err(query_failed)?
                     .iter()
-                    .map(|row| row.get(0))
+                    .filter_map(|row| usize::try_from(row.get::<_, i32>(0)).ok())
                     .collect();
-                let taken: Vec<&str> = locked
+                let (taken, not_taken): (Vec<_>, Vec<_>) = candidates
                     .iter()
-                    .filter_map(|&i| batch.get(usize::try_from(i - 1).ok()?))
-                    .map(String::as_str)
-                    .collect();
+                    .enumerate()
+                    .partition(|(at, _)| locked.contains(&(at + 1)));
+                let taken: Vec<&str> = taken.iter().map(|(_, source)| source.as_str()).collect();
                 let count = tx
                     .execute(&delete, &[&taken, &origin])
                     .await
                     .map_err(query_failed)?;
                 tx.commit().await.map_err(query_failed)?;
-                let not_taken: Vec<String> = batch
-                    .iter()
-                    .filter(|source| !taken.contains(&source.as_str()))
-                    .cloned()
+                let not_taken: Vec<String> = not_taken
+                    .into_iter()
+                    .map(|(_, source)| (*source).clone())
                     .collect();
                 Ok::<_, RagError>((count, not_taken))
             }
             .await;
+            drop(held);
             match outcome {
                 Ok((count, not_taken)) => {
                     removed += count;
@@ -1946,25 +1970,17 @@ impl RagStore {
     /// the source index (`text_pattern_ops`) serves -- a `LIKE` would scan
     /// the table under any collation but C.
     pub async fn sources_with_prefix(&self, prefix: &str) -> RagResult<Vec<String>> {
-        self.prefixed_sources(
-            prefix,
-            "(metadata->>'origin' = $3 OR NOT (metadata ? 'origin'))",
-        )
-        .await
+        self.prefixed_sources(prefix, Scope::OrNone).await
     }
 
     /// As [`Self::sources_with_prefix`], file origin only (never another
     /// loader's origin-less rows).
     pub async fn file_sources_with_prefix(&self, prefix: &str) -> RagResult<Vec<String>> {
-        self.prefixed_sources(prefix, "metadata->>'origin' = $3")
-            .await
+        self.prefixed_sources(prefix, Scope::Only).await
     }
 
-    async fn prefixed_sources(
-        &self,
-        prefix: &str,
-        origin_condition: &str,
-    ) -> RagResult<Vec<String>> {
+    async fn prefixed_sources(&self, prefix: &str, scope: Scope) -> RagResult<Vec<String>> {
+        let origin_condition = scope.origin_condition(3);
         let Some(last) = prefix.chars().last().filter(char::is_ascii) else {
             return Err(RagError::Unsupported(format!(
                 "a source prefix must end in an ASCII separator: {prefix:?}"
@@ -2381,6 +2397,29 @@ impl RagStore {
         limit: Option<usize>,
         filter: Option<MetadataFilter>,
     ) -> RagResult<Vec<Document>> {
+        self.search_hybrid_with_threshold(
+            query_embedding,
+            query_text,
+            limit,
+            filter,
+            self.config.min_similarity(),
+        )
+        .await
+    }
+
+    /// As [`Self::search_hybrid`], with the caller's similarity floor for
+    /// the vector leg in place of the store's `search.min_similarity` --
+    /// so a retrieval's own `min_score` sets which vector candidates enter
+    /// the fusion, as it does for a semantic search (the fused scores
+    /// themselves are never thresholded).
+    pub async fn search_hybrid_with_threshold(
+        &self,
+        query_embedding: &[f32],
+        query_text: &str,
+        limit: Option<usize>,
+        filter: Option<MetadataFilter>,
+        min_similarity: f32,
+    ) -> RagResult<Vec<Document>> {
         let limit = limit.unwrap_or(self.config.max_results());
         let oversampled = limit.saturating_mul(self.config.hybrid_oversampling() as usize);
 
@@ -2393,7 +2432,7 @@ impl RagStore {
                 query_embedding,
                 Some(oversampled),
                 filter.clone(),
-                self.config.min_similarity(),
+                min_similarity,
             )
             .await?;
         let keyword_results = self.search_keyword(query_text, oversampled, filter).await?;
