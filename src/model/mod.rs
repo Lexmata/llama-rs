@@ -941,6 +941,24 @@ pub trait Model: Send + Sync {
         ))
     }
 
+    /// Every position's final hidden state for the whole sequence at once
+    /// -- what a bidirectional encoder (BERT-family) produces, where a
+    /// token's state depends on the tokens after it too, so it cannot be fed
+    /// one token at a time like [`Self::hidden_states`].
+    ///
+    /// The default returns [`ModelError::UnsupportedCapability`]: causal
+    /// models expose their states through [`Self::hidden_states`] instead.
+    fn encode_sequence(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+    ) -> ModelResult<Vec<Tensor>> {
+        let _ = (tokens, ctx);
+        Err(ModelError::UnsupportedCapability(
+            "whole-sequence encoding not supported for this model".into(),
+        ))
+    }
+
     /// Run only the first `num_layers` transformer blocks, then the final norm
     /// and LM head, returning vocab-sized logits (an "early-exit" forward used
     /// as a fast, approximate draft for self-speculative decoding).

@@ -450,13 +450,19 @@ pub struct KnowledgeBase {
     /// What embeds chunks and queries. Without one, ingesting and
     /// retrieving are errors (never a made-up vector).
     embedder: Option<Arc<dyn TextEmbedder>>,
+    /// Caps the embedding jobs running at once (shared by everything that
+    /// embeds with one model, e.g. a server's requests): each is a model
+    /// forward pass per text on a blocking thread, so an unbounded burst
+    /// would take every core and starve other work. `None`: unbounded.
+    embed_permits: Option<Arc<tokio::sync::Semaphore>>,
 }
 
 impl KnowledgeBase {
     /// Create a new knowledge base: its table only if missing
     /// (`RagStore::ensure_table`, the server's own rule: an existing table
     /// gets no DDL, a created one is marked as the store's own), then its
-    /// indexes (`RagStore::ensure_indexes`). An IVFFlat index waits until
+    /// indexes (`RagStore::ensure_indexes`; a failed build is logged, not
+    /// returned -- rows need no index). An IVFFlat index waits until
     /// the table has rows to train on, so after ingesting into one call
     /// [`Self::ensure_indexes`] again (the server does this after each
     /// ingest).
@@ -464,12 +470,21 @@ impl KnowledgeBase {
         let config = config.with_hybrid_storage();
         let store = RagStore::connect(config.storage.clone()).await?;
         store.ensure_table().await?;
-        store.ensure_indexes().await?;
+        // Rows need no index: a build that cannot run now (a role without
+        // CREATE, a transient failure) is reported, never a reason to refuse
+        // the knowledge base. `ensure_indexes` tries again later.
+        if let Err(e) = store.ensure_indexes().await {
+            tracing::warn!(
+                table = config.storage.table_name(),
+                "building the knowledge base's indexes failed: {e}"
+            );
+        }
 
         Ok(Self {
             config: Arc::new(config),
             store,
             embedder: None,
+            embed_permits: None,
         })
     }
 
@@ -494,6 +509,7 @@ impl KnowledgeBase {
             config,
             store,
             embedder: None,
+            embed_permits: None,
         }
     }
 
@@ -505,6 +521,7 @@ impl KnowledgeBase {
             config: Arc::new(config),
             store,
             embedder: None,
+            embed_permits: None,
         })
     }
 
@@ -518,6 +535,13 @@ impl KnowledgeBase {
     /// vectors must be `storage.embeddings.dimension` long.
     pub fn with_embedder(mut self, embedder: Arc<dyn TextEmbedder>) -> Self {
         self.embedder = Some(embedder);
+        self
+    }
+
+    /// Run at most as many embedding jobs at once as `permits` allows,
+    /// waiting for a permit before each (see `embed_permits`).
+    pub fn with_embedding_limit(mut self, permits: Arc<tokio::sync::Semaphore>) -> Self {
+        self.embed_permits = Some(permits);
         self
     }
 
@@ -588,14 +612,17 @@ impl KnowledgeBase {
     /// Retrieve relevant chunks for a query.
     ///
     /// Returns [`RagError::Unsupported`] for a hybrid request on a knowledge
-    /// base whose store is not hybrid, or for `max_results` outside
-    /// `1..=`[`MAX_RETRIEVAL_RESULTS`].
+    /// base whose store is not hybrid, an empty query, or `max_results`
+    /// outside `1..=`[`MAX_RETRIEVAL_RESULTS`].
     pub async fn retrieve(
         &self,
         query: &str,
         config: Option<RetrievalConfig>,
     ) -> RagResult<RetrievalResponse> {
         let config = config.unwrap_or_else(|| self.config.retrieval.clone());
+        if query.trim().is_empty() {
+            return Err(RagError::Unsupported("the query is empty".into()));
+        }
         if !(1..=MAX_RETRIEVAL_RESULTS).contains(&config.max_results) {
             return Err(RagError::Unsupported(format!(
                 "the number of results must be between 1 and {MAX_RETRIEVAL_RESULTS}"
@@ -865,8 +892,12 @@ impl KnowledgeBase {
     ) -> RagResult<()> {
         result.metadata.total_characters += content.len();
 
-        // Chunk the content
-        let chunks = self.chunk_text(content);
+        // Chunk the content; a chunk with no text has nothing to embed.
+        let mut chunks = self.chunk_text(content);
+        chunks.retain(|chunk| !chunk.trim().is_empty());
+        if chunks.is_empty() {
+            return Ok(());
+        }
 
         // Embed every chunk in a single batch (one reused model context),
         // then persist all chunks with one pipelined batch insert.
@@ -879,12 +910,22 @@ impl KnowledgeBase {
             .zip(embeddings)
             .enumerate()
             .map(|(i, (chunk_text, embedding))| {
-                let chunk_metadata = serde_json::json!({
-                    "source": source_id,
-                    "chunk_index": i,
-                    "total_chunks": total_chunks,
-                    "parent": metadata.clone(),
-                });
+                // The caller's metadata at the top level, where a filter's
+                // key finds it (`tenant`, or `a.b` for nested values); the
+                // chunk's own keys -- `source`, `chunk_index`, `total_chunks`
+                // -- take precedence. Metadata that is not an object is kept
+                // under `parent`.
+                let mut chunk_metadata = match &metadata {
+                    Some(serde_json::Value::Object(fields)) => fields.clone(),
+                    Some(other) => {
+                        serde_json::Map::from_iter([("parent".to_string(), other.clone())])
+                    }
+                    None => serde_json::Map::new(),
+                };
+                chunk_metadata.insert("source".into(), source_id.into());
+                chunk_metadata.insert("chunk_index".into(), i.into());
+                chunk_metadata.insert("total_chunks".into(), total_chunks.into());
+                let chunk_metadata = serde_json::Value::Object(chunk_metadata);
                 NewDocument {
                     content: chunk_text.clone(),
                     embedding,
@@ -994,7 +1035,17 @@ impl KnowledgeBase {
     /// vectors; each vector must be the table's dimension.
     async fn embed_texts(&self, texts: Vec<String>) -> RagResult<(Vec<String>, Vec<Vec<f32>>)> {
         let embedder = self.embedder()?;
+        let permit =
+            match &self.embed_permits {
+                Some(permits) => Some(Arc::clone(permits).acquire_owned().await.map_err(|_| {
+                    RagError::EmbeddingError("the embedding limit was closed".into())
+                })?),
+                None => None,
+            };
         let (texts, vectors) = tokio::task::spawn_blocking(move || {
+            // Held by the job itself: a caller that gives up (a dropped
+            // request) does not free the slot while the job still runs.
+            let _permit = permit;
             let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
             let vectors = embedder.embed_batch(&refs);
             (texts, vectors)

@@ -474,10 +474,10 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
         (Some(_), Some(embedder)) => Some(Arc::clone(embedder)),
         (Some(_), None) => {
             // The same settings the RAG state is built from below.
-            let settings = config
-                .rag_config
-                .clone()
-                .unwrap_or_else(|| crate::rag::RagConfig::new(""));
+            let settings = match &config.rag_config {
+                Some(settings) => settings.clone(),
+                None => crate::rag::RagConfig::from_env()?,
+            };
             tracing::info!("Loading the RAG embedding model");
             Some(tokio::task::spawn_blocking(move || crate::rag::load_embedder(&settings)).await??)
         }
@@ -541,10 +541,12 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
 
         // The file's settings (declared knowledge bases, table settings) with
         // the resolved connection string.
-        let mut rag_config = config
-            .rag_config
-            .clone()
-            .unwrap_or_else(|| RagConfig::new(""));
+        // Without a file, the defaults with the RAG_* environment applied
+        // (as the embedding model above was found).
+        let mut rag_config = match &config.rag_config {
+            Some(settings) => settings.clone(),
+            None => RagConfig::from_env()?,
+        };
         rag_config.database.connection_string = db_url.clone();
         // A declaration that cannot name its tables (checked on the final
         // settings) stops the server, as a bad config file does.

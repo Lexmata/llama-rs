@@ -126,6 +126,9 @@ pub struct EmbeddingsConfig {
     pub model: Option<String>,
 }
 
+/// Where a settings file is looked for when none is named, in order.
+const DEFAULT_CONFIG_PATHS: [&str; 3] = ["rag.toml", "config/rag.toml", ".rag.toml"];
+
 /// Search configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -563,68 +566,7 @@ impl RagConfig {
     /// - RAG_DISTANCE_METRIC - Distance metric (cosine, l2, inner_product)
     pub fn from_env() -> Result<Self, super::RagError> {
         let mut config = Self::default();
-
-        // Database
-        if let Ok(url) =
-            std::env::var("RAG_DATABASE_URL").or_else(|_| std::env::var("DATABASE_URL"))
-        {
-            config.database.connection_string = url;
-        }
-
-        if let Ok(size) = std::env::var("RAG_POOL_SIZE") {
-            config.database.pool_size = size
-                .parse()
-                .map_err(|_| super::RagError::ConfigError("Invalid RAG_POOL_SIZE".into()))?;
-        }
-
-        if let Ok(secs) = std::env::var("RAG_STATEMENT_TIMEOUT") {
-            config.database.statement_timeout_secs = secs.parse().map_err(|_| {
-                super::RagError::ConfigError("Invalid RAG_STATEMENT_TIMEOUT".into())
-            })?;
-        }
-
-        // Embeddings
-        if let Ok(table) = std::env::var("RAG_TABLE_NAME") {
-            config.embeddings.table_name = table;
-        }
-
-        if let Ok(model) = std::env::var("RAG_EMBEDDING_MODEL") {
-            config.embeddings.model = Some(model);
-        }
-
-        if let Ok(dim) = std::env::var("RAG_EMBEDDING_DIM") {
-            config.embeddings.dimension = dim
-                .parse()
-                .map_err(|_| super::RagError::ConfigError("Invalid RAG_EMBEDDING_DIM".into()))?;
-        }
-
-        // Search
-        if let Ok(max) = std::env::var("RAG_MAX_RESULTS") {
-            config.search.max_results = max
-                .parse()
-                .map_err(|_| super::RagError::ConfigError("Invalid RAG_MAX_RESULTS".into()))?;
-        }
-
-        if let Ok(min) = std::env::var("RAG_MIN_SIMILARITY") {
-            config.search.min_similarity = min
-                .parse()
-                .map_err(|_| super::RagError::ConfigError("Invalid RAG_MIN_SIMILARITY".into()))?;
-        }
-
-        if let Ok(metric) = std::env::var("RAG_DISTANCE_METRIC") {
-            config.search.distance_metric = match metric.to_lowercase().as_str() {
-                "cosine" => DistanceMetric::Cosine,
-                "l2" | "euclidean" => DistanceMetric::L2,
-                "inner_product" | "ip" | "dot" => DistanceMetric::InnerProduct,
-                _ => {
-                    return Err(super::RagError::ConfigError(format!(
-                        "Invalid RAG_DISTANCE_METRIC: {}. Use: cosine, l2, or inner_product",
-                        metric
-                    )));
-                }
-            };
-        }
-
+        config.apply_env()?;
         Ok(config)
     }
 
@@ -668,11 +610,8 @@ impl RagConfig {
     /// file's own URL is returned: a `DATABASE_URL` set for some other
     /// application must never switch on (and create tables in) RAG.
     pub fn discover() -> Result<(Self, Option<String>), super::RagError> {
-        Self::discover_among(&[
-            Path::new("rag.toml"),
-            Path::new("config/rag.toml"),
-            Path::new(".rag.toml"),
-        ])
+        let candidates: Vec<&Path> = DEFAULT_CONFIG_PATHS.iter().map(Path::new).collect();
+        Self::discover_among(&candidates)
     }
 
     /// [`Self::discover`] over the given candidate paths, first found wins.
@@ -700,16 +639,12 @@ impl RagConfig {
             if path.as_ref().exists() {
                 config = Self::from_file(path)?;
             }
-        } else {
-            // Try default config locations
-            let default_paths = ["rag.toml", "config/rag.toml", ".rag.toml"];
-
-            for path in &default_paths {
-                if Path::new(path).exists() {
-                    config = Self::from_file(path)?;
-                    break;
-                }
-            }
+        } else if let Some(path) = DEFAULT_CONFIG_PATHS
+            .iter()
+            .map(Path::new)
+            .find(|path| path.exists())
+        {
+            config = Self::from_file(path)?;
         }
 
         // Override with environment variables. Knowledge-base ids are not

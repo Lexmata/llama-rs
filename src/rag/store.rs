@@ -265,143 +265,76 @@ impl MetadataFilter {
     }
 
     fn to_sql_inner(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
+        // The next bind parameter, `$n`, holding `value`.
+        let mut bind = |value: String| {
+            params.push(value);
+            format!("${}", param_offset + params.len())
+        };
         match self {
             Self::Eq { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(json_value_to_string(value));
-                Ok(format!("metadata->>'{}' = ${}", field, param_idx))
+                let text = field_text(field)?;
+                Ok(format!("{text} = {}", bind(json_value_to_string(value))))
             }
 
             Self::Ne { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(json_value_to_string(value));
-                Ok(format!("metadata->>'{}' != ${}", field, param_idx))
+                let text = field_text(field)?;
+                Ok(format!("{text} != {}", bind(json_value_to_string(value))))
             }
 
-            Self::Gt { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(json_value_to_string(value));
-                Ok(format!(
-                    "(metadata->>'{}')::numeric > ${}::numeric",
-                    field, param_idx
-                ))
-            }
+            Self::Gt { field, value } => numeric_comparison(field, ">", value, &mut bind),
+            Self::Gte { field, value } => numeric_comparison(field, ">=", value, &mut bind),
+            Self::Lt { field, value } => numeric_comparison(field, "<", value, &mut bind),
+            Self::Lte { field, value } => numeric_comparison(field, "<=", value, &mut bind),
 
-            Self::Gte { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(json_value_to_string(value));
-                Ok(format!(
-                    "(metadata->>'{}')::numeric >= ${}::numeric",
-                    field, param_idx
-                ))
-            }
+            Self::Exists { field } => Ok(format!("({}) IS NOT NULL", field_json(field)?)),
 
-            Self::Lt { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(json_value_to_string(value));
-                Ok(format!(
-                    "(metadata->>'{}')::numeric < ${}::numeric",
-                    field, param_idx
-                ))
-            }
-
-            Self::Lte { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(json_value_to_string(value));
-                Ok(format!(
-                    "(metadata->>'{}')::numeric <= ${}::numeric",
-                    field, param_idx
-                ))
-            }
-
-            Self::Exists { field } => {
-                let field = validate_field_name(field)?;
-                Ok(format!("metadata ? '{}'", field))
-            }
-
-            Self::NotExists { field } => {
-                let field = validate_field_name(field)?;
-                Ok(format!("NOT (metadata ? '{}')", field))
-            }
+            Self::NotExists { field } => Ok(format!("({}) IS NULL", field_json(field)?)),
 
             Self::Contains { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(format!("%{}%", value));
-                Ok(format!("metadata->>'{}' ILIKE ${}", field, param_idx))
+                let text = field_text(field)?;
+                let pattern = bind(format!("%{}%", escape_like(value)));
+                Ok(format!("{text} ILIKE {pattern} ESCAPE '\\'"))
             }
 
             Self::StartsWith { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(format!("{}%", value));
-                Ok(format!("metadata->>'{}' LIKE ${}", field, param_idx))
+                let text = field_text(field)?;
+                let pattern = bind(format!("{}%", escape_like(value)));
+                Ok(format!("{text} LIKE {pattern} ESCAPE '\\'"))
             }
 
             Self::EndsWith { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(format!("%{}", value));
-                Ok(format!("metadata->>'{}' LIKE ${}", field, param_idx))
+                let text = field_text(field)?;
+                let pattern = bind(format!("%{}", escape_like(value)));
+                Ok(format!("{text} LIKE {pattern} ESCAPE '\\'"))
             }
 
             Self::InArray { field, value } => {
-                let field = validate_field_name(field)?;
-                let param_idx = param_offset + params.len() + 1;
-                params.push(value.clone());
-                Ok(format!("metadata->'{}' ? ${}", field, param_idx))
+                let json = field_json(field)?;
+                Ok(format!("({json}) ? {}", bind(value.clone())))
             }
 
             Self::In { field, values } => {
-                let field = validate_field_name(field)?;
+                let text = field_text(field)?;
                 if values.is_empty() {
                     return Ok("FALSE".to_string());
                 }
                 let placeholders: Vec<String> = values
                     .iter()
-                    .enumerate()
-                    .map(|(i, _v)| {
-                        let param_idx = param_offset + params.len() + 1 + i;
-                        format!("${}", param_idx)
-                    })
+                    .map(|v| bind(json_value_to_string(v)))
                     .collect();
-                for v in values {
-                    params.push(json_value_to_string(v));
-                }
-                Ok(format!(
-                    "metadata->>'{}' IN ({})",
-                    field,
-                    placeholders.join(", ")
-                ))
+                Ok(format!("{text} IN ({})", placeholders.join(", ")))
             }
 
             Self::NotIn { field, values } => {
-                let field = validate_field_name(field)?;
+                let text = field_text(field)?;
                 if values.is_empty() {
                     return Ok("TRUE".to_string());
                 }
                 let placeholders: Vec<String> = values
                     .iter()
-                    .enumerate()
-                    .map(|(i, _)| {
-                        let param_idx = param_offset + params.len() + 1 + i;
-                        format!("${}", param_idx)
-                    })
+                    .map(|v| bind(json_value_to_string(v)))
                     .collect();
-                for v in values {
-                    params.push(json_value_to_string(v));
-                }
-                Ok(format!(
-                    "metadata->>'{}' NOT IN ({})",
-                    field,
-                    placeholders.join(", ")
-                ))
+                Ok(format!("{text} NOT IN ({})", placeholders.join(", ")))
             }
 
             Self::JsonPath { path } => Ok(format!("metadata @? '{}'", path.replace('\'', "''"))),
@@ -534,21 +467,92 @@ impl MetadataFilter {
 /// Only allows alphanumeric, underscore, and dot characters
 fn validate_field_name(field: &str) -> Result<&str, RagError> {
     if field.is_empty() {
-        return Err(RagError::QueryFailed("Empty field name".into()));
+        return Err(RagError::Unsupported("Empty field name".into()));
     }
     if field.len() > 128 {
-        return Err(RagError::QueryFailed("Field name too long".into()));
+        return Err(RagError::Unsupported("Field name too long".into()));
     }
     if !field
         .chars()
         .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
     {
-        return Err(RagError::QueryFailed(format!(
+        return Err(RagError::Unsupported(format!(
             "Invalid field name '{}': only alphanumeric, underscore, and dot allowed",
             field
         )));
     }
     Ok(field)
+}
+
+/// The SQL path of a validated field: a plain key is a top-level metadata
+/// key; a dotted one (`parent.tenant`) a path into nested objects.
+fn field_path(field: &str) -> Result<Vec<&str>, RagError> {
+    let field = validate_field_name(field)?;
+    let parts: Vec<&str> = field.split('.').collect();
+    if parts.iter().any(|part| part.is_empty()) {
+        return Err(RagError::Unsupported(format!(
+            "Invalid field name '{field}': empty path segment"
+        )));
+    }
+    Ok(parts)
+}
+
+/// The field's value as text (`->>` / `#>>`). Validated names hold no quote.
+fn field_text(field: &str) -> Result<String, RagError> {
+    let parts = field_path(field)?;
+    Ok(match parts.as_slice() {
+        [key] => format!("metadata->>'{key}'"),
+        path => format!("metadata#>>'{{{}}}'", path.join(",")),
+    })
+}
+
+/// The field's value as JSON (`->` / `#>`), `NULL` when absent.
+fn field_json(field: &str) -> Result<String, RagError> {
+    let parts = field_path(field)?;
+    Ok(match parts.as_slice() {
+        [key] => format!("metadata->'{key}'"),
+        path => format!("metadata#>'{{{}}}'", path.join(",")),
+    })
+}
+
+/// A numeric comparison of a field with `value`, which must be a number. A
+/// row whose field is not a JSON number simply does not match: the `CASE`
+/// keeps the cast from ever running on it (an error would fail the whole
+/// search). The value is bound as text (`$n::text::numeric`: a bare
+/// `$n::numeric` would make Postgres expect a numeric parameter, which a
+/// text value cannot be sent as).
+fn numeric_comparison(
+    field: &str,
+    op: &str,
+    value: &serde_json::Value,
+    bind: &mut impl FnMut(String) -> String,
+) -> RagResult<String> {
+    if !value.is_number() {
+        return Err(RagError::Unsupported(format!(
+            "a numeric comparison on '{field}' needs a number, not {value}"
+        )));
+    }
+    let json = field_json(field)?;
+    let text = field_text(field)?;
+    let param = bind(value.to_string());
+    Ok(format!(
+        "CASE WHEN jsonb_typeof({json}) = 'number' THEN ({text})::numeric {op} {param}::text::numeric \
+         ELSE FALSE END"
+    ))
+}
+
+/// `value` as a literal inside a `LIKE` pattern (with `ESCAPE '\'`): its
+/// `%`, `_` and `\` match only themselves, so a filter never matches more
+/// than it states.
+fn escape_like(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for c in value.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
 }
 
 /// Convert a JSON value to a string for use as a SQL parameter

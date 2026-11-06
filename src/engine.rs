@@ -3483,6 +3483,15 @@ impl Engine {
             extractor.embed_text(self.model.as_ref(), &self.tokenizer, &mut ctx, text)?;
         Ok(embedding)
     }
+
+    /// [`Self::embed`] for several texts, in order, through one inference
+    /// context (reset between texts) -- not a fresh context, and KV cache,
+    /// per text.
+    pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EngineError> {
+        let mut ctx = self.create_inference_context();
+        let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &self.config);
+        Ok(extractor.embed_batch(self.model.as_ref(), &self.tokenizer, &mut ctx, texts)?)
+    }
 }
 
 // ============================================================================

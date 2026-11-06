@@ -2309,7 +2309,16 @@ pub struct RagState {
     connect_failed_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// The one loaded embedding model every knowledge base embeds with.
     embedder: Arc<dyn crate::rag::TextEmbedder>,
+    /// Caps the embedding jobs (query or ingest batches) running at once,
+    /// server-wide: more wait, so a burst of RAG requests cannot take every
+    /// core from chat inference.
+    embed_permits: Arc<tokio::sync::Semaphore>,
 }
+
+/// How many embedding jobs run at once, server-wide (see
+/// `RagState::embed_permits`).
+#[cfg(feature = "rag")]
+const MAX_EMBEDDING_JOBS: usize = 2;
 
 /// How long a failed open of the shared pool answers requests at once.
 #[cfg(feature = "rag")]
@@ -2392,6 +2401,7 @@ impl RagState {
             index_builds: Arc::new(tokio::sync::Semaphore::new(MAX_INDEX_BUILDS)),
             connect_failed_at: std::sync::Mutex::new(None),
             embedder,
+            embed_permits: Arc::new(tokio::sync::Semaphore::new(MAX_EMBEDDING_JOBS)),
         })
     }
 
@@ -2404,6 +2414,7 @@ impl RagState {
     ) -> crate::rag::KnowledgeBase {
         crate::rag::KnowledgeBase::with_store(config, store)
             .with_embedder(Arc::clone(&self.embedder))
+            .with_embedding_limit(Arc::clone(&self.embed_permits))
     }
 
     /// The declared knowledge bases, in declared order.
@@ -3024,27 +3035,48 @@ fn rag_error_response(
 const MAX_FILTER_NODES: usize = 64;
 #[cfg(feature = "rag")]
 const MAX_FILTER_DEPTH: usize = 8;
+/// The most values all of a filter's `in` / `notIn` lists may hold
+/// together: each is a bind parameter (Postgres takes at most 65535).
+#[cfg(feature = "rag")]
+const MAX_FILTER_VALUES: usize = 1000;
 
 /// A request's retrieval filter as a store filter. Each node must hold
-/// exactly one operator, groups must be non-empty, and a string operator
-/// needs a string (a list operator an array); anything else is an error,
-/// never dropped -- dropping a condition would widen what is returned.
+/// exactly one operator, groups must be non-empty, a string operator needs
+/// a string (a list operator an array, a comparison a number) and every key
+/// must be a valid field name; anything else is an error, never dropped --
+/// dropping a condition would widen what is returned.
 #[cfg(feature = "rag")]
 fn convert_filter(filter: &RetrievalFilter) -> Result<crate::rag::MetadataFilter, String> {
-    let mut nodes = 0;
-    convert_filter_node(filter, 0, &mut nodes)
+    let mut budget = FilterBudget::default();
+    let converted = convert_filter_node(filter, 0, &mut budget)?;
+    // The store's own SQL rendering validates what this does not model:
+    // field names and comparison values. Its refusal is the client's 400
+    // here, before any query runs.
+    converted.to_sql(0).map_err(|e| match e {
+        crate::rag::RagError::Unsupported(reason) => reason,
+        other => other.to_string(),
+    })?;
+    Ok(converted)
+}
+
+/// What a filter has used of [`MAX_FILTER_NODES`] / [`MAX_FILTER_VALUES`].
+#[cfg(feature = "rag")]
+#[derive(Default)]
+struct FilterBudget {
+    nodes: usize,
+    values: usize,
 }
 
 #[cfg(feature = "rag")]
 fn convert_filter_node(
     filter: &RetrievalFilter,
     depth: usize,
-    nodes: &mut usize,
+    budget: &mut FilterBudget,
 ) -> Result<crate::rag::MetadataFilter, String> {
     use crate::rag::MetadataFilter;
 
-    *nodes += 1;
-    if *nodes > MAX_FILTER_NODES {
+    budget.nodes += 1;
+    if budget.nodes > MAX_FILTER_NODES {
         return Err(format!(
             "filter has more than {MAX_FILTER_NODES} conditions"
         ));
@@ -3060,31 +3092,41 @@ fn convert_filter_node(
             .map(str::to_string)
             .ok_or_else(|| format!("filter operator {op} needs a string value"))
     };
-    let list = |cond: &FilterCondition, op: &str| -> Result<Vec<serde_json::Value>, String> {
-        cond.value
+    let list = |cond: &FilterCondition,
+                op: &str,
+                budget: &mut FilterBudget|
+     -> Result<Vec<serde_json::Value>, String> {
+        let values = cond
+            .value
             .as_array()
-            .cloned()
-            .ok_or_else(|| format!("filter operator {op} needs an array value"))
+            .ok_or_else(|| format!("filter operator {op} needs an array value"))?;
+        budget.values += values.len();
+        if budget.values > MAX_FILTER_VALUES {
+            return Err(format!(
+                "filter lists hold more than {MAX_FILTER_VALUES} values"
+            ));
+        }
+        Ok(values.clone())
     };
     let group = |filters: &[RetrievalFilter],
                  op: &str,
-                 nodes: &mut usize|
+                 budget: &mut FilterBudget|
      -> Result<Vec<MetadataFilter>, String> {
         if filters.is_empty() {
             return Err(format!("filter operator {op} needs at least one condition"));
         }
         filters
             .iter()
-            .map(|f| convert_filter_node(f, depth + 1, nodes))
+            .map(|f| convert_filter_node(f, depth + 1, budget))
             .collect()
     };
 
     let mut converted = Vec::new();
     if let Some(ref fs) = filter.and_all {
-        converted.push(MetadataFilter::and(group(fs, "andAll", nodes)?));
+        converted.push(MetadataFilter::and(group(fs, "andAll", budget)?));
     }
     if let Some(ref fs) = filter.or_all {
-        converted.push(MetadataFilter::or(group(fs, "orAll", nodes)?));
+        converted.push(MetadataFilter::or(group(fs, "orAll", budget)?));
     }
     if let Some(ref c) = filter.equals {
         converted.push(MetadataFilter::eq(&c.key, c.value.clone()));
@@ -3105,10 +3147,10 @@ fn convert_filter_node(
         converted.push(MetadataFilter::lte(&c.key, c.value.clone()));
     }
     if let Some(ref c) = filter.in_list {
-        converted.push(MetadataFilter::in_values(&c.key, list(c, "in")?));
+        converted.push(MetadataFilter::in_values(&c.key, list(c, "in", budget)?));
     }
     if let Some(ref c) = filter.not_in {
-        converted.push(MetadataFilter::not_in(&c.key, list(c, "notIn")?));
+        converted.push(MetadataFilter::not_in(&c.key, list(c, "notIn", budget)?));
     }
     if let Some(ref c) = filter.list_contains {
         converted.push(MetadataFilter::in_array(&c.key, string(c, "listContains")?));
@@ -3220,6 +3262,8 @@ pub(in crate::server) mod tests {
             r#"{"equals": {"key": "a", "value": 1}, "notEquals": {"key": "b", "value": 2}}"#,
             r#"{"stringContains": {"key": "a", "value": 3}}"#,
             r#"{"in": {"key": "a", "value": "x"}}"#,
+            r#"{"greaterThan": {"key": "year", "value": "abc"}}"#,
+            r#"{"equals": {"key": "x-tenant", "value": "a"}}"#,
         ] {
             let parsed = filter(bad).expect("parses");
             assert!(convert_filter(&parsed).is_err(), "{bad} must be refused");
@@ -3231,6 +3275,19 @@ pub(in crate::server) mod tests {
         }
         let parsed = filter(&deep).expect("parses");
         assert!(convert_filter(&parsed).is_err(), "too deep must be refused");
+
+        let values: Vec<String> = (0..=MAX_FILTER_VALUES)
+            .map(|i| format!("\"v{i}\""))
+            .collect();
+        let parsed = filter(&format!(
+            r#"{{"in": {{"key": "tag", "value": [{}]}}}}"#,
+            values.join(",")
+        ))
+        .expect("parses");
+        assert!(
+            convert_filter(&parsed).is_err(),
+            "too many list values must be refused"
+        );
     }
 
     // -------------------------------------------------------------------------

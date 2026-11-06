@@ -63,6 +63,10 @@ impl GgufEmbedder {
         let path = path.as_ref();
         let engine = Engine::load(EngineConfig {
             model_path: path.to_string_lossy().into_owned(),
+            // Embedding input is truncated to this many tokens, so a larger
+            // context (a decoder's full trained one) would only be memory
+            // allocated per call and never used.
+            max_context_len: Some(crate::model::EmbeddingConfig::default().max_length),
             ..EngineConfig::default()
         })
         .map_err(|e| {
@@ -77,6 +81,12 @@ impl TextEmbedder for GgufEmbedder {
     fn embed(&self, text: &str) -> RagResult<Vec<f32>> {
         self.engine
             .embed(text)
+            .map_err(|e| RagError::EmbeddingError(e.to_string()))
+    }
+
+    fn embed_batch(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
+        self.engine
+            .embed_batch(texts)
             .map_err(|e| RagError::EmbeddingError(e.to_string()))
     }
 

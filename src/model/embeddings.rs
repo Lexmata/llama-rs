@@ -19,9 +19,10 @@
 //! [`crate::model::ModelError::UnsupportedCapability`] error, propagated here as
 //! [`EmbeddingError::Model`], rather than returning meaningless vectors.
 //!
-//! For dedicated bidirectional embedding models see
-//! [`crate::model::bert::BertModel::encode`]. The similarity/pooling helpers
-//! below remain useful for any externally-provided embedding vectors.
+//! A bidirectional embedding model (BERT-family) is encoded whole through
+//! [`Model::encode_sequence`] and its per-position states pooled the same
+//! way. The similarity/pooling helpers below remain useful for any
+//! externally-provided embedding vectors.
 
 use crate::model::{InferenceContext, Model, ModelConfig};
 use crate::tokenizer::Tokenizer;
@@ -237,8 +238,21 @@ impl EmbeddingExtractor {
             return Err(EmbeddingError::EmptyInput);
         }
 
-        // Fresh causal pass from position 0.
+        // Fresh pass from position 0.
         ctx.reset();
+
+        // A bidirectional encoder states the whole sequence at once; a
+        // causal model (which does not offer that) is fed token by token.
+        match model.encode_sequence(tokens, ctx) {
+            Ok(states) => {
+                return states
+                    .iter()
+                    .map(|state| Ok(state.as_f32()?.to_vec()))
+                    .collect();
+            }
+            Err(crate::model::ModelError::UnsupportedCapability(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
 
         let mut embeddings = Vec::with_capacity(tokens.len());
         for &token in tokens {
@@ -644,6 +658,82 @@ mod tests {
         let logits = logits.as_f32().unwrap();
         assert_ne!(pooled.len(), logits.len());
         assert_eq!(pooled, vec![1.0, 2.0, 3.0, 4.0]);
+    }
+
+    /// A bidirectional encoder is embedded from its whole-sequence states
+    /// (one call, every position), never fed token by token.
+    #[test]
+    fn an_encoder_is_embedded_from_its_whole_sequence() {
+        use crate::backend::cpu::CpuBackend;
+        use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelResult};
+        use crate::tensor::Tensor;
+        use std::sync::Arc;
+
+        struct Encoder {
+            config: ModelConfig,
+        }
+
+        impl Model for Encoder {
+            fn forward(&self, _tokens: &[u32], _ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+                unreachable!("an encoder is not run causally")
+            }
+
+            fn hidden_states(
+                &self,
+                _tokens: &[u32],
+                _ctx: &mut InferenceContext,
+            ) -> ModelResult<Tensor> {
+                unreachable!("an encoder is not fed token by token")
+            }
+
+            fn encode_sequence(
+                &self,
+                tokens: &[u32],
+                _ctx: &mut InferenceContext,
+            ) -> ModelResult<Vec<Tensor>> {
+                // Position i's state depends on the whole length.
+                let n = tokens.len() as f32;
+                Ok((0..tokens.len())
+                    .map(|i| Tensor::from_f32(&[i as f32, n], vec![2]).unwrap())
+                    .collect())
+            }
+
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+
+            fn architecture(&self) -> Architecture {
+                Architecture::Bert
+            }
+        }
+
+        let config = ModelConfig {
+            vocab_size: 8,
+            hidden_size: 2,
+            num_layers: 1,
+            num_heads: 1,
+            num_kv_heads: 1,
+            head_dim: 2,
+            max_seq_len: 16,
+            ..Default::default()
+        };
+        let model = Encoder {
+            config: config.clone(),
+        };
+        let backend: Arc<dyn crate::backend::Backend> = Arc::new(CpuBackend::new());
+        let mut ctx = InferenceContext::new(&config, backend);
+        let extractor = EmbeddingExtractor::new(
+            EmbeddingConfig {
+                pooling: PoolingStrategy::Mean,
+                normalize: false,
+                ..Default::default()
+            },
+            &config,
+        );
+        let embedding = extractor
+            .embed_tokens(&model, &mut ctx, &[1, 2, 3])
+            .unwrap();
+        assert_eq!(embedding, vec![1.0, 3.0]);
     }
 
     #[test]

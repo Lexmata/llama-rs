@@ -275,6 +275,19 @@ impl Model for BertModel {
         Ok(hiddens[0].clone())
     }
 
+    /// The encoder's states for every position (see [`Self::encode`]):
+    /// what embedding extraction pools.
+    fn encode_sequence(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+    ) -> ModelResult<Vec<Tensor>> {
+        if tokens.is_empty() {
+            return Err(ModelError::ConfigError("Empty input".into()));
+        }
+        self.encode(tokens, ctx.backend.as_ref())
+    }
+
     fn config(&self) -> &ModelConfig {
         &self.config
     }

@@ -1538,3 +1538,102 @@ async fn hybrid_retrieval_scores_and_semantic_tables() {
     ));
     drop_table_direct(table).await;
 }
+
+/// The metadata a client ingests is what its filters see: at the top level
+/// (a dotted key reaches nested values), `LIKE` operators match their text
+/// literally, and a numeric comparison skips rows whose value is not a
+/// number instead of failing the search.
+#[tokio::test]
+async fn filters_see_ingested_metadata_literally() {
+    let table = "test_kb_filter_metadata";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    for (content, metadata) in [
+        (
+            "alpha report one",
+            json!({"tenant": "a_1", "year": 2020, "org": {"unit": "hr"}}),
+        ),
+        (
+            "alpha report two",
+            json!({"tenant": "ab1", "year": "unknown"}),
+        ),
+        (
+            "alpha report three",
+            json!({"tenant": "100%", "year": 2024}),
+        ),
+    ] {
+        let result = kb
+            .ingest(llama_rs::rag::DataSource::Text {
+                content: content.into(),
+                source_id: content.into(),
+                metadata: Some(metadata),
+            })
+            .await
+            .expect("ingest");
+        assert!(result.failures.is_empty(), "{:?}", result.failures);
+    }
+    let with = |filter: MetadataFilter| llama_rs::rag::RetrievalConfig {
+        min_score: -1.0,
+        filter: Some(filter),
+        ..llama_rs::rag::RetrievalConfig::for_store(&kb.config().storage)
+    };
+    let count = |hits: llama_rs::rag::RetrievalResponse| hits.chunks.len();
+
+    let tenant = kb
+        .retrieve(
+            "alpha report",
+            Some(with(MetadataFilter::eq("tenant", "ab1"))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(tenant), 1, "a top-level ingested key is filterable");
+    let nested = kb
+        .retrieve(
+            "alpha report",
+            Some(with(MetadataFilter::eq("org.unit", "hr"))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(nested), 1, "a dotted key reaches a nested value");
+    let underscore = kb
+        .retrieve(
+            "alpha report",
+            Some(with(MetadataFilter::starts_with("tenant", "a_"))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(underscore), 1, "`_` is literal, not a wildcard");
+    let percent = kb
+        .retrieve(
+            "alpha report",
+            Some(with(MetadataFilter::contains("tenant", "%"))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(count(percent), 1, "`%` is literal, not a wildcard");
+    let recent = kb
+        .retrieve(
+            "alpha report",
+            Some(with(MetadataFilter::gte("year", 2021))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        count(recent),
+        1,
+        "a non-numeric year is skipped, not an error"
+    );
+    assert!(matches!(
+        kb.retrieve(
+            "alpha report",
+            Some(with(MetadataFilter::gt("year", "abc")))
+        )
+        .await,
+        Err(llama_rs::rag::RagError::Unsupported(_))
+    ));
+    assert!(matches!(
+        kb.retrieve("   ", None).await,
+        Err(llama_rs::rag::RagError::Unsupported(_))
+    ));
+    drop_table_direct(table).await;
+}
