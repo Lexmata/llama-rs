@@ -586,9 +586,11 @@ enum RagAction {
         recursive: bool,
 
         /// Also remove the chunks of files once ingested from under the
-        /// directory that no longer exist on this host (deleted since).
-        /// Leave off when other hosts or pipelines ingest into the same
-        /// knowledge base: a file absent here may be theirs.
+        /// directory that no longer exist on this host (deleted since, from
+        /// a directory that is still there). Leave off when other hosts or
+        /// pipelines ingest into the same knowledge base: a file absent
+        /// here may be theirs. A whole removed directory is not pruned:
+        /// `kb-delete --path` removes it.
         #[arg(long)]
         prune: bool,
 

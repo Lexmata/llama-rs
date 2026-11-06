@@ -908,6 +908,11 @@ impl KnowledgeBase {
         // An entry the walk could not read is that entry's failure; the
         // rest of the directory is still ingested.
         let (entries, unreadable) = entries;
+        // Sources under a path the walk could not read are never pruned.
+        let unreadable_prefixes: Vec<String> = unreadable
+            .iter()
+            .map(|(path, _)| file_source_id(path))
+            .collect();
         for (path, error) in unreadable {
             result
                 .failures
@@ -933,9 +938,11 @@ impl KnowledgeBase {
         // kept: it was ingested on purpose by another ingest; and rows of
         // no origin are another loader's, never pruned.)
         //
-        // "Gone" means the filesystem said so (`try_exists` is `Ok(false)`):
-        // a path it could not check (a permission error, a stale network
-        // handle) is kept -- never pruned because it was unreadable.
+        // "Gone" means the filesystem said so (`try_exists` is `Ok(false)`,
+        // in a directory it can read): a path it could not check (a
+        // permission error, a stale network handle, a dangling symlink, an
+        // unmounted share) is kept -- never pruned because it was
+        // unreachable.
         if prune {
             let candidates: Vec<String> = self
                 .store
@@ -943,11 +950,26 @@ impl KnowledgeBase {
                 .await?
                 .into_iter()
                 .filter(|source| !ingested.contains(source))
+                .filter(|source| {
+                    !unreadable_prefixes
+                        .iter()
+                        .any(|bad| source == bad || source.starts_with(&under(bad)))
+                })
                 .collect();
+            // A file is gone when its directory is still there and readable
+            // but the file is not: a whole directory missing (removed, or a
+            // share not mounted right now -- the two look alike) is never
+            // taken as its files' deletion; `kb-delete --path` removes it.
             let gone = tokio::task::spawn_blocking(move || {
                 candidates
                     .into_iter()
-                    .filter(|source| matches!(std::path::Path::new(source).try_exists(), Ok(false)))
+                    .filter(|source| {
+                        let path = std::path::Path::new(source);
+                        let parent_readable = path
+                            .parent()
+                            .is_some_and(|dir| std::fs::read_dir(dir).is_ok());
+                        parent_readable && matches!(path.try_exists(), Ok(false))
+                    })
                     .collect::<Vec<_>>()
             })
             .await
@@ -1345,8 +1367,13 @@ fn walk_directory(
                     Ok(identity) => self.file(link, identity),
                     Err(e) => self.failures.push((link, e.to_string())),
                 }
+            } else {
+                // A link to nothing (a target removed, or not mounted right
+                // now): recorded, so a prune never takes its absence for a
+                // deletion.
+                self.failures
+                    .push((link, "symlink target is missing or unreadable".into()));
             }
-            // A broken link is neither: skipped.
         }
     }
 

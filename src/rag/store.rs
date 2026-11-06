@@ -898,7 +898,14 @@ async fn has_keyword_column(client: &tokio_postgres::Client, table: &str) -> Rag
 enum IndexAction {
     Present,
     Wait,
-    Build { replace: bool },
+    /// Missing (`replace: false`) or left invalid by a failed build
+    /// (`replace: true`: dropped first, it serves nothing).
+    Build {
+        replace: bool,
+    },
+    /// Valid but not as configured: built anew under a temporary name and
+    /// swapped in, the old one serving until then.
+    Rebuild,
 }
 
 /// One index of a store's table (see [`RagStore::index_statements`]).
@@ -912,11 +919,25 @@ struct IndexStatement {
     qualified_name: String,
     /// The IVFFlat list count, for an IVFFlat vector index.
     ivfflat_lists: Option<u16>,
-    /// Text the existing index's definition must contain to count as this
-    /// index (an operator class it was not always built with): one
-    /// without it -- built by an earlier version -- is replaced.
-    requires: Option<&'static str>,
+    /// Text the existing index's definition (`pg_get_indexdef`) must all
+    /// contain to be this index as configured -- method, operator class,
+    /// options: one built otherwise (by an earlier version, or before the
+    /// distance metric, index type or parameters changed) is rebuilt.
+    /// Each entry is a group of renderings, any one of which satisfies it
+    /// (Postgres renders some text more than one way).
+    expect: Vec<Vec<String>>,
+    /// The CONCURRENTLY build of the same index under [`REBUILD_SUFFIX`]
+    /// (a valid but outdated index is replaced by building this, then
+    /// swapping it in: the old one keeps serving until then).
+    rebuild_sql: String,
+    /// The index's bare name, what the rebuilt one is renamed to.
+    name: String,
 }
+
+/// The suffix a replacement index is built under before it is swapped in
+/// (see [`IndexStatement::rebuild_sql`]); the knowledge-base id check
+/// reserves it (`RELATION_SUFFIXES`).
+const REBUILD_SUFFIX: &str = "_n";
 
 /// RAG vector store backed by PostgreSQL + pgvector. Cloning shares the
 /// connection pool (see [`Self::for_table_config`]).
@@ -1340,7 +1361,7 @@ impl RagStore {
             match self.index_action(client, &index).await? {
                 IndexAction::Present => {}
                 IndexAction::Wait => state = IndexState::Waiting,
-                IndexAction::Build { .. } => return Ok((true, state)),
+                IndexAction::Build { .. } | IndexAction::Rebuild => return Ok((true, state)),
             }
         }
         Ok((false, state))
@@ -1353,8 +1374,8 @@ impl RagStore {
         client: &tokio_postgres::Client,
         index: &IndexStatement,
     ) -> RagResult<IndexAction> {
-        // `None`: missing; `Some(false)`: left invalid -- or, valid but
-        // not the index this version builds (see `requires`), outdated.
+        // `None`: missing; `Some(false)`: left invalid; valid but not the
+        // index as configured (see `expect`): outdated.
         let found: Option<(bool, String)> = client
             .query_opt(
                 "SELECT indisvalid, pg_get_indexdef(indexrelid) FROM pg_index \
@@ -1364,17 +1385,19 @@ impl RagStore {
             .await
             .map_err(query_failed)?
             .map(|row| (row.get(0), row.get(1)));
-        let valid = match &found {
+        let (valid, outdated) = match &found {
             Some((true, definition)) => {
-                let current = index.requires.is_none_or(|text| definition.contains(text));
+                let current = index
+                    .expect
+                    .iter()
+                    .all(|group| group.iter().any(|text| definition.contains(text.as_str())));
                 if current {
                     return Ok(IndexAction::Present);
                 }
-                // Replaced like an invalid one.
-                Some(false)
+                (Some(true), true)
             }
-            Some((false, _)) => Some(false),
-            None => None,
+            Some((false, _)) => (Some(false), false),
+            None => (None, false),
         };
         if let Some(lists) = index.ivfflat_lists {
             let needed = i64::from(lists) * IVFFLAT_ROWS_PER_LIST;
@@ -1390,6 +1413,9 @@ impl RagStore {
             if rows < needed {
                 return Ok(IndexAction::Wait);
             }
+        }
+        if outdated {
+            return Ok(IndexAction::Rebuild);
         }
         Ok(IndexAction::Build {
             replace: valid == Some(false),
@@ -1434,24 +1460,61 @@ impl RagStore {
         let mut state = IndexState::Complete;
         let mut failures = Vec::new();
         for index in self.buildable_index_statements(client).await? {
-            let replace = match self.index_action(client, &index).await? {
+            let action = match self.index_action(client, &index).await? {
                 IndexAction::Present => continue,
                 IndexAction::Wait => {
                     state = IndexState::Waiting;
                     continue;
                 }
-                IndexAction::Build { replace } => replace,
+                action => action,
             };
             let built = async {
-                if replace {
-                    client
-                        .execute(
-                            &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.qualified_name),
-                            &[],
-                        )
-                        .await?;
+                match action {
+                    IndexAction::Rebuild => {
+                        // The replacement first (a leftover of a failed
+                        // attempt dropped), then the swap: the outdated
+                        // index serves until the new one is ready.
+                        let temporary = format!("{}{REBUILD_SUFFIX}", index.qualified_name);
+                        client
+                            .execute(
+                                &format!("DROP INDEX CONCURRENTLY IF EXISTS {temporary}"),
+                                &[],
+                            )
+                            .await?;
+                        client.execute(&index.rebuild_sql, &[]).await?;
+                        client
+                            .execute(
+                                &format!(
+                                    "DROP INDEX CONCURRENTLY IF EXISTS {}",
+                                    index.qualified_name
+                                ),
+                                &[],
+                            )
+                            .await?;
+                        client
+                            .execute(
+                                &format!("ALTER INDEX {temporary} RENAME TO {}", index.name),
+                                &[],
+                            )
+                            .await?;
+                    }
+                    IndexAction::Build { replace } => {
+                        if replace {
+                            client
+                                .execute(
+                                    &format!(
+                                        "DROP INDEX CONCURRENTLY IF EXISTS {}",
+                                        index.qualified_name
+                                    ),
+                                    &[],
+                                )
+                                .await?;
+                        }
+                        client.execute(&index.sql, &[]).await?;
+                    }
+                    IndexAction::Present | IndexAction::Wait => {}
                 }
-                client.execute(&index.sql, &[]).await
+                Ok::<_, tokio_postgres::Error>(())
             }
             .await;
             if let Err(e) = built {
@@ -1509,50 +1572,79 @@ impl RagStore {
             "IF NOT EXISTS"
         };
         let mut statements = Vec::new();
+        // One index: its name, the definition after the name, and what the
+        // rendered definition must contain to be it as configured.
+        let mut add = |name: String,
+                       definition: String,
+                       expect: Vec<Vec<String>>,
+                       keyword: bool,
+                       ivfflat_lists: Option<u16>| {
+            statements.push(IndexStatement {
+                sql: format!("CREATE INDEX {how} {name} {definition}"),
+                rebuild_sql: format!(
+                    "CREATE INDEX CONCURRENTLY {name}{REBUILD_SUFFIX} {definition}"
+                ),
+                qualified_name: qualify(&name),
+                keyword,
+                ivfflat_lists,
+                expect,
+                name,
+            });
+        };
         let index_type = self.config.index_type();
         let ops = self.config.distance_metric().index_ops();
         let (method, ops_class, with_clause) = index_type.index_sql(ops);
         if !method.is_empty() {
-            let name = format!("{bare}_embedding_idx");
-            statements.push(IndexStatement {
-                sql: format!(
-                    "CREATE INDEX {how} {name} ON {table} USING {method} (embedding {ops_class}) {with_clause}"
-                ),
-                qualified_name: qualify(&name),
-                keyword: false,
-                ivfflat_lists: match index_type {
-                    super::IndexType::IvfFlat { lists } => Some(lists),
-                    _ => None,
-                },
-                requires: None,
-            });
+            // `pg_get_indexdef` omits an operator class only when it is the
+            // access method's default (IVFFlat's `vector_l2_ops`; HNSW has
+            // none) and quotes option values (`m='16'`): the L2 column is
+            // accepted either way.
+            let mut column = vec![format!("USING {method} (embedding {ops_class})")];
+            if ops_class == "vector_l2_ops" {
+                column.push(format!("USING {method} (embedding)"));
+            }
+            let mut expect = vec![column];
+            let lists = match index_type {
+                super::IndexType::Hnsw { m, ef_construction } => {
+                    expect.push(vec![format!("m='{m}'")]);
+                    expect.push(vec![format!("ef_construction='{ef_construction}'")]);
+                    None
+                }
+                super::IndexType::IvfFlat { lists } => {
+                    expect.push(vec![format!("lists='{lists}'")]);
+                    Some(lists)
+                }
+                super::IndexType::None => None,
+            };
+            add(
+                format!("{bare}_embedding_idx"),
+                format!("ON {table} USING {method} (embedding {ops_class}) {with_clause}"),
+                expect,
+                false,
+                lists,
+            );
         }
         // The source key, which re-ingesting a document deletes by
         // (`replace_source`): without it every ingest scans the table.
-        let name = format!("{bare}_source_idx");
-        statements.push(IndexStatement {
-            // `text_pattern_ops`: byte-order, so it serves the prefix range
-            // of `sources_with_prefix` (whatever the database's collation)
-            // as well as the equality a replacement deletes by.
-            sql: format!(
-                "CREATE INDEX {how} {name} ON {table} ((metadata->>'source') text_pattern_ops)"
-            ),
-            qualified_name: qualify(&name),
-            keyword: false,
-            ivfflat_lists: None,
-            // The default-opclass index of earlier versions cannot serve
-            // the prefix ranges: rebuilt.
-            requires: Some("text_pattern_ops"),
-        });
+        // `text_pattern_ops`: byte-order, so it serves the prefix range of
+        // `sources_with_prefix` (whatever the database's collation) as well
+        // as the equality a replacement deletes by; the default-opclass
+        // index of earlier versions is rebuilt.
+        add(
+            format!("{bare}_source_idx"),
+            format!("ON {table} ((metadata->>'source') text_pattern_ops)"),
+            vec![vec!["text_pattern_ops".to_string()]],
+            false,
+            None,
+        );
         if self.config.search_type() == super::SearchType::Hybrid {
-            let name = format!("{bare}_content_tsv_idx");
-            statements.push(IndexStatement {
-                sql: format!("CREATE INDEX {how} {name} ON {table} USING gin (content_tsv)"),
-                qualified_name: qualify(&name),
-                keyword: true,
-                ivfflat_lists: None,
-                requires: None,
-            });
+            add(
+                format!("{bare}_content_tsv_idx"),
+                format!("ON {table} USING gin (content_tsv)"),
+                vec![vec!["USING gin (content_tsv)".to_string()]],
+                true,
+                None,
+            );
         }
         statements
     }

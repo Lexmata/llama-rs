@@ -2663,3 +2663,105 @@ async fn hybrid_vector_leg_follows_the_request_threshold() {
     assert!(invalid.is_err(), "an invalid pattern is refused");
     drop_table_direct(table).await;
 }
+
+/// A prune never takes an unreachable directory for a deletion: a
+/// symlinked directory whose target is gone (an unmounted share) and a
+/// removed subdirectory keep their chunks; a file deleted from a directory
+/// that is still there is pruned.
+#[cfg(unix)]
+#[tokio::test]
+async fn prune_keeps_unreachable_directories() {
+    let table = "test_kb_prune_unreachable";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-unreach-{}", std::process::id()));
+    let docs = base.join("docs");
+    let share = base.join("share");
+    std::fs::create_dir_all(docs.join("sub")).unwrap();
+    std::fs::create_dir_all(&share).unwrap();
+    std::fs::write(docs.join("keep.md"), "keep text").unwrap();
+    std::fs::write(docs.join("drop.md"), "drop text").unwrap();
+    std::fs::write(docs.join("sub").join("s.md"), "sub text").unwrap();
+    std::fs::write(share.join("n.md"), "share text").unwrap();
+    std::os::unix::fs::symlink(&share, docs.join("shared")).unwrap();
+    let ingest = |prune: bool| {
+        kb.ingest(llama_rs::rag::DataSource::Directory {
+            path: docs.clone(),
+            pattern: None,
+            recursive: true,
+            prune,
+        })
+    };
+    ingest(false).await.unwrap();
+    assert_eq!(kb.stats().await.unwrap().document_count, 4);
+
+    std::fs::remove_dir_all(&share).unwrap(); // the "share" is gone
+    std::fs::remove_dir_all(docs.join("sub")).unwrap(); // a whole subdirectory
+    std::fs::remove_file(docs.join("drop.md")).unwrap(); // one file
+    let result = ingest(true).await.unwrap();
+    assert!(
+        result.failures.keys().any(|k| k.ends_with("shared")),
+        "the dangling link is a failure: {:?}",
+        result.failures
+    );
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        3,
+        "only drop.md pruned; the share's and sub's chunks kept"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
+    drop_table_direct(table).await;
+}
+
+/// An index built for another configuration (a changed distance metric)
+/// is rebuilt as configured, under its own name.
+#[tokio::test]
+async fn reconfigured_vector_index_is_rebuilt() {
+    let table = "test_reconfigured_vector_index";
+    drop_table_direct(table).await;
+    let cosine = RagStore::connect(test_config_metric(table, DistanceMetric::Cosine))
+        .await
+        .expect("connect");
+    cosine.ensure_table().await.expect("ensure_table");
+    cosine.ensure_indexes().await.expect("ensure_indexes");
+    let l2 = RagStore::connect(test_config_metric(table, DistanceMetric::L2))
+        .await
+        .expect("connect");
+    l2.ensure_indexes().await.expect("rebuild");
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let definition: String = admin
+        .query_one(
+            &format!("SELECT pg_get_indexdef('{table}_embedding_idx'::regclass)"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(!definition.contains("vector_cosine_ops"), "{definition}");
+    assert!(definition.contains("vector_l2_ops"), "{definition}");
+    // As configured now: a second check finds it current -- no endless
+    // rebuild (the same index, by oid).
+    let oid_sql = format!("SELECT '{table}_embedding_idx'::regclass::oid");
+    let before: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
+    assert_eq!(
+        l2.ensure_indexes().await.expect("ensure_indexes"),
+        llama_rs::rag::IndexState::Complete
+    );
+    let after: u32 = admin.query_one(&oid_sql, &[]).await.unwrap().get(0);
+    assert_eq!(before, after, "not rebuilt again");
+    let leftovers: i64 = admin
+        .query_one(
+            &format!("SELECT count(*) FROM pg_class WHERE relname = '{table}_embedding_idx_n'"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(leftovers, 0, "the temporary index was renamed into place");
+    drop_table_direct(table).await;
+}

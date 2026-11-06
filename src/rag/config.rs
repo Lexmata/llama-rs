@@ -12,12 +12,16 @@ use std::path::Path;
 /// The suffixes of the relations Postgres and the store create beside each
 /// knowledge base's table (`<table>_<suffix>`), which share the table
 /// namespace: an id must not reproduce another one's.
-const RELATION_SUFFIXES: [&str; 5] = [
+const RELATION_SUFFIXES: [&str; 8] = [
     "_id_seq",
     "_pkey",
     "_embedding_idx",
     "_source_idx",
     "_content_tsv_idx",
+    // The replacement indexes a rebuild swaps in (`REBUILD_SUFFIX`).
+    "_embedding_idx_n",
+    "_source_idx_n",
+    "_content_tsv_idx_n",
 ];
 
 /// The knowledge base a server serves when its config declares none.
@@ -545,7 +549,7 @@ impl RagConfig {
                 }
             }
             // `<table>_<id>` plus the longest implicit relation suffix
-            // (`_content_tsv_idx`, 16 bytes). Postgres limits each
+            // (`_content_tsv_idx_n`, a rebuild's). Postgres limits each
             // identifier separately, so a schema prefix (`schema.table`) is
             // not counted: only the table's own name.
             let bare = self
@@ -553,7 +557,8 @@ impl RagConfig {
                 .table_name
                 .rsplit_once('.')
                 .map_or(self.embeddings.table_name.as_str(), |(_, bare)| bare);
-            let longest = bare.len() + 1 + id.len() + 16;
+            let longest_suffix = RELATION_SUFFIXES.iter().map(|s| s.len()).max().unwrap_or(0);
+            let longest = bare.len() + 1 + id.len() + longest_suffix;
             if longest > 63 {
                 return Err(super::RagError::ConfigError(format!(
                     "knowledge base id {id:?} makes a table or index name longer than \
