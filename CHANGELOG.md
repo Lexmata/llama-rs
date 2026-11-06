@@ -46,7 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A stream whose worker abandoned a stalled client ends with an "abandoned" error event and no worker-failure error log.
 - `OwnedQueueGuard::promote` uses the queue's shared `promote_to_active`.
 - HF `tokenizer.json`: every `"special": true` added token (`<|im_start|>`, `[INST]`, not only BOS/EOS/pad/unk) is matched whole when encoding; beyond the BOS/EOS/pad/unk roles it still decodes as its text, so template stop patterns spelled by one keep matching.
-- A gateway stream that ends in an error item keeps the replica's slot until the worker reports idle (a broken transport leaves it decoding).
 - `Tensor::contiguous` refuses a strided tensor (`NotContiguous`) instead of copying it in storage order, which misplaced its elements; no public constructor produces one.
 - Grammar masking takes the byte-aware path only mid-character; otherwise the per-grammar pass runs and only partial-byte tokens are re-checked, and JSON checks reuse one scratch state per pass instead of cloning per token.
 - `/v1/embeddings` checks `encoding_format` before admission.
@@ -62,18 +61,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Choice grammar admits only tokens that keep the output a prefix of some choice (a token overshooting one, "yesterday" past "yes", could never complete and left the run unable to end).
 - `/v1/embeddings` truncates an input to the model's context (the `--max-context-len` clamp included), takes the request's strings by value, and its per-request context resets itself between inputs.
 - Model hot-swaps are serialized (one load and swap at a time), and the served model name has one rule for startup and the hot-swap.
-- The gateway keeps a replica's slot through failed `Status` polls for a 30 s grace before releasing it (a broken link can fail the poll while the worker still decodes).
 - The CUDA `flash_attention_rows` kernel takes a value width separate from the key width, so chunked prefill also serves attention with `key_length != value_length`.
 - A multinomial draw that float rounding leaves past the cumulative total falls back to the last candidate with nonzero probability, never a masked or padded id at the end of the vocabulary.
 - The cluster gateway's sends to a client are bounded by the same 120 s stall timeout as the direct server's, so a client that stops reading cannot hold a replica's slot forever.
 - The hot-swap's lock guard moves into the blocking load, so a client that disconnects mid-load cannot let a second load start beside it.
-- The gateway releases a replica's slot only once the peer is idle however the request ends (a request future dropped while the Generate RPC is in flight included).
+- The gateway awaits a worker's acceptance before answering, so a refusal before any work (a prompt over the worker's context, every worker busy or unreachable) is a 4xx/5xx rather than a committed 200; a worker stream that ends without `done` is reported as a failure. The lease is released when the gateway stops reading, and a worker still winding down refuses the next request as busy, which the gateway waits out.
 - Sampling subtracts the max logit before applying the temperature (a tiny temperature can no longer overflow the scaled logits into a NaN softmax), and a temperature whose reciprocal overflows samples greedily.
 - A SIGHUP reload reads the served model's path only once it holds the reload lock, so it never reverts a hot-swap that was in progress.
 - GPU chunked prefill accepts a non-gated attention layer whose value width exceeds its key width (the output-width bound applies to gated layers only).
 - A Choice grammar is accepting at any exact choice (the end ids open there) but complete only once no longer choice extends the output, so ["yes", "yesterday"] can produce either.
 - The direct server stops at once on a prompt that already ends in EOS, as the engine's decode loop does.
-- The gateway and direct-server stream sends share one async stall policy (`send_with_stall_timeout`), and the gateway's idle-release rule is one function.
+- The gateway and direct-server stream sends share one async stall policy (`send_with_stall_timeout`).
 - A masked (-inf) logit stays probability 0 under any temperature: an infinite temperature samples uniformly over the live candidates (no `-inf * 0 = NaN` softmax).
 - The direct OpenAI chat, completions and RAG endpoints refuse a non-finite or negative `temperature`, a `top_p` outside (0, 1] and non-finite penalties with a 400 before admission -- the rules the cluster worker applies to a routed request.
 - A prompt that is a lone BOS sharing its id with EOS (`<|endoftext|>`) still generates; the "prompt ends in EOS" rule is one function for the engine and the server decoder.
@@ -84,7 +82,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `flash_attention_rows` refuses a row count past CUDA's grid limit with its own geometry error.
 - One sampling validator (`sampling::validate_sampling`) for every path; the cluster gateway refuses an invalid request before taking a replica, and the worker before waiting for its slot, with a coded `invalid_sampling` client error (a 400, not a 502).
 - The embedding input length is capped to the model's context inside `EmbeddingExtractor::new`, for the server, `Engine::embed` and RAG ingestion alike.
-- A worker stream that ends without `done` keeps the replica's slot until the worker reports idle.
 - A Choice that a longer choice extends completes outright when no end ids are set (it could not otherwise be produced).
 - The served model name strips only a `.gguf` extension (an extensionless `qwen2.5-7b-instruct` keeps its full name).
 - The repetition penalty scales each distinct id in the window once, however often it occurs there (a token seen 20 times was scaled by the penalty's 20th power).
