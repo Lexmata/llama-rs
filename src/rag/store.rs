@@ -775,18 +775,20 @@ fn is_decimal_literal(text: &str) -> bool {
 /// likewise mean the JSON boolean or the stored text "true" / "false".
 fn text_equality(field: &str, parsed: serde_json::Value, text: &str) -> MetadataFilter {
     match &parsed {
-        // A number too long or too large to compare exactly (see
-        // `is_decimal_literal`) keeps only the text reading.
-        serde_json::Value::Number(n) if n.to_string() != text && !is_decimal_literal(text) => {
-            MetadataFilter::eq(field, text)
-        }
-        serde_json::Value::Number(n) if n.to_string() != text => MetadataFilter::or(vec![
+        // A number whose text survives parsing: that number.
+        serde_json::Value::Number(n) if n.to_string() == text => MetadataFilter::eq(field, parsed),
+        // A decimal literal written another way, or beyond f64 range
+        // (`1e400`, which parses to infinity): an equal JSON number,
+        // compared exactly as typed, or the exact text.
+        _ if is_decimal_literal(text) => MetadataFilter::or(vec![
             MetadataFilter::and(vec![
                 MetadataFilter::gte(field, text),
                 MetadataFilter::lte(field, text),
             ]),
             MetadataFilter::eq(field, text),
         ]),
+        // Too long to compare exactly: the text reading only.
+        serde_json::Value::Number(_) => MetadataFilter::eq(field, text),
         serde_json::Value::Bool(_) => MetadataFilter::or(vec![
             MetadataFilter::eq(field, parsed.clone()),
             MetadataFilter::eq(field, text),
@@ -1153,7 +1155,8 @@ impl RagStore {
                 .query_one(
                     "SELECT obj_description(to_regclass($1), 'pg_class') IS DISTINCT FROM $2, \
                             EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = to_regclass($1) \
-                                    AND pg_get_indexdef(i.indexrelid) LIKE '%(metadata ->> ''source''%')",
+                                    AND pg_get_indexdef(i.indexrelid) LIKE '%(metadata ->> ''source''%' \
+                                    AND pg_get_indexdef(i.indexrelid) LIKE '%text_pattern_ops%')",
                     &[&self.config.table_name(), &OWNED_TABLE_MARKER],
                 )
                 .await
@@ -1162,9 +1165,10 @@ impl RagStore {
             if operators && !indexed {
                 tracing::warn!(
                     table = self.config.table_name(),
-                    "this table has no index on (metadata->>'source'): every re-ingest scans \
-                     it; create one, e.g. CREATE INDEX ON {} ((metadata->>'source') \
-                     text_pattern_ops)",
+                    "this table has no text_pattern_ops index on (metadata->>'source'): every \
+                     re-ingest and directory delete scans it (a default-opclass index cannot \
+                     serve the prefix lookups); create one, e.g. CREATE INDEX ON {} \
+                     ((metadata->>'source') text_pattern_ops)",
                     self.config.table_name()
                 );
             }
@@ -1775,6 +1779,25 @@ impl RagStore {
     /// the source index (`text_pattern_ops`) serves -- a `LIKE` would scan
     /// the table under any collation but C.
     pub async fn sources_with_prefix(&self, prefix: &str) -> RagResult<Vec<String>> {
+        self.prefixed_sources(
+            prefix,
+            "(metadata->>'origin' = $3 OR NOT (metadata ? 'origin'))",
+        )
+        .await
+    }
+
+    /// As [`Self::sources_with_prefix`], file origin only (never another
+    /// loader's origin-less rows).
+    pub async fn file_sources_with_prefix(&self, prefix: &str) -> RagResult<Vec<String>> {
+        self.prefixed_sources(prefix, "metadata->>'origin' = $3")
+            .await
+    }
+
+    async fn prefixed_sources(
+        &self,
+        prefix: &str,
+        origin_condition: &str,
+    ) -> RagResult<Vec<String>> {
         let Some(last) = prefix.chars().last().filter(char::is_ascii) else {
             return Err(RagError::Unsupported(format!(
                 "a source prefix must end in an ASCII separator: {prefix:?}"
@@ -1791,7 +1814,7 @@ impl RagStore {
                 &format!(
                     "SELECT DISTINCT metadata->>'source' FROM {} \
                      WHERE (metadata->>'source') ~>=~ $1 AND (metadata->>'source') ~<~ $2 \
-                     AND (metadata->>'origin' = $3 OR NOT (metadata ? 'origin'))",
+                     AND {origin_condition}",
                     self.config.table_name()
                 ),
                 &[&prefix, &upper, &ORIGIN_FILE],
@@ -2628,6 +2651,12 @@ mod tests {
             panic!("gt expected");
         };
         assert_eq!(value, serde_json::json!("12345678901234567890123"));
+        // A decimal literal beyond f64 (`1e400` parses to infinity) still
+        // means an equal JSON number or the text.
+        assert!(matches!(
+            MetadataFilter::parse("x=1e400").unwrap(),
+            MetadataFilter::Or { .. }
+        ));
         // A number beyond the exact bounds keeps only its text reading.
         assert!(matches!(
             MetadataFilter::parse("v=1e-5000").unwrap(),

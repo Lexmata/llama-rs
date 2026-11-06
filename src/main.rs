@@ -573,9 +573,17 @@ enum RagAction {
         #[arg(long)]
         pattern: Option<String>,
 
-        /// Recursive directory search
-        #[arg(long, default_value = "true")]
+        /// Recursive directory search (`--recursive false` for the
+        /// directory's own files only)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         recursive: bool,
+
+        /// Also remove the chunks of files once ingested from under the
+        /// directory that no longer exist on this host (deleted since).
+        /// Leave off when other hosts or pipelines ingest into the same
+        /// knowledge base: a file absent here may be theirs.
+        #[arg(long)]
+        prune: bool,
 
         /// Chunking strategy: none, fixed, semantic, hierarchical
         #[arg(long, default_value = "fixed")]
@@ -637,8 +645,8 @@ enum RagAction {
         #[arg(long)]
         prompt_template: Option<String>,
 
-        /// Show citations
-        #[arg(long, default_value = "true")]
+        /// Show citations (`--citations false` to hide them)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         citations: bool,
     },
 
@@ -2524,6 +2532,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             config,
             pattern,
             recursive,
+            prune,
             chunking,
             max_tokens,
             overlap,
@@ -2586,6 +2595,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                         path: source_path.to_path_buf(),
                         pattern,
                         recursive,
+                        prune,
                     }
                 } else {
                     return Err(format!("Path not found: {}", path).into());

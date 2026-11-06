@@ -103,8 +103,13 @@ Knowledge base id (required).
 .BR \-\-pattern " " \fIPATTERN\fR
 File pattern for directories (e.g., "*.md").
 .TP
-.BR \-\-recursive
+.BR \-\-recursive " " \fItrue|false\fR
 Recursive directory search. Default: true.
+.TP
+.BR \-\-prune
+Also remove the chunks of files once ingested from under the directory that
+no longer exist on this host. Leave off when other hosts or pipelines ingest
+into the same knowledge base.
 .TP
 .BR \-\-chunking " " \fISTRATEGY\fR
 Chunking strategy: none, fixed, semantic, hierarchical. Default: fixed.
@@ -142,7 +147,7 @@ Knowledge base name (required).
 .BR \-\-prompt-template " " \fITEMPLATE\fR
 Custom prompt template using {context} and {query} placeholders.
 .TP
-.BR \-\-citations
+.BR \-\-citations " " \fItrue|false\fR
 Show citations. Default: true.
 .RE
 .TP

@@ -2218,6 +2218,7 @@ async fn delete_source_resolves_paths_like_ingest() {
         path: dir.clone(),
         pattern: None,
         recursive: true,
+        prune: false,
     })
     .await
     .unwrap();
@@ -2329,6 +2330,7 @@ async fn directory_sources_follow_the_directory() {
             path: dir.clone(),
             pattern: None,
             recursive: true,
+            prune: true,
         })
     };
     ingest_dir().await.unwrap();
@@ -2379,6 +2381,7 @@ async fn symlinked_and_deleted_paths_resolve_like_ingest() {
         path: dir.clone(),
         pattern: None,
         recursive: true,
+        prune: false,
     })
     .await
     .expect("a symlink loop never recurses forever");
@@ -2399,5 +2402,67 @@ async fn symlinked_and_deleted_paths_resolve_like_ingest() {
         1,
         "a deleted file still resolves"
     );
+    drop_table_direct(table).await;
+}
+
+/// Pruning deleted files is opt-in and never touches origin-less rows; a
+/// file reachable as a real directory and as a symlink to it is stored
+/// under the real route.
+#[tokio::test]
+async fn directory_prune_is_opt_in_and_routes_are_stable() {
+    let table = "test_kb_prune_opt_in";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-prune-{}", std::process::id()));
+    let dir = base.join("docs");
+    std::fs::create_dir_all(dir.join("real")).unwrap();
+    std::fs::write(dir.join("real").join("x.md"), "x text").unwrap();
+    std::fs::write(dir.join("gone.md"), "gone text").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.join("real"), dir.join("alias")).unwrap();
+    let ingest = |prune: bool| {
+        kb.ingest(llama_rs::rag::DataSource::Directory {
+            path: dir.clone(),
+            pattern: None,
+            recursive: true,
+            prune,
+        })
+    };
+    ingest(false).await.unwrap();
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        2,
+        "x.md once, by one route"
+    );
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    let real_source = dir.join("real").join("x.md").to_string_lossy().into_owned();
+    let sources = store.list_metadata_values("source", None).await.unwrap();
+    assert!(
+        sources.contains(&real_source),
+        "the real route: {sources:?}"
+    );
+    // Another loader's origin-less row under the directory.
+    let foreign = dir.join("elsewhere.md").to_string_lossy().into_owned();
+    store
+        .insert(make_doc("foreign", 9, Some(json!({ "source": foreign }))))
+        .await
+        .unwrap();
+
+    std::fs::remove_file(dir.join("gone.md")).unwrap();
+    ingest(false).await.unwrap();
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        3,
+        "no prune: nothing removed"
+    );
+    ingest(true).await.unwrap();
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        2,
+        "prune removed gone.md, kept the origin-less row"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
     drop_table_direct(table).await;
 }

@@ -262,6 +262,13 @@ pub enum DataSource {
         /// Recursive search
         #[serde(default = "default_true")]
         recursive: bool,
+        /// Also remove the chunks of files once ingested from under this
+        /// directory that no longer exist on this host's disk (deleted
+        /// since). Off by default: with a database shared by several
+        /// hosts or pipelines, a file absent here may be another's. Only
+        /// file-origin rows are ever pruned.
+        #[serde(default)]
+        prune: bool,
     },
 
     /// Raw text content
@@ -469,11 +476,14 @@ impl KnowledgeBase {
     pub async fn create(config: KnowledgeBaseConfig) -> RagResult<Self> {
         let config = config.with_hybrid_storage();
         let store = RagStore::connect(config.storage.clone()).await?;
-        store.ensure_table().await?;
+        let created = store.ensure_table().await?;
+        // A new (empty) table's indexes build at once; an existing table's
+        // are left to `ensure_indexes` after an ingest -- a build on a large
+        // table can take minutes and must never hold up the ingest itself.
         // Rows need no index: a build that cannot run now (a role without
         // CREATE, a transient failure) is reported, never a reason to refuse
-        // the knowledge base. `ensure_indexes` tries again later.
-        if let Err(e) = store.ensure_indexes().await {
+        // the knowledge base.
+        if created && let Err(e) = store.ensure_indexes().await {
             tracing::warn!(
                 table = config.storage.table_name(),
                 "building the knowledge base's indexes failed: {e}"
@@ -578,8 +588,9 @@ impl KnowledgeBase {
                 path,
                 pattern,
                 recursive,
+                prune,
             } => {
-                self.ingest_directory(&path, pattern.as_deref(), recursive, &mut result)
+                self.ingest_directory(&path, pattern.as_deref(), recursive, prune, &mut result)
                     .await?;
             }
             DataSource::Text {
@@ -883,6 +894,7 @@ impl KnowledgeBase {
         path: &std::path::Path,
         pattern: Option<&str>,
         recursive: bool,
+        prune: bool,
         result: &mut IngestionResult,
     ) -> RagResult<()> {
         let entries = if recursive {
@@ -903,13 +915,17 @@ impl KnowledgeBase {
             self.ingest_file(&entry, source, result).await?;
         }
 
-        // A re-ingest replaces the directory: chunks of files that were
-        // deleted from it since are removed too. (A file that still exists
+        // With `prune`, chunks of files deleted from the directory since
+        // go too: file-origin sources under the prefix that this walk did
+        // not see and that no longer exist here. (A file that still exists
         // but this walk skipped -- another pattern, not recursive -- is
-        // kept: it was ingested on purpose by another ingest.)
-        for stale in self.store.sources_with_prefix(&prefix).await? {
-            if !ingested.contains(&stale) && !std::path::Path::new(&stale).exists() {
-                self.store.remove_source(&stale, ORIGIN_FILE).await?;
+        // kept: it was ingested on purpose by another ingest; and rows of
+        // no origin are another loader's, never pruned.)
+        if prune {
+            for stale in self.store.file_sources_with_prefix(&prefix).await? {
+                if !ingested.contains(&stale) && !std::path::Path::new(&stale).exists() {
+                    self.store.remove_source(&stale, ORIGIN_FILE).await?;
+                }
             }
         }
 
@@ -934,9 +950,17 @@ impl KnowledgeBase {
             if !seen.insert(std::fs::canonicalize(dir)?) {
                 return Ok(());
             }
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                let path = entry.path();
+            // Sorted, and real entries before symlinked ones: a file
+            // reachable by two routes (a real directory and a symlink to
+            // it) is always stored under the same one -- the real route --
+            // whatever order the filesystem lists entries in, so a
+            // re-ingest never stores it under another name beside the
+            // first.
+            let mut entries = std::fs::read_dir(dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            entries.sort_by_key(|path| (path.is_symlink(), path.clone()));
+            for path in entries {
                 if path.is_dir() {
                     visit_dir(&path, files, seen)?;
                 } else if path.is_file() {
@@ -1406,7 +1430,7 @@ impl KnowledgeBaseBuilder {
 // =============================================================================
 
 /// `template` with its `{context}`, `{query}` and `{question}` placeholders
-/// filled in one pass over the template: text inserted for one placeholder
+/// (and `{{`, a literal `{`) filled in one pass over the template: text inserted for one placeholder
 /// is never scanned for another, so a retrieved chunk that happens to hold
 /// `{query}` (code, or a planted document) is passed through as written,
 /// not rewritten with the user's query.
@@ -1416,6 +1440,13 @@ fn fill_template(template: &str, context: &str, query: &str) -> String {
     while let Some(open) = rest.find('{') {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
+        // `{{` is a literal `{` (how a template from elsewhere -- a
+        // Bedrock one -- carries its own braces through untouched).
+        if let Some(after) = tail.strip_prefix("{{") {
+            out.push('{');
+            rest = after;
+            continue;
+        }
         let filled = [
             ("{context}", context),
             ("{query}", query),
@@ -1591,6 +1622,11 @@ mod tests {
             "C: x {query} y Q: why / why {other}"
         );
         assert_eq!(fill_template("{", "c", "q"), "{");
+        // `{{` is a literal brace: an escaped template's own `{context}`.
+        assert_eq!(
+            fill_template("{{context}} {context}", "C", "q"),
+            "{context}} C"
+        );
     }
 
     /// A retrieval request is checked before any work: a query, a bounded
