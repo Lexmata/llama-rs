@@ -967,9 +967,10 @@ impl KnowledgeBase {
                         .any(|(bad, below)| source == bad || source.starts_with(below.as_str()))
                 })
                 .collect();
-            // A file is gone when its directory is still there and readable
-            // but the file is not: a whole directory missing (removed, or a
-            // share not mounted right now -- the two look alike) is never
+            // A file is gone when its directory is still there, readable and
+            // not empty, but the file is not: a whole directory missing or
+            // empty -- removed or emptied, or a share not mounted right now
+            // (an empty mount point): the cases look alike -- is never
             // taken as its files' deletion; `kb-delete --path` removes it.
             let gone = tokio::task::spawn_blocking(move || {
                 // Each directory checked once, however many candidates.
@@ -979,9 +980,10 @@ impl KnowledgeBase {
                     .filter(|source| {
                         let path = std::path::Path::new(source);
                         let parent_readable = path.parent().is_some_and(|dir| {
-                            *readable
-                                .entry(dir.to_path_buf())
-                                .or_insert_with(|| std::fs::read_dir(dir).is_ok())
+                            *readable.entry(dir.to_path_buf()).or_insert_with(|| {
+                                std::fs::read_dir(dir)
+                                    .is_ok_and(|mut entries| entries.next().is_some())
+                            })
                         });
                         parent_readable && matches!(path.try_exists(), Ok(false))
                     })

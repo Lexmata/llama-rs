@@ -859,8 +859,11 @@ const IVFFLAT_ROWS_PER_LIST: i64 = 10;
 /// What [`RagStore::ensure_indexes`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndexState {
-    /// Every index exists (or the table is not the store's own to index).
+    /// Every index exists as configured.
     Complete,
+    /// The table is not the store's own (an operator's): never indexed by
+    /// it.
+    Unmanaged,
     /// An IVFFlat index waits for the table to hold rows enough.
     Waiting,
     /// Another session holds the table's build lock (it is building).
@@ -1362,11 +1365,29 @@ impl RagStore {
             .map_err(query_failed)?
             .get(0);
         if marked.as_deref() != Some(OWNED_TABLE_MARKER) {
-            return Ok(IndexState::Complete);
+            return Ok(IndexState::Unmanaged);
         }
         // What needs building, read on the pooled connection: the common
         // case (nothing) never opens a connection of its own.
-        let (needed, state) = self.pending_indexes(&client, force).await?;
+        let (mut needed, state) = self.pending_indexes(&client, force).await?;
+        // With the index type `none`, a vector index left from an earlier
+        // configuration only costs writes (searches run exactly): reported,
+        // and dropped by `reindex`.
+        if let Some(obsolete) = self.obsolete_vector_index(&client).await? {
+            if force {
+                needed = true;
+            } else if !self
+                .outdated_warned
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    index = %obsolete,
+                    "the index type is `none` but this vector index from an earlier \
+                     configuration remains (every write still maintains it); drop it with \
+                     `llama-rs rag kb-reindex`"
+                );
+            }
+        }
         drop(client);
         if !needed {
             return Ok(state);
@@ -1421,26 +1442,32 @@ impl RagStore {
         index: &IndexStatement,
         force: bool,
     ) -> RagResult<IndexAction> {
-        // `None`: missing; `Some(false)`: left invalid; valid but not the
-        // index as configured (see `expect`): outdated.
-        let found: Option<(bool, String)> = client
-            .query_opt(
-                "SELECT indisvalid, pg_get_indexdef(indexrelid) FROM pg_index \
-                 WHERE indexrelid = to_regclass($1)",
-                &[&index.qualified_name],
-            )
-            .await
-            .map_err(query_failed)?
-            .map(|row| (row.get(0), row.get(1)));
-        // A rebuild cut off part-way leaves one of its temporary indexes.
-        let leftover: bool = client
+        // One round trip: the index (`None`: missing; `Some(false)`: left
+        // invalid; valid but not as configured, see `expect`: outdated),
+        // whether a rebuild left a temporary index behind, and whether an
+        // index build is running on the table now -- a temporary index then
+        // is that build's, not a leftover.
+        let row = client
             .query_one(
-                "SELECT to_regclass($1) IS NOT NULL OR to_regclass($2) IS NOT NULL",
-                &[&index.staged.0, &index.retired.0],
+                "SELECT (SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)), \
+                        pg_get_indexdef(to_regclass($1)), \
+                        to_regclass($2) IS NOT NULL OR to_regclass($3) IS NOT NULL, \
+                        EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+                                WHERE relid = to_regclass($4))",
+                &[
+                    &index.qualified_name,
+                    &index.staged.0,
+                    &index.retired.0,
+                    &self.config.table_name(),
+                ],
             )
             .await
-            .map_err(query_failed)?
-            .get(0);
+            .map_err(query_failed)?;
+        let found: Option<(bool, String)> = row
+            .get::<_, Option<bool>>(0)
+            .zip(row.get::<_, Option<String>>(1));
+        let building: bool = row.get(3);
+        let leftover = row.get::<_, bool>(2) && !building;
         let (valid, outdated) = match &found {
             Some((true, definition)) => {
                 let current = index
@@ -1536,6 +1563,17 @@ impl RagStore {
     ) -> RagResult<IndexState> {
         let mut state = IndexState::Complete;
         let mut failures = Vec::new();
+        if force
+            && let Some(obsolete) = self.obsolete_vector_index(client).await?
+            && let Err(e) = client
+                .execute(
+                    &format!("DROP INDEX CONCURRENTLY IF EXISTS {obsolete}"),
+                    &[],
+                )
+                .await
+        {
+            failures.push(format!("{obsolete}: {e}"));
+        }
         for index in self.buildable_index_statements(client).await? {
             // Leftovers of a rebuild cut off part-way (this lock rules out
             // one in progress): before the swap, the staged copy; after it,
@@ -1568,13 +1606,20 @@ impl RagStore {
                         // dropped. Cut off anywhere, what is left is a
                         // temporary index the next check drops.
                         client.execute(&index.rebuild_sql, &[]).await?;
-                        client
+                        let swapped = client
                             .batch_execute(&format!(
                                 "BEGIN; ALTER INDEX {} RENAME TO {}; \
                                  ALTER INDEX {} RENAME TO {}; COMMIT",
                                 index.qualified_name, index.retired.1, index.staged.0, index.name
                             ))
-                            .await?;
+                            .await;
+                        if let Err(e) = swapped {
+                            // A failed statement leaves the transaction
+                            // open and aborted: rolled back, so this
+                            // connection serves the remaining indexes.
+                            let _ = client.batch_execute("ROLLBACK").await;
+                            return Err(e);
+                        }
                         client
                             .execute(
                                 &format!("DROP INDEX CONCURRENTLY IF EXISTS {}", index.retired.0),
@@ -1611,6 +1656,24 @@ impl RagStore {
         } else {
             Err(RagError::QueryFailed(failures.join("; ")))
         }
+    }
+
+    /// The vector index a store with the index type `none` still has from an
+    /// earlier configuration (by the name this store would give it), if any.
+    async fn obsolete_vector_index(
+        &self,
+        client: &tokio_postgres::Client,
+    ) -> RagResult<Option<String>> {
+        if !matches!(self.config.index_type(), super::IndexType::None) {
+            return Ok(None);
+        }
+        let name = format!("{}_embedding_idx", self.config.table_name());
+        let exists: bool = client
+            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
+            .await
+            .map_err(query_failed)?
+            .get(0);
+        Ok(exists.then_some(name))
     }
 
     /// Whether this store's table exists (a catalog lookup, no DDL).

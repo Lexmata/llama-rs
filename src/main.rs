@@ -2771,14 +2771,39 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         }
 
         RagAction::KbReindex { name, config } => {
+            use llama_rs::rag::IndexState;
             rt.block_on(async {
                 // Read-only for a missing table: nothing to reindex.
                 let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
-                let state = kb.reindex().await?;
-                println!("Knowledge base '{name}' indexes: {state:?}");
-                Ok::<_, Box<dyn std::error::Error>>(())
+                // Only a rebuild that ran to completion is success: a busy
+                // table, or an IVFFlat index still waiting for rows, leaves
+                // the outdated index in place -- an error, so a script
+                // never takes it for done.
+                match kb.reindex().await? {
+                    IndexState::Complete => {
+                        println!("Knowledge base '{name}': indexes match the configuration.");
+                        Ok::<_, Box<dyn std::error::Error>>(())
+                    }
+                    IndexState::Unmanaged => {
+                        println!(
+                            "Knowledge base '{name}': the table is the operator's own; its \
+                             indexes are not managed (nothing rebuilt)."
+                        );
+                        Ok(())
+                    }
+                    IndexState::Busy => Err(format!(
+                        "knowledge base '{name}': another session is building its indexes; \
+                         run kb-reindex again once it finishes"
+                    )
+                    .into()),
+                    IndexState::Waiting => Err(format!(
+                        "knowledge base '{name}': its IVFFlat index waits for rows enough \
+                         (10 per list) before it can be built; nothing rebuilt yet"
+                    )
+                    .into()),
+                }
             })?;
         }
 

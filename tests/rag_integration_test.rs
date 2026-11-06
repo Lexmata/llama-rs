@@ -1327,7 +1327,7 @@ async fn test_ensure_table_and_deferred_ivfflat_index() {
         .expect("insert");
     assert_eq!(
         server.ensure_indexes().await.expect("untouched"),
-        IndexState::Complete
+        IndexState::Unmanaged
     );
     assert!(!relation_exists(&format!("{own}_embedding_idx")).await);
     drop_table_direct(own).await;
@@ -2788,5 +2788,68 @@ async fn reconfigured_vector_index_is_rebuilt_on_request() {
         .unwrap()
         .get(0);
     assert!(!present, "the leftover was dropped");
+    drop_table_direct(table).await;
+}
+
+/// With the index type switched to `none`, the old vector index is only
+/// reported, and `reindex` drops it.
+#[tokio::test]
+async fn reindex_drops_a_vector_index_no_longer_configured() {
+    let table = "test_reindex_drops_obsolete";
+    drop_table_direct(table).await;
+    let hnsw = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    hnsw.ensure_table().await.expect("ensure_table");
+    hnsw.ensure_indexes().await.expect("ensure_indexes");
+    let mut none = test_config(table);
+    none.embeddings.index_type = "none".to_string();
+    let none = RagStore::connect(none).await.expect("connect");
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let exists_sql = format!("SELECT to_regclass('{table}_embedding_idx') IS NOT NULL");
+    none.ensure_indexes().await.expect("ensure_indexes");
+    let exists: bool = admin.query_one(&exists_sql, &[]).await.unwrap().get(0);
+    assert!(exists, "only reported");
+    none.reindex().await.expect("reindex");
+    let exists: bool = admin.query_one(&exists_sql, &[]).await.unwrap().get(0);
+    assert!(!exists, "dropped by reindex");
+    drop_table_direct(table).await;
+}
+
+/// A prune never takes an empty directory (an unmounted share's mount
+/// point) for its files' deletion.
+#[tokio::test]
+async fn prune_keeps_files_of_an_empty_directory() {
+    let table = "test_kb_prune_empty_mount";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-mount-{}", std::process::id()));
+    let mount = base.join("mnt");
+    std::fs::create_dir_all(&mount).unwrap();
+    std::fs::write(base.join("top.md"), "top text").unwrap();
+    std::fs::write(mount.join("a.md"), "share text").unwrap();
+    let ingest = |prune: bool| {
+        kb.ingest(llama_rs::rag::DataSource::Directory {
+            path: base.clone(),
+            pattern: None,
+            recursive: true,
+            prune,
+        })
+    };
+    ingest(false).await.unwrap();
+    assert_eq!(kb.stats().await.unwrap().document_count, 2);
+    std::fs::remove_file(mount.join("a.md")).unwrap(); // the share "unmounted"
+    ingest(true).await.unwrap();
+    assert_eq!(
+        kb.stats().await.unwrap().document_count,
+        2,
+        "the empty mount point's file is kept"
+    );
+    std::fs::remove_dir_all(&base).unwrap();
     drop_table_direct(table).await;
 }
