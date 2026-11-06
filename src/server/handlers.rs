@@ -2342,9 +2342,10 @@ pub struct RagState {
 }
 
 /// How many embedding jobs run at once, server-wide (see
-/// `RagState::embed_permits`).
+/// `RagState::embed_permits`): the one value the embedder's context pool is
+/// sized from too.
 #[cfg(feature = "rag")]
-const MAX_EMBEDDING_JOBS: usize = 2;
+use crate::rag::MAX_EMBEDDING_JOBS;
 
 /// How long a failed open of the shared pool answers requests at once.
 #[cfg(feature = "rag")]

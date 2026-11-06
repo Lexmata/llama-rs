@@ -341,9 +341,18 @@ impl MetadataFilter {
             // The text operators test string values only: an array's or
             // object's `->>` is its JSON text, where a match could span
             // elements or punctuation.
+            // `stringContains` also matches a list holding such a string
+            // (the Bedrock semantics `/retrieve` follows).
             Self::Contains { field, value } => {
                 let pattern = bind(format!("%{}%", escape_like(value)));
-                string_like(field, "ILIKE", &pattern)?
+                let json = field_json(field)?;
+                format!(
+                    "({} OR (jsonb_typeof({json}) = 'array' AND EXISTS (\
+                     SELECT 1 FROM jsonb_array_elements({json}) element \
+                     WHERE jsonb_typeof(element) = 'string' \
+                     AND element #>> '{{}}' ILIKE {pattern} {LIKE_ESCAPE})))",
+                    string_like(field, "ILIKE", &pattern)?
+                )
             }
 
             Self::StartsWith { field, value } => {
@@ -457,8 +466,8 @@ impl MetadataFilter {
         };
 
         Ok(match *op {
-            "=" => Self::eq(field, exact_text(json_value, value)),
-            "!=" => Self::ne(field, exact_text(json_value, value)),
+            "=" => text_equality(field, json_value, value),
+            "!=" => Self::not(text_equality(field, json_value, value)),
             ">" => Self::gt(field, json_value),
             ">=" => Self::gte(field, json_value),
             "<" => Self::lt(field, json_value),
@@ -693,17 +702,18 @@ fn numeric_comparison(
     ))
 }
 
-/// An equality value parsed from filter text, kept as the text it was
-/// written as when its number form would change it (`02134` is not the
-/// number 2134 to whoever typed it; `1e3` is not `1000.0`): the typed
-/// equality then compares that exact text. Numbers whose text survives
-/// (`3`, `1.5`) stay numbers and also match numerically.
-fn exact_text(parsed: serde_json::Value, text: &str) -> serde_json::Value {
+/// The equality a filter-text `field=value` means. A number whose text
+/// survives parsing (`3`, `1.5`) is that number (matching numerically, and
+/// a string of the same text). One written another way (`02134`, `10.50`,
+/// `1e3`) means either reading: numerically equal (`10.50` finds a stored
+/// 10.5) or the exact text as written (`02134` finds a stored "02134").
+fn text_equality(field: &str, parsed: serde_json::Value, text: &str) -> MetadataFilter {
     match &parsed {
-        serde_json::Value::Number(n) if n.to_string() != text => {
-            serde_json::Value::String(text.to_string())
-        }
-        _ => parsed,
+        serde_json::Value::Number(n) if n.to_string() != text => MetadataFilter::or(vec![
+            MetadataFilter::eq(field, parsed.clone()),
+            MetadataFilter::eq(field, text),
+        ]),
+        _ => MetadataFilter::eq(field, parsed),
     }
 }
 
@@ -1385,6 +1395,21 @@ impl RagStore {
         Ok(present)
     }
 
+    /// Make the rest of `tx` scan exactly: index scans off, sequential
+    /// scans on -- both stated, since with sequential scans also disabled
+    /// (an operator's setting) the planner would still pick the disabled
+    /// index scan as the cheaper of two.
+    async fn exact_scan(tx: &deadpool_postgres::Transaction<'_>) -> RagResult<()> {
+        tx.execute(
+            "SELECT set_config('enable_indexscan', 'off', true), \
+                    set_config('enable_seqscan', 'on', true)",
+            &[],
+        )
+        .await
+        .map_err(query_failed)?;
+        Ok(())
+    }
+
     /// The index-scan settings one search needs, applied to its own
     /// transaction (`set_config(.., true)`, so a pooled connection goes back
     /// unchanged). Without them an index scan yields a fixed number of
@@ -1395,8 +1420,9 @@ impl RagStore {
     /// its largest), and a filtered HNSW search -- or one asking for more
     /// than the largest list -- uses strict-order iterative scans (pgvector
     /// 0.8+), which continue until enough rows pass, or without them the
-    /// largest candidate list. A filtered IVFFlat search probes every list
-    /// (exact). Any search still short is rerun exactly by the caller.
+    /// largest candidate list. (A filtered IVFFlat search, or a store with no
+    /// index, runs exactly instead.) Any search still short is rerun exactly
+    /// by the caller.
     async fn apply_scan_settings(
         &self,
         tx: &deadpool_postgres::Transaction<'_>,
@@ -1423,17 +1449,12 @@ impl RagStore {
                 settings.into_iter().unzip()
             }
             super::IndexType::IvfFlat { lists } => {
+                // Unfiltered only (a filtered IVFFlat search runs exactly,
+                // see `search_vector_inner`; IVFFlat's only iterative mode
+                // is relaxed-order, whose rows a `LIMIT` would cut): the
+                // usual starting point, the square root of the lists.
                 let lists = usize::from(lists.max(1));
-                // A filtered search probes every list: exact, in order.
-                // (IVFFlat's only iterative mode is relaxed-order, whose
-                // rows a `LIMIT` in the same query would cut before a
-                // nearer one from a later probe arrives.) Unfiltered, the
-                // usual starting point: the square root of the lists.
-                let probes = if filtered {
-                    lists
-                } else {
-                    (lists as f64).sqrt().ceil() as usize
-                };
+                let probes = (lists as f64).sqrt().ceil() as usize;
                 vec![("ivfflat.probes", probes.max(1).to_string())]
                     .into_iter()
                     .unzip()
@@ -1593,8 +1614,10 @@ impl RagStore {
         Ok(ids)
     }
 
-    /// Replace every chunk of one source (`metadata.source`) with `docs`,
-    /// in one transaction: re-ingesting a document leaves only its new
+    /// Replace every chunk of one source (`metadata.source`) from one
+    /// `origin` (`metadata.origin`: a file, or a client's document -- two
+    /// namespaces, so one can never replace the other's) with `docs`, in
+    /// one transaction: re-ingesting a document leaves only its new
     /// chunks (never the old version beside the new, or a half-replaced
     /// mix), and an empty `docs` removes the source. Two replacements of
     /// one source (two clients, replicas, the CLI) run one after the other
@@ -1604,19 +1627,31 @@ impl RagStore {
     pub async fn replace_source(
         &self,
         source: &str,
+        origin: &str,
         docs: Vec<NewDocument>,
     ) -> RagResult<Vec<i64>> {
         self.check_dimensions(&docs)?;
         let table = self.config.table_name();
-        let lock_key = format!("llama-rs source: {table}: {source}");
+        let lock_key = format!("llama-rs source: {table}: {origin}: {source}");
         let mut client = self.client().await?;
-        let tx = client.transaction().await.map_err(query_failed)?;
+        // READ COMMITTED stated, not inherited: the DELETE after the lock
+        // must see a replacement committed while this one waited, which a
+        // snapshot taken at the lock (REPEATABLE READ, an operator's
+        // default) would not -- leaving both versions.
+        let tx = client
+            .build_transaction()
+            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+            .start()
+            .await
+            .map_err(query_failed)?;
         tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
             .await
             .map_err(query_failed)?;
         tx.execute(
-            &format!("DELETE FROM {table} WHERE metadata->>'source' = $1"),
-            &[&source],
+            &format!(
+                "DELETE FROM {table} WHERE metadata->>'source' = $1 AND metadata->>'origin' = $2"
+            ),
+            &[&source, &origin],
         )
         .await
         .map_err(query_failed)?;
@@ -1783,38 +1818,42 @@ impl RagStore {
 
         // The scan settings and the query in one transaction, so the
         // settings end with it.
-        let tx = client.transaction().await.map_err(query_failed)?;
-        self.apply_scan_settings(&tx, limit_rows, filtered).await?;
-        let mut rows = tx.query(&query, &params).await.map_err(query_failed)?;
-        // An approximate index scan can come back short: under a selective
-        // metadata filter its candidates are the nearest vectors and few or
-        // none may match (iterative scans narrow this, but do not close
-        // it), and unfiltered its candidate list (IVFFlat's probed lists,
-        // HNSW's capped `ef_search`) can hold fewer rows than a large limit.
-        // A search with fewer rows than asked for is run again exactly --
-        // the index off for this query -- so it returns every row there is,
-        // nearest first. (A table smaller than the limit always takes the
-        // rerun, which on a table that small is cheap.)
-        // A filtered IVFFlat search already probed every list -- exact --
-        // so it has nothing to gain from a second, identical pass.
-        let approximate = match self.config.index_type() {
-            super::IndexType::None => false,
-            super::IndexType::IvfFlat { .. } => !filtered,
-            super::IndexType::Hnsw { .. } => true,
+        //
+        // Exact from the start (the index off for this query) when an index
+        // pass would only be a slower full scan or could not be trusted: no
+        // index configured (an operator's own may exist with options we do
+        // not know), or a filtered IVFFlat search -- probing every list is
+        // a full scan anyway, and the lists the table's index was built
+        // with need not be the configured ones.
+        let exact_first = match self.config.index_type() {
+            super::IndexType::None => true,
+            super::IndexType::IvfFlat { .. } => filtered,
+            super::IndexType::Hnsw { .. } => false,
         };
-        if approximate && rows.len() < limit_rows {
-            // Both stated for this query: with sequential scans also
-            // disabled (an operator's setting), the planner would still
-            // pick the disabled index scan as the cheaper of two.
-            tx.execute(
-                "SELECT set_config('enable_indexscan', 'off', true), \
-                        set_config('enable_seqscan', 'on', true)",
-                &[],
-            )
-            .await
-            .map_err(query_failed)?;
-            rows = tx.query(&query, &params).await.map_err(query_failed)?;
-        }
+        let tx = client.transaction().await.map_err(query_failed)?;
+        let rows = if exact_first {
+            Self::exact_scan(&tx).await?;
+            tx.query(&query, &params).await.map_err(query_failed)?
+        } else {
+            self.apply_scan_settings(&tx, limit_rows, filtered).await?;
+            let rows = tx.query(&query, &params).await.map_err(query_failed)?;
+            // An approximate index scan can come back short: under a
+            // selective metadata filter its candidates are the nearest
+            // vectors and few or none may match (iterative scans narrow
+            // this, but do not close it), and its candidate list (IVFFlat's
+            // probed lists, HNSW's capped `ef_search`, an index built with
+            // other options than configured) can hold fewer rows than a
+            // large limit. Fewer rows than asked for: run again exactly, so
+            // it returns every row there is, nearest first. (A table smaller
+            // than the limit always takes the rerun, which on a table that
+            // small is cheap.)
+            if rows.len() < limit_rows {
+                Self::exact_scan(&tx).await?;
+                tx.query(&query, &params).await.map_err(query_failed)?
+            } else {
+                rows
+            }
+        };
         tx.commit().await.map_err(query_failed)?;
 
         let mut docs: Vec<Document> = rows
@@ -2370,12 +2409,22 @@ mod tests {
             ),
             "{sql}"
         );
-        // Filter text keeps the value as written when its number form
-        // would change it.
-        let MetadataFilter::Eq { value, .. } = MetadataFilter::parse("zip=02134").unwrap() else {
-            panic!("eq expected");
+        // Filter text whose number form would change it means either
+        // reading: the number, or the exact text as written.
+        let MetadataFilter::Or { filters } = MetadataFilter::parse("zip=02134").unwrap() else {
+            panic!("either reading expected");
         };
-        assert_eq!(value, serde_json::json!("02134"));
+        let readings: Vec<serde_json::Value> = filters
+            .iter()
+            .map(|f| match f {
+                MetadataFilter::Eq { value, .. } => value.clone(),
+                other => panic!("eq expected, not {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            readings,
+            [serde_json::json!(2134), serde_json::json!("02134")]
+        );
         let MetadataFilter::Eq { value, .. } = MetadataFilter::parse("v=3").unwrap() else {
             panic!("eq expected");
         };

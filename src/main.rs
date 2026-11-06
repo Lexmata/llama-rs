@@ -2591,6 +2591,10 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 }
 
                 println!("\nIngestion complete:");
+                // What the chunks are stored under (a file's canonical path;
+                // a directory's files under this prefix): the `source` to
+                // filter or delete by, whatever path was typed.
+                println!("  Source: {}", result.metadata.source_id);
                 println!("  Documents processed: {}", result.documents_processed);
                 println!("  Chunks created: {}", result.chunks_created);
                 println!("  Total characters: {}", result.metadata.total_characters);

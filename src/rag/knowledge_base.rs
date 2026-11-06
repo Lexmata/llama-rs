@@ -586,7 +586,7 @@ impl KnowledgeBase {
                 source_id,
                 metadata,
             } => {
-                self.ingest_text(&content, &source_id, metadata, &mut result)
+                self.ingest_text(&content, &source_id, ORIGIN_DOCUMENT, metadata, &mut result)
                     .await?;
                 result.documents_processed += 1;
             }
@@ -805,7 +805,7 @@ impl KnowledgeBase {
                     "filename": path.file_name().map(|n| n.to_string_lossy().to_string()),
                 });
 
-                self.ingest_text(&content, &source_id, Some(metadata), result)
+                self.ingest_text(&content, &source_id, ORIGIN_FILE, Some(metadata), result)
                     .await?;
                 result.documents_processed += 1;
             }
@@ -902,6 +902,7 @@ impl KnowledgeBase {
         &self,
         content: &str,
         source_id: &str,
+        origin: &str,
         metadata: Option<serde_json::Value>,
         result: &mut IngestionResult,
     ) -> RagResult<()> {
@@ -913,7 +914,9 @@ impl KnowledgeBase {
         let mut chunks = self.chunk_text(content);
         chunks.retain(|chunk| !chunk.trim().is_empty());
         if chunks.is_empty() {
-            self.store.replace_source(source_id, Vec::new()).await?;
+            self.store
+                .replace_source(source_id, origin, Vec::new())
+                .await?;
             return Ok(());
         }
 
@@ -930,8 +933,8 @@ impl KnowledgeBase {
             .map(|(i, (chunk_text, embedding))| {
                 // The caller's metadata at the top level, where a filter's
                 // key finds it (`tenant`, or `a.b` for nested values); the
-                // chunk's own keys -- `source`, `chunk_index`, `total_chunks`
-                // -- take precedence. Metadata that is not an object is kept
+                // chunk's own keys -- `source`, `origin`, `chunk_index`,
+                // `total_chunks` -- take precedence. Metadata that is not an object is kept
                 // under `parent`.
                 let mut chunk_metadata = match &metadata {
                     Some(serde_json::Value::Object(fields)) => fields.clone(),
@@ -941,6 +944,7 @@ impl KnowledgeBase {
                     None => serde_json::Map::new(),
                 };
                 chunk_metadata.insert("source".into(), source_id.into());
+                chunk_metadata.insert("origin".into(), origin.into());
                 chunk_metadata.insert("chunk_index".into(), i.into());
                 chunk_metadata.insert("total_chunks".into(), total_chunks.into());
                 let chunk_metadata = serde_json::Value::Object(chunk_metadata);
@@ -955,7 +959,7 @@ impl KnowledgeBase {
         // The source's earlier chunks (a re-ingest of the same document)
         // are replaced, not kept beside the new ones.
         let inserted = docs.len();
-        self.store.replace_source(source_id, docs).await?;
+        self.store.replace_source(source_id, origin, docs).await?;
         result.chunks_created += inserted;
 
         Ok(())
@@ -1312,6 +1316,14 @@ impl KnowledgeBaseBuilder {
 // =============================================================================
 // Tests
 // =============================================================================
+
+/// The `origin` of chunks ingested from a file (`DataSource::File` /
+/// `Directory`): with the source, what a re-ingest replaces.
+const ORIGIN_FILE: &str = "file";
+/// The `origin` of chunks ingested as text (`DataSource::Text`, the
+/// server's `/ingest` documents). Kept apart from files: a document id that
+/// happens to name an ingested file never replaces (or deletes) its chunks.
+const ORIGIN_DOCUMENT: &str = "document";
 
 /// The source a file's chunks are stored under: its canonical path, so one
 /// file is one source however it was named (`./docs/a.md`, `docs/a.md`,

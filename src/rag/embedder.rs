@@ -42,9 +42,14 @@ impl TextEmbedder for EmbeddingGenerator {
     }
 }
 
-/// How many inference contexts a [`GgufEmbedder`] keeps between jobs: the
-/// server's concurrent embedding jobs (two), so steady traffic reuses them.
-const MAX_POOLED_CONTEXTS: usize = 2;
+/// How many embedding jobs a server runs at once (each a model forward
+/// pass per text on a blocking thread): more wait, so a burst of RAG
+/// requests cannot take every core from chat inference.
+pub const MAX_EMBEDDING_JOBS: usize = 2;
+
+/// How many inference contexts a [`GgufEmbedder`] keeps between jobs: one
+/// per concurrent job, so steady traffic reuses them all.
+const MAX_POOLED_CONTEXTS: usize = MAX_EMBEDDING_JOBS;
 
 /// An embedding model loaded from a GGUF file (pooled, L2-normalized final
 /// hidden states, through [`Engine::embed`]).

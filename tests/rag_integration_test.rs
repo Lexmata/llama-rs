@@ -1720,6 +1720,16 @@ async fn filters_see_ingested_metadata_literally() {
         "text operators never match an array's JSON text"
     );
     assert_eq!(
+        hits(MetadataFilter::contains("tags", "b")).await,
+        1,
+        "stringContains finds a list member containing the text"
+    );
+    assert_eq!(
+        hits(MetadataFilter::parse("year=2020.0").unwrap()).await,
+        1,
+        "a number written another way still matches numerically"
+    );
+    assert_eq!(
         hits(MetadataFilter::not(MetadataFilter::contains(
             "tenant", "zz"
         )))
@@ -1929,7 +1939,7 @@ async fn concurrent_reingests_leave_one_version() {
                 make_doc(
                     &format!("v{tag} chunk {i}"),
                     tag * 10 + i,
-                    Some(json!({"source": "doc"})),
+                    Some(json!({"source": "doc", "origin": "document"})),
                 )
             })
             .collect()
@@ -1939,7 +1949,7 @@ async fn concurrent_reingests_leave_one_version() {
         let store = store.clone();
         let docs = version(tag);
         jobs.push(tokio::spawn(async move {
-            store.replace_source("doc", docs).await
+            store.replace_source("doc", "document", docs).await
         }));
     }
     for job in jobs {
@@ -1993,6 +2003,84 @@ async fn a_file_is_one_source_whatever_its_path() {
             .expect("ingest");
     }
     assert_eq!(kb.stats().await.unwrap().document_count, 1);
+    // A client document named like the file is another origin: emptying
+    // it never deletes the file's chunks.
+    let stored = std::fs::canonicalize(&file).unwrap();
+    kb.ingest(llama_rs::rag::DataSource::Text {
+        content: " ".into(),
+        source_id: stored.to_string_lossy().into_owned(),
+        metadata: None,
+    })
+    .await
+    .expect("ingest");
+    assert_eq!(kb.stats().await.unwrap().document_count, 1);
     std::fs::remove_dir_all(&dir).unwrap();
+    drop_table_direct(table).await;
+}
+
+/// Concurrent replacements still leave one version when the database's
+/// default isolation is REPEATABLE READ (the replacement states READ
+/// COMMITTED itself).
+#[tokio::test]
+async fn concurrent_reingests_under_repeatable_read_leave_one_version() {
+    let table = "test_concurrent_reingest_rr";
+    drop_table_direct(table).await;
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let db: String = admin
+        .query_one("SELECT current_database()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    admin
+        .execute(
+            &format!(
+                "ALTER DATABASE \"{db}\" SET default_transaction_isolation = 'repeatable read'"
+            ),
+            &[],
+        )
+        .await
+        .unwrap();
+    let outcome = async {
+        let store = RagStore::connect(test_config(table)).await?;
+        store.create_table().await?;
+        let mut jobs = Vec::new();
+        for tag in 0..8u32 {
+            let store = store.clone();
+            let docs: Vec<NewDocument> = (0..5u32)
+                .map(|i| {
+                    make_doc(
+                        &format!("v{tag} chunk {i}"),
+                        tag * 10 + i,
+                        Some(json!({"source": "doc", "origin": "document"})),
+                    )
+                })
+                .collect();
+            jobs.push(tokio::spawn(async move {
+                store.replace_source("doc", "document", docs).await
+            }));
+        }
+        for job in jobs {
+            job.await.expect("join")?;
+        }
+        store.count().await
+    }
+    .await;
+    admin
+        .execute(
+            &format!("ALTER DATABASE \"{db}\" RESET default_transaction_isolation"),
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome.expect("replacements"),
+        5,
+        "one version, not several"
+    );
     drop_table_direct(table).await;
 }
