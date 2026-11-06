@@ -448,7 +448,8 @@ impl RagConfig {
     /// Check the settings a store needs, apart from the connection string:
     /// a non-zero embedding dimension, `max_results` within
     /// `1..=`[`MAX_RETRIEVAL_RESULTS`](super::MAX_RETRIEVAL_RESULTS),
-    /// `min_similarity` within `[-1, 1]`, and at least one IVFFlat list (`WITH (lists = 0)` is refused by
+    /// `min_similarity` within `[-1, 1]`, a `hybrid_oversampling` of at
+    /// least 1, and at least one IVFFlat list (`WITH (lists = 0)` is refused by
     /// Postgres, so every build would fail). Run at load, so a bad file
     /// stops a server at startup rather than failing its first request.
     pub fn validate_settings(&self) -> Result<(), super::RagError> {
@@ -462,6 +463,11 @@ impl RagConfig {
                 "search.max_results must be between 1 and {}",
                 super::knowledge_base::MAX_RETRIEVAL_RESULTS
             )));
+        }
+        if self.search.hybrid_oversampling == 0 {
+            return Err(super::RagError::ConfigError(
+                "search.hybrid_oversampling must be at least 1".into(),
+            ));
         }
         if !(-1.0..=1.0).contains(&self.search.min_similarity) {
             return Err(super::RagError::ConfigError(

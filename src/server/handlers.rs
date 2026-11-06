@@ -2443,7 +2443,7 @@ impl RagState {
         kb_id: &str,
         query: &str,
         vs_config: Option<&VectorSearchConfiguration>,
-    ) -> Result<crate::rag::RetrievalConfig, Response> {
+    ) -> Result<crate::rag::CheckedRetrieval, Response> {
         let entry = self
             .entries
             .get(kb_id)
@@ -2453,10 +2453,8 @@ impl RagState {
         if let Some(vs_config) = vs_config {
             apply_vector_search(&mut retrieval_config, vs_config)?;
         }
-        if let Err(e) = crate::rag::validate_retrieval(storage, query, &retrieval_config) {
-            return Err(rag_error_response(e, "retrieval failed", "retrieval_error"));
-        }
-        Ok(retrieval_config)
+        crate::rag::validate_retrieval(storage, query, retrieval_config)
+            .map_err(|e| rag_error_response(e, "retrieval failed", "retrieval_error"))
     }
 
     /// The 404 for an undeclared knowledge base.
@@ -2677,7 +2675,7 @@ pub async fn retrieve(
         .retrieval_configuration
         .as_ref()
         .and_then(|config| config.vector_search_configuration.as_ref());
-    let retrieval_config =
+    let checked =
         match rag_state.retrieval_request(&request.knowledge_base_id, &request.query, vs_config) {
             Ok(config) => config,
             Err(refusal) => return refusal,
@@ -2688,7 +2686,7 @@ pub async fn retrieve(
         Err(response) => return response,
     };
 
-    match kb.retrieve(&request.query, Some(retrieval_config)).await {
+    match kb.retrieve_checked(&request.query, checked).await {
         Ok(response) => {
             let results: Vec<RetrievalResult> = response
                 .chunks
@@ -2754,11 +2752,10 @@ pub async fn retrieve_and_generate(
         .retrieval_configuration
         .as_ref()
         .and_then(|config| config.vector_search_configuration.as_ref());
-    let mut retrieval_config =
-        match rag_state.retrieval_request(kb_id, &request.input.text, vs_config) {
-            Ok(config) => config,
-            Err(refusal) => return refusal,
-        };
+    let mut checked = match rag_state.retrieval_request(kb_id, &request.input.text, vs_config) {
+        Ok(config) => config,
+        Err(refusal) => return refusal,
+    };
 
     let kb = match rag_state.open(kb_id).await {
         Ok((config, store)) => rag_state.knowledge_base(config, store),
@@ -2775,14 +2772,14 @@ pub async fn retrieve_and_generate(
             .text_prompt_template
             .replace("$query$", "{query}")
             .replace("$search_results$", "{context}");
-        retrieval_config.prompt_template = Some(converted);
+        checked = checked.with_prompt_template(converted);
     }
 
     // Retrieval (embedding the query, searching) runs under the embedding
     // limit, not an inference slot: chat requests are not held up while it
     // waits for an embedding permit.
     let rag_response = match kb
-        .retrieve_and_generate(&request.input.text, Some(retrieval_config))
+        .retrieve_and_generate_checked(&request.input.text, checked)
         .await
     {
         Ok(resp) => resp,
@@ -3293,7 +3290,7 @@ pub(in crate::server) mod tests {
             r#"{"stringContains": {"key": "a", "value": 3}}"#,
             r#"{"in": {"key": "a", "value": "x"}}"#,
             r#"{"greaterThan": {"key": "year", "value": "abc"}}"#,
-            r#"{"equals": {"key": "x-tenant", "value": "a"}}"#,
+            r#"{"equals": {"key": "bad\u0000key", "value": "a"}}"#,
         ] {
             let parsed = filter(bad).expect("parses");
             assert!(convert_filter(&parsed).is_err(), "{bad} must be refused");

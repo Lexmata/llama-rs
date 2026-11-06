@@ -3476,38 +3476,75 @@ impl Engine {
 
     /// Extract embeddings from text using the model.
     pub fn embed(&self, text: &str) -> Result<Vec<f32>, EngineError> {
-        let mut ctx = self.create_inference_context();
-        let extractor = EmbeddingExtractor::new(self.embedding_config(), &self.config);
-        let embedding =
-            extractor.embed_text(self.model.as_ref(), &self.tokenizer, &mut ctx, text)?;
-        Ok(embedding)
+        self.embed_with(&self.embedding_config()?, text)
     }
 
     /// [`Self::embed`] for several texts, in order, through one inference
     /// context (reset between texts) -- not a fresh context, and KV cache,
     /// per text.
     pub fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EngineError> {
+        self.embed_batch_with(&self.embedding_config()?, texts)
+    }
+
+    /// [`Self::embed`] with an explicit configuration (see
+    /// [`Self::embedding_config`]).
+    pub fn embed_with(
+        &self,
+        config: &EmbeddingConfig,
+        text: &str,
+    ) -> Result<Vec<f32>, EngineError> {
         let mut ctx = self.create_inference_context();
-        let extractor = EmbeddingExtractor::new(self.embedding_config(), &self.config);
+        let extractor = EmbeddingExtractor::new(config.clone(), &self.config);
+        Ok(extractor.embed_text(self.model.as_ref(), &self.tokenizer, &mut ctx, text)?)
+    }
+
+    /// [`Self::embed_batch`] with an explicit configuration.
+    pub fn embed_batch_with(
+        &self,
+        config: &EmbeddingConfig,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
+        let mut ctx = self.create_inference_context();
+        let extractor = EmbeddingExtractor::new(config.clone(), &self.config);
         Ok(extractor.embed_batch(self.model.as_ref(), &self.tokenizer, &mut ctx, texts)?)
     }
 
-    /// How this model's embeddings are pooled: the GGUF's own
-    /// `<arch>.pooling_type` when it states one (1 mean, 2 first/CLS token,
-    /// 3 last token -- what an embedding model was trained to produce),
-    /// else mean pooling.
-    fn embedding_config(&self) -> EmbeddingConfig {
+    /// How this model's embeddings are pooled, from the GGUF's own
+    /// `<arch>.pooling_type` (any integer type): 1 mean, 2 the first (CLS)
+    /// token, 3 the last token -- what an embedding model was trained to
+    /// produce; absent (a generative model), mean pooling. 0 (per-token
+    /// outputs) and 4 (a reranker's score) are not sentence embeddings, and
+    /// are refused rather than pooled into meaningless vectors.
+    pub fn embedding_config(&self) -> Result<EmbeddingConfig, EngineError> {
         let mut config = EmbeddingConfig::default();
         let stated = self.gguf.as_ref().and_then(|gguf| {
             let arch = gguf.data.get_string("general.architecture")?;
-            gguf.data.get_u32(&format!("{arch}.pooling_type"))
+            gguf.data.get_integer(&format!("{arch}.pooling_type"))
         });
         config.pooling = match stated {
+            None | Some(1) => PoolingStrategy::Mean,
             Some(2) => PoolingStrategy::First,
             Some(3) => PoolingStrategy::Last,
-            _ => PoolingStrategy::Mean,
+            Some(0) => {
+                return Err(EngineError::Other(
+                    "the model's pooling_type is 0 (per-token outputs): not a sentence \
+                     embedding model"
+                        .into(),
+                ));
+            }
+            Some(4) => {
+                return Err(EngineError::Other(
+                    "the model's pooling_type is 4 (rank): a reranker, not an embedding model"
+                        .into(),
+                ));
+            }
+            Some(other) => {
+                return Err(EngineError::Other(format!(
+                    "the model's pooling_type {other} is not one this engine knows"
+                )));
+            }
         };
-        config
+        Ok(config)
     }
 }
 

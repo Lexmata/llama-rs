@@ -1581,7 +1581,7 @@ async fn filters_see_ingested_metadata_literally() {
         ),
         (
             "alpha report three",
-            json!({"tenant": "100%", "year": 2024}),
+            json!({"tenant": "100%", "year": 2024.0, "doc-type": "memo"}),
         ),
     ] {
         let result = kb
@@ -1653,6 +1653,38 @@ async fn filters_see_ingested_metadata_literally() {
         .await,
         Err(llama_rs::rag::RagError::Unsupported(_))
     ));
+    let hits = |filter| async {
+        count(
+            kb.retrieve("alpha report", Some(with(filter)))
+                .await
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        hits(MetadataFilter::eq("year", 2024)).await,
+        1,
+        "2024 equals a stored 2024.0"
+    );
+    assert_eq!(
+        hits(MetadataFilter::eq("doc-type", "memo")).await,
+        1,
+        "a hyphenated key is filterable"
+    );
+    assert_eq!(
+        hits(MetadataFilter::ne("doc-type", "memo")).await,
+        2,
+        "rows without the key are not equal too"
+    );
+    assert_eq!(
+        hits(MetadataFilter::not_in("doc-type", vec![json!("memo")])).await,
+        2,
+        "notIn agrees with notEquals"
+    );
+    assert_eq!(
+        hits(MetadataFilter::eq("year", "unknown")).await,
+        1,
+        "a string matches a string"
+    );
     assert!(matches!(
         kb.retrieve("   ", None).await,
         Err(llama_rs::rag::RagError::Unsupported(_))

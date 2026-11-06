@@ -47,6 +47,8 @@ impl TextEmbedder for EmbeddingGenerator {
 pub struct GgufEmbedder {
     engine: Engine,
     dimension: usize,
+    /// The model's pooling (from its GGUF), decided once at load.
+    config: crate::model::EmbeddingConfig,
 }
 
 impl std::fmt::Debug for GgufEmbedder {
@@ -73,20 +75,27 @@ impl GgufEmbedder {
             RagError::EmbeddingError(format!("loading embedding model {}: {e}", path.display()))
         })?;
         let dimension = engine.model_config().hidden_size;
-        Ok(Self { engine, dimension })
+        let config = engine.embedding_config().map_err(|e| {
+            RagError::EmbeddingError(format!("embedding model {}: {e}", path.display()))
+        })?;
+        Ok(Self {
+            engine,
+            dimension,
+            config,
+        })
     }
 }
 
 impl TextEmbedder for GgufEmbedder {
     fn embed(&self, text: &str) -> RagResult<Vec<f32>> {
         self.engine
-            .embed(text)
+            .embed_with(&self.config, text)
             .map_err(|e| RagError::EmbeddingError(e.to_string()))
     }
 
     fn embed_batch(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
         self.engine
-            .embed_batch(texts)
+            .embed_batch_with(&self.config, texts)
             .map_err(|e| RagError::EmbeddingError(e.to_string()))
     }
 

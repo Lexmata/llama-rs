@@ -23,28 +23,36 @@ pub struct BertModel {
     /// The embedding tables as f32, for those stored quantized (F16, Q8_0,
     /// ...): dequantized once, on the first encode, and kept -- never per
     /// call. An f32 table is read in place and leaves its cell empty.
-    token_f32: std::sync::OnceLock<Vec<f32>>,
-    position_f32: std::sync::OnceLock<Vec<f32>>,
-    token_type_f32: std::sync::OnceLock<Vec<f32>>,
+    token_f32: std::sync::OnceLock<Result<Vec<f32>, String>>,
+    position_f32: std::sync::OnceLock<Result<Vec<f32>, String>>,
+    token_type_f32: std::sync::OnceLock<Result<Vec<f32>, String>>,
 }
 
 /// `table` as f32 values: in place when it is f32, else dequantized into
-/// `cell` once (a race dequantizes twice and keeps one; both are equal).
+/// `cell` exactly once -- concurrent first callers wait for that one
+/// dequantization (`OnceLock::get_or_init`) instead of each building its
+/// own full-size copy. A failure is kept too, and reported to every caller.
 fn f32_table<'a>(
     table: &'a Tensor,
-    cell: &'a std::sync::OnceLock<Vec<f32>>,
+    cell: &'a std::sync::OnceLock<Result<Vec<f32>, String>>,
     backend: &dyn Backend,
 ) -> ModelResult<&'a [f32]> {
     if table.dtype() == DType::F32 {
         return Ok(table.as_f32()?);
     }
-    if let Some(values) = cell.get() {
-        return Ok(values);
-    }
-    let mut dequant = Tensor::zeros(vec![table.numel()], DType::F32);
-    backend.dequantize(table, &mut dequant)?;
-    let _ = cell.set(dequant.as_f32()?.to_vec());
-    Ok(cell.get().map(Vec::as_slice).unwrap_or_default())
+    let values = cell.get_or_init(|| {
+        let mut dequant = Tensor::zeros(vec![table.numel()], DType::F32);
+        backend
+            .dequantize(table, &mut dequant)
+            .map_err(|e| e.to_string())?;
+        dequant
+            .as_f32()
+            .map(<[f32]>::to_vec)
+            .map_err(|e| e.to_string())
+    });
+    values
+        .as_deref()
+        .map_err(|e| ModelError::ConfigError(format!("dequantizing an embedding table: {e}")))
 }
 
 /// A single BERT encoder layer

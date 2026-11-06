@@ -85,6 +85,22 @@ impl GgufData {
         }
     }
 
+    /// An integer value of any width or signedness (writers differ on
+    /// the type they store an enum-like key as).
+    pub fn get_integer(&self, key: &str) -> Option<i64> {
+        match self.metadata.get(key)? {
+            MetadataValue::Uint8(v) => Some(i64::from(*v)),
+            MetadataValue::Int8(v) => Some(i64::from(*v)),
+            MetadataValue::Uint16(v) => Some(i64::from(*v)),
+            MetadataValue::Int16(v) => Some(i64::from(*v)),
+            MetadataValue::Uint32(v) => Some(i64::from(*v)),
+            MetadataValue::Int32(v) => Some(i64::from(*v)),
+            MetadataValue::Uint64(v) => i64::try_from(*v).ok(),
+            MetadataValue::Int64(v) => Some(*v),
+            _ => None,
+        }
+    }
+
     pub fn get_u32(&self, key: &str) -> Option<u32> {
         match self.metadata.get(key)? {
             MetadataValue::Uint32(v) => Some(*v),

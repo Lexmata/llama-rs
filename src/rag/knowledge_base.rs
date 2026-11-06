@@ -621,11 +621,25 @@ impl KnowledgeBase {
         config: Option<RetrievalConfig>,
     ) -> RagResult<RetrievalResponse> {
         let config = config.unwrap_or_else(|| self.config.retrieval.clone());
-        // Everything about the request itself first, then whether the table
-        // can serve a hybrid search (one created as semantic has no keyword
-        // column): an unservable request is refused before the query is
+        let checked = validate_retrieval(&self.config.storage, query, config)?;
+        self.retrieve_checked(query, checked).await
+    }
+
+    /// [`Self::retrieve`] for a request already checked by
+    /// [`validate_retrieval`] (a server checks before opening the store):
+    /// the checks are not run again.
+    pub async fn retrieve_checked(
+        &self,
+        query: &str,
+        checked: CheckedRetrieval,
+    ) -> RagResult<RetrievalResponse> {
+        let CheckedRetrieval {
+            config,
+            search_type,
+        } = checked;
+        // Whether the table can serve a hybrid search (one created as
+        // semantic has no keyword column): refused before the query is
         // embedded.
-        let search_type = validate_retrieval(&self.config.storage, query, &config)?;
         if search_type == SearchType::Hybrid && !self.store.supports_keyword_search().await? {
             return Err(RagError::Unsupported(
                 super::store::NO_KEYWORD_COLUMN.into(),
@@ -681,9 +695,21 @@ impl KnowledgeBase {
         config: Option<RetrievalConfig>,
     ) -> RagResult<RetrieveAndGenerateResponse> {
         let config = config.unwrap_or_else(|| self.config.retrieval.clone());
+        let checked = validate_retrieval(&self.config.storage, query, config)?;
+        self.retrieve_and_generate_checked(query, checked).await
+    }
+
+    /// [`Self::retrieve_and_generate`] for a request already checked by
+    /// [`validate_retrieval`].
+    pub async fn retrieve_and_generate_checked(
+        &self,
+        query: &str,
+        checked: CheckedRetrieval,
+    ) -> RagResult<RetrieveAndGenerateResponse> {
+        let config = checked.config.clone();
 
         // Retrieve relevant chunks
-        let retrieval = self.retrieve(query, Some(config.clone())).await?;
+        let retrieval = self.retrieve_checked(query, checked).await?;
 
         // Build context from retrieved chunks
         let context = self.build_context(&retrieval.chunks);
@@ -1284,15 +1310,42 @@ impl KnowledgeBaseBuilder {
 /// a large ingest never holds a permit for minutes while queries wait.
 const EMBED_JOB_TEXTS: usize = 16;
 
+/// A retrieval request [`validate_retrieval`] accepted: its settings and
+/// the search type to run. Only that function makes one, so the checks run
+/// once per request however many layers it passes through.
+#[derive(Debug, Clone)]
+pub struct CheckedRetrieval {
+    config: RetrievalConfig,
+    search_type: SearchType,
+}
+
+impl CheckedRetrieval {
+    /// The checked settings.
+    pub fn config(&self) -> &RetrievalConfig {
+        &self.config
+    }
+
+    /// The search type to run.
+    pub fn search_type(&self) -> SearchType {
+        self.search_type
+    }
+
+    /// With a prompt template for generation (which no check concerns).
+    pub fn with_prompt_template(mut self, template: String) -> Self {
+        self.config.prompt_template = Some(template);
+        self
+    }
+}
+
 /// Check a retrieval request against the knowledge base's `storage`
 /// before any work (no database, no embedding): a non-empty query,
 /// `max_results` within `1..=`[`MAX_RETRIEVAL_RESULTS`], and a search type
-/// the store is configured for. Returns the search type to run.
+/// the store is configured for.
 pub fn validate_retrieval(
     storage: &RagConfig,
     query: &str,
-    config: &RetrievalConfig,
-) -> RagResult<SearchType> {
+    config: RetrievalConfig,
+) -> RagResult<CheckedRetrieval> {
     if query.trim().is_empty() {
         return Err(RagError::Unsupported("the query is empty".into()));
     }
@@ -1308,7 +1361,10 @@ pub fn validate_retrieval(
             "this knowledge base is not configured for hybrid search".into(),
         ));
     }
-    Ok(search_type)
+    Ok(CheckedRetrieval {
+        config,
+        search_type,
+    })
 }
 
 /// The most results one retrieval may ask for: each is a row read, scored
@@ -1336,21 +1392,23 @@ mod tests {
         let semantic = RagConfig::default();
         let ok = RetrievalConfig::for_store(&semantic);
         assert_eq!(
-            validate_retrieval(&semantic, "q", &ok).unwrap(),
+            validate_retrieval(&semantic, "q", ok.clone())
+                .unwrap()
+                .search_type(),
             SearchType::Semantic
         );
-        assert!(validate_retrieval(&semantic, "  ", &ok).is_err());
+        assert!(validate_retrieval(&semantic, "  ", ok.clone()).is_err());
         let too_many = RetrievalConfig {
             max_results: MAX_RETRIEVAL_RESULTS + 1,
             ..ok.clone()
         };
-        assert!(validate_retrieval(&semantic, "q", &too_many).is_err());
+        assert!(validate_retrieval(&semantic, "q", too_many).is_err());
         let hybrid = RetrievalConfig {
             search_type: Some(SearchType::Hybrid),
             ..ok
         };
         assert!(matches!(
-            validate_retrieval(&semantic, "q", &hybrid),
+            validate_retrieval(&semantic, "q", hybrid),
             Err(RagError::Unsupported(_))
         ));
     }
