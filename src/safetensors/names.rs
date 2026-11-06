@@ -17,8 +17,9 @@ fn is_batched_expert_internal(internal_name: &str) -> bool {
 ///
 /// Scoped deliberately narrow: the MLA family (DeepSeek V2/V3, Kimi K2) plus
 /// the specific non-MLA Qwen-MoE variants verified to share this exact HF
-/// naming (Qwen2-MoE, Qwen3-MoE). Do NOT widen this to `architecture.is_moe()`
-/// generally — that set also includes Mixtral, Dbrx, GLM4Moe, and others
+/// naming (Qwen2-MoE, Qwen3-MoE, and Qwen3Next, whose hub checkpoints use
+/// the same per-expert / `shared_expert` / `shared_expert_gate` names). Do NOT
+/// widen this to `architecture.is_moe()` generally — that set also includes Mixtral, Dbrx, GLM4Moe, and others
 /// with their own (different) HF naming conventions that were never
 /// correctly served by `map_deepseek_expert` and would silently mismatch if
 /// routed through it.
@@ -26,7 +27,7 @@ fn uses_deepseek_style_expert_naming(architecture: Architecture) -> bool {
     architecture.uses_mla()
         || matches!(
             architecture,
-            Architecture::Qwen2Moe | Architecture::Qwen3Moe
+            Architecture::Qwen2Moe | Architecture::Qwen3Moe | Architecture::Qwen3Next
         )
 }
 
@@ -62,6 +63,14 @@ pub fn hf_to_internal(hf_name: &str, architecture: Architecture) -> Option<Strin
         Architecture::Qwen4Exp => return crate::safetensors::qwen4exp::map_hf_to_internal(hf_name),
         Architecture::Qwen35 if is_qwen35_skipped(hf_name) => return None,
         _ => {}
+    }
+
+    // Qwen3Next's DeltaNet block and transformers-5 fused experts; the hub's
+    // per-expert names fall through to the DeepSeek arm below.
+    if architecture == Architecture::Qwen3Next
+        && let Some(internal) = crate::safetensors::qwen3next::map_hf_to_internal(hf_name)
+    {
+        return Some(internal);
     }
 
     // MLA family (DeepSeek V2/V3 + Kimi K2) plus the specific non-MLA
@@ -158,6 +167,19 @@ impl TensorNameMapper {
                     // against the same HF name, so `to_hf` resolves either
                     // half back to the fused source the loader slices.
                     if let Some(extra) = crate::safetensors::qwen4exp::companion(&internal) {
+                        internal_to_hf.insert(extra, hf_name.clone());
+                    }
+                    internal_to_hf.insert(internal, hf_name.clone());
+                }
+                Architecture::Qwen3Next
+                    if crate::safetensors::qwen3next::map_hf_to_internal(hf_name).is_some() =>
+                {
+                    // The DeltaNet block and the transformers-5 fused experts
+                    // are single HF tensors (never the ambiguous per-expert
+                    // collapse below), and each fused source registers its
+                    // split companion against the same HF name, so `to_hf`
+                    // resolves either half.
+                    if let Some(extra) = crate::safetensors::qwen3next::companion(&internal) {
                         internal_to_hf.insert(extra, hf_name.clone());
                     }
                     internal_to_hf.insert(internal, hf_name.clone());
@@ -759,14 +781,11 @@ mod tests {
         );
     }
 
-    /// The `linear_attn.*` arm belongs to Qwen3.5 alone.
+    /// The generic `linear_attn.*` arm belongs to Qwen3.5 alone (Qwen3Next
+    /// maps its own DeltaNet names through `qwen3next::map_hf_to_internal`).
     #[test]
     fn linear_attn_names_are_qwen35_only() {
-        for arch in [
-            Architecture::Llama,
-            Architecture::Qwen2,
-            Architecture::Qwen3Next,
-        ] {
+        for arch in [Architecture::Llama, Architecture::Qwen2] {
             for hf in [
                 "model.layers.0.linear_attn.in_proj_qkv.weight",
                 "model.layers.0.linear_attn.A_log",

@@ -1,12 +1,10 @@
 //! The `[cluster]` configuration section for the gateway/worker roles.
 //!
-//! M1 needs only a role, a mode, a shared secret, a static seed list and the
-//! worker port. Discovery, the interconnect prefix, the routing policy and the
-//! pipeline layer ranges land in M2/M3/M4; the raw section is deserialized
+//! A role, a mode, the shared secret, a static seed list, the worker port and
+//! `[cluster.discovery]` (M2). The interconnect prefix, the routing policy and
+//! the pipeline layer ranges land in M3/M4; the raw section is deserialized
 //! without `deny_unknown_fields`, so a config written for a later milestone
 //! still parses here instead of being rejected by an older binary.
-
-use std::fmt;
 
 use serde::Deserialize;
 
@@ -31,22 +29,9 @@ pub enum Mode {
     Pipeline,
 }
 
-/// The env var a binary consults to allow a literal secret for local
-/// development. The spec refuses a literal by default so a checkpoint's
-/// published `cluster` value cannot be an offline guessing oracle.
-///
-/// The binary's `--role` wiring reads it; `ClusterSection` itself arrives
-/// already resolved, so the parsing edge owns the policy and tests can vary it.
-pub const ALLOW_LITERAL_SECRET_ENV: &str = "LLAMA_CLUSTER_ALLOW_LITERAL_SECRET";
-
-/// The spec's floor for a shared secret: 32 random bytes. A literal secret is
-/// refused outright outside the dev flag; `from_bytes` (an in-process caller)
-/// bypasses the floor.
-pub const MIN_SECRET_BYTES: usize = 32;
-
-/// The one message every `env:` / `file:` resolution failure reports, so the
-/// error text cannot be used to probe whether a secret source exists.
-const SECRET_RESOLUTION_FAILED: &str = "secret could not be resolved from the configured source";
+#[cfg(test)]
+use crate::distributed::secret::SECRET_RESOLUTION_FAILED;
+pub use crate::distributed::secret::{ALLOW_LITERAL_SECRET_ENV, MIN_SECRET_BYTES, Secret};
 
 /// A `[cluster]` configuration failure.
 #[derive(Debug, thiserror::Error)]
@@ -63,94 +48,14 @@ pub enum ConfigError {
     #[error("pipeline mode is M4; M1 routes replica peers only")]
     PipelineUnsupported,
 
-    #[error("a gateway needs at least one [[cluster.seed]] address")]
-    NoSeeds,
-}
-
-/// A shared cluster secret, resolved from `env:VAR` or `file:path`.
-///
-/// The bytes are never formatted by `Debug`, so a `tracing` call that logs a
-/// config value cannot leak the secret.
-#[derive(Clone)]
-pub struct Secret {
-    bytes: Vec<u8>,
+    #[error("invalid [cluster.discovery]: {0}")]
+    Discovery(String),
 }
 
 impl Secret {
-    /// A secret from bytes the caller already holds (an embedder, a test).
-    /// Skips the spec parsing and the length floor.
-    pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Self {
-        Self {
-            bytes: bytes.into(),
-        }
-    }
-
-    /// Resolve a secret spec: `env:VAR`, `file:path`, or a literal that is
-    /// accepted only when `allow_literal` is set.
-    ///
-    /// `env:` and `file:` are held to [`MIN_SECRET_BYTES`]; a trailing newline
-    /// is stripped so a secret written with `echo` matches one read from the
-    /// environment. Every failure (an unset variable, an unreadable file, a
-    /// value below the floor) reports the same message, so a caller cannot
-    /// use the error text to distinguish "the secret exists but is wrong"
-    /// from "the source is absent".
+    /// [`Secret::parse_spec`] with a `[cluster]` error.
     pub fn parse(spec: &str, allow_literal: bool) -> Result<Self, ConfigError> {
-        if let Some(var) = spec.strip_prefix("env:") {
-            if var.is_empty() {
-                return Err(ConfigError::Secret(SECRET_RESOLUTION_FAILED.to_string()));
-            }
-            let value = std::env::var(var)
-                .map_err(|_| ConfigError::Secret(SECRET_RESOLUTION_FAILED.to_string()))?;
-            return Self::from_entropy(value.into_bytes());
-        }
-        if let Some(path) = spec.strip_prefix("file:") {
-            if path.is_empty() {
-                return Err(ConfigError::Secret(SECRET_RESOLUTION_FAILED.to_string()));
-            }
-            let bytes = std::fs::read(path)
-                .map_err(|_| ConfigError::Secret(SECRET_RESOLUTION_FAILED.to_string()))?;
-            return Self::from_entropy(bytes);
-        }
-        if spec.is_empty() {
-            return Err(ConfigError::Secret(SECRET_RESOLUTION_FAILED.to_string()));
-        }
-        if allow_literal {
-            return Ok(Self {
-                bytes: spec.as_bytes().to_vec(),
-            });
-        }
-        Err(ConfigError::Secret(
-            "a literal secret is refused outside the dev flag; use env:VAR or file:/path"
-                .to_string(),
-        ))
-    }
-
-    /// The resolved bytes, for the challenge-response M2 will sign.
-    ///
-    /// Crate-private until M2's signing is the first out-of-module reader;
-    /// only this module's tests read it in M1, so the allow is explicit
-    /// rather than a silent unused method.
-    #[allow(dead_code)]
-    pub(crate) fn expose(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    fn from_entropy(mut bytes: Vec<u8>) -> Result<Self, ConfigError> {
-        while matches!(bytes.last(), Some(b'\n' | b'\r')) {
-            bytes.pop();
-        }
-        if bytes.len() < MIN_SECRET_BYTES {
-            return Err(ConfigError::Secret(SECRET_RESOLUTION_FAILED.to_string()));
-        }
-        Ok(Self { bytes })
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Secret")
-            .field("bytes", &format!("<{} bytes redacted>", self.bytes.len()))
-            .finish()
+        Self::parse_spec(spec, allow_literal).map_err(ConfigError::Secret)
     }
 }
 
@@ -163,10 +68,119 @@ pub struct ClusterSection {
     pub role: Role,
     pub mode: Mode,
     pub secret: Secret,
-    /// Static peer addresses, used in M1 as the whole peer set and in M2+ as
-    /// the fallback when mDNS yields nothing.
+    /// Static peer addresses a gateway routes to in addition to the workers
+    /// that join it. Seeds pass the same secret challenge as joined workers.
     pub seeds: Vec<String>,
     pub peer_port: u16,
+    /// How the gateway is found and how workers join it.
+    pub discovery: PeerDiscovery,
+    /// Interface the cluster's gRPC services listen on: a worker's Peer
+    /// service and a gateway's Join service. Separate from the HTTP host
+    /// (which defaults to loopback): workers and gateways must reach each
+    /// other across the network, and every call is authenticated. Default
+    /// [`DEFAULT_CLUSTER_BIND`], every IPv4 and IPv6 address.
+    pub bind: String,
+    /// Whether `bind` was set explicitly (in the file or by a flag) rather
+    /// than left at the default: a worker otherwise listens on the host the
+    /// operator gave the server (`--host`, `LLAMA_HOST`, `[server] host`).
+    pub bind_set: bool,
+    /// Refuse a worker whose `Hello` names a bound address other than the one
+    /// the gateway dialed (relay protection). Turn off only when a NAT or a
+    /// container port mapping sits between the gateway and its workers.
+    pub verify_peer_address: bool,
+}
+
+/// Default `[cluster] bind`: every IPv4 and IPv6 address.
+pub const DEFAULT_CLUSTER_BIND: &str = "::";
+
+/// Default port of a gateway's `Gateway.Join` service, and the port a
+/// worker's `--cluster-gateway HOST` assumes when it names none.
+pub const DEFAULT_GATEWAY_JOIN_PORT: u16 = 50061;
+
+/// The discovery name a gateway and its workers use unless configured.
+pub const DEFAULT_DISCOVERY_NAME: &str = "default";
+
+/// `[cluster.discovery]`: gateway advertisement and worker joining.
+///
+/// A gateway always serves `Gateway.Join` on `join_port`, and also
+/// advertises it over mDNS when `mdns` is set. A worker browses mDNS for a
+/// gateway of its `name` when `mdns` is set, and joins `gateway` by IP when
+/// none is found within `mdns_wait_secs` (or at once without mDNS). A worker
+/// with neither just serves, for gateways that list it as a seed.
+///
+/// In a config file it is either a table or a bare boolean, `discovery =
+/// false` being shorthand for "no mDNS" with every other key defaulted.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerDiscovery {
+    #[serde(default = "default_true")]
+    pub mdns: bool,
+    /// Discovery name: workers join only gateways of the same name.
+    #[serde(default = "default_discovery_name")]
+    pub name: String,
+    #[serde(default = "default_join_port")]
+    pub join_port: u16,
+    /// Worker: the gateway's join address (`HOST[:PORT]`), the fallback
+    /// when mDNS finds nothing.
+    #[serde(default)]
+    pub gateway: Option<String>,
+    /// Worker: the host the gateway should dial back, when the address its
+    /// Join arrives from is not the right one (NAT, multi-homing).
+    #[serde(default)]
+    pub advertise_host: Option<String>,
+    /// Worker: seconds to look for a gateway over mDNS before falling back to
+    /// `gateway`.
+    #[serde(default = "default_mdns_wait")]
+    pub mdns_wait_secs: u64,
+    /// Gateway: run the worker Join service (on `join_port`). Unset: run it
+    /// if the port can be bound, else warn and serve seeds only; `true`: a
+    /// bind failure is a startup error; `false`: no Join service (and no
+    /// mDNS record) at all -- a seeds-only gateway opens no extra port.
+    #[serde(default)]
+    pub accept_joins: Option<bool>,
+}
+
+impl Default for PeerDiscovery {
+    fn default() -> Self {
+        Self {
+            mdns: true,
+            name: default_discovery_name(),
+            join_port: DEFAULT_GATEWAY_JOIN_PORT,
+            gateway: None,
+            advertise_host: None,
+            mdns_wait_secs: default_mdns_wait(),
+            accept_joins: None,
+        }
+    }
+}
+
+impl PeerDiscovery {
+    /// Check the name (it is an mDNS TXT value and a log field).
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        crate::distributed::discovery::validate_cluster_name(&self.name)
+            .map_err(|e| ConfigError::Discovery(e.to_string()))?;
+        if let Some(host) = &self.advertise_host {
+            crate::distributed::discovery::validate_advertise_host(host)
+                .map_err(ConfigError::Discovery)?;
+        }
+        Ok(())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_discovery_name() -> String {
+    DEFAULT_DISCOVERY_NAME.to_string()
+}
+
+fn default_join_port() -> u16 {
+    DEFAULT_GATEWAY_JOIN_PORT
+}
+
+fn default_mdns_wait() -> u64 {
+    5
 }
 
 impl ClusterSection {
@@ -176,12 +190,29 @@ impl ClusterSection {
     /// decides it from [`ALLOW_LITERAL_SECRET_ENV`], so the policy is not
     /// buried in a `Deserialize` impl that tests cannot vary.
     pub fn from_toml_str(text: &str, allow_literal_secret: bool) -> Result<Self, ConfigError> {
+        let section = Self::from_toml_str_with_secret(text, allow_literal_secret, None)?;
+        section.discovery.validate()?;
+        Ok(section)
+    }
+
+    /// As [`Self::from_toml_str`] for a caller that layers overrides on top:
+    /// with `secret` given (an explicit `--cluster-secret`), the file's own
+    /// `secret` is neither required nor resolved -- a missing secret file
+    /// must not fail a start the flag already answers -- and
+    /// `[cluster.discovery]` is left for the caller to validate once its
+    /// overrides are applied ([`run_gateway`](super::run_gateway) and
+    /// [`run_worker`](super::run_worker) check it again before using it).
+    pub fn from_toml_str_with_secret(
+        text: &str,
+        allow_literal_secret: bool,
+        secret: Option<Secret>,
+    ) -> Result<Self, ConfigError> {
         #[derive(Deserialize)]
         struct Root {
             cluster: RawSection,
         }
         let root: Root = toml::from_str(text)?;
-        root.cluster.resolve(allow_literal_secret)
+        root.cluster.resolve(allow_literal_secret, secret)
     }
 }
 
@@ -204,11 +235,61 @@ struct RawSection {
     role: Role,
     #[serde(default = "default_mode")]
     mode: Mode,
-    secret: String,
+    #[serde(default)]
+    secret: Option<String>,
     #[serde(default)]
     peer: RawPeer,
     #[serde(default)]
     seed: Vec<RawSeed>,
+    #[serde(default, deserialize_with = "raw_discovery")]
+    discovery: RawDiscovery,
+    #[serde(default = "default_true")]
+    verify_peer_address: bool,
+    #[serde(default)]
+    bind: Option<String>,
+}
+
+/// `discovery = <bool>` or a `[cluster.discovery]` table.
+enum RawDiscovery {
+    Enabled(bool),
+    Table(PeerDiscovery),
+}
+
+/// Read `discovery` as a bool or a table, with the table's own error (an
+/// unknown key, a wrong type) rather than serde's "did not match any variant".
+fn raw_discovery<'de, D>(deserializer: D) -> Result<RawDiscovery, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    match toml::Value::deserialize(deserializer)? {
+        toml::Value::Boolean(b) => Ok(RawDiscovery::Enabled(b)),
+        table @ toml::Value::Table(_) => PeerDiscovery::deserialize(table)
+            .map(RawDiscovery::Table)
+            .map_err(|e| D::Error::custom(format!("[cluster.discovery]: {e}"))),
+        other => Err(D::Error::custom(format!(
+            "discovery must be a boolean or a table, not {}",
+            other.type_str()
+        ))),
+    }
+}
+
+impl Default for RawDiscovery {
+    fn default() -> Self {
+        Self::Table(PeerDiscovery::default())
+    }
+}
+
+impl RawDiscovery {
+    fn resolve(self) -> PeerDiscovery {
+        match self {
+            Self::Enabled(mdns) => PeerDiscovery {
+                mdns,
+                ..PeerDiscovery::default()
+            },
+            Self::Table(table) => table,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -233,15 +314,42 @@ struct RawSeed {
 }
 
 impl RawSection {
-    fn resolve(self, allow_literal_secret: bool) -> Result<ClusterSection, ConfigError> {
+    fn resolve(
+        self,
+        allow_literal_secret: bool,
+        secret: Option<Secret>,
+    ) -> Result<ClusterSection, ConfigError> {
+        let secret = match (secret, self.secret) {
+            (Some(given), _) => given,
+            (None, Some(spec)) => Secret::parse(&spec, allow_literal_secret)?,
+            (None, None) => {
+                return Err(ConfigError::Secret(
+                    "[cluster] has no secret; set secret = \"env:VAR\" or \"file:/path\" (or \
+                     pass --cluster-secret)"
+                        .to_string(),
+                ));
+            }
+        };
         Ok(ClusterSection {
             role: self.role,
             mode: self.mode,
-            secret: Secret::parse(&self.secret, allow_literal_secret)?,
+            secret,
             seeds: self.seed.into_iter().map(|s| s.address).collect(),
             peer_port: self.peer.port,
+            discovery: self.discovery.resolve(),
+            verify_peer_address: self.verify_peer_address,
+            bind_set: self.bind.is_some(),
+            bind: self
+                .bind
+                .unwrap_or_else(|| DEFAULT_CLUSTER_BIND.to_string()),
         })
     }
+}
+
+/// The secret every in-process cluster test shares.
+#[cfg(test)]
+pub(crate) fn test_secret() -> Secret {
+    Secret::from_bytes(b"in-process-test-secret".to_vec())
 }
 
 #[cfg(test)]
@@ -254,7 +362,7 @@ mod tests {
             [cluster]
             role = "gateway"
             mode = "replica"
-            secret = "dev-secret"
+            secret = "dev-secret-0123456789abcdef0123456789"
             [cluster.peer]
             port = 50061
             [[cluster.seed]]
@@ -274,7 +382,7 @@ mod tests {
         let text = r#"
             [cluster]
             role = "worker"
-            secret = "dev-secret"
+            secret = "dev-secret-0123456789abcdef0123456789"
         "#;
         let section = ClusterSection::from_toml_str(text, true).expect("must parse");
         assert_eq!(section.role, Role::Worker);
@@ -289,13 +397,124 @@ mod tests {
         let text = r#"
             [cluster]
             role = "gateway"
-            secret = "dev-secret"
+            secret = "dev-secret-0123456789abcdef0123456789"
             discovery = true
             interconnect_prefix = "10.99.0.0/24"
             [cluster.policy]
             kind = "throughput"
         "#;
         assert!(ClusterSection::from_toml_str(text, true).is_ok());
+    }
+
+    #[test]
+    fn discovery_defaults_to_mdns_on_the_default_join_port() {
+        let text = r#"
+            [cluster]
+            role = "gateway"
+            secret = "dev-secret-0123456789abcdef0123456789"
+        "#;
+        let section = ClusterSection::from_toml_str(text, true).unwrap();
+        assert_eq!(section.discovery, PeerDiscovery::default());
+        assert!(section.discovery.mdns);
+        assert_eq!(section.discovery.join_port, DEFAULT_GATEWAY_JOIN_PORT);
+        assert!(section.verify_peer_address);
+    }
+
+    #[test]
+    fn a_discovery_table_is_parsed() {
+        let text = r#"
+            [cluster]
+            role = "worker"
+            secret = "dev-secret-0123456789abcdef0123456789"
+            verify_peer_address = false
+            [cluster.discovery]
+            mdns = false
+            name = "lab"
+            join_port = 6000
+            gateway = "10.99.0.1"
+            advertise_host = "10.99.0.2"
+            mdns_wait_secs = 2
+        "#;
+        let section = ClusterSection::from_toml_str(text, true).unwrap();
+        assert_eq!(
+            section.discovery,
+            PeerDiscovery {
+                mdns: false,
+                name: "lab".into(),
+                join_port: 6000,
+                gateway: Some("10.99.0.1".into()),
+                advertise_host: Some("10.99.0.2".into()),
+                mdns_wait_secs: 2,
+                accept_joins: None,
+            }
+        );
+        assert!(!section.verify_peer_address);
+    }
+
+    #[test]
+    fn a_bare_discovery_boolean_toggles_mdns() {
+        let text = r#"
+            [cluster]
+            role = "gateway"
+            secret = "dev-secret-0123456789abcdef0123456789"
+            discovery = false
+        "#;
+        let section = ClusterSection::from_toml_str(text, true).unwrap();
+        assert!(!section.discovery.mdns);
+        assert_eq!(section.discovery.name, DEFAULT_DISCOVERY_NAME);
+    }
+
+    #[test]
+    fn a_misspelt_discovery_key_is_refused_by_name() {
+        let text = r#"
+            [cluster]
+            role = "worker"
+            secret = "dev-secret-0123456789abcdef0123456789"
+            [cluster.discovery]
+            mdsn = false
+        "#;
+        let err = ClusterSection::from_toml_str(text, true)
+            .expect_err("an unknown key must not be ignored")
+            .to_string();
+        assert!(err.contains("mdsn"), "{err}");
+    }
+
+    #[test]
+    fn an_invalid_discovery_name_is_refused() {
+        let text = r#"
+            [cluster]
+            role = "gateway"
+            secret = "dev-secret-0123456789abcdef0123456789"
+            [cluster.discovery]
+            name = "no spaces allowed"
+        "#;
+        assert!(matches!(
+            ClusterSection::from_toml_str(text, true),
+            Err(ConfigError::Discovery(_))
+        ));
+    }
+
+    /// The shipped example parses, with the documented defaults.
+    #[test]
+    fn the_example_router_config_parses() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/examples/cluster-router.toml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let secret_line = r#"secret = "file:/etc/llama-rs/cluster.secret""#;
+        assert!(
+            text.contains(secret_line),
+            "the example's secret line moved"
+        );
+        let text = text.replace(
+            secret_line,
+            r#"secret = "dev-secret-0123456789abcdef0123456789""#,
+        );
+        let section = ClusterSection::from_toml_str(&text, true).unwrap();
+        assert_eq!(section.role, Role::Gateway);
+        assert_eq!(section.peer_port, DEFAULT_PEER_PORT);
+        assert_eq!(section.discovery, PeerDiscovery::default());
+        assert!(section.verify_peer_address);
+        assert!(section.seeds.is_empty());
+        assert_eq!(section.bind, DEFAULT_CLUSTER_BIND);
     }
 
     #[test]

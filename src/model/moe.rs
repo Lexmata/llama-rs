@@ -423,66 +423,7 @@ impl MoeRouter {
                 );
             }
 
-            // Optionally normalize logits
-            if self.normalize {
-                let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                for l in &mut logits {
-                    *l -= max_logit;
-                }
-            }
-
-            // Find top-k experts
-            let mut indexed_logits: Vec<(usize, f32)> =
-                logits.iter().cloned().enumerate().collect();
-            indexed_logits
-                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-            let top_k_indices: Vec<usize> = indexed_logits[..self.top_k]
-                .iter()
-                .map(|(i, _)| *i)
-                .collect();
-            let top_k_logits: Vec<f32> = indexed_logits[..self.top_k]
-                .iter()
-                .map(|(_, l)| *l)
-                .collect();
-
-            // Routing weights for the selected experts.
-            let weights: Vec<f32> = if self.renormalize_topk {
-                // HF norm_topk_prob=true (default): softmax over the
-                // selected top-k logits only. This is mathematically
-                // equivalent to computing softmax over all experts and then
-                // renormalizing the selected subset to sum to 1.0 (the
-                // shared normalizer cancels), so it's expressed directly.
-                let max_val = top_k_logits
-                    .iter()
-                    .cloned()
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let exp_sum: f32 = top_k_logits.iter().map(|&l| (l - max_val).exp()).sum();
-                top_k_logits
-                    .iter()
-                    .map(|&l| (l - max_val).exp() / exp_sum)
-                    .collect()
-            } else {
-                // HF norm_topk_prob=false: raw softmax-over-ALL-experts
-                // probabilities for the selected experts — these do NOT
-                // renormalize to sum to 1.0 over the selected subset.
-                //
-                // C3: always recompute the fold directly from `logits`,
-                // rather than special-casing `self.normalize` to skip it
-                // (provably a no-op there — `logits`' true max is exactly
-                // `0.0` after the subtraction above). The special case
-                // saved an O(num_experts) fold at the cost of coupling this
-                // branch's correctness to an invariant enforced several
-                // lines away; a negligible fold next to the O(num_experts)
-                // `exp()` sum immediately below isn't worth that coupling.
-                let max_all = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let exp_sum_all: f32 = logits.iter().map(|&l| (l - max_all).exp()).sum();
-                top_k_logits
-                    .iter()
-                    .map(|&l| (l - max_all).exp() / exp_sum_all)
-                    .collect()
-            };
-
+            let (top_k_indices, weights) = self.select(logits);
             all_indices.push(top_k_indices);
             all_weights.push(weights);
         }
@@ -492,6 +433,99 @@ impl MoeRouter {
             weights: all_weights,
         })
     }
+
+    /// Experts selected per token.
+    pub fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    /// Whether the selected top-k weights are renormalized to sum to 1.0
+    /// (HF `norm_topk_prob`).
+    pub fn renormalize_topk(&self) -> bool {
+        self.renormalize_topk
+    }
+
+    /// Top-k selection and routing weights from one token's router logits
+    /// (`num_experts` values): the experts to run, best first, and their
+    /// weights (softmax over the selected logits when `renormalize_topk`,
+    /// else the full-softmax probabilities). Shared by the host forward and
+    /// the fused CUDA engine, which computes the logits on the device.
+    pub fn select(&self, mut logits: Vec<f32>) -> (Vec<usize>, Vec<f32>) {
+        // `route` refuses `top_k > num_experts`; a device caller handing in
+        // fewer logits than `top_k` gets every expert rather than a panic.
+        let top_k = self.top_k.min(logits.len());
+        // Optionally normalize logits
+        if self.normalize {
+            let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            for l in &mut logits {
+                *l -= max_logit;
+            }
+        }
+
+        // Find top-k experts
+        let mut indexed_logits: Vec<(usize, f32)> = logits.iter().cloned().enumerate().collect();
+        indexed_logits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let top_k_indices: Vec<usize> = indexed_logits[..top_k].iter().map(|(i, _)| *i).collect();
+        let top_k_logits: Vec<f32> = indexed_logits[..top_k].iter().map(|(_, l)| *l).collect();
+
+        // Routing weights for the selected experts.
+        let weights: Vec<f32> = if self.renormalize_topk {
+            // HF norm_topk_prob=true (default): softmax over the
+            // selected top-k logits only. This is mathematically
+            // equivalent to computing softmax over all experts and then
+            // renormalizing the selected subset to sum to 1.0 (the
+            // shared normalizer cancels), so it's expressed directly.
+            let max_val = top_k_logits
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let exp_sum: f32 = top_k_logits.iter().map(|&l| (l - max_val).exp()).sum();
+            top_k_logits
+                .iter()
+                .map(|&l| (l - max_val).exp() / exp_sum)
+                .collect()
+        } else {
+            // HF norm_topk_prob=false: raw softmax-over-ALL-experts
+            // probabilities for the selected experts — these do NOT
+            // renormalize to sum to 1.0 over the selected subset.
+            //
+            // C3: always recompute the fold directly from `logits`,
+            // rather than special-casing `self.normalize` to skip it
+            // (provably a no-op there — `logits`' true max is exactly
+            // `0.0` after the subtraction above). The special case
+            // saved an O(num_experts) fold at the cost of coupling this
+            // branch's correctness to an invariant enforced several
+            // lines away; a negligible fold next to the O(num_experts)
+            // `exp()` sum immediately below isn't worth that coupling.
+            let max_all = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exp_sum_all: f32 = logits.iter().map(|&l| (l - max_all).exp()).sum();
+            top_k_logits
+                .iter()
+                .map(|&l| (l - max_all).exp() / exp_sum_all)
+                .collect()
+        };
+        (top_k_indices, weights)
+    }
+}
+
+/// Whether `moe`'s routed experts are resident (not a streamed bank), as
+/// the fused GPU engines require.
+pub fn experts_are_resident(moe: &MoeLayer) -> bool {
+    moe.experts.as_resident().is_some()
+}
+
+/// Whether any routed or shared expert of `moe` needs more than a plain
+/// SiLU-gated FFN (GELU gating or a SwiGLU clamp), which the fused GPU
+/// engines do not compute.
+pub fn experts_need_gelu_or_clamp(moe: &MoeLayer) -> bool {
+    // A streamed bank is refused separately (`experts_are_resident`).
+    moe.experts
+        .as_resident()
+        .into_iter()
+        .flatten()
+        .chain(moe.shared_experts.iter())
+        .any(|e| e.use_gelu || e.swiglu_limit > 0.0)
 }
 
 /// Single MoE expert (feed-forward network)

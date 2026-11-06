@@ -112,7 +112,7 @@ Models verified to work correctly:
 | Qwen2/Qwen2.5 | NeoX | Uses attention biases |
 | Qwen3 | NeoX | QK norm, partial RoPE, attention gating |
 | Qwen3Moe | NeoX | MoE with top-k expert routing |
-| Qwen3Next | NeoX | Hybrid attention + DeltaNet recurrent layers, MoE |
+| Qwen3Next | NeoX | Hybrid attention + DeltaNet recurrent layers, MoE. Partial RoPE rotates the LEADING `rope_dims` (HF order; GGUF keeps it). GGUF and SafeTensors (`qwen3_next`, incl. Qwen3-Coder-Next); HF parity in `tests/qwen3next_safetensors.rs` |
 | Qwen3.5 (`qwen3_5_text`) + JEV-9B | NeoX (partial, first 25 % of each head) | SafeTensors only. Gated DeltaNet (3 of every 4 layers) + gated full attention, partial RoPE rotating the *first* `partial_rotary_factor` dims (`rope_partial_at_end = false`). A PEFT LoRA `adapter/` is merged at load (`model::lora_merge`, single rounding). CPU via the generic builder; CUDA via the streaming hidden-only bf16 engine (`GpuOnlyInference::from_source`, 16-token chunked prefill, no LM head). HF `transformers` + `peft` parity on the tiny fixture `tests/fixtures/qwen35/hf_reference/` (CPU and CUDA). JEV-9B (`autotrust/JEV-9B`, an independent community distillation, not TypeSafe's Jev) is served by `llama-rs-server --jev` through `jev::JevRuntime`; the real-model golden/choice/latency checks in `tests/qwen35_gpu.rs` are opt-in via `JEV_9B_DIR`, and the CPU golden (`tests/jev_runtime.rs`) is ignored by default because the bf16 model needs ~18 GB of RAM. |
 | Mixtral | Normal | MoE with top-2 expert routing |
 | DeepSeek-V4-Flash | Normal | Hyper-connections + hybrid compressed attention (dense/CSA/HCA), sqrtsoftplus + hash MoE, MXFP4 experts. GGUF, CPU + fused CUDA engine (`v4_gpu.rs`, keeping all model/cache/intermediate tensors in VRAM, overlaps the new `v4_*` kernels) with per-op CUDA as a fallback; both GPU paths degrade to CPU rather than failing the load (CPU + per-op remains byte-identical) |
@@ -146,7 +146,8 @@ server = ["dep:axum", "dep:tokio", "dep:tower-http", "dep:futures"]
 rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob"]
 huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
 onnx = ["dep:prost"]
-distributed = ["dep:tonic", "dep:tokio", "dep:prost", "dep:futures"]
+distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures", "dep:mdns-sd", "dep:socket2", "dep:hmac", "dep:subtle"]  # mDNS discovery + secret auth
+cluster = ["distributed", "server"]  # gateway/worker router
 ```
 
 All platform-specific backends (`metal`, `dx12`) must be gated with `#[cfg(feature = "...")]`.

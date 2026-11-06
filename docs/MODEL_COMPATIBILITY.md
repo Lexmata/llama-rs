@@ -11,6 +11,7 @@ llama-rs currently supports models that use LLaMA-style tensor naming convention
 | LLaMA | ✅ Supported | Original LLaMA, LLaMA 2, LLaMA 3 |
 | Mistral | ✅ Verified | Mistral 7B and derivatives |
 | Qwen/Qwen2 | ✅ Verified | Includes attention biases, uses NeoX-style RoPE |
+| Qwen3Next / Qwen3-Coder-Next | ✅ CPU + CUDA (GGUF and SafeTensors) | Hybrid Gated DeltaNet + gated full attention (partial RoPE on the leading 64 of 256 head dims), MoE with a gated shared expert. SafeTensors loads directly (`model_type: qwen3_next`): hub per-expert and transformers-5 fused expert layouts, both streamable with `--streaming`. HF parity pinned on a tiny `Qwen3NextForCausalLM` (`tests/qwen3next_safetensors.rs`; worst 1.2e-5 CPU, 1.1e-5 fused CUDA) |
 | TinyLlama | ✅ Verified | LLaMA architecture with GQA |
 | CodeLlama | ✅ Supported | Code-focused LLaMA variant |
 | Yi | ✅ Supported | LLaMA-like architecture |

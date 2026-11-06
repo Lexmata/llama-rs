@@ -1,24 +1,26 @@
 //! Cluster router: a gateway that routes OpenAI requests to gRPC workers.
-//! See `docs/superpowers/specs/2026-09-21-cluster-router-design.md`.
 //!
-//! `hmac` and `subtle` are pulled by the `cluster` feature but unused in M1:
-//! they are reserved for M2's challenge-response handshake (`Hello`'s
-//! nonce/proof) and its constant-time proof comparison. Declaring them with the
-//! feature is the dependency contract the design fixes.
+//! Workers reach the gateway two ways: listed as seeds, or by joining it --
+//! over mDNS when the gateway's advertisement is visible, else by IP
+//! ([`discovery`]). Either way a worker gets traffic only after proving it
+//! holds the cluster's shared secret, and the gateway proves the same to
+//! the worker ([`auth`]); `hmac` and `subtle` carry those proofs.
 
 /// Version of the router↔worker gRPC protocol. Independent of
 /// [`crate::distributed::PROTOCOL_VERSION`]: the peer service and the shard
 /// wire evolve separately, and coupling them would bump both on either change.
-pub const PEER_PROTOCOL_VERSION: u32 = 1;
+///
+/// 2: `Hello` carries a real nonce, proof and bound address, `Generate` and
+/// `Status` need a session token, and workers can `Join` a gateway.
+pub const PEER_PROTOCOL_VERSION: u32 = 2;
 
 /// Generated tonic types for the router↔worker `peer.proto` contract.
 ///
 /// `Forward`/`Configure` RPCs reuse the [`crate::distributed`] messages via a
 /// proto import, so there is a single definition of each on the wire.
-#[allow(
-    clippy::double_must_use,
-    reason = "tonic::async_trait marks its boxed futures #[must_use]"
-)]
+// Generated code, exempted exactly as `crate::distributed::proto` is: tonic's
+// `#[async_trait]` server trait trips `clippy::double_must_use`.
+#[allow(clippy::all)]
 pub mod proto {
     tonic::include_proto!("peer");
 }
@@ -30,16 +32,22 @@ pub mod proto {
 // them here.
 pub(crate) use crate::distributed::proto as distributed;
 
+pub mod auth;
 mod config;
+pub mod discovery;
 mod grpc;
+mod membership;
 mod router;
 mod run;
 mod transport;
 mod worker;
 
 pub use config::{
-    ALLOW_LITERAL_SECRET_ENV, ClusterSection, ConfigError, DEFAULT_PEER_PORT, Mode, Role, Secret,
+    ALLOW_LITERAL_SECRET_ENV, ClusterSection, ConfigError, DEFAULT_CLUSTER_BIND,
+    DEFAULT_DISCOVERY_NAME, DEFAULT_GATEWAY_JOIN_PORT, DEFAULT_PEER_PORT, MIN_SECRET_BYTES, Mode,
+    PeerDiscovery, Role, Secret,
 };
+pub use discovery::{GatewayDiscovery, WorkerJoiner};
 pub use grpc::GrpcTransport;
 pub use router::{ChatEvent, ChatStream, OpenAiChatRequest, Router};
 pub use run::{RoleOptions, run_gateway, run_worker};
@@ -168,7 +176,7 @@ mod tests {
         // it would fail if the shard wire ever also became 1, which says
         // nothing about whether *this* version changed. The "why independent"
         // rationale lives on the const's doc comment.
-        assert_eq!(PEER_PROTOCOL_VERSION, 1);
+        assert_eq!(PEER_PROTOCOL_VERSION, 2);
     }
 
     /// The wire `SamplingParams` must survive the worker's mapping function

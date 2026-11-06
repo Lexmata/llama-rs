@@ -7,6 +7,12 @@
 //!
 //! A replica worker's fused KV is single-sequence, so the service admits one
 //! `Generate` at a time and advertises `max_inflight = 1`.
+//!
+//! `Hello` is open to anyone and answers with a proof that this worker holds
+//! the cluster secret (see [`super::auth`]). `Generate` and `Status` require
+//! a session token only a holder of the same secret can mint, so a host
+//! without the secret can neither impersonate a worker to a gateway nor
+//! drive this worker directly.
 
 use std::path::Path;
 use std::pin::Pin;
@@ -18,8 +24,14 @@ use tonic::{Request, Response, Status};
 use crate::engine::{Engine, EngineConfig, SamplingParams};
 use crate::server::send_bounded;
 
+use super::auth;
+use super::config::Secret;
 use super::proto;
 use super::proto::peer_server::Peer;
+
+/// Metadata on a worker's `ResourceExhausted` meaning "a generation is
+/// already in flight here" -- the one refusal a gateway retries elsewhere.
+pub(crate) const WORKER_BUSY_METADATA: &str = "x-llama-worker-busy";
 
 /// Chunks buffered between the generation thread and the gRPC stream. Bounds
 /// memory per in-flight request and applies backpressure: a worker cannot
@@ -78,41 +90,24 @@ pub struct WorkerService {
     /// advance the shared fused KV at the wrong positions.
     in_flight: Arc<AtomicUsize>,
     tokens_generated: Arc<AtomicU64>,
+    /// The cluster secret: signs `Hello` and checks session tokens.
+    secret: Secret,
+    /// This worker's discovery name, covered by the `Hello` proof.
+    cluster: String,
 }
 
-/// A fresh opaque instance id for this process, shaped as a UUID
-/// (8-4-4-4-12 hex).
-///
-/// M1 only needs `Hello` to distinguish two workers; the id is not a secret
-/// and nothing parses it. The 128 bits are hashed from wall-clock nanos, the
-/// pid, and a stack address, so two workers differ without pulling in an RNG
-/// or `/dev/urandom`. The secret-backed challenge-response UUID is M2.
+/// A fresh random instance id for this process, shaped as a UUID
+/// (8-4-4-4-12 hex). Session tokens are bound to it, so a restarted worker
+/// voids every token a gateway held for its previous run.
 fn new_instance_uuid() -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let probe = 0u8;
-    let addr = std::ptr::addr_of!(probe) as usize;
-
-    let mut first = DefaultHasher::new();
-    (nanos, pid, addr).hash(&mut first);
-    let a = first.finish();
-    let mut second = DefaultHasher::new();
-    (addr, pid, nanos ^ (nanos >> 64)).hash(&mut second);
-    let b = second.finish();
-
+    let v: u128 = rand::random();
     format!(
         "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-        a >> 32,
-        (a >> 16) & 0xffff,
-        a & 0xffff,
-        b >> 48,
-        b & 0x0000_ffff_ffff_ffff
+        v >> 96,
+        (v >> 80) & 0xffff,
+        (v >> 64) & 0xffff,
+        (v >> 48) & 0xffff,
+        v & 0xffff_ffff_ffff
     )
 }
 
@@ -127,12 +122,14 @@ impl WorkerService {
     /// lives in the server's role entry point, not here). `use_gpu` is the
     /// replica's own tier: a worker runs the whole fused model, so the gateway's
     /// `--gpu` must reach the worker's engine here (the spec's fused GPU
-    /// replicas on the Sparks).
+    /// replicas on the Sparks). `secret` is the cluster secret every gateway
+    /// routing to this worker must share.
     pub fn load(
         model_path: &Path,
         context_window: Option<usize>,
         model_id: &str,
         use_gpu: bool,
+        secret: Secret,
     ) -> Result<Self, super::ClusterError> {
         if context_window == Some(0) {
             return Err(super::ClusterError::Status(Status::invalid_argument(
@@ -161,7 +158,55 @@ impl WorkerService {
             instance_uuid: new_instance_uuid(),
             in_flight: Arc::new(AtomicUsize::new(0)),
             tokens_generated: Arc::new(AtomicU64::new(0)),
+            secret,
+            cluster: super::config::DEFAULT_DISCOVERY_NAME.to_string(),
         })
+    }
+
+    /// This worker as a member of cluster `name` (its discovery name), which
+    /// its `Hello` proves to the gateway. Default
+    /// [`super::config::DEFAULT_DISCOVERY_NAME`].
+    pub fn in_cluster(mut self, name: &str) -> Self {
+        self.cluster = name.to_string();
+        self
+    }
+
+    /// This worker's instance id, as `Hello` reports it.
+    pub fn instance_uuid(&self) -> &str {
+        &self.instance_uuid
+    }
+
+    /// Refuse a call that does not carry a session token minted for this
+    /// worker under the cluster secret.
+    /// `method` is the gRPC method being served: the token must be minted
+    /// for it.
+    fn authorize<T>(&self, method: &str, request: &Request<T>) -> Result<(), Status> {
+        let token = request
+            .metadata()
+            .get(auth::SESSION_METADATA)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| Status::unauthenticated("missing peer session; call Hello first"))?;
+        match auth::session_check(
+            &self.secret,
+            &self.instance_uuid,
+            &self.cluster,
+            method,
+            token,
+        ) {
+            auth::SessionCheck::Valid => Ok(()),
+            auth::SessionCheck::Stale => Err(crate::distributed::shard_auth::session_refusal(
+                crate::distributed::shard_auth::SessionError::Stale,
+                format!(
+                    "{}: the gateway's and this worker's clocks must agree within {} minutes",
+                    auth::STALE_PEER_SESSION,
+                    crate::distributed::secret::TOKEN_CLOCK_AGREEMENT.as_secs() / 60
+                ),
+            )),
+            auth::SessionCheck::Invalid => Err(crate::distributed::shard_auth::session_refusal(
+                crate::distributed::shard_auth::SessionError::Invalid,
+                "invalid peer session (wrong cluster secret, or this worker restarted)".into(),
+            )),
+        }
     }
 }
 
@@ -237,13 +282,17 @@ impl Peer for WorkerService {
     type GenerateStream =
         Pin<Box<dyn futures::Stream<Item = Result<proto::TokenChunk, Status>> + Send>>;
 
-    /// Report this worker's identity. The nonce/proof challenge-response is
-    /// M2 (see `GrpcTransport::hello_completed`); M1 answers the identity and
-    /// refuses a protocol-version mismatch.
+    /// Report this worker's identity with a proof that it holds the cluster
+    /// secret: an HMAC over the caller's nonce, a fresh nonce of its own and
+    /// the address this connection is bound to on the worker's side.
     async fn hello(
         &self,
         request: Request<proto::HelloRequest>,
     ) -> Result<Response<proto::HelloResponse>, Status> {
+        let bound_address = request
+            .local_addr()
+            .map(|a| crate::distributed::transport::canonical_socket(a).to_string())
+            .unwrap_or_default();
         let req = request.into_inner();
         if req.peer_protocol_version != super::PEER_PROTOCOL_VERSION {
             return Err(Status::failed_precondition(format!(
@@ -252,16 +301,38 @@ impl Peer for WorkerService {
                 super::PEER_PROTOCOL_VERSION
             )));
         }
+        if req.client_nonce.len() != auth::NONCE_LEN {
+            return Err(Status::invalid_argument(format!(
+                "client_nonce must be {} bytes",
+                auth::NONCE_LEN
+            )));
+        }
+        let server_nonce = auth::nonce();
+        let role = "replica";
+        let proof = auth::hello_proof(
+            &self.secret,
+            &auth::HelloTranscript {
+                client_nonce: &req.client_nonce,
+                server_nonce: &server_nonce,
+                instance_uuid: &self.instance_uuid,
+                version: super::PEER_PROTOCOL_VERSION,
+                role,
+                bound_address: &bound_address,
+                cluster: &self.cluster,
+            },
+        );
         Ok(Response::new(proto::HelloResponse {
             peer_protocol_version: super::PEER_PROTOCOL_VERSION,
-            server_nonce: Vec::new(),
+            server_nonce: server_nonce.to_vec(),
             instance_uuid: self.instance_uuid.clone(),
-            role: "replica".to_string(),
+            role: role.to_string(),
             model: self.model_id.clone(),
             layers: "all".to_string(),
             context_window: self.context_window,
             max_inflight: 1,
-            proof: Vec::new(),
+            proof: proof.to_vec(),
+            bound_address,
+            cluster: self.cluster.clone(),
         }))
     }
 
@@ -273,6 +344,7 @@ impl Peer for WorkerService {
         &self,
         request: Request<proto::GenerateRequest>,
     ) -> Result<Response<Self::GenerateStream>, Status> {
+        self.authorize("Generate", &request)?;
         let req = request.into_inner();
         if req.token_ids.is_empty() {
             return Err(Status::invalid_argument(
@@ -308,9 +380,17 @@ impl Peer for WorkerService {
             .is_err()
         {
             if tokio::time::Instant::now() >= deadline {
-                return Err(Status::resource_exhausted(
+                let mut busy = Status::resource_exhausted(
                     "replica worker is single-sequence; a generation is already in flight",
-                ));
+                );
+                // Marks "busy, retry elsewhere" apart from tonic's own
+                // ResourceExhausted (an over-size message), which must not be
+                // retried.
+                busy.metadata_mut().insert(
+                    WORKER_BUSY_METADATA,
+                    tonic::metadata::MetadataValue::from_static("1"),
+                );
+                return Err(busy);
             }
             tokio::time::sleep(BUSY_POLL).await;
         }
@@ -415,8 +495,9 @@ impl Peer for WorkerService {
 
     async fn status(
         &self,
-        _request: Request<proto::StatusRequest>,
+        request: Request<proto::StatusRequest>,
     ) -> Result<Response<proto::StatusResponse>, Status> {
+        self.authorize("Status", &request)?;
         Ok(Response::new(proto::StatusResponse {
             in_flight: self.in_flight.load(Ordering::SeqCst) as u32,
             tokens_generated: self.tokens_generated.load(Ordering::Relaxed),
@@ -435,6 +516,31 @@ mod tests {
     use crate::engine::EngineConfig;
 
     use super::WorkerService;
+    use crate::cluster::config::test_secret;
+
+    /// `msg` with a session token this worker accepts, as a gateway that
+    /// verified its `Hello` would send it.
+    fn authed<T>(svc: &WorkerService, msg: T) -> tonic::Request<T> {
+        authed_for(svc, "Generate", msg)
+    }
+
+    /// [`authed`] for calls to `method`.
+    fn authed_for<T>(svc: &WorkerService, method: &str, msg: T) -> tonic::Request<T> {
+        let mut req = tonic::Request::new(msg);
+        let token = crate::cluster::auth::encode_session(
+            &test_secret(),
+            &[7u8; 32],
+            &[8u8; 32],
+            svc.instance_uuid(),
+            &svc.cluster,
+            method,
+        );
+        req.metadata_mut().insert(
+            crate::cluster::auth::SESSION_METADATA,
+            token.parse().unwrap(),
+        );
+        req
+    }
 
     /// Tiny synthetic `qwen4exp` checkpoint from the model module's own test
     /// helpers — the same fixture every engine-level qwen4exp test loads.
@@ -495,7 +601,7 @@ mod tests {
     async fn collect_generate(svc: &WorkerService, prompt: &[u32], max_tokens: u32) -> Vec<u32> {
         let req = generate_request(prompt, max_tokens);
         let mut stream = svc
-            .generate(tonic::Request::new(req))
+            .generate(authed(svc, req))
             .await
             .expect("generate must be accepted")
             .into_inner();
@@ -513,7 +619,8 @@ mod tests {
     #[tokio::test]
     async fn worker_generate_matches_a_direct_engine_run() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let direct = direct_greedy_ids(&path, &[1, 2, 3], 8);
         let streamed = collect_generate(&svc, &[1, 2, 3], 8).await;
         assert_eq!(streamed, direct);
@@ -526,7 +633,8 @@ mod tests {
     #[tokio::test]
     async fn worker_reports_a_single_sequence_identity_and_status() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
 
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
@@ -543,11 +651,82 @@ mod tests {
         assert_eq!(hello.context_window, 64);
 
         let status = svc
-            .status(tonic::Request::new(proto::StatusRequest {}))
+            .status(authed_for(&svc, "Status", proto::StatusRequest {}))
             .await
             .expect("status must answer")
             .into_inner();
         assert_eq!(status.in_flight, 0);
+    }
+
+    /// Without a session minted under the cluster secret the worker refuses
+    /// work: a host that never passed `Hello` cannot drive it.
+    #[tokio::test]
+    async fn generate_and_status_without_a_valid_session_are_refused() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
+        match svc
+            .generate(tonic::Request::new(generate_request(&[1, 2, 3], 4)))
+            .await
+        {
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unauthenticated),
+            Ok(_) => panic!("a sessionless Generate must be refused"),
+        }
+        let mut forged = tonic::Request::new(proto::StatusRequest {});
+        let token = crate::cluster::auth::encode_session(
+            &crate::cluster::Secret::from_bytes(b"not-the-cluster-secret".to_vec()),
+            &[1u8; 32],
+            &[2u8; 32],
+            svc.instance_uuid(),
+            &svc.cluster,
+            "Status",
+        );
+        forged.metadata_mut().insert(
+            crate::cluster::auth::SESSION_METADATA,
+            token.parse().unwrap(),
+        );
+        match svc.status(forged).await {
+            Err(status) => assert_eq!(status.code(), tonic::Code::Unauthenticated),
+            Ok(_) => panic!("a session under another secret must be refused"),
+        }
+    }
+
+    /// `Hello` answers with a fresh nonce and a proof that verifies under the
+    /// cluster secret, and a short client nonce is refused.
+    #[tokio::test]
+    async fn hello_proves_the_secret_over_a_fresh_nonce() {
+        let (_dir, path) = tiny_qwen4exp_model();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
+        let hello = |nonce: Vec<u8>| {
+            svc.hello(tonic::Request::new(proto::HelloRequest {
+                peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
+                client_nonce: nonce,
+            }))
+        };
+        let a = hello(vec![3u8; 32]).await.unwrap().into_inner();
+        let b = hello(vec![3u8; 32]).await.unwrap().into_inner();
+        assert_ne!(
+            a.server_nonce, b.server_nonce,
+            "server nonces must be fresh"
+        );
+        let expected = crate::cluster::auth::hello_proof(
+            &test_secret(),
+            &crate::cluster::auth::HelloTranscript {
+                client_nonce: &[3u8; 32],
+                server_nonce: &a.server_nonce,
+                instance_uuid: &a.instance_uuid,
+                version: a.peer_protocol_version,
+                role: &a.role,
+                bound_address: &a.bound_address,
+                cluster: &a.cluster,
+            },
+        );
+        assert!(crate::cluster::auth::tags_match(&expected, &a.proof));
+        assert_eq!(
+            hello(vec![3u8; 8]).await.unwrap_err().code(),
+            tonic::Code::InvalidArgument
+        );
     }
 
     /// `Hello` reports an opaque instance id shaped like a UUID (8-4-4-4-12
@@ -555,7 +734,8 @@ mod tests {
     #[tokio::test]
     async fn worker_reports_a_uuid_shaped_instance_id() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let first = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -598,7 +778,8 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_a_nonzero_sequence_id_or_position() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
 
         type Mutate = fn(&mut proto::GenerateRequest);
         let cases: [(&str, Mutate); 2] = [
@@ -608,7 +789,7 @@ mod tests {
         for (label, mutate) in cases {
             let mut req = generate_request(&[1, 2, 3], 8);
             mutate(&mut req);
-            match svc.generate(tonic::Request::new(req)).await {
+            match svc.generate(authed(&svc, req)).await {
                 Err(status) => assert_eq!(
                     status.code(),
                     tonic::Code::InvalidArgument,
@@ -628,6 +809,7 @@ mod tests {
             Some(0),
             "tiny-qwen4exp",
             false,
+            test_secret(),
         ) {
             Err(crate::cluster::ClusterError::Status(status)) => {
                 assert_eq!(status.code(), tonic::Code::InvalidArgument)
@@ -649,14 +831,14 @@ mod tests {
     #[test]
     fn worker_passes_use_gpu_through_to_the_engine() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let _ = WorkerService::load(&path, Some(64), "tiny-qwen4exp", true);
+        let _ = WorkerService::load(&path, Some(64), "tiny-qwen4exp", true, test_secret());
         assert_eq!(
             super::last_load_use_gpu(),
             Some(true),
             "WorkerService::load must hand use_gpu = true to Engine::load"
         );
 
-        let _ = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false);
+        let _ = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret());
         assert_eq!(
             super::last_load_use_gpu(),
             Some(false),
@@ -669,7 +851,8 @@ mod tests {
     #[tokio::test]
     async fn worker_advertises_the_engine_effective_context_window() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(4096), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(4096), "tiny-qwen4exp", false, test_secret()).unwrap();
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -690,7 +873,7 @@ mod tests {
     #[tokio::test]
     async fn worker_auto_sizes_when_no_window_is_requested() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, None, "tiny-qwen4exp", false).unwrap();
+        let svc = WorkerService::load(&path, None, "tiny-qwen4exp", false, test_secret()).unwrap();
         let hello = svc
             .hello(tonic::Request::new(proto::HelloRequest {
                 peer_protocol_version: crate::cluster::PEER_PROTOCOL_VERSION,
@@ -708,7 +891,8 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_out_of_range_sampling_params() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
 
         type Mutate = fn(&mut proto::SamplingParams);
         let cases: [(&str, Mutate); 4] = [
@@ -720,7 +904,7 @@ mod tests {
         for (label, mutate) in cases {
             let mut req = generate_request(&[1, 2, 3], 8);
             mutate(req.sampling.as_mut().expect("fixture sets sampling"));
-            match svc.generate(tonic::Request::new(req)).await {
+            match svc.generate(authed(&svc, req)).await {
                 Err(status) => assert_eq!(
                     status.code(),
                     tonic::Code::InvalidArgument,
@@ -737,17 +921,24 @@ mod tests {
     #[tokio::test]
     async fn worker_refuses_a_second_concurrent_generate() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let held = svc
-            .generate(tonic::Request::new(generate_request(&[1, 2, 3], 100_000)))
+            .generate(authed(&svc, generate_request(&[1, 2, 3], 100_000)))
             .await
             .expect("the first generate must be accepted");
 
         match svc
-            .generate(tonic::Request::new(generate_request(&[1, 2, 3], 8)))
+            .generate(authed(&svc, generate_request(&[1, 2, 3], 8)))
             .await
         {
-            Err(status) => assert_eq!(status.code(), tonic::Code::ResourceExhausted),
+            Err(status) => {
+                assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+                assert!(
+                    status.metadata().get(super::WORKER_BUSY_METADATA).is_some(),
+                    "a busy refusal must carry the busy marker"
+                );
+            }
             Ok(_) => panic!("a second concurrent Generate must be refused"),
         }
         drop(held);
@@ -758,12 +949,10 @@ mod tests {
     #[tokio::test]
     async fn worker_refuses_a_prompt_over_its_context() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let long: Vec<u32> = (0..64).map(|i| (i % 8) as u32).collect();
-        match svc
-            .generate(tonic::Request::new(generate_request(&long, 4)))
-            .await
-        {
+        match svc.generate(authed(&svc, generate_request(&long, 4))).await {
             Err(status) => {
                 assert_eq!(status.code(), tonic::Code::InvalidArgument);
                 assert_eq!(
@@ -778,14 +967,15 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_a_request_without_sampling_params() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
         let req = proto::GenerateRequest {
             token_ids: vec![1, 2, 3],
             sampling: None,
             sequence_id: 0,
             position: 0,
         };
-        match svc.generate(tonic::Request::new(req)).await {
+        match svc.generate(authed(&svc, req)).await {
             Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
             Ok(_) => panic!("a request without sampling params must be rejected"),
         }
@@ -794,11 +984,9 @@ mod tests {
     #[tokio::test]
     async fn worker_rejects_an_empty_prompt() {
         let (_dir, path) = tiny_qwen4exp_model();
-        let svc = WorkerService::load(&path, Some(64), "tiny-qwen4exp", false).unwrap();
-        match svc
-            .generate(tonic::Request::new(generate_request(&[], 8)))
-            .await
-        {
+        let svc =
+            WorkerService::load(&path, Some(64), "tiny-qwen4exp", false, test_secret()).unwrap();
+        match svc.generate(authed(&svc, generate_request(&[], 8))).await {
             Err(status) => assert_eq!(status.code(), tonic::Code::InvalidArgument),
             Ok(_) => panic!("an empty prompt must be rejected"),
         }

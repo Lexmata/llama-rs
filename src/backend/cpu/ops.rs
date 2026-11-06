@@ -1472,6 +1472,14 @@ pub fn attention_cached(
     check_dtype(v_cache, DType::F32)?;
     check_dtype(out, DType::F32)?;
 
+    if q.ndim() != 3 || k_cache.ndim() != 3 || v_cache.ndim() != 3 {
+        return Err(BackendError::InvalidArgument(format!(
+            "attention_cached: q {:?}, k_cache {:?}, v_cache {:?} must be 3-D",
+            q.shape(),
+            k_cache.shape(),
+            v_cache.shape()
+        )));
+    }
     let q_shape = q.shape();
     let k_shape = k_cache.shape();
 
@@ -1479,30 +1487,55 @@ pub fn attention_cached(
     let head_dim = q_shape[2];
     let num_kv_heads = k_shape[0];
     let max_seq_len = k_shape[1];
-    // Value heads may be narrower or wider than query/key heads
-    // (`attention.value_length != attention.key_length`); the output has the
-    // value width.
-    let v_dim = v_cache.shape().get(2).copied().unwrap_or(head_dim);
+    // Checked: a zero KV-head count is refused below rather than dividing.
+    let num_queries_per_kv = num_heads.checked_div(num_kv_heads).unwrap_or(0);
 
-    let num_queries_per_kv = num_heads / num_kv_heads;
+    // V (and so the output) may be narrower or wider than K: each head's
+    // value width comes from the V cache, not from Q.
+    let v_shape = v_cache.shape();
+    let (v_max_seq, v_dim) = (v_shape[1], v_shape[2]);
 
     let q_data = q.as_f32()?;
     let k_data = k_cache.as_f32()?;
     let v_data = v_cache.as_f32()?;
     let out_data = out.as_f32_mut()?;
-    if out_data.len() < num_heads * v_dim
-        || v_data.len() < num_kv_heads * max_seq_len * v_dim
+    let invalid = |what: String| {
+        Err(BackendError::InvalidArgument(format!(
+            "attention_cached: {what}"
+        )))
+    };
+    if q_shape[1] != 1 || q_data.len() < num_heads * head_dim {
+        return invalid(format!(
+            "q {q_shape:?} must be one position of {num_heads} heads"
+        ));
+    }
+    if num_kv_heads == 0
+        || !num_heads.is_multiple_of(num_kv_heads)
+        || k_shape[2] != head_dim
         || k_data.len() < num_kv_heads * max_seq_len * head_dim
     {
-        return Err(BackendError::InvalidArgument(format!(
-            "attention_cached: buffers too small for {num_heads} heads, \
-             {num_kv_heads} kv heads x {max_seq_len} positions, key width {head_dim}, \
-             value width {v_dim}"
-        )));
+        return invalid(format!(
+            "k_cache {k_shape:?} does not match {num_heads} query heads of width {head_dim}"
+        ));
+    }
+    if v_dim == 0
+        || v_shape[0] != num_kv_heads
+        || v_data.len() < num_kv_heads * v_max_seq * v_dim
+        || out_data.len() < num_heads * v_dim
+    {
+        return invalid(format!(
+            "v_cache {v_shape:?} / out ({} values) do not fit {num_kv_heads} KV heads",
+            out_data.len()
+        ));
+    }
+    if kv_len > max_seq_len.min(v_max_seq) {
+        return invalid(format!(
+            "{kv_len} keys exceed the cache ({max_seq_len} K / {v_max_seq} V positions)"
+        ));
     }
 
-    let k_head_stride = max_seq_len * head_dim;
-    let v_head_stride = max_seq_len * v_dim;
+    let head_stride = max_seq_len * head_dim;
+    let v_head_stride = v_max_seq * v_dim;
 
     out_data[..num_heads * v_dim]
         .par_chunks_mut(v_dim)
@@ -1510,7 +1543,7 @@ pub fn attention_cached(
         .for_each(|(head, out_vec)| {
             let kv_head = head / num_queries_per_kv;
             let q_vec = &q_data[head * head_dim..(head + 1) * head_dim];
-            let k_base = kv_head * k_head_stride;
+            let k_base = kv_head * head_stride;
             let v_base = kv_head * v_head_stride;
 
             let mut scores = vec![0.0f32; kv_len];
@@ -2151,5 +2184,78 @@ mod tests {
             }
             other => panic!("expected SizeMismatch, got {other:?}"),
         }
+    }
+
+    /// A value width different from the key width (V cache `[kv, seq, vl]`,
+    /// output `[heads, 1, vl]`) must stride V and the output by `vl`, as the
+    /// host attention's manual loop does.
+    #[test]
+    fn attention_cached_handles_value_width_different_from_key_width() {
+        // Two KV heads (GQA 2:1) so the per-KV-head V stride is exercised.
+        let (nh, nkv, kl, max_seq, kv_len) = (4usize, 2usize, 4usize, 6usize, 3usize);
+        for vl in [2usize, 6] {
+            let q: Vec<f32> = (0..nh * kl).map(|i| (i as f32 * 0.3).sin()).collect();
+            let k: Vec<f32> = (0..nkv * max_seq * kl)
+                .map(|i| (i as f32 * 0.7).cos())
+                .collect();
+            let v: Vec<f32> = (0..nkv * max_seq * vl)
+                .map(|i| (i as f32 * 0.11).sin())
+                .collect();
+            let qt = Tensor::from_f32(&q, vec![nh, 1, kl]).unwrap();
+            let kt = Tensor::from_f32(&k, vec![nkv, max_seq, kl]).unwrap();
+            let vt = Tensor::from_f32(&v, vec![nkv, max_seq, vl]).unwrap();
+            let mut out = Tensor::zeros(vec![nh, 1, vl], DType::F32);
+            attention_cached(&qt, &kt, &vt, &mut out, 0.5, kv_len).unwrap();
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let (kb, vb) = (kvh * max_seq * kl, kvh * max_seq * vl);
+                let scores: Vec<f32> = (0..kv_len)
+                    .map(|p| {
+                        (0..kl)
+                            .map(|d| q[h * kl + d] * k[kb + p * kl + d])
+                            .sum::<f32>()
+                            * 0.5
+                    })
+                    .collect();
+                let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let z: f32 = scores.iter().map(|s| (s - m).exp()).sum();
+                for d in 0..vl {
+                    let want: f32 = (0..kv_len)
+                        .map(|p| (scores[p] - m).exp() / z * v[vb + p * vl + d])
+                        .sum();
+                    let got = out.as_f32().unwrap()[h * vl + d];
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "vl {vl} head {h} dim {d}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Inconsistent shapes are refused with an error naming the bad input,
+    /// not a panic inside a worker.
+    #[test]
+    fn attention_cached_refuses_inconsistent_shapes() {
+        let q = Tensor::zeros(vec![2, 1, 4], DType::F32);
+        let k = Tensor::zeros(vec![1, 6, 4], DType::F32);
+        let v = Tensor::zeros(vec![1, 6, 4], DType::F32);
+        let mut out = Tensor::zeros(vec![2, 1, 4], DType::F32);
+        // More keys than the cache holds.
+        let err = attention_cached(&q, &k, &v, &mut out, 1.0, 7)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceed the cache"), "{err}");
+        // K width differs from the query width.
+        let k_wide = Tensor::zeros(vec![1, 6, 8], DType::F32);
+        let err = attention_cached(&q, &k_wide, &v, &mut out, 1.0, 3)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("k_cache"), "{err}");
+        // A rank-2 query.
+        let q2 = Tensor::zeros(vec![2, 4], DType::F32);
+        assert!(attention_cached(&q2, &k, &v, &mut out, 1.0, 3).is_err());
+        // The consistent call still runs.
+        attention_cached(&q, &k, &v, &mut out, 1.0, 3).unwrap();
     }
 }

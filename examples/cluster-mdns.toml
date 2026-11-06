@@ -1,0 +1,80 @@
+# A pipeline cluster whose shards JOIN the root instead of being listed.
+#
+# Root (this file):
+#   llama-rs run model.gguf --distributed examples/cluster-mdns.toml -p "Hello"
+#   (`--distributed mdns:lab:2` is the same cluster without the wire_dtype
+#   line below, i.e. exact f32 hops -- and it reads its secret from
+#   LLAMA_RS_CLUSTER_SECRET, not from the `secret` key below)
+#
+# Every node shares one secret (at least 32 bytes); joins are authenticated
+# with it both ways. Generate it once and copy it to the root and each shard:
+#   head -c 32 /dev/urandom | base64 > /etc/llama-rs/cluster.secret
+# Shards read it from --secret, or LLAMA_RS_CLUSTER_SECRET by default.
+#
+# Shards, on the same LAN -- found over mDNS, no addresses needed:
+#   llama-rs shard --mdns --cluster lab --name gpu-a --rank 0 \
+#       --secret file:/etc/llama-rs/cluster.secret
+#   llama-rs shard --mdns --cluster lab --name gpu-b --rank 1 \
+#       --secret file:/etc/llama-rs/cluster.secret
+#
+# Shards that cannot see multicast (another subnet, a VPN, a container
+# network) join by IP. With --mdns too, mDNS gets --mdns-wait seconds first:
+#   llama-rs shard --root 10.0.0.5 --cluster lab --name remote-c \
+#       --secret file:/etc/llama-rs/cluster.secret
+#   llama-rs shard --mdns --root 10.0.0.5:50050 --cluster lab --name gpu-d \
+#       --secret file:/etc/llama-rs/cluster.secret
+#
+# `llama-rs discover` lists the roots visible over mDNS from a machine.
+#
+# Listed [[shards]] and joined ones can be mixed: listed shards come first,
+# joined ones follow in (rank, name, address) order. Listed shards must not
+# pin layer_start/layer_end (joined ones are planned automatically), and
+# expected_shards counts JOINED shards only.
+#
+# On a multi-homed root (an interconnect plus a LAN), the root dials each
+# shard back at the address its Join came from; start shards with
+# --advertise-host <interconnect-ip> (or --root <root-interconnect-ip>) to
+# keep the data path on the fast link.
+
+# Shards receive their layers from the coordinator (the streamed path). To
+# have each shard open its own copy of the checkpoint instead, set
+# `local_load = true`; `model_path` is then where the shards find it (empty
+# = the coordinator's own path, i.e. the same path on every node).
+# Architectures that only shard with local_load (qwen4exp) need this TOML
+# form with `local_load = true`: the `--distributed mdns:...` shorthand
+# always uses the streamed path.
+model_path = ""
+
+# Bandwidth: halve every inter-stage hop. Exact f32 is the default.
+wire_dtype = "bf16"
+
+[discovery]
+# The shared secret (`env:VAR` or `file:/path`); default
+# env:LLAMA_RS_CLUSTER_SECRET. A shard joins only by proving it, and trusts
+# only a root that proves it back.
+secret = "file:/etc/llama-rs/cluster.secret"
+# Each Join is signed for the exact root address the shard dialed, and the
+# root checks it is its own -- the relay protection. Set false only for a
+# root behind NAT or a port mapping; every shard must then pass
+# --advertise-host (a Join without one is refused). The check stops relayed
+# claims; in either mode, anything on the path to the root can, by dropping
+# traffic, make the shard treat its root as gone.
+# Unknown keys in [discovery] are refused.
+verify_root_address = true
+# Interface the Join service listens on (and the only address advertised
+# when it is a specific one). Default "::": every IPv4 and IPv6 address
+# ("0.0.0.0" is every IPv4 address only).
+# bind = "10.99.0.1"
+# Advertise the Join service over mDNS. With `false` the root still accepts
+# joins, but only from shards started with --root.
+mdns = true
+# Shards join only a root advertising the same cluster name.
+cluster = "lab"
+# Plan as soon as this many shards have joined. 0 = take whoever joined once
+# `settle_secs` pass with no new join.
+expected_shards = 2
+settle_secs = 3
+# Give up (naming who did join) after this long.
+timeout_secs = 60
+# The Join service's port; shards' --root HOST defaults to it.
+join_port = 50050

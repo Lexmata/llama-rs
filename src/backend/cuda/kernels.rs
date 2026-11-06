@@ -309,55 +309,40 @@ __global__ void vec_mat_f32(const float* vec, const float* mat, float* out,
 
 // RoPE for LLaMA-style (consecutive pairs)
 // q, k: [num_heads * head_dim] for single position
-__global__ void rope_single_pos(float* q, float* k, 
+__global__ void rope_single_pos(float* q, float* k,
                                  int num_heads, int num_kv_heads, int head_dim,
                                  int pos, float freq_base, float freq_scale,
                                  int use_neox) {
     int head = blockIdx.x;
-    int i = threadIdx.x;  // pair index
     int half_dim = head_dim / 2;
-    
-    if (head >= num_heads || i >= half_dim) { return; }
-    
-    // Compute frequency
-    float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)head_dim);
+    if (head >= num_heads) { return; }
     float position = (float)pos / freq_scale;
-    float theta = position * freq;
-    float cos_theta = cosf(theta);
-    float sin_theta = sinf(theta);
-    
-    int q_base = head * head_dim;
-    int q_idx0, q_idx1;
-    
-    if (use_neox) {
-        q_idx0 = q_base + i;
-        q_idx1 = q_base + i + half_dim;
-    } else {
-        q_idx0 = q_base + 2 * i;
-        q_idx1 = q_base + 2 * i + 1;
-    }
-    
-    // Rotate Q (always — all heads)
-    float q0 = q[q_idx0];
-    float q1 = q[q_idx1];
-    q[q_idx0] = q0 * cos_theta - q1 * sin_theta;
-    q[q_idx1] = q0 * sin_theta + q1 * cos_theta;
-    
-    // Rotate K only for KV heads (skip for GQA heads beyond num_kv_heads)
-    if (head < num_kv_heads) {
-        int k_base = head * head_dim;
-        int k_idx0, k_idx1;
-        if (use_neox) {
-            k_idx0 = k_base + i;
-            k_idx1 = k_base + i + half_dim;
-        } else {
-            k_idx0 = k_base + 2 * i;
-            k_idx1 = k_base + 2 * i + 1;
+
+    // Block-strided over the pairs, so a head wider than 2 * blockDim.x
+    // dims is fully rotated.
+    for (int i = threadIdx.x; i < half_dim; i += blockDim.x) {
+        float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)head_dim);
+        float theta = position * freq;
+        float cos_theta = cosf(theta);
+        float sin_theta = sinf(theta);
+        int idx0 = use_neox ? i : 2 * i;
+        int idx1 = use_neox ? i + half_dim : 2 * i + 1;
+
+        // Rotate Q (always — all heads)
+        int q_base = head * head_dim;
+        float q0 = q[q_base + idx0];
+        float q1 = q[q_base + idx1];
+        q[q_base + idx0] = q0 * cos_theta - q1 * sin_theta;
+        q[q_base + idx1] = q0 * sin_theta + q1 * cos_theta;
+
+        // Rotate K only for KV heads (skip for GQA heads beyond num_kv_heads)
+        if (head < num_kv_heads) {
+            int k_base = head * head_dim;
+            float k0 = k[k_base + idx0];
+            float k1 = k[k_base + idx1];
+            k[k_base + idx0] = k0 * cos_theta - k1 * sin_theta;
+            k[k_base + idx1] = k0 * sin_theta + k1 * cos_theta;
         }
-        float k0 = k[k_idx0];
-        float k1 = k[k_idx1];
-        k[k_idx0] = k0 * cos_theta - k1 * sin_theta;
-        k[k_idx1] = k0 * sin_theta + k1 * cos_theta;
     }
 }
 
@@ -1652,24 +1637,26 @@ __global__ void qk_norm_per_head(float* data, const float* norm_weight,
     }
 }
 
-// Partial RoPE: apply RoPE only to `rope_dims` dimensions of each head.
-// rotate_at_end != 0: rotate the LAST rope_dims ([nope | rope], Qwen3Next,
-// Qwen3.5-MoE); rotate_at_end == 0: rotate the FIRST rope_dims ([rope | nope],
-// Qwen3.5 dense, Phi-2, ...). Mirrors the CPU `rope_partial_at_end` flag.
+// Partial RoPE: apply RoPE only to `rope_dims` dimensions of each head,
+// starting at `rope_offset` within the head (0 = the leading section, the
+// HF convention; `kl - rope_dims` = the trailing section). Mirrors the host
+// `Attention::forward` partial-RoPE branch: the offset comes from
+// `rope_partial_at_end` and pair `i`'s frequency is
+// `1 / freq_base^(2i / freq_dim)` (`freq_dim` = `rope_freq_dim`, which
+// differs from `rope_dims` for Gemma-4 global layers). Text-position MRoPE
+// is plain RoPE, so there is no section term.
 // q: [num_q_heads * kl], k: [num_kv_heads * kl], both in-place
-// Dispatch: (num_q_heads + num_kv_heads) blocks
+// Dispatch: (num_q_heads + num_kv_heads) blocks; any block size (the pair
+// loop is block-strided).
 __global__ void partial_rope(float* q, float* k,
                               int num_q_heads, int num_kv_heads,
-                              int kl, int rope_dims,
+                              int kl, int rope_dims, int rope_offset,
                               int pos, float freq_base, float freq_scale,
-                              int use_neox, int rotate_at_end) {
+                              int use_neox, int freq_dim) {
     int block = blockIdx.x;
-    int tid = threadIdx.x;
     int half_dim = rope_dims / 2;
-    if (tid >= half_dim) { return; }
 
     float* head_ptr;
-    int rope_offset = rotate_at_end ? (kl - rope_dims) : 0;
 
     if (block < num_q_heads) {
         head_ptr = q + block * kl + rope_offset;
@@ -1679,29 +1666,31 @@ __global__ void partial_rope(float* q, float* k,
         head_ptr = k + kv_head * kl + rope_offset;
     }
 
-    float freq = 1.0f / powf(freq_base, (float)(2 * tid) / (float)rope_dims);
     float position = (float)pos / freq_scale;
-    float theta = position * freq;
-    float cos_val = cosf(theta);
-    float sin_val = sinf(theta);
+    for (int i = threadIdx.x; i < half_dim; i += blockDim.x) {
+        float freq = 1.0f / powf(freq_base, (float)(2 * i) / (float)freq_dim);
+        float theta = position * freq;
+        float cos_val = cosf(theta);
+        float sin_val = sinf(theta);
 
-    if (use_neox) {
-        float x0 = head_ptr[tid];
-        float x1 = head_ptr[tid + half_dim];
-        head_ptr[tid]            = x0 * cos_val - x1 * sin_val;
-        head_ptr[tid + half_dim] = x1 * cos_val + x0 * sin_val;
-    } else {
-        float x0 = head_ptr[2 * tid];
-        float x1 = head_ptr[2 * tid + 1];
-        head_ptr[2 * tid]     = x0 * cos_val - x1 * sin_val;
-        head_ptr[2 * tid + 1] = x1 * cos_val + x0 * sin_val;
+        if (use_neox) {
+            float x0 = head_ptr[i];
+            float x1 = head_ptr[i + half_dim];
+            head_ptr[i]            = x0 * cos_val - x1 * sin_val;
+            head_ptr[i + half_dim] = x1 * cos_val + x0 * sin_val;
+        } else {
+            float x0 = head_ptr[2 * i];
+            float x1 = head_ptr[2 * i + 1];
+            head_ptr[2 * i]     = x0 * cos_val - x1 * sin_val;
+            head_ptr[2 * i + 1] = x1 * cos_val + x0 * sin_val;
+        }
     }
 }
 
 // Leading-section NeoX RoPE: rotate the first `rope_dims` dimensions of each
-// of the `num_q_heads + num_kv_heads` heads in place. Unlike `partial_rope`
-// (which rotates the trailing `rope_dims`), this rotates the leading section,
-// matching the host `rope_leading_neox` for Qwen3.8-Flash-Next. Head stride is
+// of the `num_q_heads + num_kv_heads` heads in place. Like `partial_rope`
+// with `rope_offset = 0`, but with a precomputed `inv_freq` table and fixed
+// NeoX pairing, matching the host `rope_leading_neox` for Qwen3.8-Flash-Next. Head stride is
 // `head_dim`; `inv_freq` holds `rope_dims/2` frequencies with `freq_scale`
 // already folded by the caller. Pair layout is fixed NeoX:
 // (i, i + rope_dims/2).
@@ -1951,7 +1940,9 @@ __global__ void flash_attention_cached(
     float* out,             // [num_heads * v_dim]
     int num_heads, int num_kv_heads,
     int head_dim, int v_dim, int max_seq_len,
-    int kv_len, float scale
+    int kv_len, float scale,
+    int kv_start,           // first key attended (sliding window), 0 = all
+    float softcap           // logit softcap (cap * tanh(s / cap)), 0 = off
 ) {
     extern __shared__ float smem[];
     float* accum   = smem;                      // [v_dim]
@@ -1971,7 +1962,7 @@ __global__ void flash_attention_cached(
     size_t k_off = (size_t)kv_head * max_seq_len * head_dim;
     size_t v_off = (size_t)kv_head * max_seq_len * v_dim;
 
-    for (int pos = 0; pos < kv_len; pos++) {
+    for (int pos = kv_start; pos < kv_len; pos++) {
         float local_dot = 0.0f;
         for (int d = tid; d < head_dim; d += nt) {
             local_dot += q_head[d] * k_cache[k_off + pos * head_dim + d];
@@ -1983,6 +1974,9 @@ __global__ void flash_attention_cached(
             __syncthreads();
         }
         float score = reduce[0] * scale;
+        if (softcap > 0.0f) {
+            score = softcap * tanhf(score / softcap);
+        }
 
         if (tid == 0) {
             float old_max = s_vals[0];
@@ -5995,11 +5989,248 @@ mod tests {
         }
     }
 
+    /// `partial_rope` (the generic fused engine's partial RoPE) must rotate
+    /// exactly the `rope_dims` starting at `rope_offset`: offset 0 is the
+    /// leading section HF Qwen3Next / Qwen3.5 rotate, and must equal the
+    /// host leading rotation; offset `head_dim - rope_dims` must equal the
+    /// same rotation applied to the trailing section. The kernel previously
+    /// had no offset and always rotated the trailing dims.
+    #[test]
+    fn device_partial_rope_honours_offset() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("partial_rope offset") else {
+            return;
+        };
+        let (nh, nkv, head_dim, rope_dims) = (3usize, 2usize, 10usize, 4usize);
+        let inv_freq: Vec<f32> = (0..rope_dims / 2)
+            .map(|i| 1.0f32 / 10_000.0f32.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+        for offset in [0usize, head_dim - rope_dims] {
+            check_partial_rope(
+                &stream,
+                &kernels,
+                PartialRopeCase {
+                    nh,
+                    nkv,
+                    head_dim,
+                    rope_dims,
+                    offset,
+                    freq_dim: rope_dims,
+                    block: (rope_dims / 2) as u32,
+                },
+                &inv_freq,
+            );
+        }
+    }
+
+    /// The pair frequencies must follow the host forward's inline branch,
+    /// with `rope_freq_dim` as the denominator (Gemma-4 global layers). Also
+    /// covers a rotated section wider than the block (the pair loop must
+    /// stride, not drop pairs past `blockDim.x`).
+    #[test]
+    fn device_partial_rope_freq_dim_and_wide_sections() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("partial_rope freqs") else {
+            return;
+        };
+        let base = 10_000.0f32;
+
+        // freq_dim != rope_dims.
+        let (rope_dims, freq_dim) = (8usize, 32usize);
+        let inv: Vec<f32> = (0..rope_dims / 2)
+            .map(|i| 1.0 / base.powf((2 * i) as f32 / freq_dim as f32))
+            .collect();
+        check_partial_rope(
+            &stream,
+            &kernels,
+            PartialRopeCase {
+                nh: 2,
+                nkv: 1,
+                head_dim: 32,
+                rope_dims,
+                offset: 0,
+                freq_dim,
+                block: 4,
+            },
+            &inv,
+        );
+
+        // 600 pairs through a 256-thread block.
+        let rope_dims = 1200usize;
+        let inv: Vec<f32> = (0..rope_dims / 2)
+            .map(|i| 1.0 / base.powf((2 * i) as f32 / rope_dims as f32))
+            .collect();
+        check_partial_rope(
+            &stream,
+            &kernels,
+            PartialRopeCase {
+                nh: 1,
+                nkv: 1,
+                head_dim: 1280,
+                rope_dims,
+                offset: 0,
+                freq_dim: rope_dims,
+                block: 256,
+            },
+            &inv,
+        );
+    }
+
+    /// `flash_attention_cached` with a sliding window (`kv_start`) and a
+    /// logit softcap must equal a host softmax over keys `kv_start..kv_len`
+    /// of `cap * tanh(q.k * scale / cap)`; with both off it is plain causal
+    /// attention.
+    #[test]
+    fn device_flash_attention_window_and_softcap() {
+        let Some((_ctx, stream, kernels)) = cuda_or_skip("flash_attention window") else {
+            return;
+        };
+        let (nh, nkv, hd, max_seq, kv_len) = (4usize, 2usize, 8usize, 16usize, 9usize);
+        let scale = 0.7f32;
+        let q = rnd(nh * hd, 51);
+        let k = rnd(nkv * max_seq * hd, 52);
+        let v = rnd(nkv * max_seq * hd, 53);
+        for (kv_start, cap) in [(0usize, 0.0f32), (5, 0.0), (0, 0.5), (6, 0.5)] {
+            let mut want = vec![0.0f32; nh * hd];
+            for h in 0..nh {
+                let kvh = h / (nh / nkv);
+                let scores: Vec<f32> = (kv_start..kv_len)
+                    .map(|p| {
+                        let kb = kvh * max_seq * hd + p * hd;
+                        let dot: f32 = (0..hd).map(|d| q[h * hd + d] * k[kb + d]).sum();
+                        let s = dot * scale;
+                        if cap > 0.0 { cap * (s / cap).tanh() } else { s }
+                    })
+                    .collect();
+                let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let w: Vec<f32> = scores.iter().map(|s| (s - m).exp()).collect();
+                let z: f32 = w.iter().sum();
+                for (i, p) in (kv_start..kv_len).enumerate() {
+                    let vb = kvh * max_seq * hd + p * hd;
+                    for d in 0..hd {
+                        want[h * hd + d] += w[i] / z * v[vb + d];
+                    }
+                }
+            }
+            let d_q = htod(&stream, &q);
+            let d_k = htod(&stream, &k);
+            let d_v = htod(&stream, &v);
+            let mut d_out = alloc(&stream, nh * hd);
+            let cfg = LaunchConfig {
+                grid_dim: (nh as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: ((hd + 256 + 4) * 4) as u32,
+            };
+            crate::launch_kernel!(
+                stream,
+                kernels.flash_attention_cached,
+                cfg,
+                &d_q,
+                &d_k,
+                &d_v,
+                &mut d_out,
+                &(nh as i32),
+                &(nkv as i32),
+                &(hd as i32),
+                &(hd as i32),
+                &(max_seq as i32),
+                &(kv_len as i32),
+                &scale,
+                &(kv_start as i32),
+                &cap
+            )
+            .expect("flash_attention_cached");
+            let got = dtoh(&stream, &d_out.slice(..));
+            let diff = max_diff(&got, &want);
+            assert!(
+                diff < 1e-5,
+                "kv_start {kv_start} cap {cap}: max diff {diff}"
+            );
+        }
+    }
+
+    struct PartialRopeCase {
+        nh: usize,
+        nkv: usize,
+        head_dim: usize,
+        rope_dims: usize,
+        offset: usize,
+        freq_dim: usize,
+        block: u32,
+    }
+
+    /// Launch NeoX `partial_rope` for `case` and compare against the host
+    /// leading rotation with `inv_freq`, applied at `case.offset` per head.
+    fn check_partial_rope(
+        stream: &Arc<CudaStream>,
+        kernels: &CudaKernels,
+        case: PartialRopeCase,
+        inv_freq: &[f32],
+    ) {
+        let PartialRopeCase {
+            nh,
+            nkv,
+            head_dim,
+            rope_dims,
+            offset,
+            freq_dim,
+            block,
+        } = case;
+        let pos = 5usize;
+        let q0 = rnd(nh * head_dim, 41);
+        let k0 = rnd(nkv * head_dim, 42);
+        let host = |src: &[f32], rows: usize| {
+            let mut out = src.to_vec();
+            for r in 0..rows {
+                let start = r * head_dim + offset;
+                let mut head = out[start..start + rope_dims].to_vec();
+                host_rope_leading(&mut head, 1, rope_dims, rope_dims, pos, inv_freq);
+                out[start..start + rope_dims].copy_from_slice(&head);
+            }
+            out
+        };
+        let (expect_q, expect_k) = (host(&q0, nh), host(&k0, nkv));
+
+        let mut d_q = htod(stream, &q0);
+        let mut d_k = htod(stream, &k0);
+        let cfg = LaunchConfig {
+            grid_dim: ((nh + nkv) as u32, 1, 1),
+            block_dim: (block, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        crate::launch_kernel!(
+            stream,
+            kernels.partial_rope,
+            cfg,
+            &mut d_q,
+            &mut d_k,
+            &(nh as i32),
+            &(nkv as i32),
+            &(head_dim as i32),
+            &(rope_dims as i32),
+            &(offset as i32),
+            &(pos as i32),
+            &10_000.0f32,
+            &1.0f32,
+            &1i32,
+            &(freq_dim as i32)
+        )
+        .expect("device partial_rope");
+        let dq = max_diff(&dtoh(stream, &d_q.slice(..nh * head_dim)), &expect_q);
+        let dk = max_diff(&dtoh(stream, &d_k.slice(..nkv * head_dim)), &expect_k);
+        assert!(
+            dq < 1e-4,
+            "offset {offset} freq_dim {freq_dim}: Q max diff {dq}"
+        );
+        assert!(
+            dk < 1e-4,
+            "offset {offset} freq_dim {freq_dim}: K max diff {dk}"
+        );
+    }
+
     /// The new leading-section RoPE must match the host `rope_leading_neox`
     /// exactly, including when `rope_dims < head_dim` (the real checkpoint's
-    /// 64-of-256 geometry). A trailing-section rotation (the existing
-    /// `partial_rope`) must NOT reproduce it, so the test is sensitive to the
-    /// leading-vs-trailing distinction.
+    /// 64-of-256 geometry). A trailing-section rotation (`partial_rope` with
+    /// `rope_offset = head_dim - rope_dims`) must NOT reproduce it, so the
+    /// test is sensitive to the leading-vs-trailing distinction.
     #[test]
     fn device_rope_leading_matches_host() {
         let Some((_ctx, stream, kernels)) = cuda_or_skip("rope_leading parity") else {
@@ -6282,11 +6513,12 @@ mod tests {
                     &(nkv as i32),
                     &(kl as i32),
                     &(rope_dims as i32),
+                    &(if at_end { kl - rope_dims } else { 0 } as i32),
                     &(pos as i32),
                     &freq_base,
                     &freq_scale,
                     &i32::from(neox),
-                    &i32::from(at_end)
+                    &(rope_dims as i32)
                 )
                 .expect("partial_rope launch");
                 let got_q = dtoh(&stream, &d_q.slice(..));

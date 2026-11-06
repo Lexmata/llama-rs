@@ -185,7 +185,10 @@ pub struct DistributedArgs {
     /// Run pipeline-parallel across the shards in this cluster TOML.
     /// MODEL is the checkpoint on this node; with `local_load = true`
     /// in the TOML, every shard reads its own copy at the same path.
-    #[arg(long, value_name = "CLUSTER_TOML")]
+    /// `mdns[:CLUSTER[:N]][,OPTION...]` forms the cluster from shards that
+    /// join instead (options: local_load, model_path=PATH, wire_dtype=DTYPE,
+    /// secret=SPEC, join_port=N, bind=IP, no_mdns).
+    #[arg(long, value_name = "CLUSTER_TOML|mdns[:CLUSTER[:N]][,OPT...]")]
     pub distributed: Option<String>,
 
     /// Use GPU acceleration (CUDA)

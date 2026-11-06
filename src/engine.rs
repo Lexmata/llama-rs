@@ -17,7 +17,7 @@
 //! println!("{}", response);
 //! ```
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use crate::backend::Backend;
 use crate::gguf::GgufFile;
@@ -959,10 +959,6 @@ pub struct Engine {
     /// silently drop the clamp that keeps shards from evicting a sequence
     /// that is still generating.
     cluster_max_sequences: Option<usize>,
-    /// Set once the engine has logged why a requested TurboQuant KV cache
-    /// does not apply to its model, so the warning appears once per loaded
-    /// engine rather than once per request (or once per process).
-    turboquant_warned: OnceLock<()>,
 }
 
 /// A dismantled [`Engine`]: see [`Engine::into_parts`].
@@ -1199,6 +1195,14 @@ impl Engine {
         if config.model_path.is_empty() {
             return Err(EngineError::Other("model_path is required".into()));
         }
+        if config.kv_cache_type.is_turboquant() && config.distributed_cluster.is_none() {
+            // Only distributed shards run TurboQuant attention; the
+            // single-node forward always attends over its f32 KV cache.
+            tracing::warn!(
+                "TurboQuant KV is implemented for distributed shards only; this single-node \
+                 run uses an f32 KV cache"
+            );
+        }
 
         validate_gpu_streaming(
             config.use_gpu,
@@ -1258,15 +1262,32 @@ impl Engine {
         tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
-        use crate::distributed::{ClusterConfig, Coordinator};
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
+        let cluster = crate::distributed::ClusterConfig::from_spec(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
+        Self::load_distributed_parsed(config, gguf, tokenizer, &shown, cluster)
+    }
 
-        let mut cluster = ClusterConfig::from_file(cluster_path)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+    /// [`Self::load_distributed`] for a cluster spec already parsed (and
+    /// validated) as `cluster`; `shown` names it in errors -- already
+    /// redacted by the caller (the one place that decides what is shown).
+    #[cfg(feature = "distributed")]
+    fn load_distributed_parsed(
+        config: EngineConfig,
+        gguf: GgufFile,
+        tokenizer: Tokenizer,
+        shown: &str,
+        mut cluster: crate::distributed::ClusterConfig,
+    ) -> Result<Self, EngineError> {
+        use crate::distributed::Coordinator;
+
         // The TOML's `model_path` is where the SHARDS find the checkpoint; the
         // CLI argument is the coordinator's copy. They are usually the same
         // path on every node, so an empty TOML value falls back to the
         // argument -- but a TOML value is never overwritten, because it is
         // the only place a different shard-side location can be named.
+        // The coordinator always opens its own copy.
+        cluster.coordinator_model_path = config.model_path.clone();
         if cluster.model_path.is_empty() {
             cluster.model_path = config.model_path.clone();
         } else if cluster.model_path != config.model_path {
@@ -1276,7 +1297,7 @@ impl Engine {
                 config.model_path
             );
         }
-        if cluster.shards.is_empty() {
+        if cluster.shards.is_empty() && !cluster.discovers_shards() {
             // Only an expert-parallel cluster validates without pipeline
             // stages, and those are V41-only (V41 never reaches this
             // pipeline entry). Anything else arriving here named expert
@@ -1292,7 +1313,7 @@ impl Engine {
                     format!("architecture '{a}'")
                 });
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: no [[shards]] pipeline stages, but \
+                "cluster config {shown}: no [[shards]] pipeline stages, but \
                  {arch_note} has no expert-parallel path (expert_workers are \
                  DeepSeek-V4.1 only); add pipeline stages or drop the expert workers"
             )));
@@ -1361,7 +1382,7 @@ impl Engine {
         tracing::info!(
             "distributed model: {} layers across {} shards ({} load)",
             model_config.num_layers,
-            cluster.shards.len(),
+            model.num_shards(),
             if cluster.local_load {
                 "local"
             } else {
@@ -1389,7 +1410,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: Some(cluster.max_sequences),
-            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -1441,8 +1461,9 @@ impl Engine {
         _tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
         Err(EngineError::Other(format!(
-            "--distributed {cluster_path} requires a build with --features distributed"
+            "--distributed {shown} requires a build with --features distributed"
         )))
     }
 
@@ -1456,14 +1477,16 @@ impl Engine {
         tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
         use crate::distributed::ClusterConfig;
 
-        let cluster = ClusterConfig::from_file(cluster_path)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        let cluster = ClusterConfig::from_spec(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
         if !cluster.local_load {
             return Err(Self::qwen4exp_distributed_refusal());
         }
-        Self::load_distributed(config, gguf, tokenizer, cluster_path)
+        // Parsed once: handed on rather than read and validated again.
+        Self::load_distributed_parsed(config, gguf, tokenizer, &shown, cluster)
     }
 
     /// Qwen4exp + `--distributed` without the feature: there is no
@@ -1504,14 +1527,15 @@ impl Engine {
         tokenizer: Tokenizer,
         cluster_path: &str,
     ) -> Result<Self, EngineError> {
+        let shown = crate::cluster_spec::redact_cluster_spec(cluster_path);
         use crate::distributed::ClusterConfig;
 
-        let cluster = ClusterConfig::from_file(cluster_path)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+        let cluster = ClusterConfig::from_spec(cluster_path)
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
         if cluster.expert_workers.is_empty() {
             return Err(Self::v41_distributed_refusal());
         }
-        Self::load_v41_expert_parallel(config, gguf, tokenizer, cluster, cluster_path)
+        Self::load_v41_expert_parallel(config, gguf, tokenizer, cluster, &shown)
     }
 
     /// V41 + `--distributed` without the feature: the refusal stands —
@@ -1546,7 +1570,8 @@ impl Engine {
         gguf: GgufFile,
         tokenizer: Tokenizer,
         cluster: crate::distributed::ClusterConfig,
-        cluster_path: &str,
+        // The spec as errors name it: already redacted by the caller.
+        shown: &str,
     ) -> Result<Self, EngineError> {
         use crate::distributed::expert::{connect_expert_workers, expert_dispatch_timeout};
 
@@ -1562,7 +1587,7 @@ impl Engine {
         let n_experts = gguf.data.get_u32(&expert_count_key).unwrap_or(0) as usize;
         if n_experts == 0 {
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: V41 expert-parallel needs a nonzero \
+                "cluster config {shown}: V41 expert-parallel needs a nonzero \
                  {expert_count_key} in {}; the coordinator cannot validate the \
                  expert partition without it",
                 config.model_path
@@ -1570,12 +1595,12 @@ impl Engine {
         }
         cluster
             .validate_expert_partition(n_experts)
-            .map_err(|e| EngineError::Other(format!("cluster config {cluster_path}: {e}")))?;
+            .map_err(|e| EngineError::Other(format!("cluster config {shown}: {e}")))?;
 
         let (local_start, local_end) = cluster.local_experts;
         if local_start != 0 {
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: local_experts {local_start}..{local_end} \
+                "cluster config {shown}: local_experts {local_start}..{local_end} \
                  must start at 0 in Plan 3 (the sharded executor indexes local \
                  experts by global id); tile the workers above the low range"
             )));
@@ -1590,7 +1615,7 @@ impl Engine {
         }
         if config.streaming.as_ref().is_some_and(|s| s.enabled) {
             return Err(EngineError::Other(format!(
-                "cluster config {cluster_path}: --streaming and expert-parallel both \
+                "cluster config {shown}: --streaming and expert-parallel both \
                  own the coordinator's expert weights; Plan 3 needs the local \
                  range resident, so drop --streaming for this run"
             )));
@@ -1645,7 +1670,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
-            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -1813,7 +1837,7 @@ impl Engine {
             )
         } else if arch == Architecture::GlmMoeDsa {
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
         } else if arch == Architecture::DeepSeekV41 {
             Self::select_v41_model(&loader, &model_config, &config)?
         } else if arch == Architecture::DeepSeekV4 {
@@ -1823,7 +1847,7 @@ impl Engine {
             Self::select_qwen4exp_model(&loader, &model_config, &config)?
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
         } else {
             reject_non_mla_gpu_streaming(&config)?;
             let concrete_model = loader.build_model()?;
@@ -1834,7 +1858,7 @@ impl Engine {
             // standard Backend-trait path incurs.  If GPU-only init fails we
             // fall back to the regular CudaBackend (per-op transfers) or CPU.
             if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)
+                Self::select_gpu_model(concrete_model, &model_config, &config)?
             } else {
                 (
                     Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -1865,7 +1889,6 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
-            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -1988,45 +2011,46 @@ impl Engine {
         // GLM currently delegates to `build_deepseek_model`; its dedicated arm
         // is the seam where the DSA forward path diverges (milestone 6b).
         reject_unimplemented_forward_path(architecture)?;
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
-            if architecture == Architecture::GlmMoeDsa {
-                let ds_model = crate::model::glm::build_glm_model(&loader)?;
-                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
-            } else if architecture == Architecture::DeepSeekV41 {
-                Self::select_v41_model(&loader, &model_config, &config)?
-            } else if architecture == Architecture::DeepSeekV4 {
-                // GGUF-only for now (the SafeTensors side carries no V4
-                // fields); the builder says exactly what is missing.
-                // Loan term: lift once the SafeTensors loader carries the
-                // V4 fields; until then the builder error is the contract.
-                let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
-                Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
-            } else if architecture == Architecture::Qwen4Exp {
-                Self::select_qwen4exp_model(&loader, &model_config, &config)?
-            } else if architecture.uses_mla() {
-                let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-                Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture
+            == Architecture::GlmMoeDsa
+        {
+            let ds_model = crate::model::glm::build_glm_model(&loader)?;
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
+        } else if architecture == Architecture::DeepSeekV41 {
+            Self::select_v41_model(&loader, &model_config, &config)?
+        } else if architecture == Architecture::DeepSeekV4 {
+            // GGUF-only for now (the SafeTensors side carries no V4
+            // fields); the builder says exactly what is missing.
+            // Loan term: lift once the SafeTensors loader carries the
+            // V4 fields; until then the builder error is the contract.
+            let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
+            Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
+        } else if architecture == Architecture::Qwen4Exp {
+            Self::select_qwen4exp_model(&loader, &model_config, &config)?
+        } else if architecture.uses_mla() {
+            let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
+            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
+        } else {
+            reject_non_mla_gpu_streaming(&config)?;
+            let concrete_model = build_llama_model(&loader)?;
+            // `build_llama_model` is the same free function `ModelLoader::build_model`
+            // delegates to for GGUF, but its budget-floor check lives in that
+            // wrapper, not in the free function -- so the SafeTensors path (which
+            // calls the free function directly) must validate it here itself.
+            if let Some(store) = &expert_store {
+                store
+                    .validate_budget(model_config.num_experts_per_token)
+                    .map_err(crate::model::ModelError::ConfigError)?;
+            }
+            if config.use_gpu {
+                Self::select_gpu_model(concrete_model, &model_config, &config)?
             } else {
-                reject_non_mla_gpu_streaming(&config)?;
-                let concrete_model = build_llama_model(&loader)?;
-                // `build_llama_model` is the same free function `ModelLoader::build_model`
-                // delegates to for GGUF, but its budget-floor check lives in that
-                // wrapper, not in the free function -- so the SafeTensors path (which
-                // calls the free function directly) must validate it here itself.
-                if let Some(store) = &expert_store {
-                    store
-                        .validate_budget(model_config.num_experts_per_token)
-                        .map_err(crate::model::ModelError::ConfigError)?;
-                }
-                if config.use_gpu {
-                    Self::select_gpu_model(concrete_model, &model_config, &config)
-                } else {
-                    (
-                        Arc::new(crate::backend::cpu::CpuBackend::new()),
-                        Box::new(concrete_model),
-                    )
-                }
-            };
+                (
+                    Arc::new(crate::backend::cpu::CpuBackend::new()),
+                    Box::new(concrete_model),
+                )
+            }
+        };
 
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated
@@ -2078,7 +2102,6 @@ impl Engine {
             engine_config: config,
             expert_store,
             cluster_max_sequences: None,
-            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -2178,7 +2201,6 @@ impl Engine {
             engine_config: config,
             expert_store: None,
             cluster_max_sequences: None,
-            turboquant_warned: OnceLock::new(),
         })
     }
 
@@ -2192,7 +2214,7 @@ impl Engine {
         model: crate::model::LlamaModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
-    ) -> (Arc<dyn Backend>, Box<dyn Model>) {
+    ) -> Result<SelectedModel, EngineError> {
         let gpu_seq_len = match engine_config.max_context_len {
             Some(cap) if cap > 0 && cap < config.max_seq_len => {
                 tracing::info!(
@@ -2211,28 +2233,38 @@ impl Engine {
         #[cfg(feature = "cuda")]
         {
             if cudarc::driver::CudaContext::new(0).is_ok() {
-                let architecture = model.architecture();
-                match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
-                    model,
-                    gpu_seq_len,
-                ) {
-                    Ok(gpu) => {
-                        tracing::info!(
-                            "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
-                        );
-                        let wrapper =
-                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                        return (
-                            Arc::new(crate::backend::cpu::CpuBackend::new()),
-                            Box::new(wrapper),
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!("CUDA GPU inference init failed: {}", e);
-                        tracing::error!(
-                            "the model was consumed during init; restart without --gpu"
-                        );
-                        std::process::exit(1);
+                if let Some(reason) =
+                    crate::backend::cuda::gpu_only::GpuOnlyInference::unsupported_reason(&model)
+                {
+                    tracing::warn!("fused CUDA engine skipped: {reason}; trying the next backend");
+                } else {
+                    let architecture = model.architecture();
+                    match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
+                        model,
+                        gpu_seq_len,
+                    ) {
+                        Ok(gpu) => {
+                            tracing::info!(
+                                "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
+                            );
+                            let wrapper = crate::backend::GpuModelWrapper::new(
+                                gpu,
+                                config.clone(),
+                                architecture,
+                            );
+                            return Ok((
+                                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                                Box::new(wrapper),
+                            ));
+                        }
+                        Err(e) => {
+                            // The engine consumed the model, so no other backend can take
+                            // it now; report rather than exit the host process.
+                            return Err(EngineError::Other(format!(
+                                "CUDA GPU inference init failed: {e}; the model was consumed during init, restart \
+                                 without --gpu"
+                            )));
+                        }
                     }
                 }
             } else {
@@ -2243,26 +2275,41 @@ impl Engine {
         #[cfg(feature = "vulkan")]
         {
             if crate::backend::vulkan::VulkanBackend::new().is_ok() {
-                let architecture = model.architecture();
-                match crate::backend::vulkan::gpu_only::VulkanGpuInference::from_model(
-                    model,
+                if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                    &model,
+                    "Vulkan",
+                    crate::backend::GenericGpuCaps::VULKAN,
                     gpu_seq_len,
                 ) {
-                    Ok(gpu) => {
-                        tracing::info!("Using full GPU inference on Vulkan");
-                        let wrapper =
-                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                        return (
-                            Arc::new(crate::backend::cpu::CpuBackend::new()),
-                            Box::new(wrapper),
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!("Vulkan GPU inference init failed: {}", e);
-                        tracing::error!(
-                            "the model was consumed during init; restart without --gpu"
-                        );
-                        std::process::exit(1);
+                    tracing::warn!(
+                        "Vulkan GPU-only engine skipped: {reason}; trying the next backend"
+                    );
+                } else {
+                    let architecture = model.architecture();
+                    match crate::backend::vulkan::gpu_only::VulkanGpuInference::from_model(
+                        model,
+                        gpu_seq_len,
+                    ) {
+                        Ok(gpu) => {
+                            tracing::info!("Using full GPU inference on Vulkan");
+                            let wrapper = crate::backend::GpuModelWrapper::new(
+                                gpu,
+                                config.clone(),
+                                architecture,
+                            );
+                            return Ok((
+                                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                                Box::new(wrapper),
+                            ));
+                        }
+                        Err(e) => {
+                            // The engine consumed the model, so no other backend can take
+                            // it now; report rather than exit the host process.
+                            return Err(EngineError::Other(format!(
+                                "Vulkan GPU inference init failed: {e}; the model was consumed during init, restart \
+                                 without --gpu"
+                            )));
+                        }
                     }
                 }
             } else {
@@ -2273,26 +2320,41 @@ impl Engine {
         #[cfg(all(feature = "metal", target_os = "macos"))]
         {
             if crate::backend::metal::MetalBackend::new().is_ok() {
-                let architecture = model.architecture();
-                match crate::backend::metal::gpu_only::MetalGpuInference::from_model(
-                    model,
+                if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                    &model,
+                    "Metal",
+                    crate::backend::GenericGpuCaps::METAL,
                     gpu_seq_len,
                 ) {
-                    Ok(gpu) => {
-                        tracing::info!("Using full GPU inference on Metal");
-                        let wrapper =
-                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                        return (
-                            Arc::new(crate::backend::cpu::CpuBackend::new()),
-                            Box::new(wrapper),
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!("Metal GPU inference init failed: {}", e);
-                        tracing::error!(
-                            "the model was consumed during init; restart without --gpu"
-                        );
-                        std::process::exit(1);
+                    tracing::warn!(
+                        "Metal GPU-only engine skipped: {reason}; trying the next backend"
+                    );
+                } else {
+                    let architecture = model.architecture();
+                    match crate::backend::metal::gpu_only::MetalGpuInference::from_model(
+                        model,
+                        gpu_seq_len,
+                    ) {
+                        Ok(gpu) => {
+                            tracing::info!("Using full GPU inference on Metal");
+                            let wrapper = crate::backend::GpuModelWrapper::new(
+                                gpu,
+                                config.clone(),
+                                architecture,
+                            );
+                            return Ok((
+                                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                                Box::new(wrapper),
+                            ));
+                        }
+                        Err(e) => {
+                            // The engine consumed the model, so no other backend can take
+                            // it now; report rather than exit the host process.
+                            return Err(EngineError::Other(format!(
+                                "Metal GPU inference init failed: {e}; the model was consumed during init, restart \
+                                 without --gpu"
+                            )));
+                        }
                     }
                 }
             } else {
@@ -2303,26 +2365,41 @@ impl Engine {
         #[cfg(all(feature = "dx12", target_os = "windows"))]
         {
             if crate::backend::dx12::Dx12Backend::new().is_ok() {
-                let architecture = model.architecture();
-                match crate::backend::dx12::gpu_only::Dx12GpuInference::from_model(
-                    model,
+                if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                    &model,
+                    "DX12",
+                    crate::backend::GenericGpuCaps::DX12,
                     gpu_seq_len,
                 ) {
-                    Ok(gpu) => {
-                        tracing::info!("Using full GPU inference on DX12");
-                        let wrapper =
-                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                        return (
-                            Arc::new(crate::backend::cpu::CpuBackend::new()),
-                            Box::new(wrapper),
-                        );
-                    }
-                    Err(e) => {
-                        tracing::error!("DX12 GPU inference init failed: {}", e);
-                        tracing::error!(
-                            "the model was consumed during init; restart without --gpu"
-                        );
-                        std::process::exit(1);
+                    tracing::warn!(
+                        "DX12 GPU-only engine skipped: {reason}; trying the next backend"
+                    );
+                } else {
+                    let architecture = model.architecture();
+                    match crate::backend::dx12::gpu_only::Dx12GpuInference::from_model(
+                        model,
+                        gpu_seq_len,
+                    ) {
+                        Ok(gpu) => {
+                            tracing::info!("Using full GPU inference on DX12");
+                            let wrapper = crate::backend::GpuModelWrapper::new(
+                                gpu,
+                                config.clone(),
+                                architecture,
+                            );
+                            return Ok((
+                                Arc::new(crate::backend::cpu::CpuBackend::new()),
+                                Box::new(wrapper),
+                            ));
+                        }
+                        Err(e) => {
+                            // The engine consumed the model, so no other backend can take
+                            // it now; report rather than exit the host process.
+                            return Err(EngineError::Other(format!(
+                                "DX12 GPU inference init failed: {e}; the model was consumed during init, restart \
+                                 without --gpu"
+                            )));
+                        }
                     }
                 }
             } else {
@@ -2333,7 +2410,16 @@ impl Engine {
         #[cfg(feature = "hailo")]
         {
             if let Some(ref hailo_config) = engine_config.hailo_config {
-                if crate::backend::hailo::context::check_device_available().is_ok() {
+                // Hailo runs the projections and a SiLU-gated FFN on the NPU
+                // with full-head RoPE on the host; refuse what it cannot run.
+                if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                    &model,
+                    "Hailo",
+                    crate::backend::GenericGpuCaps::HAILO,
+                    gpu_seq_len,
+                ) {
+                    tracing::warn!("Hailo engine skipped: {reason}; using the per-op backend");
+                } else if crate::backend::hailo::context::check_device_available().is_ok() {
                     let architecture = model.architecture();
                     match crate::backend::hailo::gpu_only::HailoGpuInference::from_model(
                         model,
@@ -2347,17 +2433,18 @@ impl Engine {
                                 config.clone(),
                                 architecture,
                             );
-                            return (
+                            return Ok((
                                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                                 Box::new(wrapper),
-                            );
+                            ));
                         }
                         Err(e) => {
-                            tracing::error!("Hailo inference init failed: {}", e);
-                            tracing::error!(
-                                "the model was consumed during init; restart without --hailo"
-                            );
-                            std::process::exit(1);
+                            // The engine consumed the model, so no other backend can take
+                            // it now; report rather than exit the host process.
+                            return Err(EngineError::Other(format!(
+                                "Hailo inference init failed: {e}; the model was consumed during init, restart \
+                                 without --hailo"
+                            )));
                         }
                     }
                 } else {
@@ -2368,7 +2455,7 @@ impl Engine {
 
         // No GPU-only engine available: fall back to per-op backend
         let backend = Self::select_gpu_backend(&model);
-        (backend, Box::new(model))
+        Ok((backend, Box::new(model)))
     }
 
     /// Select the best available GPU backend.
@@ -2633,31 +2720,24 @@ impl Engine {
     ///
     /// Always the model's own context, so model-specific state (recurrent,
     /// MLA, V4/V4.1, Qwen4Exp, a device engine's or a shard cluster's no-KV
-    /// context) is never lost; a TurboQuant cache is attached only where the
-    /// context is on the generic KV path (see
-    /// [`InferenceContext::with_turboquant`]).
+    /// context) is never lost. No TurboQuant cache is attached: the
+    /// single-node forward never reads one (only distributed shards run
+    /// TurboQuant attention).
     pub fn create_inference_context(&self) -> InferenceContext {
-        let (ctx, skipped) = self
-            .model
-            .create_context(self.backend.clone())
-            .with_turboquant(&self.config, self.engine_config.kv_cache_type);
-        if let Some(reason) = skipped
-            && self.turboquant_warned.set(()).is_ok()
-        {
-            if self.cluster_max_sequences.is_some() {
-                // The coordinator holds no KV; `kv_cache_type` travels to the
-                // shards, and each shard decides for itself.
-                tracing::warn!(
-                    "TurboQuant KV cache requested for a shard cluster: the coordinator \
-                     holds no KV, so whether it applies is up to each shard (a CPU shard \
-                     uses it only on generic dense-KV layers with key_length == \
-                     value_length; other shards refuse or ignore it)"
-                );
-            } else {
-                crate::model::log_turboquant_skip(&self.config, reason);
-            }
+        // Qwen4Exp owns its per-sequence attention state (`qwen4exp_state`)
+        // and never reads `ctx.kv_cache`, so route it straight through the
+        // model's own context (the generic cache is dead weight for it); the
+        // fused tier's wrapper delegates to the engine's no-KV context.
+        if matches!(self.model.architecture(), Architecture::Qwen4Exp) {
+            return self.model.create_context(self.backend.clone());
         }
-        ctx
+        // The single-node forward attends over the f32 `kv_cache` and never
+        // reads a TurboQuant cache (only distributed shards run TurboQuant
+        // attention), so the model's own context is always the right one:
+        // building `new_with_cache_type` here allocated a cache nothing read
+        // and dropped the recurrent state DeltaNet / Mamba layers need.
+        // `Engine::load` warns when TurboQuant was requested.
+        self.model.create_context(self.backend.clone())
     }
 
     /// Model + backend selection for DeepSeek-family models. With `use_gpu`
@@ -2671,7 +2751,7 @@ impl Engine {
         config: &ModelConfig,
         engine_config: &EngineConfig,
         expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
-    ) -> (Arc<dyn Backend>, Box<dyn Model>) {
+    ) -> Result<SelectedModel, EngineError> {
         // DSA (GLM-5.2 only; inert on plain DeepSeek/Kimi-K2 models, which
         // never load a DsaIndexer): `dsa_enabled: false` forces dense
         // attention regardless of loaded indexers; otherwise apply the
@@ -2683,10 +2763,10 @@ impl Engine {
             model.set_dsa_top_k(Some(top_k));
         }
         if !engine_config.use_gpu {
-            return (
+            return Ok((
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(model),
-            );
+            ));
         }
         #[cfg(feature = "cuda")]
         {
@@ -2711,16 +2791,15 @@ impl Engine {
                 Ok(gpu) => {
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, model_config, architecture);
-                    (
+                    Ok((
                         Arc::new(crate::backend::cpu::CpuBackend::new()),
                         Box::new(wrapper),
-                    )
+                    ))
                 }
-                Err(e) => {
-                    tracing::error!("DeepSeek GPU inference init failed: {}", e);
-                    tracing::error!("the model was consumed during init; restart without --gpu");
-                    std::process::exit(1);
-                }
+                Err(e) => Err(EngineError::Other(format!(
+                    "DeepSeek GPU inference init failed: {e}; the model was consumed during \
+                         init, restart without --gpu"
+                ))),
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -2728,10 +2807,10 @@ impl Engine {
             tracing::warn!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
             let _ = expert_store;
-            (
+            Ok((
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(model),
-            )
+            ))
         }
     }
 
@@ -4684,7 +4763,7 @@ mod tests {
     }
 
     /// The dense estimate must use the dimension the cache ACTUALLY allocates.
-    /// `build_kv_cache` passes `config.key_length` to `KVCache::new`, and
+    /// `build_kv_cache` passes `config.key_length` to `KVCache::with_value_dim`, and
     /// `key_length` is read independently from GGUF metadata
     /// (`{arch}.attention.key_length`) rather than derived from `head_dim`.
     /// Using `head_dim` under-counts whenever `key_length` is larger, which
@@ -4785,6 +4864,33 @@ mod tests {
         // Layer 1: K+V plus a 32-wide indexer; layer 3: K+V plus width 1.
         let expect = ((2 * 32 + 32) + (2 * 32 + 1)) * 4;
         assert_eq!(kv_bytes_per_position(&cfg, &[], false), expect);
+    }
+
+    /// V is allocated at `value_length`, so a model whose value width
+    /// differs from its key width is budgeted at `key_length + value_length`.
+    #[test]
+    fn the_dense_estimate_counts_v_at_its_own_width() {
+        let cfg = ModelConfig {
+            num_layers: 2,
+            num_kv_heads: 4,
+            key_length: 192,
+            value_length: 128,
+            ..Default::default()
+        };
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], false),
+            2 * 4 * (192 + 128) * 4
+        );
+        // And it matches what the cache the forward uses actually allocates.
+        let cfg = ModelConfig {
+            max_seq_len: 8,
+            ..cfg
+        };
+        let cache = crate::model::build_kv_cache_for_test(&cfg);
+        assert_eq!(
+            kv_bytes_per_position(&cfg, &[], false),
+            (cache.memory_usage() / cfg.max_seq_len) as u64
+        );
     }
 
     /// A heterogeneous cache allocates only for layers that OWN their slot
@@ -6069,12 +6175,55 @@ mod tests {
         );
     }
 
+    /// A hybrid DeltaNet model (the tiny Qwen3Next fixture) loaded with a
+    /// TurboQuant KV type must still get its recurrent state: the
+    /// single-node forward never reads a TurboQuant cache, and the old
+    /// TurboQuant context dropped `recurrent_state`, so the first token
+    /// failed with "DeltaNet layer requires recurrent state".
+    #[test]
+    fn a_hybrid_model_with_turboquant_requested_keeps_its_recurrent_state() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen3next/hf_reference");
+        let dir = tempfile::TempDir::new().unwrap();
+        for f in ["config.json", "model.safetensors"] {
+            std::fs::copy(fixture.join(f), dir.path().join(f)).unwrap();
+        }
+        let vocab: serde_json::Map<String, serde_json::Value> = (0..32)
+            .map(|i| (format!("t{i}"), serde_json::json!(i)))
+            .collect();
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::json!({ "model": { "type": "BPE", "vocab": vocab, "merges": [] } })
+                .to_string(),
+        )
+        .unwrap();
+        let engine = Engine::load(EngineConfig {
+            model_path: dir.path().to_string_lossy().into_owned(),
+            kv_cache_type: crate::model::KVCacheType::TurboQuantMSE { bits: 2 },
+            ..Default::default()
+        })
+        .expect("the hybrid fixture must load with a TurboQuant kv-cache type");
+        let mut ctx = engine.create_inference_context();
+        assert!(
+            ctx.tq_cache.is_none(),
+            "no TurboQuant cache on a single node"
+        );
+        assert!(
+            ctx.recurrent_state.is_some(),
+            "DeltaNet layers need their state"
+        );
+        engine
+            .model
+            .forward(&[1, 2, 3], &mut ctx)
+            .expect("the first forward must run");
+    }
+
     /// qwen4exp must ignore `kv_cache_type` entirely: it owns its attention
     /// state and reads no generic cache, so `create_inference_context` routes
     /// straight through the model's no-KV context even when a TurboQuant type
-    /// is requested. A TurboQuant context would allocate a full compressed KV
-    /// cache that the forward never touches — and the pre-fix branch would have
-    /// taken exactly that path. Pin that the routing allocates no cache.
+    /// is requested. Pin that the routing allocates no cache (no context on a
+    /// single node builds a TurboQuant cache any more; the hybrid test above
+    /// pins the recurrent state for a non-qwen4exp model).
     #[test]
     fn qwen4exp_ignores_turboquant_kv_cache_type() {
         use crate::model::KVCacheType;

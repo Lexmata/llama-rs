@@ -62,6 +62,23 @@ async fn cached_json_grammar_sampler(
 // Application State
 // =============================================================================
 
+/// Decrement `counter` unless it is already zero (a plain CAS loop, so it
+/// needs neither `fetch_update`, deprecated, nor its newer replacement).
+fn saturating_decrement(counter: &std::sync::atomic::AtomicUsize) {
+    let mut current = counter.load(Ordering::Acquire);
+    while current > 0 {
+        match counter.compare_exchange_weak(
+            current,
+            current - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
 /// Shared application state.
 ///
 /// `#[non_exhaustive]`: only [`build_app_state`](super::api::build_app_state)
@@ -259,9 +276,7 @@ impl RequestQueue {
     /// Give back a queue slot. Saturating, so a double release can never
     /// wrap the counter to `usize::MAX` and wedge the server.
     fn release_slot(&self) {
-        let _ = self
-            .queue_depth
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |d| d.checked_sub(1));
+        saturating_decrement(&self.queue_depth);
     }
 
     fn promote_to_active(&self) {
@@ -269,9 +284,7 @@ impl RequestQueue {
     }
 
     fn release_active(&self) {
-        let _ = self
-            .active
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |a| a.checked_sub(1));
+        saturating_decrement(&self.active);
     }
 
     /// Try to enqueue a request, returning the guard that owns the slot.

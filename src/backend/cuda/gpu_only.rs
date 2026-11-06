@@ -124,7 +124,8 @@ struct InferenceConfig {
     norm_eps: f32,
     freq_base: f32,
     freq_scale: f32,
-    expert_intermediate: usize,
+    /// Final logit softcap (Gemma 2 / 4), 0.0 = off.
+    final_logit_softcap: f32,
 }
 
 /// Options for [`GpuOnlyInference::from_source`].
@@ -213,6 +214,14 @@ struct AttnMeta {
     has_gate: bool,
     has_q_norm: bool,
     has_k_norm: bool,
+    /// QK norm applied after RoPE (Hunyuan) instead of before.
+    qk_norm_after_rope: bool,
+    /// Frequency denominator of the partial RoPE (`rope_freq_dim`).
+    rope_freq_dim: usize,
+    /// Keys attended back from the current one (0 = all).
+    sliding_window: usize,
+    /// Attention logit softcap (0.0 = off).
+    attn_logit_softcap: f32,
     normalize_v: bool,
 }
 
@@ -228,6 +237,8 @@ struct LayerMeta {
     has_post_attn_norm: bool,
     has_post_ffn_norm: bool,
     layer_output_scale: Option<f32>,
+    /// Per-layer RoPE base (0.0 = the model-wide base).
+    rope_freq_base_override: f32,
 }
 
 impl LayerMeta {
@@ -245,6 +256,10 @@ impl LayerMeta {
             has_gate: a.has_attention_gate,
             has_q_norm: a.q_norm.is_some(),
             has_k_norm: a.k_norm.is_some(),
+            qk_norm_after_rope: a.qk_norm_after_rope,
+            rope_freq_dim: a.rope_freq_dim,
+            sliding_window: a.sliding_window,
+            attn_logit_softcap: a.attn_logit_softcap,
             normalize_v: a.normalize_v,
         });
         let ffn = match &layer.ffn_layer {
@@ -268,6 +283,7 @@ impl LayerMeta {
             has_post_attn_norm: layer.post_attn_norm.is_some(),
             has_post_ffn_norm: layer.post_ffn_norm.is_some(),
             layer_output_scale: layer.layer_output_scale,
+            rope_freq_base_override: layer.rope_freq_base_override,
         }
     }
 }
@@ -1121,7 +1137,87 @@ fn scaled_add_gpu(
 // ---------------------------------------------------------------------------
 
 impl GpuOnlyInference {
+    /// Why this engine cannot run `model` faithfully, or `None` when it can.
+    ///
+    /// Call it before [`Self::from_model`], which consumes the model: a
+    /// caller that gets `Some` keeps the model and falls back to another
+    /// path instead of computing different logits from the host forward.
+    /// The engine has no Gemma 4 per-layer input embeddings (PLIE), no
+    /// cross-layer KV sharing and no DeepSeek-style MoE gating (Hunyuan-MoE,
+    /// Hy3), which would otherwise fail on the first token after the model
+    /// is gone.
+    pub fn unsupported_reason(model: &LlamaModel) -> Option<String> {
+        // The shared-expert gate is read as f32 on the host side of the MoE
+        // step (the loader always hands over F32; guard the invariant).
+        if let Some(i) = model.layers().iter().position(|l| {
+            l.moe()
+                .and_then(|m| m.shared_expert_gate.as_ref())
+                .is_some_and(|g| g.dtype() != crate::tensor::DType::F32)
+        }) {
+            return Some(format!(
+                "the fused CUDA engine reads the shared-expert gate as f32, but layer {i}'s is not"
+            ));
+        }
+        if let Some(i) = model.layers().iter().position(|l| {
+            matches!(&l.ffn_layer, crate::model::layers::FfnLayer::Dense(f)
+                if f.w_gate.bias.is_some() || f.w_up.bias.is_some() || f.w_down.bias.is_some())
+        }) {
+            return Some(format!(
+                "the fused CUDA engine does not add gated feed-forward biases (layer {i})"
+            ));
+        }
+        if let Some((i, width)) = model.first_irregular_ffn_width() {
+            return Some(format!(
+                "the fused CUDA engine sizes its FFN buffers for {} but layer {i} is {width} wide",
+                model.config().intermediate_size
+            ));
+        }
+        if let Some(i) = model.layers().iter().position(|l| {
+            matches!(&l.ffn_layer, crate::model::layers::FfnLayer::Moe(m)
+                if !crate::model::moe::experts_are_resident(m))
+        }) {
+            return Some(format!(
+                "the fused CUDA engine needs resident experts, but layer {i} streams them"
+            ));
+        }
+        if let Some(i) = model.layers().iter().position(|l| {
+            matches!(&l.ffn_layer, crate::model::layers::FfnLayer::Moe(m)
+                if crate::model::moe::experts_need_gelu_or_clamp(m))
+        }) {
+            return Some(format!(
+                "the fused CUDA engine runs MoE experts as plain SiLU, but layer {i} has GELU \
+                 or clamped-SwiGLU experts"
+            ));
+        }
+        if let Some(i) = model
+            .layers()
+            .iter()
+            .position(|l| matches!(l.ffn_layer, crate::model::layers::FfnLayer::DeepSeekMoe(_)))
+        {
+            return Some(format!(
+                "the fused CUDA engine does not implement DeepSeek-style MoE gating (layer {i})"
+            ));
+        }
+        if model.has_per_layer_embeddings() {
+            return Some(
+                "the fused CUDA engine does not implement per-layer input embeddings (PLIE)"
+                    .to_string(),
+            );
+        }
+        if let Some(sources) = &model.config().kv_source_layer
+            && sources.iter().enumerate().any(|(i, &src)| src != i)
+        {
+            return Some(
+                "the fused CUDA engine does not implement cross-layer KV sharing".to_string(),
+            );
+        }
+        None
+    }
+
     pub fn from_model(model: LlamaModel, max_seq_len: usize) -> BackendResult<Self> {
+        if let Some(reason) = Self::unsupported_reason(&model) {
+            return Err(BackendError::InitializationFailed(reason));
+        }
         let (
             model_config,
             token_embedding,
@@ -1422,7 +1518,7 @@ impl GpuOnlyInference {
             norm_eps: model_config.norm_eps,
             freq_base: model_config.rope_config.freq_base,
             freq_scale: model_config.rope_config.freq_scale,
-            expert_intermediate,
+            final_logit_softcap: model_config.final_logit_softcap,
         };
 
         // Allocate GPU scratch buffers
@@ -1448,12 +1544,29 @@ impl GpuOnlyInference {
             model_config.vocab_size
         })?;
 
-        // MoE scratch buffers
+        // MoE scratch buffers. The gate / up / gate*up intermediates hold one
+        // expert's activations, so they are sized for the widest routed or
+        // shared expert in any layer (a shared expert can be wider than the
+        // routed ones, and layers can differ).
+        let widest_expert = layers
+            .iter()
+            .filter_map(|l| l.moe())
+            .flat_map(|m| {
+                m.experts
+                    .as_resident()
+                    .into_iter()
+                    .flatten()
+                    .chain(m.shared_experts.iter())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
+            .max()
+            .unwrap_or(0)
+            .max(expert_intermediate);
         let moe_hidden = alloc(model_config.hidden_size)?;
         let moe_expert_out = alloc(model_config.hidden_size)?;
-        let moe_expert_gate = alloc(expert_intermediate)?;
-        let moe_expert_up = alloc(expert_intermediate)?;
-        let moe_expert_down = alloc(model_config.hidden_size)?;
+        let moe_expert_gate = alloc(widest_expert)?;
+        let moe_expert_up = alloc(widest_expert)?;
+        let moe_expert_down = alloc(widest_expert.max(model_config.hidden_size))?;
 
         // KV caches (device only: every attention layer runs on the GPU)
         let cpu_backend = CpuBackend::new();
@@ -1761,15 +1874,27 @@ impl GpuOnlyInference {
             &self.weights,
             &self.stream,
             "output.weight",
-            None,
+            // The LM-head bias (Phi-2, GPT-J style heads), when the store
+            // carries one, as the host `Linear` adds it.
+            self.weights
+                .contains("output.bias")
+                .then_some("output.bias"),
             &self.hidden_norm,
             &mut self.logits,
         )?;
 
-        let logits = self
+        let mut logits = self
             .stream
             .clone_dtoh(&self.logits)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
+
+        // Final logit softcapping (Gemma 2 / 4), as the host forward applies it.
+        let cap = self.config.final_logit_softcap;
+        if cap > 0.0 {
+            for v in logits.iter_mut() {
+                *v = cap * (*v / cap).tanh();
+            }
+        }
 
         self.pos += 1;
         Ok(logits)
@@ -1937,6 +2062,9 @@ impl GpuOnlyInference {
                 m.attn.as_ref().is_some_and(|a| {
                     a.key_length <= super::kernels::FLASH_ROWS_MAX_HEAD_DIM
                         && a.value_length <= super::kernels::FLASH_ROWS_MAX_HEAD_DIM
+                        // `flash_attention_rows` attends every key, unscaled.
+                        && a.sliding_window == 0
+                        && a.attn_logit_softcap == 0.0
                 })
             } else {
                 self.is_deltanet[i] && dn_ok
@@ -1944,6 +2072,7 @@ impl GpuOnlyInference {
             mixer_ok
                 && matches!(m.ffn, FfnKind::Dense { use_gelu: false })
                 && !m.use_parallel_residual
+                && !m.has_post_attn_norm
                 && !m.has_post_ffn_norm
                 && m.layer_output_scale.is_none()
         })
@@ -2098,12 +2227,9 @@ impl GpuOnlyInference {
             )
             .map_err(op_err)?;
 
-        // Same FFN-norm choice as `process_layer` (no Gemma sandwich here).
-        let ffn_norm = if self.layer_meta[layer_idx].has_post_attn_norm {
-            "post_attention_norm"
-        } else {
-            "ffn_norm"
-        };
+        // Same FFN norm as `process_layer`: always `ffn_norm` (the loader
+        // remaps a Qwen 3.5 / 3.6 `post_attention_norm` into it).
+        let ffn_norm = "ffn_norm";
         norm_gpu_rows(
             &self.kernels,
             &self.weights,
@@ -2618,9 +2744,13 @@ impl GpuOnlyInference {
         // reused as scratch (it is >= hidden_size and free at these points).
         let gemma = self.layer_meta[layer_idx].has_post_ffn_norm;
         let lscale = self.layer_meta[layer_idx].layer_output_scale;
+        // As on the host: a `post_attn_norm` always normalizes the attention
+        // output before its residual (the loader remaps a Qwen 3.5 / 3.6
+        // `post_attention_norm`, which is their FFN norm, into `ffn_norm`).
+        let post_attn = self.layer_meta[layer_idx].has_post_attn_norm;
 
         // Add attention residual: hidden = residual + post_attn_norm?(attn_output)
-        if gemma {
+        if post_attn {
             norm_gpu(
                 &self.kernels,
                 &self.weights,
@@ -2655,20 +2785,11 @@ impl GpuOnlyInference {
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
 
         // ---- FFN normalization ----
-        // Gemma: real pre-FFN norm (ffn_norm). Qwen3.5/3.6 MoE: post_attention_norm
-        // IS the FFN norm. Others: ffn_norm.
-        let (ffn_norm_weight, ffn_norm_bias) =
-            if !gemma && self.layer_meta[layer_idx].has_post_attn_norm {
-                (
-                    format!("{}.post_attention_norm.weight", prefix),
-                    format!("{}.post_attention_norm.bias", prefix),
-                )
-            } else {
-                (
-                    format!("{}.ffn_norm.weight", prefix),
-                    format!("{}.ffn_norm.bias", prefix),
-                )
-            };
+        // Always `ffn_norm`, as on the host (see `post_attn` above).
+        let (ffn_norm_weight, ffn_norm_bias) = (
+            format!("{}.ffn_norm.weight", prefix),
+            format!("{}.ffn_norm.bias", prefix),
+        );
         norm_gpu(
             &self.kernels,
             &self.weights,
@@ -2859,9 +2980,18 @@ impl GpuOnlyInference {
         let has_gate = attn.has_gate;
         let has_q_norm = attn.has_q_norm;
         let has_k_norm = attn.has_k_norm;
+        let qk_norm_after_rope = attn.qk_norm_after_rope;
+        let rope_freq_dim = attn.rope_freq_dim;
         let normalize_v = attn.normalize_v;
         let norm_eps = self.config.norm_eps;
-        let freq_base = self.config.freq_base;
+        // Per-layer RoPE base (Gemma 4 sliding layers), as the host forward
+        // reads `rope_freq_base_override`; 0.0 means the model-wide base.
+        let layer_base = self.layer_meta[layer_idx].rope_freq_base_override;
+        let freq_base = if layer_base > 0.0 {
+            layer_base
+        } else {
+            self.config.freq_base
+        };
         let freq_scale = self.config.freq_scale;
 
         // 2. Split Q into q_proper and gate if needed
@@ -2889,64 +3019,24 @@ impl GpuOnlyInference {
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
 
-        // 3. QK normalization (per-head RMS norm)
-        if has_q_norm {
-            let norm_name = format!("{}.attn_q_norm.weight", prefix);
-            let norm_gpu = self
-                .weights
-                .get(&norm_name)
-                .ok_or_else(|| BackendError::OperationFailed(format!("Missing {}", norm_name)))?;
-            let norm_dim = norm_gpu.numel;
-
-            let block_size = 256.min(norm_dim.next_power_of_two());
-            let config = LaunchConfig {
-                grid_dim: (num_heads as u32, 1, 1),
-                block_dim: (block_size as u32, 1, 1),
-                shared_mem_bytes: (block_size * 4) as u32,
-            };
-            crate::launch_kernel!(
-                self.stream,
-                self.kernels.qk_norm_per_head,
-                config,
-                &mut self.attn_q_proper,
-                &norm_gpu.data,
-                &norm_eps,
-                &(num_heads as i32),
-                &(kl as i32),
-                &(norm_dim as i32)
-            )
-            .map_err(|e| BackendError::OperationFailed(format!("qk_norm Q failed: {}", e)))?;
-        }
-        if has_k_norm {
-            let norm_name = format!("{}.attn_k_norm.weight", prefix);
-            let norm_gpu = self
-                .weights
-                .get(&norm_name)
-                .ok_or_else(|| BackendError::OperationFailed(format!("Missing {}", norm_name)))?;
-            let norm_dim = norm_gpu.numel;
-
-            let block_size = 256.min(norm_dim.next_power_of_two());
-            let config = LaunchConfig {
-                grid_dim: (num_kv_heads as u32, 1, 1),
-                block_dim: (block_size as u32, 1, 1),
-                shared_mem_bytes: (block_size * 4) as u32,
-            };
-            crate::launch_kernel!(
-                self.stream,
-                self.kernels.qk_norm_per_head,
-                config,
-                &mut self.attn_k,
-                &norm_gpu.data,
-                &norm_eps,
-                &(num_kv_heads as i32),
-                &(kl as i32),
-                &(norm_dim as i32)
-            )
-            .map_err(|e| BackendError::OperationFailed(format!("qk_norm K failed: {}", e)))?;
+        // 3. QK normalization (per-head RMS norm), before RoPE unless the
+        // layer applies it after (Hunyuan), as the host forward does.
+        if !qk_norm_after_rope {
+            self.qk_norm_gpu(
+                &prefix,
+                has_q_norm,
+                has_k_norm,
+                num_heads,
+                num_kv_heads,
+                kl,
+                norm_eps,
+            )?;
         }
 
         // 4. RoPE (full or partial)
         if rope_dims > 0 && rope_dims < kl {
+            // Same leading/trailing choice as the host forward.
+            let rope_offset = if rope_at_end { kl - rope_dims } else { 0 };
             let total_blocks = (num_heads + num_kv_heads) as u32;
             let half_rope = (rope_dims / 2) as u32;
             let config = LaunchConfig {
@@ -2964,11 +3054,12 @@ impl GpuOnlyInference {
                 &(num_kv_heads as i32),
                 &(kl as i32),
                 &(rope_dims as i32),
+                &(rope_offset as i32),
                 &(pos as i32),
                 &freq_base,
                 &freq_scale,
                 &(if use_neox { 1i32 } else { 0i32 }),
-                &(if rope_at_end { 1i32 } else { 0i32 })
+                &(rope_freq_dim as i32)
             )
             .map_err(|e| BackendError::OperationFailed(format!("partial_rope failed: {}", e)))?;
         } else {
@@ -2994,6 +3085,18 @@ impl GpuOnlyInference {
                 &(if use_neox { 1i32 } else { 0i32 })
             )
             .map_err(|e| BackendError::OperationFailed(format!("rope_single_pos failed: {}", e)))?;
+        }
+
+        if qk_norm_after_rope {
+            self.qk_norm_gpu(
+                &prefix,
+                has_q_norm,
+                has_k_norm,
+                num_heads,
+                num_kv_heads,
+                kl,
+                norm_eps,
+            )?;
         }
 
         // 4b. Gemma 4 V normalization: weightless per-head RMS norm over the value
@@ -3073,12 +3176,22 @@ impl GpuOnlyInference {
         let vl = attn.value_length;
         let scale = attn.scale;
         let has_gate = attn.has_gate;
+        let sliding_window = attn.sliding_window;
+        let softcap = attn.attn_logit_softcap;
         let max_seq_len = self.gpu_k_caches[layer_idx]
             .as_ref()
             .map_or(0, |c| c.len() / (num_kv_heads * kl).max(1));
 
-        // 6. Flash Attention — O(vl) shared memory, supports any kv_len
+        // 6. Flash Attention — O(vl) shared memory, supports any kv_len.
+        // A sliding window of `w` keeps the last `w` keys (the current one
+        // included), as the host forward does; Gemma-2 logit softcapping is
+        // applied to the scaled scores before the softmax.
         let kv_len = pos + 1;
+        let kv_start = if sliding_window > 0 {
+            kv_len.saturating_sub(sliding_window)
+        } else {
+            0
+        };
         let block_attn = 256u32;
         let shared_bytes = (vl + 256 + 4) * 4;
         let config_attn = LaunchConfig {
@@ -3106,7 +3219,9 @@ impl GpuOnlyInference {
             &(vl as i32),
             &(max_seq_len as i32),
             &(kv_len as i32),
-            &scale
+            &scale,
+            &(kv_start as i32),
+            &softcap
         )
         .map_err(|e| {
             BackendError::OperationFailed(format!("flash_attention_cached failed: {}", e))
@@ -3144,6 +3259,76 @@ impl GpuOnlyInference {
                 .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
         }
 
+        Ok(())
+    }
+
+    /// Per-head RMS norm of Q and K in place (`attn_q_norm` / `attn_k_norm`
+    /// from the weight store, when the layer has them).
+    #[allow(clippy::too_many_arguments)] // one layer's geometry, all scalars
+    fn qk_norm_gpu(
+        &mut self,
+        prefix: &str,
+        has_q_norm: bool,
+        has_k_norm: bool,
+        num_heads: usize,
+        num_kv_heads: usize,
+        kl: usize,
+        norm_eps: f32,
+    ) -> BackendResult<()> {
+        if has_q_norm {
+            let norm_name = format!("{}.attn_q_norm.weight", prefix);
+            let norm_gpu = self
+                .weights
+                .get(&norm_name)
+                .ok_or_else(|| BackendError::OperationFailed(format!("Missing {}", norm_name)))?;
+            let norm_dim = norm_gpu.numel;
+
+            let block_size = 256.min(norm_dim.next_power_of_two());
+            let config = LaunchConfig {
+                grid_dim: (num_heads as u32, 1, 1),
+                block_dim: (block_size as u32, 1, 1),
+                shared_mem_bytes: (block_size * 4) as u32,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.qk_norm_per_head,
+                config,
+                &mut self.attn_q_proper,
+                &norm_gpu.data,
+                &norm_eps,
+                &(num_heads as i32),
+                &(kl as i32),
+                &(norm_dim as i32)
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("qk_norm Q failed: {}", e)))?;
+        }
+        if has_k_norm {
+            let norm_name = format!("{}.attn_k_norm.weight", prefix);
+            let norm_gpu = self
+                .weights
+                .get(&norm_name)
+                .ok_or_else(|| BackendError::OperationFailed(format!("Missing {}", norm_name)))?;
+            let norm_dim = norm_gpu.numel;
+
+            let block_size = 256.min(norm_dim.next_power_of_two());
+            let config = LaunchConfig {
+                grid_dim: (num_kv_heads as u32, 1, 1),
+                block_dim: (block_size as u32, 1, 1),
+                shared_mem_bytes: (block_size * 4) as u32,
+            };
+            crate::launch_kernel!(
+                self.stream,
+                self.kernels.qk_norm_per_head,
+                config,
+                &mut self.attn_k,
+                &norm_gpu.data,
+                &norm_eps,
+                &(num_kv_heads as i32),
+                &(kl as i32),
+                &(norm_dim as i32)
+            )
+            .map_err(|e| BackendError::OperationFailed(format!("qk_norm K failed: {}", e)))?;
+        }
         Ok(())
     }
 
@@ -3686,7 +3871,6 @@ impl GpuOnlyInference {
     fn moe_gpu_forward(&mut self, layer_idx: usize) -> BackendResult<()> {
         let prefix = format!("blk.{}", layer_idx);
         let hidden_size = self.config.hidden_size;
-        let expert_intermediate = self.config.expert_intermediate;
 
         // 1. Router projection on GPU (weights already uploaded)
         let moe = self
@@ -3714,32 +3898,22 @@ impl GpuOnlyInference {
             &mut router_logits_gpu,
         )?;
 
-        // Download router logits to CPU for top-k selection (~2 KB)
-        let mut logits_cpu = self
+        // Download router logits to CPU for top-k selection (~2 KB), then
+        // select with the host router's own semantics (top-k renormalization
+        // per `norm_topk_prob`; Qwen2-MoE keeps the full-softmax weights).
+        let logits_cpu = self
             .stream
             .clone_dtoh(&router_logits_gpu)
             .map_err(|e| BackendError::OperationFailed(format!("{}", e)))?;
-
-        // Normalize logits (subtract max for numerical stability)
-        let max_logit = logits_cpu.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        for l in &mut logits_cpu {
-            *l -= max_logit;
+        let router_top_k = moe.router.top_k();
+        if router_top_k != top_k || top_k > logits_cpu.len() {
+            return Err(BackendError::InvalidArgument(format!(
+                "{prefix}: MoE router top_k {router_top_k} (layer top_k {top_k}) does not fit \
+                 {} experts",
+                logits_cpu.len()
+            )));
         }
-
-        // Top-k selection on CPU
-        let mut indexed: Vec<(usize, f32)> = logits_cpu.iter().cloned().enumerate().collect();
-        indexed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-        let top_indices: Vec<usize> = indexed[..top_k].iter().map(|(i, _)| *i).collect();
-        let top_logits: Vec<f32> = indexed[..top_k].iter().map(|(_, l)| *l).collect();
-
-        // Softmax over top-k to get routing weights
-        let max_val = top_logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-        let exp_sum: f32 = top_logits.iter().map(|&l| (l - max_val).exp()).sum();
-        let routing_weights: Vec<f32> = top_logits
-            .iter()
-            .map(|&l| (l - max_val).exp() / exp_sum)
-            .collect();
+        let (top_indices, routing_weights) = moe.router.select(logits_cpu);
 
         // 2. Zero accumulator
         let zeros = vec![0.0f32; hidden_size];
@@ -3759,6 +3933,7 @@ impl GpuOnlyInference {
                 )
             })?;
             let expert = &residents[expert_idx];
+            let expert_width = expert.gate_proj.shape()[1];
 
             // Upload expert weights to GPU scratch store (transposed for kernels)
             let gate_name = format!("{}.moe_scratch.gate", prefix);
@@ -3796,7 +3971,7 @@ impl GpuOnlyInference {
             silu_gpu(
                 &self.kernels,
                 &self.stream,
-                expert_intermediate,
+                expert_width,
                 &mut self.moe_expert_gate,
             )?;
 
@@ -3815,7 +3990,7 @@ impl GpuOnlyInference {
             mul_gpu(
                 &self.kernels,
                 &self.stream,
-                expert_intermediate,
+                expert_width,
                 &self.moe_expert_gate,
                 &self.moe_expert_up,
                 &mut self.moe_expert_down,
@@ -3870,6 +4045,7 @@ impl GpuOnlyInference {
             };
 
             for se_idx in 0..moe.shared_experts.len() {
+                let shared_width = moe.shared_experts[se_idx].gate_proj.shape()[1];
                 let gate_name = format!("{}.ffn_gate_shexp.{}.weight", prefix, se_idx);
                 let up_name = format!("{}.ffn_up_shexp.{}.weight", prefix, se_idx);
                 let down_name = format!("{}.ffn_down_shexp.{}.weight", prefix, se_idx);
@@ -3887,7 +4063,7 @@ impl GpuOnlyInference {
                 silu_gpu(
                     &self.kernels,
                     &self.stream,
-                    expert_intermediate,
+                    shared_width,
                     &mut self.moe_expert_gate,
                 )?;
 
@@ -3904,7 +4080,7 @@ impl GpuOnlyInference {
                 mul_gpu(
                     &self.kernels,
                     &self.stream,
-                    expert_intermediate,
+                    shared_width,
                     &self.moe_expert_gate,
                     &self.moe_expert_up,
                     &mut self.moe_expert_down,

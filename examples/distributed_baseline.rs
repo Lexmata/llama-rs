@@ -28,12 +28,12 @@
 use std::time::{Duration, Instant};
 
 use llama_rs::distributed::pipeline::{PipelineExecutor, ShardConnection};
-use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 use llama_rs::distributed::proto::{
     ConfigureRequest, ForwardRequest, HealthRequest, LayerData, NamedTensor,
 };
+use llama_rs::distributed::shard_auth::{ShardClient, shard_client};
 use llama_rs::distributed::tensor_transfer::{WireDtype, tensor_to_proto};
-use llama_rs::distributed::{MAX_MESSAGE_BYTES, PROTOCOL_VERSION, ShardServer};
+use llama_rs::distributed::{PROTOCOL_VERSION, ShardServer};
 use llama_rs::tensor::Tensor;
 use prost::Message as _;
 
@@ -121,7 +121,7 @@ async fn start_shard(name: &str, listener: std::net::TcpListener) -> tokio::task
     })
 }
 
-async fn connect(addr: &str, timeout: Duration) -> ShardServiceClient<tonic::transport::Channel> {
+async fn connect(addr: &str, timeout: Duration) -> ShardClient {
     let start = Instant::now();
     loop {
         if start.elapsed() > timeout {
@@ -131,10 +131,14 @@ async fn connect(addr: &str, timeout: Duration) -> ShardServiceClient<tonic::tra
             .unwrap()
             .connect_timeout(Duration::from_millis(500));
         if let Ok(channel) = endpoint.connect().await {
-            let mut client = ShardServiceClient::new(channel)
-                .max_decoding_message_size(MAX_MESSAGE_BYTES)
-                .max_encoding_message_size(MAX_MESSAGE_BYTES);
-            if client.health(HealthRequest {}).await.is_ok() {
+            // In-process shards hold no secret: no session token needed.
+            let Ok(llama_rs::distributed::shard_auth::Connected { mut client, .. }) =
+                shard_client(channel, None, None, Duration::from_secs(5)).await
+            else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            if client.health(HealthRequest::default()).await.is_ok() {
                 return client;
             }
         }
@@ -275,6 +279,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             name,
             layer_start: start,
             layer_end: end,
+            instance_id: String::new(),
         });
     }
 
@@ -322,7 +327,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // shards for the whole-cluster per-sequence KV footprint.
     let mut measured_kv_bytes: u64 = 0;
     for hc in &mut health_clients {
-        let h = hc.health(HealthRequest {}).await?.into_inner();
+        let h = hc.health(HealthRequest::default()).await?.into_inner();
         measured_kv_bytes += h.memory_used;
     }
 

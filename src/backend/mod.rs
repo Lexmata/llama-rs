@@ -675,6 +675,335 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
     }
 }
 
+/// What a generic GPU-only engine (Vulkan, Metal, DX12, Hailo) implements beyond
+/// plain causal attention with full-head RoPE.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GenericGpuCaps {
+    /// Rotates only the leading `rope_dims` of each head, with `rope_dims`
+    /// as the frequency denominator.
+    pub partial_rope: bool,
+    /// Honours a `rope_freq_dim` other than `rope_dims` (Gemma 4 global).
+    pub rope_freq_dim: bool,
+    /// Honours `rope_partial_at_end` (rotated slice last in the head).
+    pub trailing_rope: bool,
+    /// Masks keys outside a sliding window.
+    pub sliding_window: bool,
+    /// Runs MoE feed-forwards.
+    pub moe: bool,
+    /// Applies an attention logit softcap.
+    pub attn_softcap: bool,
+    /// Applies post-attention / post-FFN norms (Gemma 2/3 sandwich).
+    pub post_norms: bool,
+    /// Adds an LM-head bias.
+    pub lm_head_bias: bool,
+    /// Uses each layer's own head width (rather than one model-wide width).
+    pub per_layer_head_dim: bool,
+    /// Runs GPT-NeoX-style parallel residual blocks.
+    pub parallel_residual: bool,
+    /// Runs LayerNorm (not only RMSNorm).
+    pub layer_norm: bool,
+    /// Adds Q/K/V and non-gated (NoGate) FFN projection biases. Gated FFN
+    /// biases are refused for every engine.
+    pub proj_biases: bool,
+    /// Widest head the engine's attention holds (the shaders' shared
+    /// accumulator), if it has a limit.
+    pub max_head_dim: Option<usize>,
+}
+
+impl GenericGpuCaps {
+    /// Vulkan: partial RoPE over `rope_dims`.
+    pub const VULKAN: Self = Self {
+        partial_rope: true,
+        rope_freq_dim: false,
+        trailing_rope: false,
+        sliding_window: false,
+        moe: true,
+        attn_softcap: true,
+        post_norms: true,
+        lm_head_bias: false,
+        per_layer_head_dim: true,
+        parallel_residual: true,
+        layer_norm: true,
+        proj_biases: true,
+        max_head_dim: Some(256),
+    };
+    /// Metal: partial RoPE over `rope_dims`.
+    pub const METAL: Self = Self {
+        partial_rope: true,
+        rope_freq_dim: false,
+        trailing_rope: false,
+        sliding_window: false,
+        moe: true,
+        attn_softcap: true,
+        post_norms: true,
+        lm_head_bias: false,
+        per_layer_head_dim: true,
+        parallel_residual: true,
+        layer_norm: true,
+        proj_biases: true,
+        max_head_dim: Some(256),
+    };
+    /// DX12: partial RoPE with `rope_freq_dim` and offset, and sliding
+    /// windows.
+    pub const DX12: Self = Self {
+        partial_rope: true,
+        rope_freq_dim: true,
+        trailing_rope: true,
+        sliding_window: true,
+        moe: true,
+        attn_softcap: true,
+        post_norms: true,
+        lm_head_bias: false,
+        per_layer_head_dim: true,
+        parallel_residual: true,
+        layer_norm: true,
+        proj_biases: true,
+        max_head_dim: Some(256),
+    };
+    /// Hailo (hybrid CPU + NPU): bias-free projections and a SiLU-gated
+    /// dense FFN on the NPU with RMSNorm, full-head RoPE and plain attention
+    /// on the host, serial residuals, an LM-head bias, one model-wide head
+    /// width whose heads fill `hidden_size`; no MoE, softcap, post-norms,
+    /// LayerNorm, parallel residual or projection biases.
+    pub const HAILO: Self = Self {
+        partial_rope: false,
+        rope_freq_dim: false,
+        trailing_rope: false,
+        sliding_window: false,
+        moe: false,
+        attn_softcap: false,
+        post_norms: false,
+        lm_head_bias: true,
+        per_layer_head_dim: false,
+        parallel_residual: false,
+        layer_norm: false,
+        proj_biases: false,
+        // Hailo runs attention on the host.
+        max_head_dim: None,
+    };
+}
+
+/// Why a generic GPU-only engine cannot run `model` faithfully, or `None`
+/// when it can.
+///
+/// None of those engines implements recurrent (DeltaNet / Mamba) layers,
+/// GELU gated feed-forwards (dense or expert), clamped SwiGLU experts, the
+/// Gemma 4 layer output scale, an LM-head bias (except Hailo), dense FFNs
+/// wider than the model's, per-head QK norm, an attention output gate, V normalization, per-layer
+/// RoPE bases, Gemma 4 per-layer embeddings, cross-layer KV sharing,
+/// DeepSeek-style MoE gating, MoE routing without top-k renormalization
+/// (`norm_topk_prob = false`), a value width different from the key width,
+/// or heads wider than 256 (their attention shaders' accumulator); `caps`
+/// covers what differs between them. A model needing any missing feature
+/// would compute different logits from the host forward, so callers check
+/// this before consuming the model and fall through instead. A window no
+/// shorter than `max_seq_len` never masks a key and is accepted.
+pub fn generic_gpu_unsupported(
+    model: &crate::model::LlamaModel,
+    engine: &str,
+    caps: GenericGpuCaps,
+    max_seq_len: usize,
+) -> Option<String> {
+    use crate::model::layers::FfnLayer;
+
+    let config = model.config();
+    if model.output().bias.is_some() && !caps.lm_head_bias {
+        return Some(format!(
+            "{engine}: the LM head has a bias, which the engine does not add"
+        ));
+    }
+    if let Some((i, width)) = model.first_irregular_ffn_width() {
+        return Some(format!(
+            "{engine}: layer {i} has a {width}-wide feed-forward, not the model's {}",
+            config.intermediate_size
+        ));
+    }
+    if model.has_per_layer_embeddings() {
+        return Some(format!(
+            "{engine}: per-layer input embeddings (PLIE) are not implemented"
+        ));
+    }
+    if let Some(sources) = &config.kv_source_layer
+        && sources.iter().enumerate().any(|(i, &src)| src != i)
+    {
+        return Some(format!(
+            "{engine}: cross-layer KV sharing is not implemented"
+        ));
+    }
+    for (i, layer) in model.layers().iter().enumerate() {
+        if layer.rope_freq_base_override > 0.0 {
+            return Some(format!("{engine}: layer {i} has a per-layer RoPE base"));
+        }
+        if layer.layer_output_scale.is_some() {
+            return Some(format!("{engine}: layer {i} scales its output (Gemma 4)"));
+        }
+        if !caps.parallel_residual && layer.use_parallel_residual {
+            return Some(format!("{engine}: layer {i} uses a parallel residual"));
+        }
+        if !caps.layer_norm
+            && (matches!(layer.attn_norm, crate::model::layers::NormLayer::Layer(_))
+                || matches!(layer.ffn_norm, crate::model::layers::NormLayer::Layer(_)))
+        {
+            return Some(format!("{engine}: layer {i} uses LayerNorm"));
+        }
+        if !caps.proj_biases {
+            let attn_bias = layer
+                .attention()
+                .is_some_and(|a| a.wq.bias.is_some() || a.wk.bias.is_some() || a.wv.bias.is_some());
+            let ffn_bias = match &layer.ffn_layer {
+                FfnLayer::NoGate(f) => f.w_up.bias.is_some() || f.w_down.bias.is_some(),
+                _ => false,
+            };
+            if attn_bias || ffn_bias {
+                return Some(format!("{engine}: layer {i} has projection biases"));
+            }
+        }
+        if !caps.post_norms && (layer.post_attn_norm.is_some() || layer.post_ffn_norm.is_some()) {
+            return Some(format!(
+                "{engine}: layer {i} uses post-attention / post-FFN norms"
+            ));
+        }
+        if !caps.moe && matches!(layer.ffn_layer, FfnLayer::Moe(_) | FfnLayer::Identity) {
+            return Some(format!(
+                "{engine}: layer {i} has a MoE or empty feed-forward"
+            ));
+        }
+        // No engine adds gated-FFN (`mlp_bias`) biases.
+        if let FfnLayer::Dense(f) = &layer.ffn_layer
+            && (f.w_gate.bias.is_some() || f.w_up.bias.is_some() || f.w_down.bias.is_some())
+        {
+            return Some(format!("{engine}: layer {i} has gated feed-forward biases"));
+        }
+        match &layer.ffn_layer {
+            FfnLayer::Dense(ffn) if ffn.use_gelu => {
+                return Some(format!(
+                    "{engine}: layer {i} uses a GELU feed-forward (the engine applies SiLU)"
+                ));
+            }
+            FfnLayer::Moe(moe)
+                if moe
+                    .shared_expert_gate
+                    .as_ref()
+                    .is_some_and(|g| g.dtype() != crate::tensor::DType::F32) =>
+            {
+                return Some(format!(
+                    "{engine}: layer {i} has a non-F32 shared-expert gate (read on the host as f32)"
+                ));
+            }
+            FfnLayer::Moe(moe) if !crate::model::moe::experts_are_resident(moe) => {
+                return Some(format!(
+                    "{engine}: layer {i} streams its experts; the engine needs them resident"
+                ));
+            }
+            FfnLayer::Moe(moe) if crate::model::moe::experts_need_gelu_or_clamp(moe) => {
+                return Some(format!(
+                    "{engine}: layer {i} has GELU or clamped-SwiGLU experts (the engine \
+                     applies plain SiLU)"
+                ));
+            }
+            FfnLayer::DeepSeekMoe(_) => {
+                return Some(format!(
+                    "{engine}: layer {i} uses DeepSeek-style MoE gating"
+                ));
+            }
+            FfnLayer::Moe(moe) if !moe.router.renormalize_topk() => {
+                return Some(format!(
+                    "{engine}: layer {i} routes MoE without top-k renormalization"
+                ));
+            }
+            _ => {}
+        }
+        // These engines run only full attention; a recurrent mixer would
+        // fail on the first token, after the model is consumed.
+        let Some(attn) = layer.attention() else {
+            return Some(format!(
+                "{engine}: layer {i} is a recurrent (DeltaNet / Mamba) layer"
+            ));
+        };
+        if attn.attn_logit_softcap > 0.0 && !caps.attn_softcap {
+            return Some(format!("{engine}: layer {i} softcaps its attention logits"));
+        }
+        // All of these engines size K / V buffers with the model-wide KV head
+        // count; Hailo also uses one model-wide head width whose query heads
+        // fill `hidden_size`.
+        if attn.num_kv_heads != config.num_kv_heads {
+            return Some(format!(
+                "{engine}: layer {i} has {} KV heads, not the model's {}",
+                attn.num_kv_heads, config.num_kv_heads
+            ));
+        }
+        // Hailo also takes one attention scale and RoPE pairing for every
+        // layer (the first layer's here; the host uses each layer's own).
+        if !caps.per_layer_head_dim
+            && let Some(first) = model.layers().iter().find_map(|l| l.attention())
+            && ((attn.scale - first.scale).abs() > f32::EPSILON
+                || attn.use_neox_rope != first.use_neox_rope)
+        {
+            return Some(format!(
+                "{engine}: layer {i} has its own attention scale or RoPE pairing"
+            ));
+        }
+        if !caps.per_layer_head_dim
+            && (attn.key_length != config.head_dim
+                || attn.num_heads * attn.key_length != config.hidden_size)
+        {
+            return Some(format!(
+                "{engine}: layer {i} has its own head geometry ({} heads x {})",
+                attn.num_heads, attn.key_length
+            ));
+        }
+        if attn.key_length != attn.value_length {
+            return Some(format!(
+                "{engine}: layer {i} has value width {} != key width {}",
+                attn.value_length, attn.key_length
+            ));
+        }
+        if let Some(max) = caps.max_head_dim
+            && attn.key_length > max
+        {
+            return Some(format!(
+                "{engine}: layer {i} has a {}-wide head (the attention holds {max})",
+                attn.key_length
+            ));
+        }
+        if attn.q_norm.is_some() || attn.k_norm.is_some() {
+            return Some(format!("{engine}: layer {i} uses per-head QK norm"));
+        }
+        if attn.has_attention_gate {
+            return Some(format!("{engine}: layer {i} uses an attention output gate"));
+        }
+        if attn.normalize_v {
+            return Some(format!("{engine}: layer {i} normalizes V"));
+        }
+        if attn.sliding_window > 0 && attn.sliding_window < max_seq_len && !caps.sliding_window {
+            return Some(format!(
+                "{engine}: layer {i} uses a {}-key sliding window (cap the context to {} \
+                 to use this engine)",
+                attn.sliding_window, attn.sliding_window
+            ));
+        }
+        let partial = attn.rope_dims > 0 && attn.rope_dims < attn.key_length;
+        if partial && attn.rope_partial_at_end && !caps.trailing_rope {
+            return Some(format!(
+                "{engine}: layer {i} rotates the trailing RoPE dims"
+            ));
+        }
+        if partial && !caps.partial_rope {
+            return Some(format!(
+                "{engine}: layer {i} uses partial RoPE ({} of {} dims)",
+                attn.rope_dims, attn.key_length
+            ));
+        }
+        if partial && attn.rope_freq_dim != attn.rope_dims && !caps.rope_freq_dim {
+            return Some(format!(
+                "{engine}: layer {i} uses RoPE frequency dim {} for {} rotated dims",
+                attn.rope_freq_dim, attn.rope_dims
+            ));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GpuInference, GpuModelWrapper};

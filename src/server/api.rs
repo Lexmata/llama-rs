@@ -236,7 +236,7 @@ pub(crate) fn load_local_checkpoint(
     let model = loader.build_model()?;
     tracing::info!("Model loaded successfully");
 
-    let (model, backend) = select_model_and_backend(model, &model_config, use_gpu);
+    let (model, backend) = select_model_and_backend(model, &model_config, use_gpu)?;
     Ok(LoadedModel {
         model,
         tokenizer,
@@ -640,6 +640,9 @@ pub async fn run_server(config: ServerConfig) -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// The model and backend the server serves with.
+pub(crate) type ServedModel = (Arc<dyn Model>, Arc<dyn Backend>);
+
 /// Select the model implementation and backend for a locally loaded model.
 ///
 /// When GPU is available and enabled, creates a [`GpuModelWrapper`] that runs
@@ -653,7 +656,7 @@ pub(crate) fn select_model_and_backend(
     model: crate::model::LlamaModel,
     config: &ModelConfig,
     requested_gpu: bool,
-) -> (Arc<dyn Model>, Arc<dyn Backend>) {
+) -> Result<ServedModel, String> {
     // `requested_gpu` is `ServerConfig::use_gpu`, which the binary builds
     // from `--gpu` OR `[model] gpu` -- both, because either one alone said
     // "run on the GPU" and honouring only the flag made a config file's
@@ -667,10 +670,10 @@ pub(crate) fn select_model_and_backend(
 
     if !use_gpu {
         tracing::info!("GPU disabled (no --gpu flag and LLAMA_GPU not set or 0)");
-        return (
+        return Ok((
             Arc::new(model),
             Arc::new(crate::backend::cpu::CpuBackend::new()),
-        );
+        ));
     }
 
     #[allow(unused_variables)]
@@ -681,33 +684,43 @@ pub(crate) fn select_model_and_backend(
     #[cfg(feature = "cuda")]
     {
         if cudarc::driver::CudaContext::new(0).is_ok() {
-            // No `reject_non_mla_gpu_streaming` call here (unlike
-            // `Engine::load` in `engine.rs`): this server path has no
-            // streaming config plumbing at all — `ModelConfig` carries no
-            // `StreamingConfig` and `GpuOnlyInference::from_model` takes none,
-            // so a non-MLA arch can never reach here with streaming enabled
-            // via this entry point today. If streaming config is ever wired
-            // into the server path, add the same rejection as `engine.rs`'s
-            // `reject_non_mla_gpu_streaming` before this call. Until then,
-            // the backstop is `gpu_only.rs`'s per-token `Err` ("CUDA MoE path
-            // requires resident experts...") on an `ExpertBank::Streamed`,
-            // which is a clean error rather than a panic (wave 1).
-            match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(model, max_seq_len) {
-                Ok(gpu) => {
-                    tracing::info!(
-                        "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
-                    );
-                    let wrapper =
-                        crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
-                        Arc::new(wrapper),
-                        Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("FATAL: CUDA GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+            if let Some(reason) =
+                crate::backend::cuda::gpu_only::GpuOnlyInference::unsupported_reason(&model)
+            {
+                tracing::warn!("fused CUDA engine skipped: {reason}; trying the next backend");
+            } else {
+                // No `reject_non_mla_gpu_streaming` call here (unlike
+                // `Engine::load` in `engine.rs`): this server path has no
+                // streaming config plumbing at all — `ModelConfig` carries no
+                // `StreamingConfig` and `GpuOnlyInference::from_model` takes none,
+                // so a non-MLA arch can never reach here with streaming enabled
+                // via this entry point today. If streaming config is ever wired
+                // into the server path, add the same rejection as `engine.rs`'s
+                // `reject_non_mla_gpu_streaming` before this call. Until then,
+                // the backstop is `gpu_only.rs`'s per-token `Err` ("CUDA MoE path
+                // requires resident experts...") on an `ExpertBank::Streamed`,
+                // which is a clean error rather than a panic (wave 1).
+                match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
+                    model,
+                    max_seq_len,
+                ) {
+                    Ok(gpu) => {
+                        tracing::info!(
+                            "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
+                        );
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
+                        return Ok((
+                            Arc::new(wrapper),
+                            Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "CUDA GPU inference init failed: {e}; this model was consumed during init (a server reload keeps \
+                             serving the previous model); load it without GPU (`--gpu`, `[model] gpu` or `LLAMA_GPU`)"
+                        ));
+                    }
                 }
             }
         } else {
@@ -718,23 +731,33 @@ pub(crate) fn select_model_and_backend(
     #[cfg(feature = "vulkan")]
     {
         if crate::backend::vulkan::VulkanBackend::new().is_ok() {
-            match crate::backend::vulkan::gpu_only::VulkanGpuInference::from_model(
-                model,
+            if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                &model,
+                "Vulkan",
+                crate::backend::GenericGpuCaps::VULKAN,
                 max_seq_len,
             ) {
-                Ok(gpu) => {
-                    tracing::info!("Using full GPU inference on Vulkan");
-                    let wrapper =
-                        crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
-                        Arc::new(wrapper),
-                        Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("FATAL: Vulkan GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+                tracing::warn!("Vulkan GPU-only engine skipped: {reason}; trying the next backend");
+            } else {
+                match crate::backend::vulkan::gpu_only::VulkanGpuInference::from_model(
+                    model,
+                    max_seq_len,
+                ) {
+                    Ok(gpu) => {
+                        tracing::info!("Using full GPU inference on Vulkan");
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
+                        return Ok((
+                            Arc::new(wrapper),
+                            Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Vulkan GPU inference init failed: {e}; this model was consumed during init (a server reload keeps \
+                             serving the previous model); load it without GPU (`--gpu`, `[model] gpu` or `LLAMA_GPU`)"
+                        ));
+                    }
                 }
             }
         }
@@ -743,21 +766,33 @@ pub(crate) fn select_model_and_backend(
     #[cfg(all(feature = "metal", target_os = "macos"))]
     {
         if crate::backend::metal::MetalBackend::new().is_ok() {
-            match crate::backend::metal::gpu_only::MetalGpuInference::from_model(model, max_seq_len)
-            {
-                Ok(gpu) => {
-                    tracing::info!("Using full GPU inference on Metal");
-                    let wrapper =
-                        crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
-                        Arc::new(wrapper),
-                        Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("FATAL: Metal GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+            if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                &model,
+                "Metal",
+                crate::backend::GenericGpuCaps::METAL,
+                max_seq_len,
+            ) {
+                tracing::warn!("Metal GPU-only engine skipped: {reason}; trying the next backend");
+            } else {
+                match crate::backend::metal::gpu_only::MetalGpuInference::from_model(
+                    model,
+                    max_seq_len,
+                ) {
+                    Ok(gpu) => {
+                        tracing::info!("Using full GPU inference on Metal");
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
+                        return Ok((
+                            Arc::new(wrapper),
+                            Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Metal GPU inference init failed: {e}; this model was consumed during init (a server reload keeps \
+                             serving the previous model); load it without GPU (`--gpu`, `[model] gpu` or `LLAMA_GPU`)"
+                        ));
+                    }
                 }
             }
         }
@@ -766,20 +801,33 @@ pub(crate) fn select_model_and_backend(
     #[cfg(all(feature = "dx12", target_os = "windows"))]
     {
         if crate::backend::dx12::Dx12Backend::new().is_ok() {
-            match crate::backend::dx12::gpu_only::Dx12GpuInference::from_model(model, max_seq_len) {
-                Ok(gpu) => {
-                    tracing::info!("Using full GPU inference on DX12");
-                    let wrapper =
-                        crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
-                    return (
-                        Arc::new(wrapper),
-                        Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    );
-                }
-                Err(e) => {
-                    tracing::error!("FATAL: DX12 GPU inference init failed: {}", e);
-                    tracing::error!("Model was consumed during init. Restart without LLAMA_GPU=1.");
-                    std::process::exit(1);
+            if let Some(reason) = crate::backend::generic_gpu_unsupported(
+                &model,
+                "DX12",
+                crate::backend::GenericGpuCaps::DX12,
+                max_seq_len,
+            ) {
+                tracing::warn!("DX12 GPU-only engine skipped: {reason}; trying the next backend");
+            } else {
+                match crate::backend::dx12::gpu_only::Dx12GpuInference::from_model(
+                    model,
+                    max_seq_len,
+                ) {
+                    Ok(gpu) => {
+                        tracing::info!("Using full GPU inference on DX12");
+                        let wrapper =
+                            crate::backend::GpuModelWrapper::new(gpu, config.clone(), architecture);
+                        return Ok((
+                            Arc::new(wrapper),
+                            Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "DX12 GPU inference init failed: {e}; this model was consumed during init (a server reload keeps \
+                             serving the previous model); load it without GPU (`--gpu`, `[model] gpu` or `LLAMA_GPU`)"
+                        ));
+                    }
                 }
             }
         }
@@ -797,11 +845,11 @@ pub(crate) fn select_model_and_backend(
         );
     }
 
-    tracing::warn!("Falling back to CPU");
-    (
-        Arc::new(model),
-        Arc::new(crate::backend::cpu::CpuBackend::new()),
-    )
+    // No GPU-only engine took the model: fall back the way the engine does,
+    // to the per-op GPU backend (which itself degrades to CPU).
+    tracing::warn!("no GPU-only engine took the model; using the per-op backend");
+    let backend = crate::engine::Engine::select_gpu_backend(&model);
+    Ok((Arc::new(model), backend))
 }
 
 #[cfg(test)]

@@ -29,6 +29,11 @@ pub struct TurboQuantKVCache {
 }
 
 impl TurboQuantKVCache {
+    /// Positions the cache holds.
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
     /// Create a new TurboQuant KV cache.
     ///
     /// Seeds are derived deterministically: each (layer, head, k/v) triple

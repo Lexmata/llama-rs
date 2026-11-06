@@ -953,7 +953,9 @@ impl Backend for CudaBackend {
         // Launch kernel - one block per head, threads for dimension pairs
         let config = LaunchConfig {
             grid_dim: (num_heads as u32, 1, 1),
-            block_dim: ((head_dim / 2) as u32, 1, 1),
+            // The kernel strides its pairs, so cap the block like the fused
+            // engine does (an uncapped wide head would fail to launch).
+            block_dim: ((head_dim / 2).clamp(1, 256) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
 
@@ -1053,6 +1055,13 @@ impl Backend for CudaBackend {
         scale: f32,
         kv_len: usize,
     ) -> BackendResult<()> {
+        // The kernel reads V with the key stride; a value width different
+        // from the key width takes the exact host kernel instead.
+        if v_cache.shape().last() != k_cache.shape().last() {
+            return crate::backend::cpu::ops::attention_cached(
+                q, k_cache, v_cache, out, scale, kv_len,
+            );
+        }
         let q_shape = q.shape();
         let k_shape = k_cache.shape();
 
@@ -1096,7 +1105,9 @@ impl Backend for CudaBackend {
             &(v_dim as i32),
             &(max_seq_len as i32),
             &(kv_len as i32),
-            &scale
+            &scale,
+            &0i32,
+            &0.0f32
         )
         .map_err(|e| {
             BackendError::OperationFailed(format!("flash_attention_cached failed: {}", e))

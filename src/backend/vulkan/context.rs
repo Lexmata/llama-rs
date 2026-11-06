@@ -301,7 +301,7 @@ impl VulkanContext {
                 "rope",
                 include_bytes!(concat!(env!("OUT_DIR"), "/rope.spv")),
                 2,
-                28,
+                32,
             ),
             (
                 "matmul",
@@ -343,7 +343,7 @@ impl VulkanContext {
                 "attention_cached",
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_cached.spv")),
                 4,
-                24,
+                28,
             ),
         ];
 

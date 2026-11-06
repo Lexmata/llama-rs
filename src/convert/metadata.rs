@@ -153,9 +153,18 @@ pub(crate) fn model_config_to_metadata(
             "expert_group_count",
             config.deepseek_moe.n_group,
         );
+        // The GGUF loader reads this key back into the MLA router's
+        // `deepseek_moe.norm_topk_prob` for MLA families and into
+        // `moe_renormalize_topk` for every other MoE (Qwen2/3-MoE,
+        // Qwen3Next, ...), so write the flag that family actually uses.
+        let renormalize = if crate::model::Architecture::from_gguf_str(arch).uses_mla() {
+            config.deepseek_moe.norm_topk_prob
+        } else {
+            config.moe_renormalize_topk
+        };
         kv.push((
             format!("{arch}.expert_weights_norm"),
-            MetadataValue::Bool(config.deepseek_moe.norm_topk_prob),
+            MetadataValue::Bool(renormalize),
         ));
     }
 

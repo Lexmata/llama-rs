@@ -129,8 +129,19 @@ impl SafeTensorInfo {
         self.data_end - self.data_start
     }
 
+    /// Element count of the declared shape, saturating at `usize::MAX` (the
+    /// header is untrusted; see [`Self::checked_n_elements`]).
     pub fn n_elements(&self) -> usize {
-        self.shape.iter().product()
+        self.checked_n_elements().unwrap_or(usize::MAX)
+    }
+
+    /// Element count of the declared shape, or `None` when the product
+    /// overflows (a wrapped count could otherwise match a short or empty
+    /// data span).
+    pub fn checked_n_elements(&self) -> Option<usize> {
+        self.shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
     }
 }
 
@@ -572,7 +583,9 @@ impl ShardedSafeTensors {
         // span only 200 bytes instead of 256). Reject the spec outright
         // rather than handing the streaming layer a slice whose length
         // doesn't match what its shape/dtype imply.
-        let expected_len = info.n_elements().checked_mul(info.dtype.element_size())?;
+        let expected_len = info
+            .checked_n_elements()?
+            .checked_mul(info.dtype.element_size())?;
         if len != expected_len {
             return None;
         }
@@ -1265,5 +1278,22 @@ mod tests {
         );
         // Unknown names are a no-op.
         st.release_pages("missing");
+    }
+
+    /// A header whose shape product overflows must not wrap to a small
+    /// element count that matches its (empty) span and yield a spec.
+    #[test]
+    fn overflowing_shape_yields_no_streaming_spec() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let header = serde_json::json!({
+            "w": { "dtype": "F32", "shape": [8589934592u64, 8589934592u64], "data_offsets": [0, 0] }
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        let path = dir.path().join("model.safetensors");
+        std::fs::write(&path, bytes).unwrap();
+        let files = ShardedSafeTensors::open(dir.path()).unwrap();
+        assert!(files.tensor_spec("w").is_none());
     }
 }

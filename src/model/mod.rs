@@ -89,6 +89,7 @@ pub use layers::{AttentionLayer, FfnLayer, TransformerLayer};
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub use llama::{BATCHED_PREFILL_LAYER_COUNT, PREFETCH_INVOCATION_COUNT};
 pub use llama::{LlamaModel, recurrent_config_for};
+pub(crate) use loader::gguf_rope_type;
 pub(crate) use loader::resolve_deepseek4_arch;
 pub use loader::{
     HeadAndTail, LayerPlan, ModelLoader, ModelPlan, ModelSource, build_llama_model,
@@ -479,6 +480,13 @@ pub(crate) fn next_sequence_id() -> u64 {
     }
 }
 
+/// [`build_kv_cache`] for tests outside this module that pin what the
+/// forward's cache actually allocates.
+#[cfg(test)]
+pub(crate) fn build_kv_cache_for_test(config: &ModelConfig) -> KVCache {
+    build_kv_cache(config)
+}
+
 fn build_kv_cache(config: &ModelConfig) -> KVCache {
     build_kv_cache_skipping(config, &[])
 }
@@ -531,7 +539,17 @@ fn kv_slot_plan_with(
     plan_kv_slots(layers, &mapping, skip, |i| {
         match config.attention_layer_configs {
             Some(ref l) => l.get(i).map(heterogeneous_kv_dims),
-            None => Some((config.num_kv_heads, config.key_length, config.value_length)),
+            // A config that leaves the value width unset means V is as wide
+            // as K (the attention layers fall back the same way).
+            None => Some((
+                config.num_kv_heads,
+                config.key_length,
+                if config.value_length > 0 {
+                    config.value_length
+                } else {
+                    config.key_length
+                },
+            )),
         }
     })
 }
@@ -1125,6 +1143,40 @@ pub trait Model: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `shift_left` must move V by V's own width: with V narrower than K it
+    /// used K's row stride and ran past the V buffer; wider, it moved the
+    /// wrong rows.
+    #[test]
+    fn shift_left_moves_v_with_its_own_width() {
+        for vl in [2usize, 6] {
+            let (heads, max_seq, kl) = (2usize, 4usize, 4usize);
+            let mut cache = KVCache::with_value_dim(1, heads, max_seq, kl, vl);
+            // V[h, p, d] = 100 h + 10 p + d.
+            let v: Vec<f32> = (0..heads * max_seq * vl)
+                .map(|i| {
+                    let (h, rem) = (i / (max_seq * vl), i % (max_seq * vl));
+                    (100 * h + 10 * (rem / vl) + rem % vl) as f32
+                })
+                .collect();
+            cache.v_cache[0] = Tensor::from_f32(&v, vec![heads, max_seq, vl]).unwrap();
+            cache.seq_len = 3;
+            cache.shift_left(1);
+            let got = cache.v_cache[0].as_f32().unwrap();
+            for h in 0..heads {
+                for p in 0..2 {
+                    for d in 0..vl {
+                        let want = (100 * h + 10 * (p + 1) + d) as f32;
+                        assert_eq!(
+                            got[h * max_seq * vl + p * vl + d],
+                            want,
+                            "vl {vl} h {h} p {p}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn tiny_deltanet_recurrent_config() -> RecurrentConfig {
         RecurrentConfig::DeltaNet(DeltaNetConfig {

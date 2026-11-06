@@ -241,23 +241,179 @@ pub fn tensor_to_proto_as(
             "tensor_to_proto_as expects an F32 hidden state: {e}"
         ))
     })?;
+    let mut proto = hidden_values_to_proto(f32, tensor.shape(), wire)?;
+    proto.name = tensor.name().unwrap_or("").to_string();
+    Ok(proto)
+}
+
+/// Encode f32 hidden-state values straight into `TensorData` at `wire`
+/// precision, without first building a `Tensor`.
+///
+/// For a row range of a larger buffer (a prefill sub-chunk, the last row of
+/// a reply) this is one copy instead of two. Reduced precision converts the
+/// whole slice in one bulk pass (`half`'s slice conversion uses the CPU's
+/// F16C/NEON conversion instructions where available) rather than element by
+/// element. Little-endian on the wire, as everywhere in this protocol.
+///
+/// `values` must hold exactly `shape`'s element count: a mismatch is a
+/// local error naming both, not a payload the next shard rejects.
+pub fn hidden_values_to_proto(
+    values: &[f32],
+    shape: &[usize],
+    wire: WireDtype,
+) -> Result<TensorData, DistributedError> {
+    let numel = shape.iter().try_fold(1usize, |acc, &d| acc.checked_mul(d));
+    if numel != Some(values.len()) {
+        return Err(DistributedError::TensorTransfer(format!(
+            "hidden state has {} values for shape {shape:?}",
+            values.len()
+        )));
+    }
+    use half::slice::HalfFloatSliceExt;
+    // The wire is little-endian; on a little-endian host (every target this
+    // crate ships for) the in-memory bytes already are the wire bytes, so
+    // each arm is one bulk copy. A big-endian host swaps per element.
     let data: Vec<u8> = match wire {
-        WireDtype::F32 => unreachable!("handled above"),
-        WireDtype::F16 => f32
-            .iter()
-            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
-            .collect(),
-        WireDtype::Bf16 => f32
-            .iter()
-            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
-            .collect(),
+        WireDtype::F32 => le_bytes(values),
+        // One allocation (the wire bytes), filled through a small stack
+        // buffer the bulk conversion runs on: no full-size intermediate.
+        WireDtype::F16 => narrow_le_bytes::<half::f16>(values, |src, dst| {
+            dst.convert_from_f32_slice(src);
+        }),
+        WireDtype::Bf16 => narrow_le_bytes::<half::bf16>(values, |src, dst| {
+            dst.convert_from_f32_slice(src);
+        }),
     };
     Ok(TensorData {
-        shape: tensor.shape().iter().map(|&s| s as u64).collect(),
+        shape: shape.iter().map(|&s| s as u64).collect(),
         dtype: wire.to_u32(),
         data,
-        name: tensor.name().unwrap_or("").to_string(),
+        name: String::new(),
     })
+}
+
+/// `values` converted to the 2-byte float `H` (by `convert`, in blocks) as
+/// little-endian bytes, written straight into the one output buffer.
+fn narrow_le_bytes<H: bytemuck::Pod + Default>(
+    values: &[f32],
+    convert: impl Fn(&[f32], &mut [H]),
+) -> Vec<u8> {
+    const BLOCK: usize = 1024;
+    let mut out = Vec::with_capacity(values.len() * std::mem::size_of::<H>());
+    let mut buf = [H::default(); BLOCK];
+    for src in values.chunks(BLOCK) {
+        let dst = &mut buf[..src.len()];
+        convert(src, dst);
+        let start = out.len();
+        out.extend_from_slice(bytemuck::cast_slice::<H, u8>(dst));
+        if cfg!(target_endian = "big") {
+            for elem in out[start..].chunks_exact_mut(std::mem::size_of::<H>()) {
+                elem.reverse();
+            }
+        }
+    }
+    out
+}
+
+/// The little-endian bytes of a slice of plain numbers (f32/f16/bf16): one
+/// bulk copy on a little-endian host, plus an in-place byte swap of each
+/// element on a big-endian one.
+fn le_bytes<T: bytemuck::Pod>(values: &[T]) -> Vec<u8> {
+    let mut bytes = bytemuck::cast_slice::<T, u8>(values).to_vec();
+    if cfg!(target_endian = "big") {
+        for elem in bytes.chunks_exact_mut(std::mem::size_of::<T>()) {
+            elem.reverse();
+        }
+    }
+    bytes
+}
+
+/// The one check of a hidden-state payload: a wire precision (F32, F16,
+/// BF16) and exactly the bytes its shape needs at it. Run by the decoders,
+/// and by the pipeline on a reply it forwards undecoded.
+pub(crate) fn check_hidden_payload(t: &TensorData) -> Result<WireDtype, DistributedError> {
+    let err = DistributedError::TensorTransfer;
+    let wire = WireDtype::from_u32(t.dtype).map_err(|e| err(e.to_string()))?;
+    let numel = t
+        .shape
+        .iter()
+        .try_fold(1u64, |acc, d| acc.checked_mul(*d))
+        .ok_or_else(|| err(format!("overflowing hidden-state shape {:?}", t.shape)))?;
+    let want = numel.checked_mul(wire.element_bytes() as u64);
+    if want != Some(t.data.len() as u64) {
+        return Err(err(format!(
+            "{} bytes for a hidden state of shape {:?} at {wire:?} ({} expected)",
+            t.data.len(),
+            t.shape,
+            want.map_or_else(|| "overflow".to_string(), |w| w.to_string())
+        )));
+    }
+    Ok(wire)
+}
+
+/// [`hidden_from_proto`] taking the message by value, so an F32 payload's
+/// bytes become the tensor's storage without a copy. Every receive path that
+/// owns its message (the shard's request, the coordinator's final reply)
+/// should use this; a multi-megabyte prefill hidden state is otherwise
+/// copied once more per hop for nothing.
+pub fn hidden_from_proto_owned(proto: TensorData) -> Result<Tensor, DistributedError> {
+    // The zero-copy path reinterprets the received bytes as native f32, which
+    // needs 4-byte alignment and a little-endian host (the wire is LE); any
+    // other case takes the decoding path.
+    if check_hidden_payload(&proto)? != WireDtype::F32
+        || cfg!(target_endian = "big")
+        || !(proto.data.as_ptr() as usize).is_multiple_of(std::mem::align_of::<f32>())
+    {
+        return hidden_from_proto(&proto);
+    }
+    let shape: Vec<usize> = proto.shape.iter().map(|&s| s as usize).collect();
+    let mut tensor = Tensor::new(proto.data, shape, DType::F32).map_err(|e| {
+        DistributedError::TensorTransfer(format!("failed to reconstruct hidden state: {e}"))
+    })?;
+    if !proto.name.is_empty() {
+        tensor.set_name(&proto.name);
+    }
+    Ok(tensor)
+}
+
+/// Widen 2-byte floats (`dtype` F16 or BF16) to f32 -- the one decoder for
+/// half-precision hidden states, on the wire (`little_endian`, the protocol
+/// format) and in a local tensor (native order).
+///
+/// Decoded pair by pair rather than through `bytemuck::cast_slice`: the bytes
+/// may be unaligned for a 2-byte type, and a byte count that is not a
+/// multiple of 2 (a truncated or hostile message) must be an error, not a
+/// panic or a silently dropped byte.
+pub(crate) fn widen_half(
+    bytes: &[u8],
+    dtype: DType,
+    little_endian: bool,
+) -> Result<Vec<f32>, DistributedError> {
+    if !bytes.len().is_multiple_of(2) {
+        return Err(DistributedError::TensorTransfer(format!(
+            "{dtype:?} hidden state has {} bytes, not a multiple of 2",
+            bytes.len()
+        )));
+    }
+    let pairs = bytes.as_chunks::<2>().0.iter();
+    let order = |c: [u8; 2]| {
+        if little_endian {
+            u16::from_le_bytes(c)
+        } else {
+            u16::from_ne_bytes(c)
+        }
+    };
+    match dtype {
+        DType::F16 => Ok(pairs
+            .map(|c| half::f16::from_bits(order(*c)).to_f32())
+            .collect()),
+        DType::BF16 => Ok(pairs
+            .map(|c| half::bf16::from_bits(order(*c)).to_f32())
+            .collect()),
+        other => Err(DistributedError::TensorTransfer(format!(
+            "{other:?} is not a 2-byte float"
+        ))),
+    }
 }
 
 /// Reconstruct a hidden-state `Tensor` from `TensorData` as **F32**, decoding
@@ -268,59 +424,31 @@ pub fn tensor_to_proto_as(
 /// the pipeline always works in F32, regardless of the negotiated wire
 /// precision. An F32 payload is returned unchanged (byte-identical).
 pub fn hidden_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError> {
+    check_hidden_payload(proto)?;
     let dtype = u32_to_dtype(proto.dtype)?;
     let shape: Vec<usize> = proto.shape.iter().map(|&s| s as usize).collect();
     let name = (!proto.name.is_empty()).then(|| proto.name.clone());
 
     let f32: Vec<f32> = match dtype {
-        DType::F32 => {
-            // Reconstruct-and-return without a copy of the values beyond the
-            // one tensor_from_proto already makes; keeps F32 exact.
+        // Reconstruct-and-return without a copy of the values beyond the
+        // one tensor_from_proto already makes; keeps F32 exact. Native bytes
+        // ARE the little-endian wire bytes only on a little-endian host.
+        DType::F32 if cfg!(target_endian = "little") => {
             let mut t = tensor_from_proto(proto)?;
             if let Some(n) = name {
                 t.set_name(&n);
             }
             return Ok(t);
         }
-        DType::F16 => {
-            // Decode via `chunks_exact` + `from_le_bytes` rather than
-            // `bytemuck::cast_slice`: the proto `data` is a `Vec<u8>` (align 1)
-            // while `f16` is align 2, and it may be any length. `cast_slice`
-            // *panics* on a misaligned buffer or a byte length that is not a
-            // multiple of 2 -- a truncated or hostile peer message would abort
-            // the receiving process instead of surfacing a loud error, which
-            // is exactly what this path must not do. `from_le_bytes` also
-            // pins little-endian explicitly (the documented wire format).
-            let bytes = &proto.data;
-            if !bytes.len().is_multiple_of(2) {
-                return Err(DistributedError::TensorTransfer(format!(
-                    "F16 hidden state has {} bytes, not a multiple of 2",
-                    bytes.len()
-                )));
-            }
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::f16::from_le_bytes(*c).to_f32())
-                .collect()
-        }
-        DType::BF16 => {
-            // Same alignment/length hazard as F16 above; decode the same way.
-            let bytes = &proto.data;
-            if !bytes.len().is_multiple_of(2) {
-                return Err(DistributedError::TensorTransfer(format!(
-                    "BF16 hidden state has {} bytes, not a multiple of 2",
-                    bytes.len()
-                )));
-            }
-            bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|c| half::bf16::from_le_bytes(*c).to_f32())
-                .collect()
-        }
+        // The length was checked against the shape above.
+        DType::F32 => proto
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+        DType::F16 | DType::BF16 => widen_half(&proto.data, dtype, true)?,
         other => {
             return Err(DistributedError::TensorTransfer(format!(
                 "hidden state arrived as {other:?}; only F32, F16, or BF16 are \
@@ -340,6 +468,26 @@ pub fn hidden_from_proto(proto: &TensorData) -> Result<Tensor, DistributedError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The one half-precision decoder: little-endian on the wire, and an
+    /// odd byte count is an error rather than a dropped byte.
+    #[test]
+    fn half_precision_widens_and_refuses_a_stray_byte() {
+        let one = half::f16::from_f32(1.5).to_le_bytes();
+        assert_eq!(widen_half(&one, DType::F16, true).unwrap(), vec![1.5]);
+        let two = half::bf16::from_f32(-2.0).to_le_bytes();
+        assert_eq!(widen_half(&two, DType::BF16, true).unwrap(), vec![-2.0]);
+        assert!(widen_half(&[0, 0, 0], DType::F16, true).is_err());
+        assert!(widen_half(&[0, 0], DType::F32, true).is_err());
+    }
+
+    /// A value count that does not match the shape is a local error.
+    #[test]
+    fn a_mismatched_hidden_state_is_refused_before_it_is_sent() {
+        let e = hidden_values_to_proto(&[0.0; 6], &[2, 4], WireDtype::F32).unwrap_err();
+        assert!(e.to_string().contains("6 values"), "{e}");
+        assert!(hidden_values_to_proto(&[0.0; 8], &[2, 4], WireDtype::Bf16).is_ok());
+    }
 
     #[test]
     fn test_dtype_roundtrip() {
@@ -609,6 +757,28 @@ mod tests {
     }
 
     #[test]
+    fn bulk_encode_matches_the_tensor_path_and_owned_decode_round_trips() {
+        let values: Vec<f32> = (0..64).map(|i| (i as f32 - 31.5) * 0.37).collect();
+        let t = Tensor::from_f32(&values, vec![4, 16]).unwrap();
+        for wire in [WireDtype::F32, WireDtype::F16, WireDtype::Bf16] {
+            let a = tensor_to_proto_as(&t, wire).unwrap();
+            let b = hidden_values_to_proto(&values, &[4, 16], wire).unwrap();
+            assert_eq!(a.data, b.data, "{wire:?}: bulk and per-tensor encode agree");
+            assert_eq!(a.shape, b.shape);
+            let owned = hidden_from_proto_owned(b.clone()).unwrap();
+            let borrowed = hidden_from_proto(&b).unwrap();
+            assert_eq!(owned.shape(), &[4, 16]);
+            assert_eq!(owned.as_f32().unwrap(), borrowed.as_f32().unwrap());
+        }
+        // F32 is exact through the owned path.
+        let back = hidden_from_proto_owned(
+            hidden_values_to_proto(&values, &[64], WireDtype::F32).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(back.as_f32().unwrap(), &values[..]);
+    }
+
+    #[test]
     fn tensor_to_proto_as_rejects_non_f32_input() {
         // Only computed F32 hidden states are serialized; a quantized tensor
         // is a programming error for the reduced-precision path.
@@ -654,7 +824,8 @@ mod tests {
             let err = hidden_from_proto(&proto)
                 .expect_err("odd-length reduced-precision payload must be refused");
             assert!(
-                err.to_string().contains("multiple of 2"),
+                err.to_string()
+                    .contains("bytes for a hidden state of shape"),
                 "error should explain the length problem, got: {err}"
             );
         }

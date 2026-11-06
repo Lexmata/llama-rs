@@ -1595,7 +1595,9 @@ impl Qwen4ExpHcHook for HcDeviceHook<'_> {
                     &(hd as i32),
                     &(state.max_seq as i32),
                     &((pos + 1) as i32),
-                    &scale
+                    &scale,
+                    &0i32,
+                    &0.0f32
                 )
                 .map_err(|e| {
                     ModelError::Backend(BackendError::OperationFailed(format!(

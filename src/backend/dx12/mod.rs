@@ -998,7 +998,7 @@ mod tests {
     }
 
     /// Partial RoPE with `rope_dims < head_dim` and the rotated slice at the
-    /// end of each head, as Qwen3Next/DeepSeek use. The shader must honour
+    /// end of each head (the `rope_partial_at_end` layout). The shader must honour
     /// `rope_dims`/`rope_freq_dim`/`rope_offset` and divide positions by
     /// `freq_scale` (the pre-fix shader rotated every dimension and
     /// multiplied by `freq_scale`).
@@ -1298,18 +1298,6 @@ mod tests {
         assert_eq!(g(8, 0, false, 16), (8, 8, 0));
         assert_eq!(g(8, 8, true, 16), (8, 8, 8));
         assert_eq!(g(8, 16, true, 16), (8, 16, 8));
-    }
-
-    /// MRoPE models must be rejected loudly rather than mis-rotated.
-    #[test]
-    #[cfg(all(feature = "dx12", target_os = "windows"))]
-    fn test_ensure_no_mrope_rejects_sections() {
-        use super::gpu_only::ensure_no_mrope;
-
-        assert!(ensure_no_mrope(&None, 0).is_ok());
-        let err = ensure_no_mrope(&Some(vec![16, 24, 24]), 3).unwrap_err();
-        assert!(matches!(err, BackendError::OperationFailed(_)));
-        assert!(err.to_string().contains('3'));
     }
 
     /// `dequant_grid` must cap the launch at D3D12's 65535-per-dimension
@@ -1802,7 +1790,7 @@ mod tests {
                 let mut scores = Vec::new();
                 let mut positions = Vec::new();
                 for kv_pos in 0..kv_len {
-                    if window > 0 && (kv_len - 1 - kv_pos) > window {
+                    if window > 0 && (kv_len - 1 - kv_pos) >= window {
                         continue;
                     }
                     let base = kv_head * max_seq_len * head_dim + kv_pos * head_dim;

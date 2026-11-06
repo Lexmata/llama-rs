@@ -286,7 +286,7 @@ llama-rs info model.onnx
 | Qwen2/Qwen2.5 | ✅ | Includes attention biases |
 | Qwen3 | ✅ | Dense model with QK norm, partial RoPE |
 | Qwen3Moe | ✅ | MoE with top-k expert routing |
-| Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers |
+| Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers; GGUF or SafeTensors (e.g. Qwen3-Coder-Next) |
 | Qwen3.5 (`qwen3_5_text`) | ✅ | Gated DeltaNet + gated attention hybrid, partial RoPE; SafeTensors with optional PEFT LoRA merge at load; CPU and CUDA (streaming hidden-only bf16 engine). Used by `llama-rs-server --jev` (JEV-9B) |
 | Mixtral | ✅ | MoE with top-2 expert routing |
 | TinyLlama | ✅ | GQA support |

@@ -1,0 +1,62 @@
+# Gateway/worker replica cluster for `llama-rs-server --role gateway|worker`.
+#
+# One gateway serves the OpenAI API and routes each request to a free
+# worker; every worker loads the whole model and serves one generation at a
+# time, so N workers serve N requests at once.
+#
+# Zero-config on one LAN: start the gateway, then any number of workers with
+# the same secret. The gateway advertises itself over mDNS; workers find it
+# and join. Nothing below except `role` and `secret` is required: the
+# cluster's gRPC services listen on every interface (`bind`) even though the
+# OpenAI HTTP API stays on `--host` (loopback by default; pass
+# `--host 0.0.0.0` to serve clients on the network).
+#
+#   llama-rs-server model.gguf --config cluster-router.toml            # gateway
+#   llama-rs-server model.gguf --role worker --cluster-secret file:/etc/llama-rs/cluster.secret
+#
+# Security: a worker gets traffic only after proving it holds the secret
+# (HMAC-SHA256 challenge, the secret never crosses the wire), and the gateway
+# proves the same to the worker; a worker refuses Generate without a session
+# minted under the secret. The link itself is plaintext gRPC, so run the
+# cluster on a trusted network. Generate the secret once and copy it to every
+# node:   head -c 32 /dev/urandom | base64 > /etc/llama-rs/cluster.secret
+
+[cluster]
+role = "gateway"            # or "worker"
+# `env:VAR` or `file:/path`, at least 32 bytes, identical on every node.
+secret = "file:/etc/llama-rs/cluster.secret"
+# Refuse a worker that answers from an address other than the one dialed
+# (relay protection). Set false only with NAT or container port mapping
+# between the gateway and its workers.
+verify_peer_address = true
+# Interface for the cluster gRPC services (a worker's Peer service, the
+# gateway's Join service); "::" = every IPv4 and IPv6 address, "0.0.0.0" =
+# every IPv4 address only.
+bind = "::"
+
+[cluster.peer]
+port = 50060                # a worker's Peer service port
+
+[cluster.discovery]
+mdns = true                 # gateway: advertise; worker: look for a gateway
+name = "default"            # workers join only gateways of the same name
+join_port = 50061           # the gateway's Join service
+# Gateway: run the worker Join service. Unset: run it if `join_port` can be
+# bound, else warn and serve seeds only; true: a bind failure is an error;
+# false (or --no-cluster-join): no Join service and no mDNS record at all.
+# accept_joins = true
+# Worker only: join this gateway by IP when mDNS finds none within
+# `mdns_wait_secs` (multicast filtered, another subnet), or at once with
+# `mdns = false`.
+# gateway = "10.99.0.1:50061"
+# mdns_wait_secs = 5
+# Joins are signed for the gateway address dialed, used once, and only within
+# 5 minutes of the gateway's clock: keep the nodes' clocks in sync (NTP).
+# Worker only: the host the gateway should dial back, when the address the
+# Join arrives from is not reachable (multi-homed hosts, NAT).
+# advertise_host = "10.99.0.2"
+
+# Gateway only: workers to route to without waiting for them to join. Seeds
+# pass the same secret challenge as joined workers.
+# [[cluster.seed]]
+# address = "10.99.0.2:50060"
