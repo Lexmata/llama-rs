@@ -2507,3 +2507,119 @@ async fn walk_takes_each_file_once_by_its_real_route() {
     std::fs::remove_dir_all(&base).unwrap();
     drop_table_direct(table).await;
 }
+
+/// A pattern that only a symlink route matches still takes the file; a
+/// prune never removes another loader's origin-less rows of the source;
+/// deleting a directory with many files removes them all (batched).
+#[cfg(unix)]
+#[tokio::test]
+async fn patterns_prune_and_batched_deletes() {
+    let table = "test_kb_walk_pattern_prune";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let base = std::env::temp_dir().join(format!("llama-rs-pattern-{}", std::process::id()));
+    let root = base.join("root");
+    std::fs::create_dir_all(root.join("archive").join("v3")).unwrap();
+    std::fs::write(root.join("archive").join("v3").join("x.md"), "x text").unwrap();
+    std::os::unix::fs::symlink(root.join("archive").join("v3"), root.join("current")).unwrap();
+    let pattern = format!("{}/current/*", root.display());
+    kb.ingest(llama_rs::rag::DataSource::Directory {
+        path: root.clone(),
+        pattern: Some(pattern),
+        recursive: true,
+        prune: false,
+    })
+    .await
+    .unwrap();
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    assert_eq!(
+        store.list_metadata_values("source", None).await.unwrap(),
+        [root
+            .join("current")
+            .join("x.md")
+            .to_string_lossy()
+            .into_owned()],
+        "the symlink route that matches"
+    );
+    store.clear().await.unwrap();
+
+    // Prune: an origin-less row of a pruned source stays.
+    let many = root.join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    for i in 0..30 {
+        std::fs::write(many.join(format!("f{i:02}.md")), format!("text {i}")).unwrap();
+    }
+    let ingest_many = |prune: bool| {
+        kb.ingest(llama_rs::rag::DataSource::Directory {
+            path: many.clone(),
+            pattern: None,
+            recursive: true,
+            prune,
+        })
+    };
+    ingest_many(false).await.unwrap();
+    let gone = many.join("f00.md");
+    store
+        .insert(make_doc(
+            "foreign",
+            9,
+            Some(json!({ "source": gone.to_string_lossy() })),
+        ))
+        .await
+        .unwrap();
+    std::fs::remove_file(&gone).unwrap();
+    ingest_many(true).await.unwrap();
+    assert_eq!(
+        store.count().await.unwrap(),
+        30,
+        "29 files + the origin-less row"
+    );
+
+    // A directory delete over many files.
+    assert_eq!(
+        kb.delete_path(&many).await.unwrap(),
+        30,
+        "29 file rows + origin-less"
+    );
+    assert_eq!(store.count().await.unwrap(), 0);
+    std::fs::remove_dir_all(&base).unwrap();
+    drop_table_direct(table).await;
+}
+
+/// A source index built with the default operator class (by an earlier
+/// version) is replaced by the `text_pattern_ops` one.
+#[tokio::test]
+async fn outdated_source_index_is_rebuilt() {
+    let table = "test_outdated_source_index";
+    drop_table_direct(table).await;
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store.ensure_table().await.expect("ensure_table");
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    admin
+        .execute(
+            &format!("CREATE INDEX {table}_source_idx ON {table} ((metadata->>'source'))"),
+            &[],
+        )
+        .await
+        .unwrap();
+    store.ensure_indexes().await.expect("ensure_indexes");
+    let definition: String = admin
+        .query_one(
+            &format!("SELECT pg_get_indexdef('{table}_source_idx'::regclass)"),
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(definition.contains("text_pattern_ops"), "{definition}");
+    drop_table_direct(table).await;
+}

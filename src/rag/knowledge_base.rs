@@ -799,11 +799,12 @@ impl KnowledgeBase {
             return Err(RagError::Unsupported("the path to delete is empty".into()));
         }
         let source = file_source_id(path);
-        let mut targets = vec![(source.clone(), ORIGIN_FILE)];
-        for file in self.store.sources_with_prefix(&under(&source)).await? {
-            targets.push((file, ORIGIN_FILE));
-        }
-        self.remove_targets(targets).await
+        // The file itself, or every file under the directory: removed in
+        // batches (see `RagStore::remove_sources`), not one transaction per
+        // file.
+        let mut sources = self.store.sources_with_prefix(&under(&source)).await?;
+        sources.push(source);
+        self.store.remove_sources(sources, ORIGIN_FILE, false).await
     }
 
     /// Remove each (source, origin), in order; on a failure, say what was
@@ -903,6 +904,14 @@ impl KnowledgeBase {
             .await
             .map_err(|e| RagError::ConfigError(format!("directory walk failed: {e}")))??
         };
+        // An entry the walk could not read is that entry's failure; the
+        // rest of the directory is still ingested.
+        let (entries, unreadable) = entries;
+        for (path, error) in unreadable {
+            result
+                .failures
+                .insert(path.to_string_lossy().into_owned(), error);
+        }
 
         // Each file under its path in the walk (see `file_source_id`: never
         // a symlink's target, outside the directory), so everything a
@@ -942,8 +951,12 @@ impl KnowledgeBase {
             })
             .await
             .map_err(|e| RagError::ConfigError(format!("prune check failed: {e}")))?;
-            for stale in gone {
-                self.store.remove_source(&stale, ORIGIN_FILE).await?;
+            // Strict: file-origin rows only, never another loader's
+            // origin-less ones under the same source. Batched, and a
+            // failure part-way says how much was already removed.
+            let pruned = self.store.remove_sources(gone, ORIGIN_FILE, true).await?;
+            if pruned > 0 {
+                tracing::info!(chunks = pruned, "pruned the chunks of files deleted since");
             }
         }
 
@@ -1231,81 +1244,126 @@ fn chrono_now() -> String {
 ///
 /// Uses the `glob` crate's `Pattern` for matching. Returns `false` if the
 /// pattern is invalid.
-/// The files a directory ingest takes from `root`, each named by the route
-/// that reaches it. Two passes, so that route is always the real one:
+/// An entry a directory walk could not read, with the reason.
+type Unreadable = (PathBuf, String);
+
+/// The files a directory ingest takes from `root` -- each matching
+/// `pattern`, once, named by the route that reaches it -- and the entries
+/// it could not read (skipped, with the reason). Two passes, so a file's
+/// route is always the real one when it has one:
 ///
 /// 1. every real (non-symlink) entry, recursively when `recursive`, in
 ///    sorted order -- symlinks are set aside;
-/// 2. then the symlinks, in the order found: one is followed only when it
-///    reaches a file or directory not already taken (identity by canonical
-///    path), its own symlinks set aside in turn.
+/// 2. then the symlinks, in the order found, their own symlinks set aside
+///    in turn.
 ///
-/// So a file reachable as a real path and through a symlink (a symlinked
-/// directory anywhere in the tree, or a file symlink beside its target) is
-/// taken once, under its real path, whatever order the filesystem lists
-/// entries in; a symlink cycle is never followed twice.
+/// A file is taken by the first route that both reaches it and matches the
+/// pattern (identity: its canonical path), so a symlink route still counts
+/// when the real one is filtered out, and a file symlink beside its target
+/// adds no copy. Directories are not de-duplicated -- a directory reached
+/// two ways is walked both ways, its files still taken once -- except that
+/// a symlink back into its own chain of directories (a cycle) is never
+/// followed.
 fn walk_directory(
     root: &std::path::Path,
     pattern: Option<&str>,
     recursive: bool,
-) -> RagResult<Vec<PathBuf>> {
-    struct Walk {
+) -> RagResult<(Vec<PathBuf>, Vec<Unreadable>)> {
+    struct Walk<'p> {
         recursive: bool,
-        dirs: std::collections::HashSet<PathBuf>,
+        pattern: Option<&'p str>,
         files: std::collections::HashSet<PathBuf>,
         found: Vec<PathBuf>,
-        symlinks: std::collections::VecDeque<PathBuf>,
+        /// Symlinks to follow in pass 2, each with the canonical chain of
+        /// directories it was found in (for cycle detection).
+        symlinks: std::collections::VecDeque<(PathBuf, Vec<PathBuf>)>,
+        failures: Vec<Unreadable>,
     }
 
-    impl Walk {
-        fn dir(&mut self, dir: &std::path::Path) -> std::io::Result<()> {
-            if !self.dirs.insert(std::fs::canonicalize(dir)?) {
-                return Ok(());
+    impl Walk<'_> {
+        /// Walk `dir`, whose canonical path is not already in `chain`.
+        fn dir(&mut self, dir: &std::path::Path, mut chain: Vec<PathBuf>) {
+            let canonical = match std::fs::canonicalize(dir) {
+                Ok(canonical) => canonical,
+                Err(e) => return self.failures.push((dir.to_path_buf(), e.to_string())),
+            };
+            if chain.contains(&canonical) {
+                return;
             }
-            let mut entries = std::fs::read_dir(dir)?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            entries.sort_unstable();
-            for path in entries {
-                if path.is_symlink() {
-                    self.symlinks.push_back(path);
-                } else {
-                    self.entry(path)?;
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(e) => return self.failures.push((dir.to_path_buf(), e.to_string())),
+            };
+            let mut paths = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => self.failures.push((dir.to_path_buf(), e.to_string())),
                 }
             }
-            Ok(())
+            paths.sort_unstable();
+            chain.push(canonical.clone());
+            for path in paths {
+                if path.is_symlink() {
+                    self.symlinks.push_back((path, chain.clone()));
+                } else if path.is_dir() {
+                    if self.recursive {
+                        self.dir(&path, chain.clone());
+                    }
+                } else if path.is_file() {
+                    // A real file's identity is its real directory's plus
+                    // its name: no per-file path resolution.
+                    let identity = path
+                        .file_name()
+                        .map(|name| canonical.join(name))
+                        .unwrap_or_else(|| path.clone());
+                    self.file(path, identity);
+                }
+            }
         }
 
-        fn entry(&mut self, path: PathBuf) -> std::io::Result<()> {
-            if path.is_dir() {
-                if self.recursive {
-                    self.dir(&path)?;
-                }
-            } else if path.is_file() && self.files.insert(std::fs::canonicalize(&path)?) {
+        /// Take `path` if it matches and its file is not taken yet.
+        fn file(&mut self, path: PathBuf, identity: PathBuf) {
+            let matches = self
+                .pattern
+                .is_none_or(|pattern| matches_glob_pattern(&path.to_string_lossy(), pattern));
+            if matches && self.files.insert(identity) {
                 self.found.push(path);
             }
-            Ok(())
+        }
+
+        /// Follow one symlink found in `chain`.
+        fn symlink(&mut self, link: PathBuf, chain: Vec<PathBuf>) {
+            if link.is_dir() {
+                if self.recursive {
+                    self.dir(&link, chain);
+                }
+            } else if link.is_file() {
+                match std::fs::canonicalize(&link) {
+                    Ok(identity) => self.file(link, identity),
+                    Err(e) => self.failures.push((link, e.to_string())),
+                }
+            }
+            // A broken link is neither: skipped.
         }
     }
 
     let mut walk = Walk {
         recursive,
-        dirs: Default::default(),
+        pattern,
         files: Default::default(),
         found: Vec::new(),
         symlinks: Default::default(),
+        failures: Vec::new(),
     };
-    let read = |e: std::io::Error| RagError::ConfigError(format!("Failed to read directory: {e}"));
-    walk.dir(root).map_err(read)?;
-    while let Some(link) = walk.symlinks.pop_front() {
-        // A broken link is neither a file nor a directory: skipped.
-        walk.entry(link).map_err(read)?;
+    // The root itself must be readable: that is the whole ingest.
+    std::fs::read_dir(root)
+        .map_err(|e| RagError::ConfigError(format!("Failed to read directory: {e}")))?;
+    walk.dir(root, Vec::new());
+    while let Some((link, chain)) = walk.symlinks.pop_front() {
+        walk.symlink(link, chain);
     }
-    let mut files = walk.found;
-    if let Some(pattern) = pattern {
-        files.retain(|f| matches_glob_pattern(&f.to_string_lossy(), pattern));
-    }
-    Ok(files)
+    Ok((walk.found, walk.failures))
 }
 
 fn matches_glob_pattern(path: &str, pattern: &str) -> bool {

@@ -912,6 +912,10 @@ struct IndexStatement {
     qualified_name: String,
     /// The IVFFlat list count, for an IVFFlat vector index.
     ivfflat_lists: Option<u16>,
+    /// Text the existing index's definition must contain to count as this
+    /// index (an operator class it was not always built with): one
+    /// without it -- built by an earlier version -- is replaced.
+    requires: Option<&'static str>,
 }
 
 /// RAG vector store backed by PostgreSQL + pgvector. Cloning shares the
@@ -970,6 +974,55 @@ impl SourceLocks {
         std::sync::Arc::clone(map.entry(key.to_string()).or_default())
     }
 }
+
+/// Which rows of a source a replacement or removal takes.
+#[derive(Clone, Copy)]
+enum Scope {
+    /// Rows of exactly the origin.
+    Only,
+    /// Rows of the origin, and rows with no origin at all (a file's:
+    /// loaded elsewhere, or before origins were recorded).
+    OrNone,
+}
+
+impl Scope {
+    /// A file's re-ingest or removal also takes origin-less rows; a client
+    /// document's never does.
+    fn for_origin(origin: &str) -> Self {
+        if origin == ORIGIN_FILE {
+            Self::OrNone
+        } else {
+            Self::Only
+        }
+    }
+
+    fn origin_condition(self) -> &'static str {
+        match self {
+            Self::Only => "metadata->>'origin' = $2",
+            Self::OrNone => "(metadata->>'origin' = $2 OR NOT (metadata ? 'origin'))",
+        }
+    }
+
+    /// The DELETE of one source (`$1`) of origin `$2`.
+    fn delete_one(self, table: &str) -> String {
+        format!(
+            "DELETE FROM {table} WHERE metadata->>'source' = $1 AND {}",
+            self.origin_condition()
+        )
+    }
+
+    /// The DELETE of a list of sources (`$1`, `text[]`) of origin `$2`.
+    fn delete_any(self, table: &str) -> String {
+        format!(
+            "DELETE FROM {table} WHERE metadata->>'source' = ANY($1) AND {}",
+            self.origin_condition()
+        )
+    }
+}
+
+/// How many sources one batched removal transaction takes (see
+/// [`RagStore::remove_sources`]).
+const REMOVE_BATCH: usize = 500;
 
 /// How long a replacement of one source waits for another process's
 /// replacement of it to finish before giving up.
@@ -1293,18 +1346,29 @@ impl RagStore {
         client: &tokio_postgres::Client,
         index: &IndexStatement,
     ) -> RagResult<IndexAction> {
-        // `None`: missing; `Some(false)`: left invalid.
-        let valid: Option<bool> = client
+        // `None`: missing; `Some(false)`: left invalid -- or, valid but
+        // not the index this version builds (see `requires`), outdated.
+        let found: Option<(bool, String)> = client
             .query_opt(
-                "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)",
+                "SELECT indisvalid, pg_get_indexdef(indexrelid) FROM pg_index \
+                 WHERE indexrelid = to_regclass($1)",
                 &[&index.qualified_name],
             )
             .await
             .map_err(query_failed)?
-            .map(|row| row.get(0));
-        if valid == Some(true) {
-            return Ok(IndexAction::Present);
-        }
+            .map(|row| (row.get(0), row.get(1)));
+        let valid = match &found {
+            Some((true, definition)) => {
+                let current = index.requires.is_none_or(|text| definition.contains(text));
+                if current {
+                    return Ok(IndexAction::Present);
+                }
+                // Replaced like an invalid one.
+                Some(false)
+            }
+            Some((false, _)) => Some(false),
+            None => None,
+        };
         if let Some(lists) = index.ivfflat_lists {
             let needed = i64::from(lists) * IVFFLAT_ROWS_PER_LIST;
             let table = self.config.table_name();
@@ -1453,6 +1517,7 @@ impl RagStore {
                     super::IndexType::IvfFlat { lists } => Some(lists),
                     _ => None,
                 },
+                requires: None,
             });
         }
         // The source key, which re-ingesting a document deletes by
@@ -1468,6 +1533,9 @@ impl RagStore {
             qualified_name: qualify(&name),
             keyword: false,
             ivfflat_lists: None,
+            // The default-opclass index of earlier versions cannot serve
+            // the prefix ranges: rebuilt.
+            requires: Some("text_pattern_ops"),
         });
         if self.config.search_type() == super::SearchType::Hybrid {
             let name = format!("{bare}_content_tsv_idx");
@@ -1476,6 +1544,7 @@ impl RagStore {
                 qualified_name: qualify(&name),
                 keyword: true,
                 ivfflat_lists: None,
+                requires: None,
             });
         }
         statements
@@ -1761,7 +1830,10 @@ impl RagStore {
         docs: Vec<NewDocument>,
     ) -> RagResult<Vec<i64>> {
         self.check_dimensions(&docs)?;
-        Ok(self.locked_replace(source, origin, docs).await?.1)
+        Ok(self
+            .locked_replace(source, origin, Scope::for_origin(origin), docs)
+            .await?
+            .1)
     }
 
     /// Remove every chunk of one source from one `origin` (a file's also
@@ -1770,7 +1842,102 @@ impl RagStore {
     /// re-ingest of the source never interleave. Returns how many chunks
     /// were removed.
     pub async fn remove_source(&self, source: &str, origin: &str) -> RagResult<u64> {
-        Ok(self.locked_replace(source, origin, Vec::new()).await?.0)
+        Ok(self
+            .locked_replace(source, origin, Scope::for_origin(origin), Vec::new())
+            .await?
+            .0)
+    }
+
+    /// Remove many sources of one `origin` -- a directory's files -- in
+    /// batches: one transaction per [`REMOVE_BATCH`] sources, each source
+    /// still under its re-ingest lock (tried in sorted order within the
+    /// transaction; a source another ingest holds is removed afterwards,
+    /// alone, waiting for it as [`Self::remove_source`] does). `strict`
+    /// removes only rows of exactly that origin (a prune: never another
+    /// loader's origin-less rows); otherwise a file's origin-less rows go
+    /// too, as in [`Self::remove_source`]. Returns how many chunks were
+    /// removed; on a failure, the error says how many were already.
+    pub async fn remove_sources(
+        &self,
+        mut sources: Vec<String>,
+        origin: &str,
+        strict: bool,
+    ) -> RagResult<u64> {
+        sources.sort_unstable();
+        sources.dedup();
+        let scope = if strict {
+            Scope::Only
+        } else {
+            Scope::for_origin(origin)
+        };
+        let table = self.config.table_name();
+        let delete = scope.delete_any(table);
+        let mut removed = 0u64;
+        let mut busy = Vec::new();
+        let partial = |removed: u64, e: RagError| {
+            RagError::QueryFailed(format!("{e} (after removing {removed} chunks)"))
+        };
+        for batch in sources.chunks(REMOVE_BATCH) {
+            let keys: Vec<String> = batch
+                .iter()
+                .map(|source| format!("llama-rs source: {table}: {origin}: {source}"))
+                .collect();
+            let outcome = async {
+                let mut client = self.client().await?;
+                let tx = client
+                    .build_transaction()
+                    .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+                    .start()
+                    .await
+                    .map_err(query_failed)?;
+                // The locks this transaction got, as indexes into `batch`.
+                let locked: Vec<i32> = tx
+                    .query(
+                        "SELECT i::int4 FROM unnest($1::text[]) WITH ORDINALITY AS k(key, i) \
+                         WHERE pg_try_advisory_xact_lock(hashtext(key)) ORDER BY i",
+                        &[&keys],
+                    )
+                    .await
+                    .map_err(query_failed)?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                let taken: Vec<&str> = locked
+                    .iter()
+                    .filter_map(|&i| batch.get(usize::try_from(i - 1).ok()?))
+                    .map(String::as_str)
+                    .collect();
+                let count = tx
+                    .execute(&delete, &[&taken, &origin])
+                    .await
+                    .map_err(query_failed)?;
+                tx.commit().await.map_err(query_failed)?;
+                let not_taken: Vec<String> = batch
+                    .iter()
+                    .filter(|source| !taken.contains(&source.as_str()))
+                    .cloned()
+                    .collect();
+                Ok::<_, RagError>((count, not_taken))
+            }
+            .await;
+            match outcome {
+                Ok((count, not_taken)) => {
+                    removed += count;
+                    busy.extend(not_taken);
+                }
+                Err(e) => return Err(partial(removed, e)),
+            }
+        }
+        for source in busy {
+            match self
+                .locked_replace(&source, origin, scope, Vec::new())
+                .await
+            {
+                Ok((count, _)) => removed += count,
+                Err(e) => return Err(partial(removed, e)),
+            }
+        }
+        Ok(removed)
     }
 
     /// The sources stored under `prefix` (a directory's files), from the
@@ -1840,6 +2007,7 @@ impl RagStore {
         &self,
         source: &str,
         origin: &str,
+        scope: Scope,
         docs: Vec<NewDocument>,
     ) -> RagResult<(u64, Vec<i64>)> {
         let table = self.config.table_name();
@@ -1855,16 +2023,7 @@ impl RagStore {
                 REPLACE_LOCK_WAIT.as_secs()
             )));
         };
-        let delete = if origin == ORIGIN_FILE {
-            format!(
-                "DELETE FROM {table} WHERE metadata->>'source' = $1 \
-                 AND (metadata->>'origin' = $2 OR NOT (metadata ? 'origin'))"
-            )
-        } else {
-            format!(
-                "DELETE FROM {table} WHERE metadata->>'source' = $1 AND metadata->>'origin' = $2"
-            )
-        };
+        let delete = scope.delete_one(table);
         let mut pause = std::time::Duration::from_millis(20);
         let mut docs = Some(docs);
         loop {
