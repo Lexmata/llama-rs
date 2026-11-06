@@ -76,7 +76,7 @@ server = [
     "dep:minijinja",
     "dep:minijinja-contrib",
 ]
-rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob"]
+rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob", "dep:futures"]
 rag-sqlite = ["dep:rusqlite", "dep:glob"]
 huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
 onnx = ["dep:prost"]

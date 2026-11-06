@@ -2084,3 +2084,95 @@ async fn concurrent_reingests_under_repeatable_read_leave_one_version() {
     );
     drop_table_direct(table).await;
 }
+
+/// Filter text written as a reformatted number (`02134`) finds the exact
+/// text and numbers of equal value -- never a different string ("2134").
+#[tokio::test]
+async fn reformatted_number_text_never_matches_another_string() {
+    let table = "test_filter_reformatted_number";
+    drop_table_direct(table).await;
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store.create_table().await.expect("create_table");
+    for (seed, zip) in [(1, json!("02134")), (2, json!("2134")), (3, json!(2134))] {
+        store
+            .insert(make_doc(
+                &format!("zip {zip}"),
+                seed,
+                Some(json!({ "zip": zip })),
+            ))
+            .await
+            .unwrap();
+    }
+    let filter = MetadataFilter::parse("zip=02134").unwrap();
+    let hits = store
+        .search_with_filter(&make_embedding(1), Some(10), Some(filter))
+        .await
+        .unwrap();
+    let mut found: Vec<&str> = hits.iter().map(|d| d.content.as_str()).collect();
+    found.sort_unstable();
+    assert_eq!(found, ["zip \"02134\"", "zip 2134"]);
+    drop_table_direct(table).await;
+}
+
+/// A file re-ingest also replaces rows of its source that carry no origin
+/// (another pipeline's, or older ones); a client document never touches
+/// them; `delete_source` removes one source whatever its origin.
+#[tokio::test]
+async fn file_reingest_replaces_originless_rows() {
+    let table = "test_kb_originless";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let dir = std::env::temp_dir().join(format!("llama-rs-originless-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.md");
+    std::fs::write(&file, "the policy text").unwrap();
+    let source = std::fs::canonicalize(&file)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store
+        .insert(make_doc(
+            "legacy chunk",
+            1,
+            Some(json!({ "source": source })),
+        ))
+        .await
+        .unwrap();
+
+    // A client document of the same name leaves the origin-less row.
+    kb.ingest(llama_rs::rag::DataSource::Text {
+        content: "client text".into(),
+        source_id: source.clone(),
+        metadata: None,
+    })
+    .await
+    .unwrap();
+    assert_eq!(store.count().await.unwrap(), 2);
+
+    // The file's ingest replaces it (the client's document stays).
+    kb.ingest(llama_rs::rag::DataSource::File { path: file.clone() })
+        .await
+        .unwrap();
+    assert_eq!(store.count().await.unwrap(), 2, "legacy row replaced");
+    let contents = store
+        .search(&make_embedding(1), Some(10))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|d| d.content)
+        .collect::<Vec<_>>();
+    assert!(
+        !contents.iter().any(|c| c == "legacy chunk"),
+        "{contents:?}"
+    );
+
+    assert_eq!(kb.delete_source(&source).await.unwrap(), 2);
+    assert_eq!(store.count().await.unwrap(), 0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop_table_direct(table).await;
+}

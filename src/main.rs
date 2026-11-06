@@ -665,6 +665,11 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
+        /// Delete only the chunks of this source (the `Source:` kb-ingest
+        /// printed, or a document id) instead of the whole knowledge base
+        #[arg(long)]
+        source: Option<String>,
+
         /// Skip confirmation
         #[arg(long)]
         force: bool,
@@ -2593,7 +2598,8 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 println!("\nIngestion complete:");
                 // What the chunks are stored under (a file's canonical path;
                 // a directory's files under this prefix): the `source` to
-                // filter or delete by, whatever path was typed.
+                // filter by, or delete with `kb-delete --source`, whatever
+                // path was typed.
                 println!("  Source: {}", result.metadata.source_id);
                 println!("  Documents processed: {}", result.documents_processed);
                 println!("  Chunks created: {}", result.chunks_created);
@@ -2746,6 +2752,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         RagAction::KbDelete {
             name,
             config,
+            source,
             force,
         } => {
             rt.block_on(async {
@@ -2754,6 +2761,23 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
                     return Ok::<_, Box<dyn std::error::Error>>(());
                 };
+                if let Some(source) = source {
+                    if !force {
+                        print!("Delete the chunks of source {source:?} from '{name}'? [y/N] ");
+                        use std::io::{self, Write};
+                        io::stdout().flush()?;
+                        let mut input = String::new();
+                        io::stdin().read_line(&mut input)?;
+                        if !input.trim().eq_ignore_ascii_case("y") {
+                            println!("Cancelled.");
+                            return Ok(());
+                        }
+                    }
+                    let removed = kb.delete_source(&source).await?;
+                    println!("Deleted {removed} chunks of source {source:?} from '{name}'.");
+                    return Ok(());
+                }
+
                 let stats = kb.stats().await?;
 
                 println!(

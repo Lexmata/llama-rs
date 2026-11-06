@@ -150,7 +150,13 @@ Show citations. Default: true.
 Show knowledge base statistics.
 .TP
 .BR kb-delete
-Delete a knowledge base.
+Delete a knowledge base's documents.
+.RS
+.TP
+.BR \-\-source " " \fISOURCE\fR
+Delete only the chunks of one source: the path \fBkb-ingest\fR printed as
+\fBSource:\fR, or a document id.
+.RE
 .SH FILTER SYNTAX
 Metadata filters support the following operators:
 .TP

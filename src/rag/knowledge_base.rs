@@ -759,6 +759,15 @@ impl KnowledgeBase {
         Ok(())
     }
 
+    /// Delete every chunk stored under `source` (whatever its origin): one
+    /// ingested file -- by the source `kb-ingest` printed -- or document.
+    /// Returns how many chunks were removed.
+    pub async fn delete_source(&self, source: &str) -> RagResult<u64> {
+        self.store
+            .delete_with_filter(super::MetadataFilter::eq("source", source))
+            .await
+    }
+
     /// Get statistics about the knowledge base
     pub async fn stats(&self) -> RagResult<KnowledgeBaseStats> {
         let document_count = self.store.count().await? as usize;
@@ -1319,7 +1328,7 @@ impl KnowledgeBaseBuilder {
 
 /// The `origin` of chunks ingested from a file (`DataSource::File` /
 /// `Directory`): with the source, what a re-ingest replaces.
-const ORIGIN_FILE: &str = "file";
+use super::store::ORIGIN_FILE;
 /// The `origin` of chunks ingested as text (`DataSource::Text`, the
 /// server's `/ingest` documents). Kept apart from files: a document id that
 /// happens to name an ingested file never replaces (or deletes) its chunks.

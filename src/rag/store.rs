@@ -83,7 +83,8 @@ pub enum MetadataFilter {
     NotExists { field: String },
 
     /// A string value contains `value`, case-insensitive, literally (`%`
-    /// and `_` match only themselves). Only JSON strings match.
+    /// and `_` match only themselves) -- or an array holds such a string
+    /// (Bedrock's `stringContains`). Other values never match.
     Contains { field: String, value: String },
 
     /// A string value starts with `value` (literally; strings only).
@@ -705,12 +706,17 @@ fn numeric_comparison(
 /// The equality a filter-text `field=value` means. A number whose text
 /// survives parsing (`3`, `1.5`) is that number (matching numerically, and
 /// a string of the same text). One written another way (`02134`, `10.50`,
-/// `1e3`) means either reading: numerically equal (`10.50` finds a stored
-/// 10.5) or the exact text as written (`02134` finds a stored "02134").
+/// `1e3`) means either reading: a stored JSON number of equal value
+/// (`10.50` finds 10.5) -- numbers only, through the numeric comparisons,
+/// so `02134` never finds the different string "2134" -- or the exact text
+/// as written (`02134` finds "02134").
 fn text_equality(field: &str, parsed: serde_json::Value, text: &str) -> MetadataFilter {
     match &parsed {
         serde_json::Value::Number(n) if n.to_string() != text => MetadataFilter::or(vec![
-            MetadataFilter::eq(field, parsed.clone()),
+            MetadataFilter::and(vec![
+                MetadataFilter::gte(field, parsed.clone()),
+                MetadataFilter::lte(field, parsed.clone()),
+            ]),
             MetadataFilter::eq(field, text),
         ]),
         _ => MetadataFilter::eq(field, parsed),
@@ -860,6 +866,14 @@ pub struct RagStore {
 const KEYWORD_PRESENT: u8 = 1;
 /// [`RagStore::keyword_column`]: the table has no keyword column.
 const KEYWORD_ABSENT: u8 = 2;
+
+/// The `origin` of chunks ingested from files (see
+/// [`RagStore::replace_source`]); must match the knowledge base's.
+pub(super) const ORIGIN_FILE: &str = "file";
+
+/// How long a replacement of one source waits for another replacement of
+/// it to finish before giving up.
+const REPLACE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// pgvector's largest `hnsw.ef_search`.
 const MAX_EF_SEARCH: usize = 1000;
@@ -1594,19 +1608,20 @@ impl RagStore {
     ///
     /// All embedding dimensions are validated upfront before any database
     /// work begins. Documents are then processed in batches of 100 inside
-    /// transactions, with the INSERT statement prepared once per batch for
-    /// pipelining.
+    /// transactions, each batch's inserts pipelined on one connection.
     pub async fn insert_batch(&self, docs: Vec<NewDocument>) -> RagResult<Vec<i64>> {
         self.check_dimensions(&docs)?;
         const BATCH_SIZE: usize = 100;
         let mut ids = Vec::with_capacity(docs.len());
-        for chunk in docs.chunks(BATCH_SIZE) {
+        let mut pending = docs.into_iter().peekable();
+        while pending.peek().is_some() {
+            let batch: Vec<NewDocument> = pending.by_ref().take(BATCH_SIZE).collect();
             let mut client = self.client().await?;
             let tx = client
                 .transaction()
                 .await
                 .map_err(|e| RagError::QueryFailed(format!("begin transaction: {}", e)))?;
-            ids.extend(self.insert_in(&tx, chunk).await?);
+            ids.extend(self.insert_in(&tx, batch).await?);
             tx.commit()
                 .await
                 .map_err(|e| RagError::QueryFailed(format!("commit: {}", e)))?;
@@ -1616,14 +1631,19 @@ impl RagStore {
 
     /// Replace every chunk of one source (`metadata.source`) from one
     /// `origin` (`metadata.origin`: a file, or a client's document -- two
-    /// namespaces, so one can never replace the other's) with `docs`, in
-    /// one transaction: re-ingesting a document leaves only its new
-    /// chunks (never the old version beside the new, or a half-replaced
-    /// mix), and an empty `docs` removes the source. Two replacements of
-    /// one source (two clients, replicas, the CLI) run one after the other
-    /// under a transaction-scoped advisory lock on the table and source --
-    /// without it each would delete only what it could see and both new
-    /// versions would stay. Returns the new ids.
+    /// namespaces, so a client's document never replaces a file's chunks)
+    /// with `docs`, in one transaction: re-ingesting a document leaves only
+    /// its new chunks (never the old version beside the new, or a
+    /// half-replaced mix), and an empty `docs` removes the source. A file
+    /// re-ingest (the operator's) also replaces rows of its source that
+    /// carry no origin at all -- loaded by another pipeline, or before
+    /// origins were recorded -- which would otherwise stay beside the new
+    /// copy forever; a client's document never touches those.
+    ///
+    /// Two replacements of one source (two clients, replicas, the CLI) run
+    /// one after the other under a transaction-scoped advisory lock on the
+    /// table, origin and source -- without it each would delete only what
+    /// it could see and both new versions would stay. Returns the new ids.
     pub async fn replace_source(
         &self,
         source: &str,
@@ -1633,31 +1653,64 @@ impl RagStore {
         self.check_dimensions(&docs)?;
         let table = self.config.table_name();
         let lock_key = format!("llama-rs source: {table}: {origin}: {source}");
-        let mut client = self.client().await?;
-        // READ COMMITTED stated, not inherited: the DELETE after the lock
-        // must see a replacement committed while this one waited, which a
-        // snapshot taken at the lock (REPEATABLE READ, an operator's
-        // default) would not -- leaving both versions.
-        let tx = client
-            .build_transaction()
-            .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
-            .start()
-            .await
-            .map_err(query_failed)?;
-        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
-            .await
-            .map_err(query_failed)?;
-        tx.execute(
-            &format!(
+        // A waiter never holds a pooled connection: it tries the lock, and
+        // when another replacement holds it, ends its transaction, gives
+        // the connection back and tries again shortly (backing off to
+        // 500 ms) -- so replacements queued on one source cannot starve the
+        // pool of the connections retrievals and other ingests need.
+        let delete = if origin == ORIGIN_FILE {
+            format!(
+                "DELETE FROM {table} WHERE metadata->>'source' = $1 \
+                 AND (metadata->>'origin' = $2 OR NOT (metadata ? 'origin'))"
+            )
+        } else {
+            format!(
                 "DELETE FROM {table} WHERE metadata->>'source' = $1 AND metadata->>'origin' = $2"
-            ),
-            &[&source, &origin],
-        )
-        .await
-        .map_err(query_failed)?;
-        let ids = self.insert_in(&tx, &docs).await?;
-        tx.commit().await.map_err(query_failed)?;
-        Ok(ids)
+            )
+        };
+        let started = std::time::Instant::now();
+        let mut pause = std::time::Duration::from_millis(20);
+        let mut docs = Some(docs);
+        loop {
+            let mut client = self.client().await?;
+            // READ COMMITTED stated, not inherited: the DELETE after the
+            // lock must see a replacement committed just before, which a
+            // snapshot taken earlier (REPEATABLE READ, an operator's
+            // default) would not -- leaving both versions.
+            let tx = client
+                .build_transaction()
+                .isolation_level(tokio_postgres::IsolationLevel::ReadCommitted)
+                .start()
+                .await
+                .map_err(query_failed)?;
+            let locked: bool = tx
+                .query_one(
+                    "SELECT pg_try_advisory_xact_lock(hashtext($1))",
+                    &[&lock_key],
+                )
+                .await
+                .map_err(query_failed)?
+                .get(0);
+            if locked {
+                // The work runs in the transaction that holds the lock.
+                tx.execute(&delete, &[&source, &origin])
+                    .await
+                    .map_err(query_failed)?;
+                let ids = self.insert_in(&tx, docs.take().unwrap_or_default()).await?;
+                tx.commit().await.map_err(query_failed)?;
+                return Ok(ids);
+            }
+            tx.rollback().await.map_err(query_failed)?;
+            drop(client);
+            if started.elapsed() > REPLACE_LOCK_WAIT {
+                return Err(RagError::QueryFailed(format!(
+                    "another ingest of source {source:?} held its lock for over {}s",
+                    REPLACE_LOCK_WAIT.as_secs()
+                )));
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(std::time::Duration::from_millis(500));
+        }
     }
 
     /// Every document's embedding is the table's dimension.
@@ -1674,13 +1727,15 @@ impl RagStore {
         }
     }
 
-    /// Insert `docs` inside `tx`, the statement prepared once; their ids,
-    /// in order. The one insert both [`Self::insert_batch`] and
-    /// [`Self::replace_source`] run.
+    /// Insert `docs` inside `tx`, the statement prepared once and every
+    /// insert pipelined on the one connection (sent together, not a round
+    /// trip each); their ids, in order. The documents are consumed: each
+    /// embedding moves into its pgvector value, never copied. The one
+    /// insert both [`Self::insert_batch`] and [`Self::replace_source`] run.
     async fn insert_in(
         &self,
         tx: &deadpool_postgres::Transaction<'_>,
-        docs: &[NewDocument],
+        docs: Vec<NewDocument>,
     ) -> RagResult<Vec<i64>> {
         let stmt = tx
             .prepare(&format!(
@@ -1689,16 +1744,29 @@ impl RagStore {
             ))
             .await
             .map_err(|e| RagError::QueryFailed(format!("prepare: {}", e)))?;
-        let mut ids = Vec::with_capacity(docs.len());
-        for doc in docs {
-            let embedding = Vector::from(doc.embedding.clone());
-            let row = tx
-                .query_one(&stmt, &[&doc.content, &embedding, &doc.metadata])
-                .await
-                .map_err(query_failed)?;
-            ids.push(row.get::<_, i64>(0));
-        }
-        Ok(ids)
+        let rows: Vec<(String, Vector, Option<serde_json::Value>)> = docs
+            .into_iter()
+            .map(|doc| (doc.content, Vector::from(doc.embedding), doc.metadata))
+            .collect();
+        use tokio_postgres::types::ToSql;
+        let params: Vec<[&(dyn ToSql + Sync); 3]> = rows
+            .iter()
+            .map(|(content, embedding, metadata)| {
+                [
+                    content as &(dyn ToSql + Sync),
+                    embedding as &(dyn ToSql + Sync),
+                    metadata as &(dyn ToSql + Sync),
+                ]
+            })
+            .collect();
+        let inserted = futures::future::try_join_all(
+            params
+                .iter()
+                .map(|row_params| tx.query_one(&stmt, row_params)),
+        )
+        .await
+        .map_err(query_failed)?;
+        Ok(inserted.iter().map(|row| row.get::<_, i64>(0)).collect())
     }
 
     /// Search for similar documents using vector similarity
@@ -2414,16 +2482,13 @@ mod tests {
         let MetadataFilter::Or { filters } = MetadataFilter::parse("zip=02134").unwrap() else {
             panic!("either reading expected");
         };
-        let readings: Vec<serde_json::Value> = filters
-            .iter()
-            .map(|f| match f {
-                MetadataFilter::Eq { value, .. } => value.clone(),
-                other => panic!("eq expected, not {other:?}"),
-            })
-            .collect();
-        assert_eq!(
-            readings,
-            [serde_json::json!(2134), serde_json::json!("02134")]
+        assert!(
+            matches!(&filters[0], MetadataFilter::And { filters } if filters.len() == 2),
+            "the numeric reading is a numbers-only range: {filters:?}"
+        );
+        assert!(
+            matches!(&filters[1], MetadataFilter::Eq { value, .. } if *value == serde_json::json!("02134")),
+            "the text reading is the text as written: {filters:?}"
         );
         let MetadataFilter::Eq { value, .. } = MetadataFilter::parse("v=3").unwrap() else {
             panic!("eq expected");
