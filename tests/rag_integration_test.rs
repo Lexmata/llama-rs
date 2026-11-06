@@ -1685,6 +1685,25 @@ async fn filters_see_ingested_metadata_literally() {
         1,
         "a string matches a string"
     );
+    assert_eq!(
+        hits(MetadataFilter::eq("year", "2020")).await,
+        1,
+        "a string matches a stored number of the same text"
+    );
+    assert_eq!(
+        hits(MetadataFilter::in_values(
+            "year",
+            vec![json!("unknown"), json!(2024), json!(true)]
+        ))
+        .await,
+        2,
+        "a mixed-type list matches each type"
+    );
+    assert_eq!(
+        hits(MetadataFilter::not(MetadataFilter::eq("doc-type", "memo"))).await,
+        2,
+        "Not(Eq) selects what Ne does"
+    );
     assert!(matches!(
         kb.retrieve("   ", None).await,
         Err(llama_rs::rag::RagError::Unsupported(_))
@@ -1744,5 +1763,129 @@ async fn indexed_search_is_not_capped_by_the_candidate_list() {
         rare.windows(2).all(|w| w[0].score >= w[1].score),
         "nearest first"
     );
+    drop_table_direct(table).await;
+}
+
+/// Re-ingesting a document replaces its chunks (never the old version
+/// beside the new), and an empty version removes them.
+#[tokio::test]
+async fn reingesting_a_document_replaces_its_chunks() {
+    let table = "test_kb_reingest";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    ingest_text(&kb, "first version text", "doc1").await;
+    ingest_text(&kb, "other document", "doc2").await;
+    ingest_text(&kb, "second version text", "doc1").await;
+    let all = llama_rs::rag::RetrievalConfig {
+        min_score: -1.0,
+        ..llama_rs::rag::RetrievalConfig::for_store(&kb.config().storage)
+    };
+    let hits = kb
+        .retrieve("version text", Some(all.clone()))
+        .await
+        .unwrap();
+    let contents: Vec<&str> = hits.chunks.iter().map(|c| c.content.as_str()).collect();
+    assert_eq!(hits.chunks.len(), 2, "{contents:?}");
+    assert!(contents.contains(&"second version text"));
+    assert!(!contents.contains(&"first version text"));
+
+    let emptied = kb
+        .ingest(llama_rs::rag::DataSource::Text {
+            content: "   ".into(),
+            source_id: "doc1".into(),
+            metadata: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(emptied.chunks_created, 0);
+    let hits = kb.retrieve("version text", Some(all)).await.unwrap();
+    assert_eq!(hits.chunks.len(), 1, "only doc2 is left");
+    drop_table_direct(table).await;
+}
+
+/// Listing a key's values quotes the key like the filters do: an
+/// apostrophe is part of the name, a dotted key is a nested path.
+#[tokio::test]
+async fn listing_values_quotes_the_key() {
+    let table = "test_list_values_quoted";
+    drop_table_direct(table).await;
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store.create_table().await.expect("create_table");
+    store
+        .insert(make_doc(
+            "a",
+            1,
+            Some(json!({"it's": "x", "org": {"unit": "hr"}})),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_metadata_values("it's", None).await.unwrap(),
+        ["x"]
+    );
+    assert_eq!(
+        store.list_metadata_values("org.unit", None).await.unwrap(),
+        ["hr"]
+    );
+    assert!(
+        store
+            .list_metadata_values("x' OR 1=1; DROP TABLE t; --", None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "an injection-shaped key is just a key no row has"
+    );
+    drop_table_direct(table).await;
+}
+
+/// A filter key cannot break out of its quoting even on a server with
+/// `standard_conforming_strings` off (where a backslash escapes a quote in
+/// a plain literal): the key is an escape string either way.
+#[tokio::test]
+async fn filter_keys_stay_quoted_without_standard_strings() {
+    let table = "test_filter_nonstandard_strings";
+    drop_table_direct(table).await;
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let db: String = admin
+        .query_one("SELECT current_database()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    admin
+        .execute(
+            &format!("ALTER DATABASE \"{db}\" SET standard_conforming_strings = off"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let store = RagStore::connect(test_config(table)).await;
+    let outcome = async {
+        let store = store?;
+        store.create_table().await?;
+        store
+            .insert(make_doc("secret", 1, Some(json!({"tenant": "other"}))))
+            .await?;
+        let filter = MetadataFilter::eq(r"\' OR TRUE) OR (TRUE", "x");
+        store
+            .search_with_filter(&make_embedding(1), Some(10), Some(filter))
+            .await
+    }
+    .await;
+    admin
+        .execute(
+            &format!("ALTER DATABASE \"{db}\" RESET standard_conforming_strings"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let rows = outcome.expect("the filter runs as a filter");
+    assert!(rows.is_empty(), "the injected OR TRUE never ran");
     drop_table_direct(table).await;
 }

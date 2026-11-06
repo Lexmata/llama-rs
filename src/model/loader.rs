@@ -2685,6 +2685,7 @@ impl ModelLoader {
             attn_logit_softcap,
             final_logit_softcap,
             sliding_window,
+            pooling_type: gguf.data.get_integer(&format!("{arch}.pooling_type")),
             has_combined_qkv,
             uses_layer_norm,
             uses_gelu,

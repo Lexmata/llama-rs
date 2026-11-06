@@ -58,6 +58,43 @@ impl Default for EmbeddingConfig {
     }
 }
 
+impl EmbeddingConfig {
+    /// The configuration a model's embeddings are made with: its own
+    /// `pooling_type` (read from the GGUF at load, see
+    /// [`ModelConfig::pooling_type`]) -- 1 mean, 2 the first (CLS) token,
+    /// 3 the last token, absent (a generative model) mean -- so every path
+    /// (`/v1/embeddings`, RAG, the CLI) pools one model the same way. 0
+    /// (per-token outputs) and 4 (a reranker's score) are not sentence
+    /// embeddings and are refused rather than pooled into meaningless
+    /// vectors.
+    pub fn for_model(model: &ModelConfig) -> Result<Self, EmbeddingError> {
+        let pooling = match model.pooling_type {
+            None | Some(1) => PoolingStrategy::Mean,
+            Some(2) => PoolingStrategy::First,
+            Some(3) => PoolingStrategy::Last,
+            Some(0) => {
+                return Err(EmbeddingError::NotAnEmbeddingModel(
+                    "its pooling_type is 0 (per-token outputs)".into(),
+                ));
+            }
+            Some(4) => {
+                return Err(EmbeddingError::NotAnEmbeddingModel(
+                    "its pooling_type is 4 (rank): a reranker".into(),
+                ));
+            }
+            Some(other) => {
+                return Err(EmbeddingError::NotAnEmbeddingModel(format!(
+                    "its pooling_type {other} is not one this engine knows"
+                )));
+            }
+        };
+        Ok(Self {
+            pooling,
+            ..Self::default()
+        })
+    }
+}
+
 /// Pooling strategy for combining token embeddings
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PoolingStrategy {
@@ -349,6 +386,9 @@ pub enum EmbeddingError {
 
     #[error("Empty input")]
     EmptyInput,
+
+    #[error("not a sentence embedding model: {0}")]
+    NotAnEmbeddingModel(String),
 
     #[error(
         "max_length {max_length} leaves no room for text inside the tokenizer's \

@@ -265,6 +265,22 @@ impl MetadataFilter {
     }
 
     fn to_sql_inner(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
+        match self {
+            Self::And { .. } | Self::Or { .. } | Self::Not { .. } | Self::JsonPath { .. } => {
+                self.combinator_sql(param_offset, params)
+            }
+            // Every leaf is two-valued: on a row without the key its SQL is
+            // `NULL`, which `COALESCE` makes false -- so `NOT` (and `notEquals`,
+            // and a `Not` the caller composes) reads "is not", missing keys
+            // included, the same way everywhere.
+            leaf => Ok(format!(
+                "COALESCE({}, FALSE)",
+                leaf.leaf_sql(param_offset, params)?
+            )),
+        }
+    }
+
+    fn leaf_sql(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
         // The next bind parameter, `$n`, holding `value`.
         let mut bind = |value: String| {
             params.push(value);
@@ -273,8 +289,7 @@ impl MetadataFilter {
         match self {
             Self::Eq { field, value } => equality(field, value, &mut bind),
 
-            // A row without the key is "not equal" too: the equality is
-            // `NULL` there, counted as false before negating.
+            // A row without the key is "not equal" too.
             Self::Ne { field, value } => Ok(format!(
                 "NOT COALESCE({}, FALSE)",
                 equality(field, value, &mut bind)?
@@ -292,19 +307,19 @@ impl MetadataFilter {
             Self::Contains { field, value } => {
                 let text = field_text(field)?;
                 let pattern = bind(format!("%{}%", escape_like(value)));
-                Ok(format!("{text} ILIKE {pattern} ESCAPE '\\'"))
+                Ok(format!("{text} ILIKE {pattern} {LIKE_ESCAPE}"))
             }
 
             Self::StartsWith { field, value } => {
                 let text = field_text(field)?;
                 let pattern = bind(format!("{}%", escape_like(value)));
-                Ok(format!("{text} LIKE {pattern} ESCAPE '\\'"))
+                Ok(format!("{text} LIKE {pattern} {LIKE_ESCAPE}"))
             }
 
             Self::EndsWith { field, value } => {
                 let text = field_text(field)?;
                 let pattern = bind(format!("%{}", escape_like(value)));
-                Ok(format!("{text} LIKE {pattern} ESCAPE '\\'"))
+                Ok(format!("{text} LIKE {pattern} {LIKE_ESCAPE}"))
             }
 
             Self::InArray { field, value } => {
@@ -333,7 +348,20 @@ impl MetadataFilter {
                 ))
             }
 
-            Self::JsonPath { path } => Ok(format!("metadata @? '{}'", path.replace('\'', "''"))),
+            Self::And { .. } | Self::Or { .. } | Self::Not { .. } | Self::JsonPath { .. } => {
+                self.combinator_sql(param_offset, params)
+            }
+        }
+    }
+
+    /// The SQL of `And` / `Or` / `Not` (over two-valued children) and of a
+    /// raw JSON path; a leaf is [`Self::leaf_sql`]'s.
+    fn combinator_sql(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
+        match self {
+            Self::JsonPath { path } => Ok(format!(
+                "COALESCE(metadata @? {}::jsonpath, FALSE)",
+                sql_literal(path)
+            )),
 
             Self::And { filters } => {
                 if filters.is_empty() {
@@ -363,6 +391,8 @@ impl MetadataFilter {
                 let inner = filter.to_sql_inner(param_offset, params)?;
                 Ok(format!("NOT ({})", inner))
             }
+
+            leaf => leaf.to_sql_inner(param_offset, params),
         }
     }
 
@@ -383,55 +413,70 @@ impl MetadataFilter {
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
 
-        // Check for exists/not exists
-        if let Some(key) = s.strip_suffix('?') {
+        // Check for exists/not exists (a key with no operator in it: in
+        // `a=b?` the `?` is part of the value)
+        let has_operator = |text: &str| text.contains(['=', '>', '<', '~', '^', '$']);
+        if let Some(key) = s.strip_suffix('?')
+            && !has_operator(key)
+        {
             if let Some(key) = key.strip_prefix('!') {
                 return Ok(Self::not_exists(key));
             }
             return Ok(Self::exists(key));
         }
 
-        // Try to find operator
+        // The operator is the first one in the text (the longer of two at
+        // the same place: `>=` over `>`); everything after it is the value,
+        // which may itself contain operator characters (`msg~a!=b` is
+        // "msg contains a!=b"). A field name cannot contain one -- it
+        // would make the filter mean something else -- which the earliest
+        // match guarantees.
         let operators = [">=", "<=", "!=", "=", ">", "<", "~", "^", "$"];
+        let found = s.char_indices().find_map(|(pos, _)| {
+            operators
+                .iter()
+                .find(|op| s[pos..].starts_with(*op))
+                .map(|op| (pos, op))
+        });
 
-        for op in &operators {
-            if let Some(pos) = s.find(op) {
-                let field = s[..pos].trim();
-                let value = s[pos + op.len()..].trim();
-
-                // Try to parse as number first, then as string
-                let json_value: serde_json::Value = if let Ok(n) = value.parse::<i64>() {
-                    serde_json::Value::Number(n.into())
-                } else if let Ok(n) = value.parse::<f64>() {
-                    serde_json::Number::from_f64(n)
-                        .map(serde_json::Value::Number)
-                        .unwrap_or_else(|| serde_json::Value::String(value.to_string()))
-                } else if value == "true" {
-                    serde_json::Value::Bool(true)
-                } else if value == "false" {
-                    serde_json::Value::Bool(false)
-                } else if value == "null" {
-                    serde_json::Value::Null
-                } else {
-                    serde_json::Value::String(value.to_string())
-                };
-
-                return Ok(match *op {
-                    "=" => Self::eq(field, json_value),
-                    "!=" => Self::ne(field, json_value),
-                    ">" => Self::gt(field, json_value),
-                    ">=" => Self::gte(field, json_value),
-                    "<" => Self::lt(field, json_value),
-                    "<=" => Self::lte(field, json_value),
-                    "~" => Self::contains(field, value),
-                    "^" => Self::starts_with(field, value),
-                    "$" => Self::ends_with(field, value),
-                    _ => unreachable!(),
-                });
-            }
+        let Some((pos, op)) = found else {
+            return Err(format!("Invalid filter syntax: {}", s));
+        };
+        let field = s[..pos].trim();
+        let value = s[pos + op.len()..].trim();
+        if field.is_empty() {
+            return Err(format!("Invalid filter syntax (no field name): {}", s));
         }
 
-        Err(format!("Invalid filter syntax: {}", s))
+        // Try to parse as number first, then as string
+        let json_value: serde_json::Value = if let Ok(n) = value.parse::<i64>() {
+            serde_json::Value::Number(n.into())
+        } else if let Ok(n) = value.parse::<f64>() {
+            serde_json::Number::from_f64(n)
+                .map(serde_json::Value::Number)
+                .unwrap_or_else(|| serde_json::Value::String(value.to_string()))
+        } else if value == "true" {
+            serde_json::Value::Bool(true)
+        } else if value == "false" {
+            serde_json::Value::Bool(false)
+        } else if value == "null" {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::String(value.to_string())
+        };
+
+        Ok(match *op {
+            "=" => Self::eq(field, json_value),
+            "!=" => Self::ne(field, json_value),
+            ">" => Self::gt(field, json_value),
+            ">=" => Self::gte(field, json_value),
+            "<" => Self::lt(field, json_value),
+            "<=" => Self::lte(field, json_value),
+            "~" => Self::contains(field, value),
+            "^" => Self::starts_with(field, value),
+            "$" => Self::ends_with(field, value),
+            _ => unreachable!(),
+        })
     }
 
     /// Parse multiple filters from a string, combining with AND
@@ -493,11 +538,18 @@ fn field_path(field: &str) -> Result<Vec<&str>, RagError> {
     Ok(parts)
 }
 
-/// `text` as a SQL string literal (`'` doubled; standard-conforming
-/// strings, so a backslash is an ordinary character).
+/// `text` as a SQL string literal: an escape string (`E'...'`) with its
+/// backslashes and quotes escaped, which reads the same whatever the
+/// server's `standard_conforming_strings` -- a plain `'...'` literal with
+/// only its quotes doubled would let a backslash escape the closing quote
+/// on a server with that setting off.
 fn sql_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    format!("E'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
 }
+
+/// The escape character of every `LIKE` pattern (see [`escape_like`]), as
+/// an escape-string literal for the same reason as [`sql_literal`].
+const LIKE_ESCAPE: &str = "ESCAPE E'\\\\'";
 
 /// The SQL path expression after `#>` / `#>>`: an array of literal keys.
 fn path_array(parts: &[&str]) -> String {
@@ -537,11 +589,14 @@ fn equality(
 ) -> RagResult<String> {
     let json = field_json(field)?;
     match value {
+        // A string also matches a stored number of the same text (`"2020"`
+        // finds 2020), as a number matches a stored string: clients that
+        // send every value as a string, and a typed `version=3`, both work.
         serde_json::Value::String(text) => {
             let text_expr = field_text(field)?;
             let param = bind(text.clone());
             Ok(format!(
-                "(jsonb_typeof({json}) = 'string' AND {text_expr} = {param})"
+                "(jsonb_typeof({json}) IN ('string', 'number') AND {text_expr} = {param})"
             ))
         }
         serde_json::Value::Bool(_) => {
@@ -563,17 +618,62 @@ fn equality(
     }
 }
 
-/// Whether a field equals any of `values` (each as in [`equality`]).
+/// Whether a field equals any of `values` (each as in [`equality`]): the
+/// values grouped by type, each group one array comparison (`= ANY`) -- a
+/// thousand-value list costs a row three comparisons, not a thousand.
 fn any_equal(
     field: &str,
     values: &[serde_json::Value],
     bind: &mut impl FnMut(String) -> String,
 ) -> RagResult<String> {
-    let parts = values
-        .iter()
-        .map(|value| equality(field, value, bind))
-        .collect::<RagResult<Vec<String>>>()?;
+    let mut strings = Vec::new();
+    let mut numbers = Vec::new();
+    let mut booleans = Vec::new();
+    for value in values {
+        match value {
+            serde_json::Value::String(text) => strings.push(text.clone()),
+            serde_json::Value::Number(_) => numbers.push(value.to_string()),
+            serde_json::Value::Bool(_) => booleans.push(value.to_string()),
+            _ => {
+                return Err(RagError::Unsupported(format!(
+                    "an equality filter on '{field}' needs strings, numbers or booleans, \
+                     not {value}"
+                )));
+            }
+        }
+    }
+    let json = field_json(field)?;
+    let text = field_text(field)?;
+    let mut parts = Vec::new();
+    if !strings.is_empty() {
+        let param = bind(array_literal(&strings));
+        parts.push(format!(
+            "(jsonb_typeof({json}) IN ('string', 'number') AND {text} = ANY({param}::text::text[]))"
+        ));
+    }
+    if !numbers.is_empty() {
+        let param = bind(array_literal(&numbers));
+        parts.push(format!(
+            "CASE jsonb_typeof({json}) \
+             WHEN 'number' THEN ({text})::numeric = ANY({param}::text::numeric[]) \
+             WHEN 'string' THEN {text} = ANY({param}::text::text[]) END"
+        ));
+    }
+    if !booleans.is_empty() {
+        let param = bind(array_literal(&booleans));
+        parts.push(format!("{json} = ANY({param}::text::jsonb[])"));
+    }
     Ok(format!("({})", parts.join(" OR ")))
+}
+
+/// `items` as a Postgres array literal (`{"a","b"}`), every element quoted
+/// with its `\` and `"` escaped: the text a bound parameter is cast from.
+fn array_literal(items: &[String]) -> String {
+    let quoted: Vec<String> = items
+        .iter()
+        .map(|item| format!("\"{}\"", item.replace('\\', "\\\\").replace('"', "\\\"")))
+        .collect();
+    format!("{{{}}}", quoted.join(","))
 }
 
 /// A numeric comparison of a field with `value`, which must be a number. A
@@ -723,10 +823,18 @@ pub struct RagStore {
     /// an index scan that keeps going until enough rows pass the query's
     /// filters, instead of filtering one fixed-size candidate list.
     iterative_scans: bool,
-    /// Whether this table is known to have the keyword column (cached once
-    /// seen; a table never loses it while in use).
-    keyword_column: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Whether this table has the keyword column, once looked up: 0 not
+    /// yet known, [`KEYWORD_PRESENT`] or [`KEYWORD_ABSENT`]. Both answers
+    /// are kept -- a table never gains or loses the column while in use (a
+    /// semantic table is never altered), so a refused hybrid request costs
+    /// no lookup after the first.
+    keyword_column: std::sync::Arc<std::sync::atomic::AtomicU8>,
 }
+
+/// [`RagStore::keyword_column`]: the table has the keyword column.
+const KEYWORD_PRESENT: u8 = 1;
+/// [`RagStore::keyword_column`]: the table has no keyword column.
+const KEYWORD_ABSENT: u8 = 2;
 
 /// pgvector's largest `hnsw.ef_search`.
 const MAX_EF_SEARCH: usize = 1000;
@@ -1183,6 +1291,15 @@ impl RagStore {
                 },
             });
         }
+        // The source key, which re-ingesting a document deletes by
+        // (`replace_source`): without it every ingest scans the table.
+        let name = format!("{bare}_source_idx");
+        statements.push(IndexStatement {
+            sql: format!("CREATE INDEX {how} {name} ON {table} ((metadata->>'source'))"),
+            qualified_name: qualify(&name),
+            keyword: false,
+            ivfflat_lists: None,
+        });
         if self.config.search_type() == super::SearchType::Hybrid {
             let name = format!("{bare}_content_tsv_idx");
             statements.push(IndexStatement {
@@ -1210,20 +1327,25 @@ impl RagStore {
 
     /// Whether this store can run a hybrid search: a hybrid store whose
     /// table has the keyword column (one created as semantic does not, see
-    /// [`has_keyword_column`]). A catalog lookup until it is seen once.
+    /// [`has_keyword_column`]). One catalog lookup, then the answer kept.
     pub async fn supports_keyword_search(&self) -> RagResult<bool> {
         use std::sync::atomic::Ordering;
         if self.config.search_type() != super::SearchType::Hybrid {
             return Ok(false);
         }
-        if self.keyword_column.load(Ordering::Relaxed) {
-            return Ok(true);
+        match self.keyword_column.load(Ordering::Relaxed) {
+            KEYWORD_PRESENT => return Ok(true),
+            KEYWORD_ABSENT => return Ok(false),
+            _ => {}
         }
         let client = self.client().await?;
         let present = has_keyword_column(&client, self.config.table_name()).await?;
-        if present {
-            self.keyword_column.store(true, Ordering::Relaxed);
-        }
+        let known = if present {
+            KEYWORD_PRESENT
+        } else {
+            KEYWORD_ABSENT
+        };
+        self.keyword_column.store(known, Ordering::Relaxed);
         Ok(present)
     }
 
@@ -1233,11 +1355,12 @@ impl RagStore {
     /// candidates (HNSW's `ef_search` is 40 by default; IVFFlat probes one
     /// list) and a metadata filter runs on those alone: a limit above the
     /// candidate count, or a selective filter, silently returns fewer rows
-    /// than exist. HNSW's candidate list is made at least the limit; a
-    /// filtered search uses iterative scans (pgvector 0.8+), which continue
-    /// until enough rows pass the filter, or without them the largest
-    /// candidate list (HNSW) or every list (an exact IVFFlat search). A
-    /// filtered search still short is rerun exactly by the caller.
+    /// than exist. HNSW's candidate list is made at least the limit, and a
+    /// filtered HNSW search uses strict-order iterative scans (pgvector
+    /// 0.8+), which continue until enough rows pass the filter, or without
+    /// them the largest candidate list. A filtered IVFFlat search probes
+    /// every list (exact). A filtered search still short is rerun exactly
+    /// by the caller.
     async fn apply_scan_settings(
         &self,
         tx: &deadpool_postgres::Transaction<'_>,
@@ -1263,19 +1386,19 @@ impl RagStore {
             }
             super::IndexType::IvfFlat { lists } => {
                 let lists = usize::from(lists.max(1));
-                let probes = if filtered && !iterative {
+                // A filtered search probes every list: exact, in order.
+                // (IVFFlat's only iterative mode is relaxed-order, whose
+                // rows a `LIMIT` in the same query would cut before a
+                // nearer one from a later probe arrives.) Unfiltered, the
+                // usual starting point: the square root of the lists.
+                let probes = if filtered {
                     lists
                 } else {
-                    // The usual starting point: the square root of the lists.
                     (lists as f64).sqrt().ceil() as usize
                 };
-                let mut settings = vec![("ivfflat.probes", probes.max(1).to_string())];
-                if iterative {
-                    // IVFFlat's only iterative mode; rows are re-sorted by
-                    // score after the query.
-                    settings.push(("ivfflat.iterative_scan", "relaxed_order".into()));
-                }
-                settings.into_iter().unzip()
+                vec![("ivfflat.probes", probes.max(1).to_string())]
+                    .into_iter()
+                    .unzip()
             }
             super::IndexType::None => return Ok(()),
         };
@@ -1465,6 +1588,52 @@ impl RagStore {
         Ok(ids)
     }
 
+    /// Replace every chunk of one source (`metadata.source`) with `docs`,
+    /// in one transaction: re-ingesting a document leaves only its new
+    /// chunks (never the old version beside the new, or a half-replaced
+    /// mix), and an empty `docs` removes the source. Returns the new ids.
+    pub async fn replace_source(
+        &self,
+        source: &str,
+        docs: Vec<NewDocument>,
+    ) -> RagResult<Vec<i64>> {
+        if let Some(doc) = docs
+            .iter()
+            .find(|doc| doc.embedding.len() != self.config.embedding_dim())
+        {
+            return Err(RagError::DimensionMismatch {
+                expected: self.config.embedding_dim(),
+                actual: doc.embedding.len(),
+            });
+        }
+        let table = self.config.table_name();
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(query_failed)?;
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE metadata->>'source' = $1"),
+            &[&source],
+        )
+        .await
+        .map_err(query_failed)?;
+        let stmt = tx
+            .prepare(&format!(
+                "INSERT INTO {table} (content, embedding, metadata) VALUES ($1, $2, $3) RETURNING id"
+            ))
+            .await
+            .map_err(query_failed)?;
+        let mut ids = Vec::with_capacity(docs.len());
+        for doc in docs {
+            let embedding = Vector::from(doc.embedding);
+            let row = tx
+                .query_one(&stmt, &[&doc.content, &embedding, &doc.metadata])
+                .await
+                .map_err(query_failed)?;
+            ids.push(row.get::<_, i64>(0));
+        }
+        tx.commit().await.map_err(query_failed)?;
+        Ok(ids)
+    }
+
     /// Search for similar documents using vector similarity
     pub async fn search(
         &self,
@@ -1617,9 +1786,9 @@ impl RagStore {
             })
             .filter(|doc| doc.score.is_some_and(|score| score >= min_similarity))
             .collect();
-        // Best first, whatever order the scan produced (an IVFFlat
-        // iterative scan's is only approximately sorted). Every score
-        // expression grows as the distance shrinks.
+        // Best first, whatever order the scan produced (an exact rerun's
+        // or an index scan's). Every score expression grows as the
+        // distance shrinks.
         docs.sort_by(|a, b| {
             b.score
                 .unwrap_or(f32::NEG_INFINITY)
@@ -1862,13 +2031,13 @@ impl RagStore {
 
         let limit = limit.unwrap_or(100) as i64;
 
-        let field = validate_field_name(field)?;
-
+        // The same field expressions as the filters: a quoted literal (any
+        // key, safely), and a dotted key is a path into nested values.
+        let text = field_text(field)?;
+        let json = field_json(field)?;
         let query = format!(
-            "SELECT DISTINCT metadata->>'{}' as val FROM {} WHERE metadata ? '{}' ORDER BY val LIMIT $1",
-            field,
+            "SELECT DISTINCT {text} as val FROM {} WHERE ({json}) IS NOT NULL ORDER BY val LIMIT $1",
             self.config.table_name(),
-            field
         );
 
         let rows = client
@@ -2066,6 +2235,41 @@ pub(crate) fn rrf_fuse(
 mod tests {
     use super::*;
 
+    /// The operator is the first one in the text: the value may hold
+    /// operator characters, the field never does.
+    #[test]
+    fn parse_takes_the_first_operator() {
+        let MetadataFilter::Contains { field, value } = MetadataFilter::parse("msg~a!=b").unwrap()
+        else {
+            panic!("contains expected");
+        };
+        assert_eq!((field.as_str(), value.as_str()), ("msg", "a!=b"));
+        let MetadataFilter::Gte { field, .. } = MetadataFilter::parse("v>=3").unwrap() else {
+            panic!("gte expected");
+        };
+        assert_eq!(field, "v");
+        let MetadataFilter::Eq { value, .. } = MetadataFilter::parse("a=b?").unwrap() else {
+            panic!("an equality whose value ends in ? expected");
+        };
+        assert_eq!(value, serde_json::json!("b?"));
+        assert!(matches!(
+            MetadataFilter::parse("tag?").unwrap(),
+            MetadataFilter::Exists { .. }
+        ));
+        assert!(MetadataFilter::parse("=x").is_err());
+    }
+
+    /// Literals read the same whatever `standard_conforming_strings`; array
+    /// literals quote and escape every element.
+    #[test]
+    fn literals_escape_quotes_and_backslashes() {
+        assert_eq!(sql_literal(r"a\'b"), r"E'a\\''b'");
+        assert_eq!(
+            array_literal(&["x".into(), r#"q"u\o"#.into(), "a,b".into()]),
+            r#"{"x","q\"u\\o","a,b"}"#
+        );
+    }
+
     #[test]
     fn iterative_scans_need_pgvector_0_8() {
         assert!(has_iterative_scans("0.8.0"));
@@ -2090,24 +2294,27 @@ mod tests {
                 .is_err()
         );
         let (sql, params) = MetadataFilter::eq("flag", true).to_sql(0).unwrap();
-        assert_eq!(sql, "(metadata->'flag' = $1::text::jsonb)");
+        assert_eq!(
+            sql,
+            "COALESCE((metadata->E'flag' = $1::text::jsonb), FALSE)"
+        );
         assert_eq!(params, ["true"]);
         // Any key, quoted: a hyphen or a quote is just part of the name.
         let (sql, _) = MetadataFilter::eq("doc-type", "a").to_sql(0).unwrap();
-        assert!(sql.contains("metadata->>'doc-type'"), "{sql}");
+        assert!(sql.contains("metadata->>E'doc-type'"), "{sql}");
         let (sql, _) = MetadataFilter::eq("it's", "a").to_sql(0).unwrap();
-        assert!(sql.contains("metadata->>'it''s'"), "{sql}");
+        assert!(sql.contains("metadata->>E'it''s'"), "{sql}");
         assert!(MetadataFilter::eq("bad\0key", "a").to_sql(0).is_err());
         // Negations count a missing key as "not equal".
         let (sql, _) = MetadataFilter::ne("t", "a").to_sql(0).unwrap();
-        assert!(sql.starts_with("NOT COALESCE("), "{sql}");
+        assert!(sql.starts_with("COALESCE(NOT COALESCE("), "{sql}");
         let (sql, params) = MetadataFilter::starts_with("t", "a_%").to_sql(2).unwrap();
         assert!(sql.contains("ESCAPE"), "{sql}");
         assert_eq!(params, ["a\\_\\%%"]);
         let (sql, _) = MetadataFilter::gt("org.year", 3).to_sql(0).unwrap();
         assert!(
             sql.starts_with(
-                "CASE WHEN jsonb_typeof(metadata#>ARRAY['org', 'year']::text[]) = 'number'"
+                "COALESCE(CASE WHEN jsonb_typeof(metadata#>ARRAY[E'org', E'year']::text[]) = 'number'"
             ),
             "{sql}"
         );
@@ -2138,7 +2345,7 @@ mod tests {
             keyword_column: Default::default(),
         };
         let statements = store.index_statements(true);
-        assert_eq!(statements.len(), 2);
+        assert_eq!(statements.len(), 3);
         assert!(statements[0]
             .sql
             .starts_with("CREATE INDEX CONCURRENTLY IF NOT EXISTS embeddings_hr_embedding_idx ON rag.embeddings_hr"));
@@ -2146,8 +2353,9 @@ mod tests {
             statements[0].qualified_name,
             "rag.embeddings_hr_embedding_idx"
         );
+        assert_eq!(statements[1].qualified_name, "rag.embeddings_hr_source_idx");
         assert_eq!(
-            statements[1].qualified_name,
+            statements[2].qualified_name,
             "rag.embeddings_hr_content_tsv_idx"
         );
     }
@@ -2207,7 +2415,7 @@ mod tests {
         let (sql, params) = MetadataFilter::eq("'; DROP TABLE", "value")
             .to_sql(0)
             .unwrap();
-        assert!(sql.contains("metadata->>'''; DROP TABLE'"), "{sql}");
+        assert!(sql.contains("metadata->>E'''; DROP TABLE'"), "{sql}");
         assert_eq!(params, ["value"]);
         assert!(MetadataFilter::eq("", "value").to_sql(0).is_err());
     }

@@ -529,6 +529,17 @@ pub async fn embeddings(
         ..
     } = snapshot(&state).await;
 
+    // The model's own pooling (its GGUF `pooling_type`), as RAG uses: one
+    // model embeds the same way on every route. A model that does not
+    // produce sentence embeddings (per-token outputs, a reranker) is a 400.
+    let embed_config = match EmbeddingConfig::for_model(&config) {
+        Ok(embed_config) => embed_config,
+        Err(e) => {
+            let error = ErrorResponse::new(e.to_string(), "invalid_request_error");
+            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
+        }
+    };
+
     // Tokenizing and the forward passes are CPU-bound: they run on the
     // blocking pool (holding the admitted slot), never on a reactor thread.
     // A client that disconnects drops this future; the flag stops the
@@ -540,7 +551,7 @@ pub async fn embeddings(
         let _slot = (permit, guard);
         // The extractor caps the input length to the model's context (the
         // server's `--max-context-len` clamp included).
-        let extractor = EmbeddingExtractor::new(EmbeddingConfig::default(), &config);
+        let extractor = EmbeddingExtractor::new(embed_config, &config);
         // One context for the whole batch (see `SequenceGuard::restart`),
         // created when the first input is embedded: an input refused at
         // tokenization never pays for a full-context KV allocation.

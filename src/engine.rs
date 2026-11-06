@@ -23,7 +23,7 @@ use crate::backend::Backend;
 use crate::gguf::GgufFile;
 use crate::model::{
     Architecture, EmbeddingConfig, EmbeddingExtractor, InferenceContext, Model, ModelConfig,
-    ModelLoader, ModelSource, PoolingStrategy, build_llama_model,
+    ModelLoader, ModelSource, build_llama_model,
 };
 use crate::safetensors::SafeTensorsLoader;
 use crate::sampling::{Sampler, SamplerConfig};
@@ -3509,42 +3509,10 @@ impl Engine {
         Ok(extractor.embed_batch(self.model.as_ref(), &self.tokenizer, &mut ctx, texts)?)
     }
 
-    /// How this model's embeddings are pooled, from the GGUF's own
-    /// `<arch>.pooling_type` (any integer type): 1 mean, 2 the first (CLS)
-    /// token, 3 the last token -- what an embedding model was trained to
-    /// produce; absent (a generative model), mean pooling. 0 (per-token
-    /// outputs) and 4 (a reranker's score) are not sentence embeddings, and
-    /// are refused rather than pooled into meaningless vectors.
+    /// How this model's embeddings are made: its own pooling (see
+    /// [`EmbeddingConfig::for_model`]), the same for every embedding path.
     pub fn embedding_config(&self) -> Result<EmbeddingConfig, EngineError> {
-        let mut config = EmbeddingConfig::default();
-        let stated = self.gguf.as_ref().and_then(|gguf| {
-            let arch = gguf.data.get_string("general.architecture")?;
-            gguf.data.get_integer(&format!("{arch}.pooling_type"))
-        });
-        config.pooling = match stated {
-            None | Some(1) => PoolingStrategy::Mean,
-            Some(2) => PoolingStrategy::First,
-            Some(3) => PoolingStrategy::Last,
-            Some(0) => {
-                return Err(EngineError::Other(
-                    "the model's pooling_type is 0 (per-token outputs): not a sentence \
-                     embedding model"
-                        .into(),
-                ));
-            }
-            Some(4) => {
-                return Err(EngineError::Other(
-                    "the model's pooling_type is 4 (rank): a reranker, not an embedding model"
-                        .into(),
-                ));
-            }
-            Some(other) => {
-                return Err(EngineError::Other(format!(
-                    "the model's pooling_type {other} is not one this engine knows"
-                )));
-            }
-        };
-        Ok(config)
+        Ok(EmbeddingConfig::for_model(&self.config)?)
     }
 }
 

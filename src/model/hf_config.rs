@@ -1194,6 +1194,7 @@ impl HfConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: self.final_logit_softcapping.unwrap_or(0.0),
             sliding_window,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu,

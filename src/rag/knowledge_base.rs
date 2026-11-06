@@ -906,10 +906,13 @@ impl KnowledgeBase {
     ) -> RagResult<()> {
         result.metadata.total_characters += content.len();
 
-        // Chunk the content; a chunk with no text has nothing to embed.
+        // Chunk the content; a chunk with no text has nothing to embed. A
+        // document with no text at all still replaces its earlier version
+        // (with nothing).
         let mut chunks = self.chunk_text(content);
         chunks.retain(|chunk| !chunk.trim().is_empty());
         if chunks.is_empty() {
+            self.store.replace_source(source_id, Vec::new()).await?;
             return Ok(());
         }
 
@@ -948,8 +951,10 @@ impl KnowledgeBase {
             })
             .collect();
 
+        // The source's earlier chunks (a re-ingest of the same document)
+        // are replaced, not kept beside the new ones.
         let inserted = docs.len();
-        self.store.insert_batch(docs).await?;
+        self.store.replace_source(source_id, docs).await?;
         result.chunks_created += inserted;
 
         Ok(())

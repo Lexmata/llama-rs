@@ -183,6 +183,12 @@ pub struct ModelConfig {
     pub final_logit_softcap: f32,
     /// Sliding window attention size (0 = disabled)
     pub sliding_window: usize,
+    /// The GGUF's `<arch>.pooling_type`, read at load whatever integer type
+    /// it is stored as: how an embedding model's per-token states become
+    /// one vector (see `EmbeddingConfig::for_model`). `None` when the file
+    /// states none (a generative model).
+    #[serde(default)]
+    pub pooling_type: Option<i64>,
     /// Whether this architecture uses combined QKV tensor
     pub has_combined_qkv: bool,
     /// Whether this architecture uses LayerNorm instead of RMSNorm
@@ -518,6 +524,7 @@ impl Default for ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -620,6 +627,7 @@ impl ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -701,6 +709,7 @@ impl ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
