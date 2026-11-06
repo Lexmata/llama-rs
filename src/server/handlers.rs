@@ -503,6 +503,13 @@ pub async fn embeddings(
         }
     }
 
+    // A model that does not produce sentence embeddings (per-token
+    // outputs, a reranker) fails every request: said before any request
+    // queues for a slot it could never use.
+    if let Err(e) = EmbeddingConfig::for_model(&*state.config.read().await) {
+        return embeddings_unsupported(&e);
+    }
+
     // Owned: the slot moves into the blocking work below and is released
     // when that work ends, not when the client disconnects.
     let (permit, guard) = match acquire_inference_slot_owned(Arc::clone(&state)).await {
@@ -530,14 +537,11 @@ pub async fn embeddings(
     } = snapshot(&state).await;
 
     // The model's own pooling (its GGUF `pooling_type`), as RAG uses: one
-    // model embeds the same way on every route. A model that does not
-    // produce sentence embeddings (per-token outputs, a reranker) is a 400.
+    // model embeds the same way on every route. Checked again on the
+    // snapshot: a hot-swap may have loaded another model since.
     let embed_config = match EmbeddingConfig::for_model(&config) {
         Ok(embed_config) => embed_config,
-        Err(e) => {
-            let error = ErrorResponse::new(e.to_string(), "invalid_request_error");
-            return (StatusCode::BAD_REQUEST, Json(error)).into_response();
-        }
+        Err(e) => return embeddings_unsupported(&e),
     };
 
     // Tokenizing and the forward passes are CPU-bound: they run on the
@@ -1096,6 +1100,17 @@ pub(crate) struct ServingSnapshot {
     pub(crate) tool_format: crate::chat::ToolFormat,
     pub(crate) eog_ids: Vec<u32>,
     pub(crate) add_bos: bool,
+}
+
+/// The answer when the served model cannot produce sentence embeddings: a
+/// property of the server's model, not of the request -- 501, the same for
+/// every request until another model is loaded.
+fn embeddings_unsupported(e: &crate::model::EmbeddingError) -> Response {
+    let error = ErrorResponse::new(
+        format!("the served model cannot produce embeddings: {e}"),
+        "not_supported_error",
+    );
+    (StatusCode::NOT_IMPLEMENTED, Json(error)).into_response()
 }
 
 /// Take a [`ServingSnapshot`]: every read lock is held together while the

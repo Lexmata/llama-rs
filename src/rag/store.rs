@@ -265,76 +265,93 @@ impl MetadataFilter {
     }
 
     fn to_sql_inner(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
-        match self {
-            Self::And { .. } | Self::Or { .. } | Self::Not { .. } | Self::JsonPath { .. } => {
-                self.combinator_sql(param_offset, params)
-            }
-            // Every leaf is two-valued: on a row without the key its SQL is
-            // `NULL`, which `COALESCE` makes false -- so `NOT` (and `notEquals`,
-            // and a `Not` the caller composes) reads "is not", missing keys
-            // included, the same way everywhere.
-            leaf => Ok(format!(
-                "COALESCE({}, FALSE)",
-                leaf.leaf_sql(param_offset, params)?
-            )),
-        }
-    }
-
-    fn leaf_sql(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
         // The next bind parameter, `$n`, holding `value`.
         let mut bind = |value: String| {
             params.push(value);
             format!("${}", param_offset + params.len())
         };
-        match self {
-            Self::Eq { field, value } => equality(field, value, &mut bind),
+        let leaf = match self {
+            // Combinators, over two-valued children.
+            Self::And { filters } => {
+                if filters.is_empty() {
+                    return Ok("TRUE".to_string());
+                }
+                let mut parts = Vec::with_capacity(filters.len());
+                for f in filters {
+                    // Pass param_offset unchanged — each child reads params.len()
+                    // internally to determine its own parameter index.
+                    parts.push(f.to_sql_inner(param_offset, params)?);
+                }
+                return Ok(format!("({})", parts.join(" AND ")));
+            }
 
-            // A row without the key is "not equal" too.
-            Self::Ne { field, value } => Ok(format!(
+            Self::Or { filters } => {
+                if filters.is_empty() {
+                    return Ok("FALSE".to_string());
+                }
+                let mut parts = Vec::with_capacity(filters.len());
+                for f in filters {
+                    parts.push(f.to_sql_inner(param_offset, params)?);
+                }
+                return Ok(format!("({})", parts.join(" OR ")));
+            }
+
+            Self::Not { filter } => {
+                return Ok(format!(
+                    "NOT ({})",
+                    filter.to_sql_inner(param_offset, params)?
+                ));
+            }
+
+            Self::JsonPath { path } => format!("metadata @? {}::jsonpath", sql_literal(path)),
+
+            // Leaves: each is made two-valued below.
+            Self::Eq { field, value } => equality(field, value, &mut bind)?,
+
+            // A row without the key is "not equal" too (`NOT NULL` is
+            // `NULL`, so the equality is made false first).
+            Self::Ne { field, value } => format!(
                 "NOT COALESCE({}, FALSE)",
                 equality(field, value, &mut bind)?
-            )),
+            ),
 
-            Self::Gt { field, value } => numeric_comparison(field, ">", value, &mut bind),
-            Self::Gte { field, value } => numeric_comparison(field, ">=", value, &mut bind),
-            Self::Lt { field, value } => numeric_comparison(field, "<", value, &mut bind),
-            Self::Lte { field, value } => numeric_comparison(field, "<=", value, &mut bind),
+            Self::Gt { field, value } => numeric_comparison(field, ">", value, &mut bind)?,
+            Self::Gte { field, value } => numeric_comparison(field, ">=", value, &mut bind)?,
+            Self::Lt { field, value } => numeric_comparison(field, "<", value, &mut bind)?,
+            Self::Lte { field, value } => numeric_comparison(field, "<=", value, &mut bind)?,
 
-            Self::Exists { field } => Ok(format!("({}) IS NOT NULL", field_json(field)?)),
+            Self::Exists { field } => format!("({}) IS NOT NULL", field_json(field)?),
 
-            Self::NotExists { field } => Ok(format!("({}) IS NULL", field_json(field)?)),
+            Self::NotExists { field } => format!("({}) IS NULL", field_json(field)?),
 
             Self::Contains { field, value } => {
                 let text = field_text(field)?;
                 let pattern = bind(format!("%{}%", escape_like(value)));
-                Ok(format!("{text} ILIKE {pattern} {LIKE_ESCAPE}"))
+                format!("{text} ILIKE {pattern} {LIKE_ESCAPE}")
             }
 
             Self::StartsWith { field, value } => {
                 let text = field_text(field)?;
                 let pattern = bind(format!("{}%", escape_like(value)));
-                Ok(format!("{text} LIKE {pattern} {LIKE_ESCAPE}"))
+                format!("{text} LIKE {pattern} {LIKE_ESCAPE}")
             }
 
             Self::EndsWith { field, value } => {
                 let text = field_text(field)?;
                 let pattern = bind(format!("%{}", escape_like(value)));
-                Ok(format!("{text} LIKE {pattern} {LIKE_ESCAPE}"))
+                format!("{text} LIKE {pattern} {LIKE_ESCAPE}")
             }
 
             Self::InArray { field, value } => {
                 let json = field_json(field)?;
-                Ok(format!("({json}) ? {}", bind(value.clone())))
+                format!("({json}) ? {}", bind(value.clone()))
             }
 
             Self::In { field, values } => {
                 if values.is_empty() {
                     return Ok("FALSE".to_string());
                 }
-                Ok(format!(
-                    "COALESCE({}, FALSE)",
-                    any_equal(field, values, &mut bind)?
-                ))
+                any_equal(field, values, &mut bind)?
             }
 
             // As `Ne`: a row without the key is in none of the values.
@@ -342,58 +359,17 @@ impl MetadataFilter {
                 if values.is_empty() {
                     return Ok("TRUE".to_string());
                 }
-                Ok(format!(
+                format!(
                     "NOT COALESCE({}, FALSE)",
                     any_equal(field, values, &mut bind)?
-                ))
+                )
             }
-
-            Self::And { .. } | Self::Or { .. } | Self::Not { .. } | Self::JsonPath { .. } => {
-                self.combinator_sql(param_offset, params)
-            }
-        }
-    }
-
-    /// The SQL of `And` / `Or` / `Not` (over two-valued children) and of a
-    /// raw JSON path; a leaf is [`Self::leaf_sql`]'s.
-    fn combinator_sql(&self, param_offset: usize, params: &mut Vec<String>) -> RagResult<String> {
-        match self {
-            Self::JsonPath { path } => Ok(format!(
-                "COALESCE(metadata @? {}::jsonpath, FALSE)",
-                sql_literal(path)
-            )),
-
-            Self::And { filters } => {
-                if filters.is_empty() {
-                    return Ok("TRUE".to_string());
-                }
-                let mut parts = Vec::new();
-                for f in filters {
-                    // Pass param_offset unchanged — each child reads params.len()
-                    // internally to determine its own parameter index.
-                    parts.push(f.to_sql_inner(param_offset, params)?);
-                }
-                Ok(format!("({})", parts.join(" AND ")))
-            }
-
-            Self::Or { filters } => {
-                if filters.is_empty() {
-                    return Ok("FALSE".to_string());
-                }
-                let mut parts = Vec::new();
-                for f in filters {
-                    parts.push(f.to_sql_inner(param_offset, params)?);
-                }
-                Ok(format!("({})", parts.join(" OR ")))
-            }
-
-            Self::Not { filter } => {
-                let inner = filter.to_sql_inner(param_offset, params)?;
-                Ok(format!("NOT ({})", inner))
-            }
-
-            leaf => leaf.to_sql_inner(param_offset, params),
-        }
+        };
+        // Every leaf is two-valued: on a row without the key its SQL is
+        // `NULL`, which `COALESCE` makes false -- so `NOT` (and `notEquals`,
+        // and a `Not` the caller composes) reads "is not", missing keys
+        // included, the same way everywhere.
+        Ok(format!("COALESCE({leaf}, FALSE)"))
     }
 
     /// Parse a filter from a simple string syntax
@@ -1008,6 +984,27 @@ impl RagStore {
                     "{NO_KEYWORD_COLUMN}; hybrid requests on it are refused"
                 );
             }
+            // An operator's table gets no DDL, so the source index a
+            // re-ingest deletes by is the operator's to create: without it
+            // every ingested document scans the table. Said once, here.
+            let row = client
+                .query_one(
+                    "SELECT obj_description(to_regclass($1), 'pg_class') IS DISTINCT FROM $2, \
+                            EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = to_regclass($1) \
+                                    AND pg_get_indexdef(i.indexrelid) LIKE '%(metadata ->> ''source''%')",
+                    &[&self.config.table_name(), &OWNED_TABLE_MARKER],
+                )
+                .await
+                .map_err(query_failed)?;
+            let (operators, indexed): (bool, bool) = (row.get(0), row.get(1));
+            if operators && !indexed {
+                tracing::warn!(
+                    table = self.config.table_name(),
+                    "this table has no index on (metadata->>'source'): every re-ingest scans \
+                     it; create one, e.g. CREATE INDEX ON {} ((metadata->>'source'))",
+                    self.config.table_name()
+                );
+            }
             return Ok(false);
         }
         // A plain CREATE TABLE (not IF NOT EXISTS) and the marker that makes
@@ -1355,22 +1352,24 @@ impl RagStore {
     /// candidates (HNSW's `ef_search` is 40 by default; IVFFlat probes one
     /// list) and a metadata filter runs on those alone: a limit above the
     /// candidate count, or a selective filter, silently returns fewer rows
-    /// than exist. HNSW's candidate list is made at least the limit, and a
-    /// filtered HNSW search uses strict-order iterative scans (pgvector
-    /// 0.8+), which continue until enough rows pass the filter, or without
-    /// them the largest candidate list. A filtered IVFFlat search probes
-    /// every list (exact). A filtered search still short is rerun exactly
-    /// by the caller.
+    /// than exist. HNSW's candidate list is made at least the limit (up to
+    /// its largest), and a filtered HNSW search -- or one asking for more
+    /// than the largest list -- uses strict-order iterative scans (pgvector
+    /// 0.8+), which continue until enough rows pass, or without them the
+    /// largest candidate list. A filtered IVFFlat search probes every list
+    /// (exact). Any search still short is rerun exactly by the caller.
     async fn apply_scan_settings(
         &self,
         tx: &deadpool_postgres::Transaction<'_>,
         limit: usize,
         filtered: bool,
     ) -> RagResult<()> {
-        // Iterative scans only help a metadata filter (the threshold is
-        // applied after the scan, see `search_vector_inner`); unfiltered,
-        // a candidate list of at least the limit is all a scan needs.
-        let iterative = filtered && self.iterative_scans;
+        // Iterative scans help a metadata filter, and a limit beyond the
+        // largest candidate list (a hybrid search's oversampled vector
+        // leg); otherwise a candidate list of at least the limit is all a
+        // scan needs (the threshold is applied after it, see
+        // `search_vector_inner`).
+        let iterative = (filtered || limit > MAX_EF_SEARCH) && self.iterative_scans;
         let (names, values): (Vec<&str>, Vec<String>) = match self.config.index_type() {
             super::IndexType::Hnsw { .. } => {
                 let ef = if filtered && !iterative {
@@ -1538,99 +1537,93 @@ impl RagStore {
     /// transactions, with the INSERT statement prepared once per batch for
     /// pipelining.
     pub async fn insert_batch(&self, docs: Vec<NewDocument>) -> RagResult<Vec<i64>> {
-        // Validate all embedding dimensions upfront
-        for (i, doc) in docs.iter().enumerate() {
-            if doc.embedding.len() != self.config.embedding_dim() {
-                return Err(RagError::DimensionMismatch {
-                    expected: self.config.embedding_dim(),
-                    actual: doc.embedding.len(),
-                });
-            }
-            // Provide context for which document failed (0-indexed)
-            let _ = i;
-        }
-
-        let mut ids = Vec::with_capacity(docs.len());
-        let insert_sql = format!(
-            "INSERT INTO {} (content, embedding, metadata) VALUES ($1, $2, $3) RETURNING id",
-            self.config.table_name()
-        );
-
+        self.check_dimensions(&docs)?;
         const BATCH_SIZE: usize = 100;
-
+        let mut ids = Vec::with_capacity(docs.len());
         for chunk in docs.chunks(BATCH_SIZE) {
             let mut client = self.client().await?;
-
             let tx = client
                 .transaction()
                 .await
                 .map_err(|e| RagError::QueryFailed(format!("begin transaction: {}", e)))?;
-
-            let stmt = tx
-                .prepare(&insert_sql)
-                .await
-                .map_err(|e| RagError::QueryFailed(format!("prepare: {}", e)))?;
-
-            for doc in chunk {
-                let embedding = Vector::from(doc.embedding.clone());
-                let row = tx
-                    .query_one(&stmt, &[&doc.content, &embedding, &doc.metadata])
-                    .await
-                    .map_err(query_failed)?;
-                ids.push(row.get::<_, i64>(0));
-            }
-
+            ids.extend(self.insert_in(&tx, chunk).await?);
             tx.commit()
                 .await
                 .map_err(|e| RagError::QueryFailed(format!("commit: {}", e)))?;
         }
-
         Ok(ids)
     }
 
     /// Replace every chunk of one source (`metadata.source`) with `docs`,
     /// in one transaction: re-ingesting a document leaves only its new
     /// chunks (never the old version beside the new, or a half-replaced
-    /// mix), and an empty `docs` removes the source. Returns the new ids.
+    /// mix), and an empty `docs` removes the source. Two replacements of
+    /// one source (two clients, replicas, the CLI) run one after the other
+    /// under a transaction-scoped advisory lock on the table and source --
+    /// without it each would delete only what it could see and both new
+    /// versions would stay. Returns the new ids.
     pub async fn replace_source(
         &self,
         source: &str,
         docs: Vec<NewDocument>,
     ) -> RagResult<Vec<i64>> {
-        if let Some(doc) = docs
-            .iter()
-            .find(|doc| doc.embedding.len() != self.config.embedding_dim())
-        {
-            return Err(RagError::DimensionMismatch {
-                expected: self.config.embedding_dim(),
-                actual: doc.embedding.len(),
-            });
-        }
+        self.check_dimensions(&docs)?;
         let table = self.config.table_name();
+        let lock_key = format!("llama-rs source: {table}: {source}");
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(query_failed)?;
+        tx.execute("SELECT pg_advisory_xact_lock(hashtext($1))", &[&lock_key])
+            .await
+            .map_err(query_failed)?;
         tx.execute(
             &format!("DELETE FROM {table} WHERE metadata->>'source' = $1"),
             &[&source],
         )
         .await
         .map_err(query_failed)?;
+        let ids = self.insert_in(&tx, &docs).await?;
+        tx.commit().await.map_err(query_failed)?;
+        Ok(ids)
+    }
+
+    /// Every document's embedding is the table's dimension.
+    fn check_dimensions(&self, docs: &[NewDocument]) -> RagResult<()> {
+        match docs
+            .iter()
+            .find(|doc| doc.embedding.len() != self.config.embedding_dim())
+        {
+            Some(doc) => Err(RagError::DimensionMismatch {
+                expected: self.config.embedding_dim(),
+                actual: doc.embedding.len(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// Insert `docs` inside `tx`, the statement prepared once; their ids,
+    /// in order. The one insert both [`Self::insert_batch`] and
+    /// [`Self::replace_source`] run.
+    async fn insert_in(
+        &self,
+        tx: &deadpool_postgres::Transaction<'_>,
+        docs: &[NewDocument],
+    ) -> RagResult<Vec<i64>> {
         let stmt = tx
             .prepare(&format!(
-                "INSERT INTO {table} (content, embedding, metadata) VALUES ($1, $2, $3) RETURNING id"
+                "INSERT INTO {} (content, embedding, metadata) VALUES ($1, $2, $3) RETURNING id",
+                self.config.table_name()
             ))
             .await
-            .map_err(query_failed)?;
+            .map_err(|e| RagError::QueryFailed(format!("prepare: {}", e)))?;
         let mut ids = Vec::with_capacity(docs.len());
         for doc in docs {
-            let embedding = Vector::from(doc.embedding);
+            let embedding = Vector::from(doc.embedding.clone());
             let row = tx
                 .query_one(&stmt, &[&doc.content, &embedding, &doc.metadata])
                 .await
                 .map_err(query_failed)?;
             ids.push(row.get::<_, i64>(0));
         }
-        tx.commit().await.map_err(query_failed)?;
         Ok(ids)
     }
 
@@ -1754,14 +1747,17 @@ impl RagStore {
         let tx = client.transaction().await.map_err(query_failed)?;
         self.apply_scan_settings(&tx, limit_rows, filtered).await?;
         let mut rows = tx.query(&query, &params).await.map_err(query_failed)?;
-        // An approximate index scan can come back short under a selective
-        // metadata filter: its candidates are the nearest vectors, and few
-        // or none of them may match (iterative scans narrow this, but do
-        // not close it). A filtered search with fewer rows than asked for
-        // is run again exactly -- the index off for this query -- so it
-        // returns every matching row there is, nearest first.
+        // An approximate index scan can come back short: under a selective
+        // metadata filter its candidates are the nearest vectors and few or
+        // none may match (iterative scans narrow this, but do not close
+        // it), and unfiltered its candidate list (IVFFlat's probed lists,
+        // HNSW's capped `ef_search`) can hold fewer rows than a large limit.
+        // A search with fewer rows than asked for is run again exactly --
+        // the index off for this query -- so it returns every row there is,
+        // nearest first. (A table smaller than the limit always takes the
+        // rerun, which on a table that small is cheap.)
         let indexed = !matches!(self.config.index_type(), super::IndexType::None);
-        if filtered && indexed && rows.len() < limit_rows {
+        if indexed && rows.len() < limit_rows {
             // Both stated for this query: with sequential scans also
             // disabled (an operator's setting), the planner would still
             // pick the disabled index scan as the cheaper of two.

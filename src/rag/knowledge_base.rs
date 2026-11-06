@@ -797,7 +797,13 @@ impl KnowledgeBase {
     ) -> RagResult<()> {
         match std::fs::read_to_string(path) {
             Ok(content) => {
-                let source_id = path.to_string_lossy().to_string();
+                // The file's canonical path: one file is one source however
+                // it was named (`./docs/a.md`, `docs/a.md`, `/abs/docs/a.md`),
+                // so a re-ingest replaces its chunks instead of adding a copy.
+                let source_id = std::fs::canonicalize(path)
+                    .unwrap_or_else(|_| path.to_path_buf())
+                    .to_string_lossy()
+                    .into_owned();
                 let metadata = serde_json::json!({
                     "source": source_id,
                     "source_type": "file",
@@ -916,8 +922,8 @@ impl KnowledgeBase {
             return Ok(());
         }
 
-        // Embed every chunk in a single batch (one reused model context),
-        // then persist all chunks with one pipelined batch insert.
+        // Embed the chunks in permit-sized jobs (see `embed_texts`), then
+        // replace the source's chunks with them in one transaction.
         let (chunks, embeddings) = self.embed_texts(chunks).await?;
 
         // Create documents for each chunk, preserving per-chunk metadata.
@@ -1299,7 +1305,9 @@ impl KnowledgeBaseBuilder {
         if let (Some(model), Some(tokenizer), Some(backend)) =
             (self.model, self.tokenizer, self.backend)
         {
-            kb.embedder = Some(Arc::new(EmbeddingGenerator::new(model, tokenizer, backend)));
+            kb.embedder = Some(Arc::new(EmbeddingGenerator::new(
+                model, tokenizer, backend,
+            )?));
         }
 
         Ok(kb)

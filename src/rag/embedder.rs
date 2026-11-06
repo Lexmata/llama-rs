@@ -49,6 +49,11 @@ pub struct GgufEmbedder {
     dimension: usize,
     /// The model's pooling (from its GGUF), decided once at load.
     config: crate::model::EmbeddingConfig,
+    /// Inference contexts kept between jobs: a job takes one (or makes the
+    /// first), embeds its batch, and puts it back -- so the pool holds as
+    /// many as ever ran at once (the server's embedding limit), and no job
+    /// allocates a KV cache after the first few.
+    contexts: std::sync::Mutex<Vec<crate::model::InferenceContext>>,
 }
 
 impl std::fmt::Debug for GgufEmbedder {
@@ -82,21 +87,28 @@ impl GgufEmbedder {
             engine,
             dimension,
             config,
+            contexts: std::sync::Mutex::new(Vec::new()),
         })
     }
 }
 
 impl TextEmbedder for GgufEmbedder {
     fn embed(&self, text: &str) -> RagResult<Vec<f32>> {
-        self.engine
-            .embed_with(&self.config, text)
-            .map_err(|e| RagError::EmbeddingError(e.to_string()))
+        let mut vectors = self.embed_batch(&[text])?;
+        vectors
+            .pop()
+            .ok_or_else(|| RagError::EmbeddingError("no vector for the text".into()))
     }
 
     fn embed_batch(&self, texts: &[&str]) -> RagResult<Vec<Vec<f32>>> {
-        self.engine
-            .embed_batch_with(&self.config, texts)
-            .map_err(|e| RagError::EmbeddingError(e.to_string()))
+        // A poisoned pool (a job panicked holding it) only costs reuse.
+        let pooled = self.contexts.lock().ok().and_then(|mut pool| pool.pop());
+        let mut ctx = pooled.unwrap_or_else(|| self.engine.create_inference_context());
+        let vectors = self.engine.embed_batch_in(&self.config, &mut ctx, texts);
+        if let Ok(mut pool) = self.contexts.lock() {
+            pool.push(ctx);
+        }
+        vectors.map_err(|e| RagError::EmbeddingError(e.to_string()))
     }
 
     fn dimension(&self) -> usize {

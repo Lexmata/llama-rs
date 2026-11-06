@@ -3505,8 +3505,21 @@ impl Engine {
         texts: &[&str],
     ) -> Result<Vec<Vec<f32>>, EngineError> {
         let mut ctx = self.create_inference_context();
+        self.embed_batch_in(config, &mut ctx, texts)
+    }
+
+    /// [`Self::embed_batch_with`] through a caller's context (from
+    /// [`Self::create_inference_context`], reset before each text): a
+    /// caller embedding batch after batch keeps one context, and its KV
+    /// cache, instead of allocating one per batch.
+    pub fn embed_batch_in(
+        &self,
+        config: &EmbeddingConfig,
+        ctx: &mut InferenceContext,
+        texts: &[&str],
+    ) -> Result<Vec<Vec<f32>>, EngineError> {
         let extractor = EmbeddingExtractor::new(config.clone(), &self.config);
-        Ok(extractor.embed_batch(self.model.as_ref(), &self.tokenizer, &mut ctx, texts)?)
+        Ok(extractor.embed_batch(self.model.as_ref(), &self.tokenizer, ctx, texts)?)
     }
 
     /// How this model's embeddings are made: its own pooling (see

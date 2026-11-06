@@ -1889,3 +1889,87 @@ async fn filter_keys_stay_quoted_without_standard_strings() {
     assert!(rows.is_empty(), "the injected OR TRUE never ran");
     drop_table_direct(table).await;
 }
+
+/// Concurrent replacements of one source serialize: however they
+/// interleave, exactly one version's chunks remain.
+#[tokio::test]
+async fn concurrent_reingests_leave_one_version() {
+    let table = "test_concurrent_reingest";
+    drop_table_direct(table).await;
+    let store = RagStore::connect(test_config(table))
+        .await
+        .expect("connect");
+    store.create_table().await.expect("create_table");
+    let version = |tag: u32| -> Vec<NewDocument> {
+        (0..5u32)
+            .map(|i| {
+                make_doc(
+                    &format!("v{tag} chunk {i}"),
+                    tag * 10 + i,
+                    Some(json!({"source": "doc"})),
+                )
+            })
+            .collect()
+    };
+    let mut jobs = Vec::new();
+    for tag in 0..8u32 {
+        let store = store.clone();
+        let docs = version(tag);
+        jobs.push(tokio::spawn(async move {
+            store.replace_source("doc", docs).await
+        }));
+    }
+    for job in jobs {
+        job.await.expect("join").expect("replace");
+    }
+    assert_eq!(store.count().await.unwrap(), 5, "one version, not several");
+    drop_table_direct(table).await;
+}
+
+/// An unfiltered IVFFlat search asking for more rows than its probed
+/// lists hold still returns them all (the short result is rerun exactly).
+#[tokio::test]
+async fn unfiltered_ivfflat_search_returns_its_limit() {
+    let table = "test_ivfflat_large_limit";
+    drop_table_direct(table).await;
+    let mut config = test_config(table);
+    config.embeddings.index_type = "ivfflat".to_string();
+    config.embeddings.ivfflat_lists = 16;
+    set_database_seqscan(false).await;
+    let store = RagStore::connect(config).await.expect("connect");
+    let outcome = async {
+        store.create_table().await?;
+        let docs: Vec<NewDocument> = (0..400u32)
+            .map(|i| make_doc(&format!("row {i}"), i, None))
+            .collect();
+        store.insert_batch(docs).await?;
+        store.create_index().await?;
+        store.search(&make_embedding(3), Some(300)).await
+    }
+    .await;
+    set_database_seqscan(true).await;
+    assert_eq!(outcome.expect("search").len(), 300);
+    drop_table_direct(table).await;
+}
+
+/// One file is one source however its path is written: ingesting it
+/// through a relative and an absolute path replaces, never duplicates.
+#[tokio::test]
+async fn a_file_is_one_source_whatever_its_path() {
+    let table = "test_kb_file_source";
+    drop_table_direct(table).await;
+    let kb = kb_over(test_config(table), true).await;
+    let dir = std::env::temp_dir().join(format!("llama-rs-src-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.md");
+    std::fs::write(&file, "the handbook text").unwrap();
+    let dotted = dir.join(".").join("a.md");
+    for path in [file.clone(), dotted] {
+        kb.ingest(llama_rs::rag::DataSource::File { path })
+            .await
+            .expect("ingest");
+    }
+    assert_eq!(kb.stats().await.unwrap().document_count, 1);
+    std::fs::remove_dir_all(&dir).unwrap();
+    drop_table_direct(table).await;
+}

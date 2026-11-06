@@ -22,25 +22,24 @@ pub struct EmbeddingGenerator {
 
 impl EmbeddingGenerator {
     /// Create a new embedding generator pooling as the model states
-    /// ([`EmbeddingConfig::for_model`]); a model that states a pooling no
-    /// sentence embedding uses is warned about and mean-pooled (use
-    /// [`Self::with_config`] to choose).
+    /// ([`EmbeddingConfig::for_model`]). A model that does not produce
+    /// sentence embeddings (per-token outputs, a reranker) is refused, as
+    /// on every other embedding path; [`Self::with_config`] chooses the
+    /// pooling explicitly.
     pub fn new(
         model: Arc<LlamaModel>,
         tokenizer: Arc<Tokenizer>,
         backend: Arc<dyn Backend>,
-    ) -> Self {
-        let config = EmbeddingConfig::for_model(model.config()).unwrap_or_else(|e| {
-            tracing::warn!("{e}; mean-pooling its embeddings");
-            EmbeddingConfig::default()
-        });
+    ) -> RagResult<Self> {
+        let config = EmbeddingConfig::for_model(model.config())
+            .map_err(|e| RagError::EmbeddingError(e.to_string()))?;
         let extractor = EmbeddingExtractor::new(config, model.config());
-        Self {
+        Ok(Self {
             model,
             tokenizer,
             backend,
             extractor,
-        }
+        })
     }
 
     /// Create a new embedding generator with a custom [`EmbeddingConfig`]
