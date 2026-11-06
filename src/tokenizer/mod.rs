@@ -1991,6 +1991,7 @@ impl Tokenizer {
 
     /// [`Self::grammar_vocab`] if it is already built, without blocking:
     /// the fast path for a caller on an async runtime.
+    #[cfg(feature = "server")]
     pub(crate) fn cached_grammar_vocab(
         &self,
         vocab_size: usize,
@@ -2090,6 +2091,7 @@ impl Tokenizer {
 
     /// Whether `id` decodes to no text at all (a special or control token):
     /// what a caller re-injecting marker text keys on.
+    #[cfg(feature = "server")]
     pub(crate) fn decodes_silently(&self, id: u32) -> bool {
         self.decodes_as_special(id)
     }
@@ -3496,6 +3498,7 @@ mod tests {
     /// second size is cached on its own, and a changed special token gets a
     /// fresh build (never the stale one).
     #[test]
+    #[cfg(feature = "server")]
     fn grammar_vocab_cache_is_keyed_by_size_and_specials() {
         let mut tok = Tokenizer::empty_for_test();
         assert!(tok.cached_grammar_vocab(4).is_none(), "cold");
@@ -3958,6 +3961,7 @@ mod tests {
     /// GGUF token types call Control: a marker it decodes as text is never
     /// re-injected (doubled), and its bytes reach the grammar view.
     #[test]
+    #[cfg(feature = "server")]
     fn tiktoken_silence_follows_the_tiktoken_decoder() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(

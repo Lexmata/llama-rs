@@ -1,4 +1,5 @@
-//! Log-subscriber installation for the crate's binaries.
+//! The startup log target, and log-subscriber installation for the crate's
+//! binaries (the latter needs the `cli` feature).
 
 /// `tracing` target for a binary's operator-facing startup milestones
 /// (config file in use, bind address, model loaded, listening). The default
@@ -25,6 +26,7 @@ pub const STARTUP_TARGET: &str = "llama_rs::startup";
 /// home: every binary shares this filter default, this writer and these
 /// `try_init` semantics, and a change to any of them cannot reach one
 /// binary without reaching the others.
+#[cfg(feature = "cli")]
 pub fn install_tracing() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env()

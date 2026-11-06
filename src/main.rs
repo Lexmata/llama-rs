@@ -955,6 +955,8 @@ fn main() {
                 }
                 #[cfg(not(feature = "client"))]
                 {
+                    // Only the `client` build connects with these.
+                    let _ = (url, api_key);
                     eprintln!("Error: Remote chat requires the 'client' feature.");
                     eprintln!("Compile with: cargo build --features client");
                     std::process::exit(1);

@@ -3665,12 +3665,14 @@ fn stop_safe_end(text: &str, patterns: &[&str], max_len: usize) -> usize {
 /// trailing whitespace is held back until more text follows (so the reply's
 /// final whitespace is never sent). Shared by the direct streaming handler
 /// and the cluster gateway.
+#[cfg(feature = "server")]
 #[derive(Default)]
 pub(crate) struct ReplyTrim {
     started: bool,
     held: String,
 }
 
+#[cfg(feature = "server")]
 impl ReplyTrim {
     /// The part of `text` that can go out now (possibly empty).
     pub(crate) fn push(&mut self, text: &str) -> String {
@@ -6350,6 +6352,7 @@ mod tests {
     /// `trim()`: leading whitespace dropped (a whitespace-only first chunk
     /// included), trailing whitespace never sent.
     #[test]
+    #[cfg(feature = "server")]
     fn reply_trim_matches_a_whole_trim() {
         let chunks = ["\n", " Hello", " ", "world", "\n\n"];
         let mut trim = ReplyTrim::default();
