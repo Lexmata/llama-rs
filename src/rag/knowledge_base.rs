@@ -1384,10 +1384,16 @@ fn walk_directory(
                     Ok(identity) => self.file(link, identity),
                     Err(e) => self.failures.push((link, e.to_string())),
                 }
-            } else {
+            } else if self
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.matches(&link.to_string_lossy()))
+            {
                 // A link to nothing (a target removed, or not mounted right
-                // now): recorded, so a prune never takes its absence for a
-                // deletion.
+                // now) that this ingest would have taken: recorded, so a
+                // prune never takes its absence for a deletion. One the
+                // pattern excludes (an editor's lock-file link) is not this
+                // ingest's concern.
                 self.failures
                     .push((link, "symlink target is missing or unreadable".into()));
             }

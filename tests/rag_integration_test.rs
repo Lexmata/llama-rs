@@ -2853,3 +2853,75 @@ async fn prune_keeps_files_of_an_empty_directory() {
     std::fs::remove_dir_all(&base).unwrap();
     drop_table_direct(table).await;
 }
+
+/// Every store index the configuration no longer has is reported and
+/// dropped by `reindex` -- the GIN index once the store is not hybrid --
+/// and a cut-off rebuild's temporary index is dropped even when its index
+/// is no longer configured.
+#[tokio::test]
+async fn reindex_drops_every_index_no_longer_configured() {
+    let table = "test_reindex_drops_gin";
+    drop_table_direct(table).await;
+    let hybrid = RagStore::connect(test_config_hybrid(table))
+        .await
+        .expect("connect");
+    hybrid.ensure_table().await.expect("ensure_table");
+    hybrid.ensure_indexes().await.expect("ensure_indexes");
+    let mut plain = test_config(table);
+    plain.embeddings.index_type = "none".to_string();
+    let plain = RagStore::connect(plain).await.expect("connect");
+    let (admin, connection) = tokio_postgres::connect(&test_db_url(), tokio_postgres::NoTls)
+        .await
+        .expect("connect");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    // A leftover staging copy of the vector index (a cut-off rebuild).
+    let qualified = format!("{table}_embedding_idx");
+    let hash = qualified
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+        });
+    let leftover = format!("llama_rs_n_{hash:016x}");
+    admin
+        .execute(
+            &format!("CREATE INDEX {leftover} ON {table} ((metadata->>'y'))"),
+            &[],
+        )
+        .await
+        .unwrap();
+    let exists = |name: String| {
+        let admin = &admin;
+        async move {
+            admin
+                .query_one(&format!("SELECT to_regclass('{name}') IS NOT NULL"), &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0)
+        }
+    };
+    plain.ensure_indexes().await.expect("ensure_indexes");
+    assert!(
+        exists(format!("{table}_content_tsv_idx")).await,
+        "only reported"
+    );
+    assert!(
+        !exists(leftover.clone()).await,
+        "a leftover is dropped by any check"
+    );
+    plain.reindex().await.expect("reindex");
+    assert!(
+        !exists(format!("{table}_content_tsv_idx")).await,
+        "GIN dropped"
+    );
+    assert!(
+        !exists(format!("{table}_embedding_idx")).await,
+        "vector index dropped"
+    );
+    assert!(
+        exists(format!("{table}_source_idx")).await,
+        "the source index stays"
+    );
+    drop_table_direct(table).await;
+}

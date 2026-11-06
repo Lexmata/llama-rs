@@ -909,9 +909,6 @@ enum IndexAction {
     /// Valid but not as configured: built anew under a temporary name and
     /// swapped in, the old one serving until then.
     Rebuild,
-    /// As configured, but a rebuild was cut off and left a temporary index
-    /// behind: dropped.
-    Cleanup,
 }
 
 /// One index of a store's table (see [`RagStore::index_statements`]).
@@ -1086,6 +1083,15 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 /// format both the in-process queue and the database lock use.
 fn source_lock_key(table: &str, origin: &str, source: &str) -> String {
     format!("llama-rs source: {table}: {origin}: {source}")
+}
+
+/// See [`RagStore::stray_indexes`].
+#[derive(Default)]
+struct StrayIndexes {
+    /// Store indexes the configuration no longer has.
+    obsolete: Vec<String>,
+    /// Temporary indexes of a rebuild that was cut off.
+    leftovers: Vec<String>,
 }
 
 /// pgvector's largest `hnsw.ef_search`.
@@ -1370,10 +1376,15 @@ impl RagStore {
         // What needs building, read on the pooled connection: the common
         // case (nothing) never opens a connection of its own.
         let (mut needed, state) = self.pending_indexes(&client, force).await?;
-        // With the index type `none`, a vector index left from an earlier
-        // configuration only costs writes (searches run exactly): reported,
-        // and dropped by `reindex`.
-        if let Some(obsolete) = self.obsolete_vector_index(&client).await? {
+        // Indexes the configuration no longer has (the vector index after a
+        // switch to `none`, the GIN index once the store is not hybrid)
+        // only cost writes: reported, and dropped by `reindex`. Temporary
+        // indexes a cut-off rebuild left are dropped by the next build.
+        let stray = self.stray_indexes(&client).await?;
+        if !stray.leftovers.is_empty() {
+            needed = true;
+        }
+        if !stray.obsolete.is_empty() {
             if force {
                 needed = true;
             } else if !self
@@ -1381,9 +1392,9 @@ impl RagStore {
                 .swap(true, std::sync::atomic::Ordering::Relaxed)
             {
                 tracing::warn!(
-                    index = %obsolete,
-                    "the index type is `none` but this vector index from an earlier \
-                     configuration remains (every write still maintains it); drop it with \
+                    indexes = ?stray.obsolete,
+                    "indexes from an earlier configuration remain (every write still \
+                     maintains them, no search uses them); drop them with \
                      `llama-rs rag kb-reindex`"
                 );
             }
@@ -1426,7 +1437,7 @@ impl RagStore {
             match self.index_action(client, &index, force).await? {
                 IndexAction::Present => {}
                 IndexAction::Wait => state = IndexState::Waiting,
-                IndexAction::Build { .. } | IndexAction::Rebuild | IndexAction::Cleanup => {
+                IndexAction::Build { .. } | IndexAction::Rebuild => {
                     return Ok((true, state));
                 }
             }
@@ -1442,32 +1453,19 @@ impl RagStore {
         index: &IndexStatement,
         force: bool,
     ) -> RagResult<IndexAction> {
-        // One round trip: the index (`None`: missing; `Some(false)`: left
-        // invalid; valid but not as configured, see `expect`: outdated),
-        // whether a rebuild left a temporary index behind, and whether an
-        // index build is running on the table now -- a temporary index then
-        // is that build's, not a leftover.
+        // One round trip: `None`: missing; `Some(false)`: left invalid;
+        // valid but not as configured (see `expect`): outdated.
         let row = client
             .query_one(
                 "SELECT (SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass($1)), \
-                        pg_get_indexdef(to_regclass($1)), \
-                        to_regclass($2) IS NOT NULL OR to_regclass($3) IS NOT NULL, \
-                        EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
-                                WHERE relid = to_regclass($4))",
-                &[
-                    &index.qualified_name,
-                    &index.staged.0,
-                    &index.retired.0,
-                    &self.config.table_name(),
-                ],
+                        pg_get_indexdef(to_regclass($1))",
+                &[&index.qualified_name],
             )
             .await
             .map_err(query_failed)?;
         let found: Option<(bool, String)> = row
             .get::<_, Option<bool>>(0)
             .zip(row.get::<_, Option<String>>(1));
-        let building: bool = row.get(3);
-        let leftover = row.get::<_, bool>(2) && !building;
         let (valid, outdated) = match &found {
             Some((true, definition)) => {
                 let current = index
@@ -1487,11 +1485,7 @@ impl RagStore {
                              with `llama-rs rag kb-reindex`"
                         );
                     }
-                    return Ok(if leftover {
-                        IndexAction::Cleanup
-                    } else {
-                        IndexAction::Present
-                    });
+                    return Ok(IndexAction::Present);
                 }
                 (Some(true), true)
             }
@@ -1563,32 +1557,24 @@ impl RagStore {
     ) -> RagResult<IndexState> {
         let mut state = IndexState::Complete;
         let mut failures = Vec::new();
-        if force
-            && let Some(obsolete) = self.obsolete_vector_index(client).await?
-            && let Err(e) = client
-                .execute(
-                    &format!("DROP INDEX CONCURRENTLY IF EXISTS {obsolete}"),
-                    &[],
-                )
+        // Leftovers of a rebuild cut off part-way (this lock rules out one
+        // in progress) -- the staged copy before the swap, the retired old
+        // index after it -- and, for `reindex`, indexes the configuration
+        // no longer has. Only the ones that exist: no statement otherwise.
+        let stray = self.stray_indexes(client).await?;
+        let mut drops = stray.leftovers;
+        if force {
+            drops.extend(stray.obsolete);
+        }
+        for name in drops {
+            if let Err(e) = client
+                .execute(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name}"), &[])
                 .await
-        {
-            failures.push(format!("{obsolete}: {e}"));
+            {
+                failures.push(format!("{name}: {e}"));
+            }
         }
         for index in self.buildable_index_statements(client).await? {
-            // Leftovers of a rebuild cut off part-way (this lock rules out
-            // one in progress): before the swap, the staged copy; after it,
-            // the retired old index. Either is only a cost now.
-            for temporary in [&index.staged.0, &index.retired.0] {
-                if let Err(e) = client
-                    .execute(
-                        &format!("DROP INDEX CONCURRENTLY IF EXISTS {temporary}"),
-                        &[],
-                    )
-                    .await
-                {
-                    failures.push(format!("{temporary}: {e}"));
-                }
-            }
             let action = match self.index_action(client, &index, force).await? {
                 IndexAction::Present => continue,
                 IndexAction::Wait => {
@@ -1627,7 +1613,6 @@ impl RagStore {
                             )
                             .await?;
                     }
-                    IndexAction::Cleanup => {}
                     IndexAction::Build { replace } => {
                         if replace {
                             client
@@ -1658,22 +1643,86 @@ impl RagStore {
         }
     }
 
-    /// The vector index a store with the index type `none` still has from an
-    /// earlier configuration (by the name this store would give it), if any.
-    async fn obsolete_vector_index(
-        &self,
-        client: &tokio_postgres::Client,
-    ) -> RagResult<Option<String>> {
-        if !matches!(self.config.index_type(), super::IndexType::None) {
-            return Ok(None);
+    /// The indexes on this store's table that its configuration does not
+    /// call for: of every index the store ever builds (the vector, source
+    /// and GIN indexes, whatever the configuration), those that exist but
+    /// are not among the configured ones (`obsolete`), and every temporary
+    /// index a cut-off rebuild left (`leftovers`) -- none while an index
+    /// build runs on the table, whose temporary index it would be. One
+    /// catalog query.
+    async fn stray_indexes(&self, client: &tokio_postgres::Client) -> RagResult<StrayIndexes> {
+        let configured: std::collections::HashSet<String> = self
+            .index_statements(true)
+            .into_iter()
+            .map(|index| index.qualified_name)
+            .collect();
+        let mut names = Vec::new();
+        let mut kinds = Vec::new();
+        for suffix in ["_embedding_idx", "_source_idx", "_content_tsv_idx"] {
+            let (qualified, staged, retired) = self.index_names(suffix);
+            if !configured.contains(&qualified) {
+                names.push(qualified);
+                kinds.push(false);
+            }
+            for temporary in [staged.0, retired.0] {
+                names.push(temporary);
+                kinds.push(true);
+            }
         }
-        let name = format!("{}_embedding_idx", self.config.table_name());
-        let exists: bool = client
-            .query_one("SELECT to_regclass($1) IS NOT NULL", &[&name])
+        let rows = client
+            .query(
+                "SELECT n.i::int4, \
+                        EXISTS (SELECT 1 FROM pg_stat_progress_create_index \
+                                WHERE relid = to_regclass($2)) \
+                 FROM unnest($1::text[]) WITH ORDINALITY AS n(name, i) \
+                 WHERE to_regclass(n.name) IS NOT NULL",
+                &[&names, &self.config.table_name()],
+            )
             .await
-            .map_err(query_failed)?
-            .get(0);
-        Ok(exists.then_some(name))
+            .map_err(query_failed)?;
+        let mut stray = StrayIndexes::default();
+        for row in rows {
+            let building: bool = row.get(1);
+            let Some(at) = usize::try_from(row.get::<_, i32>(0) - 1).ok() else {
+                continue;
+            };
+            let (Some(name), Some(&temporary)) = (names.get(at), kinds.get(at)) else {
+                continue;
+            };
+            if temporary {
+                if !building {
+                    stray.leftovers.push(name.clone());
+                }
+            } else {
+                stray.obsolete.push(name.clone());
+            }
+        }
+        Ok(stray)
+    }
+
+    /// An index's names for `suffix` (`_embedding_idx`, ...): qualified,
+    /// then its staging and retired temporary names (qualified, bare) --
+    /// short and hashed from the qualified name, so they never lengthen an
+    /// identifier or collide with a knowledge base's relations.
+    fn index_names(&self, suffix: &str) -> (String, (String, String), (String, String)) {
+        let table = self.config.table_name();
+        let (schema, bare) = match table.rsplit_once('.') {
+            Some((schema, bare)) => (Some(schema), bare),
+            None => (None, table),
+        };
+        let qualify = |name: &str| match schema {
+            Some(schema) => format!("{schema}.{name}"),
+            None => name.to_string(),
+        };
+        let qualified = qualify(&format!("{bare}{suffix}"));
+        let hash = fnv1a(qualified.as_bytes());
+        let staged = format!("llama_rs_n_{hash:016x}");
+        let retired = format!("llama_rs_o_{hash:016x}");
+        (
+            qualified,
+            (qualify(&staged), staged),
+            (qualify(&retired), retired),
+        )
     }
 
     /// Whether this store's table exists (a catalog lookup, no DDL).
@@ -1706,14 +1755,9 @@ impl RagStore {
 
     fn index_statements(&self, concurrently: bool) -> Vec<IndexStatement> {
         let table = self.config.table_name();
-        let (schema, bare) = match table.rsplit_once('.') {
-            Some((schema, bare)) => (Some(schema), bare),
-            None => (None, table),
-        };
-        let qualify = |name: &str| match schema {
-            Some(schema) => format!("{schema}.{name}"),
-            None => name.to_string(),
-        };
+        // The bare table name: an index takes its table's schema (see
+        // `index_names` for the qualified names).
+        let bare = table.rsplit_once('.').map_or(table, |(_, bare)| bare);
         let how = if concurrently {
             "CONCURRENTLY IF NOT EXISTS"
         } else {
@@ -1727,15 +1771,13 @@ impl RagStore {
                        expect: Vec<Vec<String>>,
                        (keyword, auto_rebuild): (bool, bool),
                        ivfflat_lists: Option<u16>| {
-            let qualified_name = qualify(&name);
-            let hash = fnv1a(qualified_name.as_bytes());
-            let staged = format!("llama_rs_n_{hash:016x}");
-            let retired = format!("llama_rs_o_{hash:016x}");
+            let suffix = name.strip_prefix(bare).unwrap_or(&name).to_string();
+            let (qualified_name, staged, retired) = self.index_names(&suffix);
             statements.push(IndexStatement {
                 sql: format!("CREATE INDEX {how} {name} {definition}"),
-                rebuild_sql: format!("CREATE INDEX CONCURRENTLY {staged} {definition}"),
-                staged: (qualify(&staged), staged),
-                retired: (qualify(&retired), retired),
+                rebuild_sql: format!("CREATE INDEX CONCURRENTLY {} {definition}", staged.1),
+                staged,
+                retired,
                 qualified_name,
                 keyword,
                 ivfflat_lists,
