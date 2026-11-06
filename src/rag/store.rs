@@ -35,82 +35,90 @@ use super::{RagConfig, RagError, RagResult};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum MetadataFilter {
-    /// Exact equality: metadata->>'field' = 'value'
+    /// Equality, typed: a string value matches a JSON string, or a number
+    /// with the same text; a number matches a JSON number of equal value
+    /// (`2020` = `2020.0`), or a string with the same text; a boolean a
+    /// JSON boolean. `null`, objects and arrays are refused (use
+    /// [`Self::Exists`] / [`Self::NotExists`]).
     Eq {
         field: String,
         value: serde_json::Value,
     },
 
-    /// Not equal: metadata->>'field' != 'value'
+    /// Not [`Self::Eq`] -- a row without the key matches too.
     Ne {
         field: String,
         value: serde_json::Value,
     },
 
-    /// Greater than: (metadata->>'field')::numeric > value
+    /// Greater than a number: only rows whose value is a JSON number
+    /// (others never match); a non-numeric `value` is refused.
     Gt {
         field: String,
         value: serde_json::Value,
     },
 
-    /// Greater than or equal: (metadata->>'field')::numeric >= value
+    /// Greater than or equal (as [`Self::Gt`]).
     Gte {
         field: String,
         value: serde_json::Value,
     },
 
-    /// Less than: (metadata->>'field')::numeric < value
+    /// Less than (as [`Self::Gt`]).
     Lt {
         field: String,
         value: serde_json::Value,
     },
 
-    /// Less than or equal: (metadata->>'field')::numeric <= value
+    /// Less than or equal (as [`Self::Gt`]).
     Lte {
         field: String,
         value: serde_json::Value,
     },
 
-    /// Field exists: metadata ? 'field'
+    /// The key is present (any value, `null` included).
     Exists { field: String },
 
-    /// Field does not exist: NOT (metadata ? 'field')
+    /// The key is absent.
     NotExists { field: String },
 
-    /// String contains (case-insensitive): metadata->>'field' ILIKE '%value%'
+    /// A string value contains `value`, case-insensitive, literally (`%`
+    /// and `_` match only themselves). Only JSON strings match.
     Contains { field: String, value: String },
 
-    /// String starts with: metadata->>'field' LIKE 'value%'
+    /// A string value starts with `value` (literally; strings only).
     StartsWith { field: String, value: String },
 
-    /// String ends with: metadata->>'field' LIKE '%value'
+    /// A string value ends with `value` (literally; strings only).
     EndsWith { field: String, value: String },
 
-    /// Value in array: metadata->'field' ? 'value' (for array fields)
+    /// An array value holds the string `value` (only JSON arrays match).
     InArray { field: String, value: String },
 
-    /// Value in list: metadata->>'field' IN ('a', 'b', 'c')
+    /// [`Self::Eq`] to any of `values` (empty: nothing matches).
     In {
         field: String,
         values: Vec<serde_json::Value>,
     },
 
-    /// Value not in list: metadata->>'field' NOT IN ('a', 'b', 'c')
+    /// Not [`Self::In`] -- a row without the key matches too (empty:
+    /// everything matches).
     NotIn {
         field: String,
         values: Vec<serde_json::Value>,
     },
 
-    /// JSON path exists: metadata @? '$.field[*] ? (@ == "value")'
+    /// A raw SQL/JSON path predicate: `metadata @? path`.
     JsonPath { path: String },
 
-    /// Logical AND of multiple filters
+    /// Logical AND of multiple filters (empty: everything matches)
     And { filters: Vec<MetadataFilter> },
 
-    /// Logical OR of multiple filters
+    /// Logical OR of multiple filters (empty: nothing matches)
     Or { filters: Vec<MetadataFilter> },
 
-    /// Logical NOT
+    /// Logical NOT; a condition false on a row (a missing key included)
+    /// makes its `Not` true there.
     Not { filter: Box<MetadataFilter> },
 }
 
@@ -270,8 +278,8 @@ impl MetadataFilter {
             params.push(value);
             format!("${}", param_offset + params.len())
         };
-        let leaf = match self {
-            // Combinators, over two-valued children.
+        let sql = match self {
+            // Combinators.
             Self::And { filters } => {
                 if filters.is_empty() {
                     return Ok("TRUE".to_string());
@@ -296,16 +304,22 @@ impl MetadataFilter {
                 return Ok(format!("({})", parts.join(" OR ")));
             }
 
+            // Negation is where SQL's third value would show: a condition
+            // that is `NULL` on a row (a missing key) is false here first,
+            // so its `NOT` is true -- "is not", missing keys included, the
+            // same as `notEquals`. Positive conditions stay bare: `WHERE`
+            // already treats `NULL` as false, and a bare comparison is one
+            // an index (the source btree, an operator's own) can serve.
             Self::Not { filter } => {
                 return Ok(format!(
-                    "NOT ({})",
+                    "NOT COALESCE({}, FALSE)",
                     filter.to_sql_inner(param_offset, params)?
                 ));
             }
 
             Self::JsonPath { path } => format!("metadata @? {}::jsonpath", sql_literal(path)),
 
-            // Leaves: each is made two-valued below.
+            // Leaves.
             Self::Eq { field, value } => equality(field, value, &mut bind)?,
 
             // A row without the key is "not equal" too (`NOT NULL` is
@@ -324,27 +338,32 @@ impl MetadataFilter {
 
             Self::NotExists { field } => format!("({}) IS NULL", field_json(field)?),
 
+            // The text operators test string values only: an array's or
+            // object's `->>` is its JSON text, where a match could span
+            // elements or punctuation.
             Self::Contains { field, value } => {
-                let text = field_text(field)?;
                 let pattern = bind(format!("%{}%", escape_like(value)));
-                format!("{text} ILIKE {pattern} {LIKE_ESCAPE}")
+                string_like(field, "ILIKE", &pattern)?
             }
 
             Self::StartsWith { field, value } => {
-                let text = field_text(field)?;
                 let pattern = bind(format!("{}%", escape_like(value)));
-                format!("{text} LIKE {pattern} {LIKE_ESCAPE}")
+                string_like(field, "LIKE", &pattern)?
             }
 
             Self::EndsWith { field, value } => {
-                let text = field_text(field)?;
                 let pattern = bind(format!("%{}", escape_like(value)));
-                format!("{text} LIKE {pattern} {LIKE_ESCAPE}")
+                string_like(field, "LIKE", &pattern)?
             }
 
+            // Arrays only: on an object `?` tests for a key, on a string
+            // for equality.
             Self::InArray { field, value } => {
                 let json = field_json(field)?;
-                format!("({json}) ? {}", bind(value.clone()))
+                format!(
+                    "(jsonb_typeof({json}) = 'array' AND ({json}) ? {})",
+                    bind(value.clone())
+                )
             }
 
             Self::In { field, values } => {
@@ -365,11 +384,7 @@ impl MetadataFilter {
                 )
             }
         };
-        // Every leaf is two-valued: on a row without the key its SQL is
-        // `NULL`, which `COALESCE` makes false -- so `NOT` (and `notEquals`,
-        // and a `Not` the caller composes) reads "is not", missing keys
-        // included, the same way everywhere.
-        Ok(format!("COALESCE({leaf}, FALSE)"))
+        Ok(sql)
     }
 
     /// Parse a filter from a simple string syntax
@@ -442,8 +457,8 @@ impl MetadataFilter {
         };
 
         Ok(match *op {
-            "=" => Self::eq(field, json_value),
-            "!=" => Self::ne(field, json_value),
+            "=" => Self::eq(field, exact_text(json_value, value)),
+            "!=" => Self::ne(field, exact_text(json_value, value)),
             ">" => Self::gt(field, json_value),
             ">=" => Self::gte(field, json_value),
             "<" => Self::lt(field, json_value),
@@ -675,6 +690,30 @@ fn numeric_comparison(
     Ok(format!(
         "CASE WHEN jsonb_typeof({json}) = 'number' THEN ({text})::numeric {op} {param}::text::numeric \
          ELSE FALSE END"
+    ))
+}
+
+/// An equality value parsed from filter text, kept as the text it was
+/// written as when its number form would change it (`02134` is not the
+/// number 2134 to whoever typed it; `1e3` is not `1000.0`): the typed
+/// equality then compares that exact text. Numbers whose text survives
+/// (`3`, `1.5`) stay numbers and also match numerically.
+fn exact_text(parsed: serde_json::Value, text: &str) -> serde_json::Value {
+    match &parsed {
+        serde_json::Value::Number(n) if n.to_string() != text => {
+            serde_json::Value::String(text.to_string())
+        }
+        _ => parsed,
+    }
+}
+
+/// A string value matched against a bound `LIKE` / `ILIKE` pattern (see
+/// [`LIKE_ESCAPE`]); a non-string value never matches.
+fn string_like(field: &str, op: &str, pattern: &str) -> RagResult<String> {
+    let json = field_json(field)?;
+    let text = field_text(field)?;
+    Ok(format!(
+        "(jsonb_typeof({json}) = 'string' AND {text} {op} {pattern} {LIKE_ESCAPE})"
     ))
 }
 
@@ -1756,8 +1795,14 @@ impl RagStore {
         // the index off for this query -- so it returns every row there is,
         // nearest first. (A table smaller than the limit always takes the
         // rerun, which on a table that small is cheap.)
-        let indexed = !matches!(self.config.index_type(), super::IndexType::None);
-        if indexed && rows.len() < limit_rows {
+        // A filtered IVFFlat search already probed every list -- exact --
+        // so it has nothing to gain from a second, identical pass.
+        let approximate = match self.config.index_type() {
+            super::IndexType::None => false,
+            super::IndexType::IvfFlat { .. } => !filtered,
+            super::IndexType::Hnsw { .. } => true,
+        };
+        if approximate && rows.len() < limit_rows {
             // Both stated for this query: with sequential scans also
             // disabled (an operator's setting), the planner would still
             // pick the disabled index scan as the cheaper of two.
@@ -2290,10 +2335,8 @@ mod tests {
                 .is_err()
         );
         let (sql, params) = MetadataFilter::eq("flag", true).to_sql(0).unwrap();
-        assert_eq!(
-            sql,
-            "COALESCE((metadata->E'flag' = $1::text::jsonb), FALSE)"
-        );
+        // A positive condition is bare (an index can serve it).
+        assert_eq!(sql, "(metadata->E'flag' = $1::text::jsonb)");
         assert_eq!(params, ["true"]);
         // Any key, quoted: a hyphen or a quote is just part of the name.
         let (sql, _) = MetadataFilter::eq("doc-type", "a").to_sql(0).unwrap();
@@ -2303,17 +2346,40 @@ mod tests {
         assert!(MetadataFilter::eq("bad\0key", "a").to_sql(0).is_err());
         // Negations count a missing key as "not equal".
         let (sql, _) = MetadataFilter::ne("t", "a").to_sql(0).unwrap();
-        assert!(sql.starts_with("COALESCE(NOT COALESCE("), "{sql}");
+        assert!(sql.starts_with("NOT COALESCE("), "{sql}");
+        let (sql, _) = MetadataFilter::not(MetadataFilter::eq("t", "a"))
+            .to_sql(0)
+            .unwrap();
+        assert!(sql.starts_with("NOT COALESCE("), "{sql}");
         let (sql, params) = MetadataFilter::starts_with("t", "a_%").to_sql(2).unwrap();
         assert!(sql.contains("ESCAPE"), "{sql}");
+        assert!(
+            sql.contains("= 'string'"),
+            "text operators test strings: {sql}"
+        );
         assert_eq!(params, ["a\\_\\%%"]);
+        let (sql, _) = MetadataFilter::in_array("tags", "x").to_sql(0).unwrap();
+        assert!(
+            sql.contains("= 'array'"),
+            "listContains tests arrays: {sql}"
+        );
         let (sql, _) = MetadataFilter::gt("org.year", 3).to_sql(0).unwrap();
         assert!(
             sql.starts_with(
-                "COALESCE(CASE WHEN jsonb_typeof(metadata#>ARRAY[E'org', E'year']::text[]) = 'number'"
+                "CASE WHEN jsonb_typeof(metadata#>ARRAY[E'org', E'year']::text[]) = 'number'"
             ),
             "{sql}"
         );
+        // Filter text keeps the value as written when its number form
+        // would change it.
+        let MetadataFilter::Eq { value, .. } = MetadataFilter::parse("zip=02134").unwrap() else {
+            panic!("eq expected");
+        };
+        assert_eq!(value, serde_json::json!("02134"));
+        let MetadataFilter::Eq { value, .. } = MetadataFilter::parse("v=3").unwrap() else {
+            panic!("eq expected");
+        };
+        assert_eq!(value, serde_json::json!(3));
         assert!(MetadataFilter::gt("year", "abc").to_sql(0).is_err());
         assert!(MetadataFilter::eq("a..b", 1).to_sql(0).is_err());
     }

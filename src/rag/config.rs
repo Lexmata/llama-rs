@@ -12,7 +12,13 @@ use std::path::Path;
 /// The suffixes of the relations Postgres and the store create beside each
 /// knowledge base's table (`<table>_<suffix>`), which share the table
 /// namespace: an id must not reproduce another one's.
-const RELATION_SUFFIXES: [&str; 4] = ["_id_seq", "_pkey", "_embedding_idx", "_content_tsv_idx"];
+const RELATION_SUFFIXES: [&str; 5] = [
+    "_id_seq",
+    "_pkey",
+    "_embedding_idx",
+    "_source_idx",
+    "_content_tsv_idx",
+];
 
 /// The knowledge base a server serves when its config declares none.
 pub const DEFAULT_KNOWLEDGE_BASE: &str = "default";
@@ -1039,6 +1045,7 @@ mod tests {
             vec!["k".repeat(50)],
             vec!["hr".to_string(), "hr_id_seq".to_string()],
             vec!["hr".to_string(), "hr_embedding_idx".to_string()],
+            vec!["docs".to_string(), "docs_source_idx".to_string()],
             vec!["pkey".to_string()],
             vec!["id_seq".to_string()],
         ] {

@@ -42,6 +42,10 @@ impl TextEmbedder for EmbeddingGenerator {
     }
 }
 
+/// How many inference contexts a [`GgufEmbedder`] keeps between jobs: the
+/// server's concurrent embedding jobs (two), so steady traffic reuses them.
+const MAX_POOLED_CONTEXTS: usize = 2;
+
 /// An embedding model loaded from a GGUF file (pooled, L2-normalized final
 /// hidden states, through [`Engine::embed`]).
 pub struct GgufEmbedder {
@@ -49,10 +53,12 @@ pub struct GgufEmbedder {
     dimension: usize,
     /// The model's pooling (from its GGUF), decided once at load.
     config: crate::model::EmbeddingConfig,
-    /// Inference contexts kept between jobs: a job takes one (or makes the
-    /// first), embeds its batch, and puts it back -- so the pool holds as
-    /// many as ever ran at once (the server's embedding limit), and no job
-    /// allocates a KV cache after the first few.
+    /// Inference contexts kept between jobs: a job takes one (or makes
+    /// one), embeds its batch, and puts it back if fewer than
+    /// [`MAX_POOLED_CONTEXTS`] are kept -- so steady traffic allocates no KV
+    /// cache, and what stays resident is bounded: at most that many
+    /// contexts, each sized to the embedding context (see `load`), never
+    /// the model's full trained one.
     contexts: std::sync::Mutex<Vec<crate::model::InferenceContext>>,
 }
 
@@ -105,7 +111,9 @@ impl TextEmbedder for GgufEmbedder {
         let pooled = self.contexts.lock().ok().and_then(|mut pool| pool.pop());
         let mut ctx = pooled.unwrap_or_else(|| self.engine.create_inference_context());
         let vectors = self.engine.embed_batch_in(&self.config, &mut ctx, texts);
-        if let Ok(mut pool) = self.contexts.lock() {
+        if let Ok(mut pool) = self.contexts.lock()
+            && pool.len() < MAX_POOLED_CONTEXTS
+        {
             pool.push(ctx);
         }
         vectors.map_err(|e| RagError::EmbeddingError(e.to_string()))

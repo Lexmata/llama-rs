@@ -1573,7 +1573,7 @@ async fn filters_see_ingested_metadata_literally() {
     for (content, metadata) in [
         (
             "alpha report one",
-            json!({"tenant": "a_1", "year": 2020, "org": {"unit": "hr"}}),
+            json!({"tenant": "a_1", "year": 2020, "org": {"unit": "hr"}, "tags": ["ab", "cd"]}),
         ),
         (
             "alpha report two",
@@ -1703,6 +1703,29 @@ async fn filters_see_ingested_metadata_literally() {
         hits(MetadataFilter::not(MetadataFilter::eq("doc-type", "memo"))).await,
         2,
         "Not(Eq) selects what Ne does"
+    );
+    assert_eq!(
+        hits(MetadataFilter::in_array("tags", "ab")).await,
+        1,
+        "listContains finds an array element"
+    );
+    assert_eq!(
+        hits(MetadataFilter::in_array("org", "unit")).await,
+        0,
+        "listContains never tests an object's keys"
+    );
+    assert_eq!(
+        hits(MetadataFilter::contains("tags", ",")).await,
+        0,
+        "text operators never match an array's JSON text"
+    );
+    assert_eq!(
+        hits(MetadataFilter::not(MetadataFilter::contains(
+            "tenant", "zz"
+        )))
+        .await,
+        3,
+        "a negated text condition holds where the key is missing or differs"
     );
     assert!(matches!(
         kb.retrieve("   ", None).await,

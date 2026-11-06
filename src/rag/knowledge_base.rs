@@ -780,8 +780,9 @@ impl KnowledgeBase {
 
     fn source_id(&self, source: &DataSource) -> String {
         match source {
-            DataSource::File { path } => path.to_string_lossy().to_string(),
-            DataSource::Directory { path, .. } => path.to_string_lossy().to_string(),
+            // What the rows are stored under (see `file_source_id`).
+            DataSource::File { path } => file_source_id(path),
+            DataSource::Directory { path, .. } => file_source_id(path),
             DataSource::Text { source_id, .. } => source_id.clone(),
             DataSource::Url { url, .. } => url.clone(),
             DataSource::ObjectStorage { bucket, prefix, .. } => {
@@ -797,13 +798,7 @@ impl KnowledgeBase {
     ) -> RagResult<()> {
         match std::fs::read_to_string(path) {
             Ok(content) => {
-                // The file's canonical path: one file is one source however
-                // it was named (`./docs/a.md`, `docs/a.md`, `/abs/docs/a.md`),
-                // so a re-ingest replaces its chunks instead of adding a copy.
-                let source_id = std::fs::canonicalize(path)
-                    .unwrap_or_else(|_| path.to_path_buf())
-                    .to_string_lossy()
-                    .into_owned();
+                let source_id = file_source_id(path);
                 let metadata = serde_json::json!({
                     "source": source_id,
                     "source_type": "file",
@@ -1317,6 +1312,24 @@ impl KnowledgeBaseBuilder {
 // =============================================================================
 // Tests
 // =============================================================================
+
+/// The source a file's chunks are stored under: its canonical path, so one
+/// file is one source however it was named (`./docs/a.md`, `docs/a.md`,
+/// `/abs/docs/a.md`) and a re-ingest replaces its chunks instead of adding
+/// a copy. Windows' verbatim prefix (`\\?\C:\...`, which `canonicalize`
+/// returns there) is dropped from a drive path, so the stored source and
+/// its citations read as the path a user would write. A path that cannot
+/// be resolved is kept as given.
+fn file_source_id(path: &std::path::Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let text = resolved.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        // `\\?\UNC\server\share` keeps its prefix: stripped, it would
+        // name a different path.
+        Some(rest) if !rest.starts_with(r"UNC\") => rest.to_string(),
+        _ => text.into_owned(),
+    }
+}
 
 /// How many texts one embedding job embeds: a long document's chunks are
 /// embedded in jobs of this size, each taking its own embedding permit, so
