@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-04
+
 ### Added
 
 - **Local Jev-compatible endpoint.** `llama-rs-server --jev [REPO_OR_DIR]` (default `autotrust/JEV-9B`) serves `POST /v1/systemone` and `GET /health` instead of the chat API. It answers `noul`, `choice` and `score` questions from one prefill pass per question: the last token's final-norm hidden state goes through the checkpoint's 24-slot decision head (`head.safetensors`), the slots for the question kind are divided by the fitted per-kind temperature from `calibration.json`, and a softmax gives the probabilities. Prompts use the model card's `bare-v1` template (no chat template, no BOS); prompts over 1,024 tokens are truncated in the state only (first 60 % / last 40 %). Answers come back both nested under `answers` (the published SystemOne shape) and copied to the top level under each question name; the names `id`, `object`, `created`, `model`, `answers` and `usage` are reserved and rejected with a 400. Score questions with a level count other than 6 rescale the model's 0–5 distribution linearly onto the caller's levels (an approximation). Any API key is accepted. `--gpu` and `--ctx-len` apply. JEV-9B is an independent community distillation, not TypeSafe's Jev. Library API: `llama_rs::jev` (`JevRuntime::load`, `protocol`, `prompt`, `head`, `answer`).
