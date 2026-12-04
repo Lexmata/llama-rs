@@ -1582,6 +1582,10 @@ fn upload_layer_weights(
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for VulkanGpuInference {
+    fn backend_name(&self) -> &'static str {
+        "vulkan"
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         VulkanGpuInference::forward(self, token_id)
     }

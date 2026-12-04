@@ -78,10 +78,10 @@ server = [
 ]
 rag = ["dep:tokio-postgres", "dep:pgvector", "dep:deadpool-postgres", "dep:tokio", "dep:url", "dep:glob", "dep:futures"]
 rag-sqlite = ["dep:rusqlite", "dep:glob"]
-huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories"]
+huggingface = ["dep:reqwest", "dep:indicatif", "dep:directories", "dep:sha2"]
 onnx = ["dep:prost"]
 hailo = ["dep:hailort-sys", "dep:directories"]
-distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures", "dep:mdns-sd", "dep:socket2", "dep:hmac", "dep:subtle"]
+distributed = ["dep:tonic", "dep:tonic-prost", "dep:tokio", "dep:prost", "dep:futures", "dep:mdns-sd", "dep:socket2", "dep:hmac", "dep:subtle", "dep:sha2"]
 council = ["distributed", "server", "client", "huggingface", "dep:bytes"]
 council-e2e = ["council"]
 cluster = ["distributed", "server"]
@@ -105,8 +105,7 @@ indexmap = { version = "2", features = ["serde"] }
 unicode-normalization = "0.1"
 rand = "0.10"
 rand_distr = "0.6"
-sha2 = "0.11"
-sha1 = "0.11"
+sha2 = { version = "0.11", optional = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "webpki-roots", "stream"], optional = true }
 indicatif = { version = "0.18", optional = true }
 directories = { version = "6.0", optional = true }
@@ -167,6 +166,7 @@ prost-build = "0.14"
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
+sha2 = "0.11"
 criterion = { version = "0.8", features = ["html_reports"] }
 tempfile = "3.10"
 tower = { version = "0.5", features = ["util"] }

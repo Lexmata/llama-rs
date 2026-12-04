@@ -311,6 +311,11 @@ pub trait GpuInference: Send {
     /// Reset all state (KV caches, position counter) for a new sequence.
     fn reset(&mut self);
 
+    /// Name of the backend this engine runs on, such as `"cuda"` or `"metal"`.
+    fn backend_name(&self) -> &'static str {
+        "gpu"
+    }
+
     /// Current sequence position (number of tokens processed so far).
     fn position(&self) -> usize;
 
@@ -426,6 +431,7 @@ pub struct GpuModelWrapper<T: GpuInference> {
     gpu: std::sync::Mutex<T>,
     config: crate::model::ModelConfig,
     architecture: crate::model::Architecture,
+    backend_name: &'static str,
 }
 
 impl<T: GpuInference> GpuModelWrapper<T> {
@@ -435,6 +441,7 @@ impl<T: GpuInference> GpuModelWrapper<T> {
         architecture: crate::model::Architecture,
     ) -> Self {
         Self {
+            backend_name: gpu.backend_name(),
             gpu: std::sync::Mutex::new(gpu),
             config,
             architecture,
@@ -599,6 +606,10 @@ impl<T: GpuInference + 'static> crate::model::Model for GpuModelWrapper<T> {
 
     fn architecture(&self) -> crate::model::Architecture {
         self.architecture
+    }
+
+    fn gpu_backend_name(&self) -> Option<&'static str> {
+        Some(self.backend_name)
     }
 
     /// Ask the wrapped engine for its per-sequence context, falling back to
@@ -1039,6 +1050,42 @@ mod tests {
         fn position(&self) -> usize {
             7
         }
+    }
+
+    /// The engine's per-op backend is the CPU one when a fused GPU engine runs
+    /// the whole model, so the wrapper must report the GPU engine's name.
+    #[test]
+    fn wrapper_reports_its_engines_backend_name() {
+        struct NamedEngine(SpyEngine);
+        impl GpuInference for NamedEngine {
+            fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
+                self.0.forward(token_id)
+            }
+            fn prefill_token(&mut self, token_id: u32) -> BackendResult<()> {
+                self.0.prefill_token(token_id)
+            }
+            fn reset(&mut self) {
+                self.0.reset()
+            }
+            fn position(&self) -> usize {
+                self.0.position()
+            }
+            fn backend_name(&self) -> &'static str {
+                "metal"
+            }
+        }
+        let config = crate::model::ModelConfig::default();
+        let architecture = crate::model::Architecture::Llama;
+
+        let named = GpuModelWrapper::new(
+            NamedEngine(SpyEngine::default()),
+            config.clone(),
+            architecture,
+        );
+        assert_eq!(named.gpu_backend_name(), Some("metal"));
+
+        let unnamed = GpuModelWrapper::new(SpyEngine::default(), config, architecture);
+        assert_eq!(unnamed.gpu_backend_name(), Some("gpu"));
     }
 
     #[test]

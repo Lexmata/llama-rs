@@ -1512,6 +1512,10 @@ fn upload_layer_weights(
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for MetalGpuInference {
+    fn backend_name(&self) -> &'static str {
+        "metal"
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         MetalGpuInference::forward(self, token_id)
     }

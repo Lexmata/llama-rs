@@ -4044,8 +4044,8 @@ impl GpuOnlyInference {
                 1.0
             };
 
-            for se_idx in 0..moe.shared_experts.len() {
-                let shared_width = moe.shared_experts[se_idx].gate_proj.shape()[1];
+            for (se_idx, shared) in moe.shared_experts.iter().enumerate() {
+                let shared_width = shared.gate_proj.shape()[1];
                 let gate_name = format!("{}.ffn_gate_shexp.{}.weight", prefix, se_idx);
                 let up_name = format!("{}.ffn_up_shexp.{}.weight", prefix, se_idx);
                 let down_name = format!("{}.ffn_down_shexp.{}.weight", prefix, se_idx);
@@ -4123,6 +4123,10 @@ impl GpuOnlyInference {
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for GpuOnlyInference {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         GpuOnlyInference::forward(self, token_id)
     }

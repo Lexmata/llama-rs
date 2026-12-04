@@ -3551,6 +3551,10 @@ impl SpeculativeBackend for DeepSeekGpuInference {
 }
 
 impl GpuInference for DeepSeekGpuInference {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         let mask = RowMask {
             logits: RowSelect::Last,

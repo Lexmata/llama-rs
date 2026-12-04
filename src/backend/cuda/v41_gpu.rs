@@ -596,6 +596,10 @@ impl crate::model::deepseek_v41::V41DenseAttnHook for V41DenseAttnDevice<'_> {
 }
 
 impl GpuInference for V41FusedEngine {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         // Route dense-layer attention through the verified device step
         // (`dense_attn_step_device`) while the model owns the rest of the

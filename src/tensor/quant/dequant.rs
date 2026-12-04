@@ -1799,9 +1799,9 @@ mod tests {
         // Q3_K's 6-bit signed scale tops out at 31.
         let q3 = quantize_q3_k(&o);
         let mut max_q3 = 0i8;
-        for j in 0..4 {
-            let lo = (q3.scales[j] & 0x0F) as i8;
-            let hi = ((q3.scales[j] >> 4) & 0x0F) as i8;
+        for &scale in q3.scales.iter().take(4) {
+            let lo = (scale & 0x0F) as i8;
+            let hi = ((scale >> 4) & 0x0F) as i8;
             max_q3 = max_q3.max(lo).max(hi);
         }
         // The packed form is awkward to read back here; assert via the

@@ -7358,8 +7358,8 @@ pub(crate) mod tests {
             let hdata = hidden.as_f32().unwrap();
 
             // Per-layer token-mixer output and widened residual.
-            for i in 0..model.layers.len() {
-                let mixer_name = if matches!(model.layers[i].mixer, Qwen4ExpMixer::Gdn(_)) {
+            for (i, layer) in model.layers.iter().enumerate() {
+                let mixer_name = if matches!(layer.mixer, Qwen4ExpMixer::Gdn(_)) {
                     "linear_attn_out"
                 } else {
                     "attn_output"

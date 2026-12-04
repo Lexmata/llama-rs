@@ -3045,7 +3045,15 @@ impl ModelLoader {
     /// via the [`ModelSource`] trait, so that SafeTensors and other loaders can
     /// reuse the same layer assembly logic.
     pub fn build_model(self) -> ModelResult<LlamaModel> {
-        let model = build_llama_model(&self)?;
+        self.build_model_ref()
+    }
+
+    /// Build the model without consuming the loader, so it can be built again.
+    ///
+    /// A fused GPU engine consumes the model it is given, even when it fails
+    /// to start; the engine builds a fresh copy to hand to the next backend.
+    pub fn build_model_ref(&self) -> ModelResult<LlamaModel> {
+        let model = build_llama_model(self)?;
         if let Some(store) = &self.expert_store {
             store
                 .validate_budget(self.config.num_experts_per_token)

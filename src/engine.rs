@@ -1837,7 +1837,14 @@ impl Engine {
             )
         } else if arch == Architecture::GlmMoeDsa {
             let ds_model = crate::model::glm::build_glm_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
+            let rebuild = || Ok(crate::model::glm::build_glm_model(&loader)?);
+            Self::select_deepseek_model(
+                ds_model,
+                &model_config,
+                &config,
+                expert_store.as_ref(),
+                &rebuild,
+            )?
         } else if arch == Architecture::DeepSeekV41 {
             Self::select_v41_model(&loader, &model_config, &config)?
         } else if arch == Architecture::DeepSeekV4 {
@@ -1847,10 +1854,17 @@ impl Engine {
             Self::select_qwen4exp_model(&loader, &model_config, &config)?
         } else if arch.uses_mla() {
             let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
+            let rebuild = || Ok(crate::model::deepseek::build_deepseek_model(&loader)?);
+            Self::select_deepseek_model(
+                ds_model,
+                &model_config,
+                &config,
+                expert_store.as_ref(),
+                &rebuild,
+            )?
         } else {
             reject_non_mla_gpu_streaming(&config)?;
-            let concrete_model = loader.build_model()?;
+            let concrete_model = loader.build_model_ref()?;
 
             // When CUDA is available we try to create a GpuModelWrapper first.
             // This runs the entire forward pass on GPU with pre-allocated scratch
@@ -1858,7 +1872,8 @@ impl Engine {
             // standard Backend-trait path incurs.  If GPU-only init fails we
             // fall back to the regular CudaBackend (per-op transfers) or CPU.
             if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)?
+                let rebuild = || Ok(loader.build_model_ref()?);
+                Self::select_gpu_model(concrete_model, &model_config, &config, &rebuild)?
             } else {
                 (
                     Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -2011,46 +2026,60 @@ impl Engine {
         // GLM currently delegates to `build_deepseek_model`; its dedicated arm
         // is the seam where the DSA forward path diverges (milestone 6b).
         reject_unimplemented_forward_path(architecture)?;
-        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) = if architecture
-            == Architecture::GlmMoeDsa
-        {
-            let ds_model = crate::model::glm::build_glm_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
-        } else if architecture == Architecture::DeepSeekV41 {
-            Self::select_v41_model(&loader, &model_config, &config)?
-        } else if architecture == Architecture::DeepSeekV4 {
-            // GGUF-only for now (the SafeTensors side carries no V4
-            // fields); the builder says exactly what is missing.
-            // Loan term: lift once the SafeTensors loader carries the
-            // V4 fields; until then the builder error is the contract.
-            let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
-            Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
-        } else if architecture == Architecture::Qwen4Exp {
-            Self::select_qwen4exp_model(&loader, &model_config, &config)?
-        } else if architecture.uses_mla() {
-            let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
-            Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
-        } else {
-            reject_non_mla_gpu_streaming(&config)?;
-            let concrete_model = build_llama_model(&loader)?;
-            // `build_llama_model` is the same free function `ModelLoader::build_model`
-            // delegates to for GGUF, but its budget-floor check lives in that
-            // wrapper, not in the free function -- so the SafeTensors path (which
-            // calls the free function directly) must validate it here itself.
-            if let Some(store) = &expert_store {
-                store
-                    .validate_budget(model_config.num_experts_per_token)
-                    .map_err(crate::model::ModelError::ConfigError)?;
-            }
-            if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)?
+        let (backend, model): (Arc<dyn Backend>, Box<dyn Model>) =
+            if architecture == Architecture::GlmMoeDsa {
+                let ds_model = crate::model::glm::build_glm_model(&loader)?;
+                let rebuild = || Ok(crate::model::glm::build_glm_model(&loader)?);
+                Self::select_deepseek_model(
+                    ds_model,
+                    &model_config,
+                    &config,
+                    expert_store.as_ref(),
+                    &rebuild,
+                )?
+            } else if architecture == Architecture::DeepSeekV41 {
+                Self::select_v41_model(&loader, &model_config, &config)?
+            } else if architecture == Architecture::DeepSeekV4 {
+                // GGUF-only for now (the SafeTensors side carries no V4
+                // fields); the builder says exactly what is missing.
+                // Loan term: lift once the SafeTensors loader carries the
+                // V4 fields; until then the builder error is the contract.
+                let v4_model = crate::model::deepseek_v4::build_deepseek_v4_model(&loader)?;
+                Self::select_v4_model(v4_model, &model_config, &config, expert_store.as_ref())
+            } else if architecture == Architecture::Qwen4Exp {
+                Self::select_qwen4exp_model(&loader, &model_config, &config)?
+            } else if architecture.uses_mla() {
+                let ds_model = crate::model::deepseek::build_deepseek_model(&loader)?;
+                let rebuild = || Ok(crate::model::deepseek::build_deepseek_model(&loader)?);
+                Self::select_deepseek_model(
+                    ds_model,
+                    &model_config,
+                    &config,
+                    expert_store.as_ref(),
+                    &rebuild,
+                )?
             } else {
-                (
-                    Arc::new(crate::backend::cpu::CpuBackend::new()),
-                    Box::new(concrete_model),
-                )
-            }
-        };
+                reject_non_mla_gpu_streaming(&config)?;
+                let concrete_model = build_llama_model(&loader)?;
+                // `build_llama_model` is the same free function `ModelLoader::build_model`
+                // delegates to for GGUF, but its budget-floor check lives in that
+                // wrapper, not in the free function -- so the SafeTensors path (which
+                // calls the free function directly) must validate it here itself.
+                if let Some(store) = &expert_store {
+                    store
+                        .validate_budget(model_config.num_experts_per_token)
+                        .map_err(crate::model::ModelError::ConfigError)?;
+                }
+                if config.use_gpu {
+                    let rebuild = || Ok(build_llama_model(&loader)?);
+                    Self::select_gpu_model(concrete_model, &model_config, &config, &rebuild)?
+                } else {
+                    (
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(concrete_model),
+                    )
+                }
+            };
 
         // Auto-pin hottest experts from the usage file, now that the store's
         // layers are registered and the budget floor has been validated
@@ -2209,11 +2238,16 @@ impl Engine {
     /// Tries GPU-only inference first (all computation on GPU, ~386× fewer
     /// host↔device transfers), then falls back to the per-op CudaBackend,
     /// then to CPU.
-    #[allow(unused_variables)]
+    ///
+    /// A GPU-only engine consumes the model even when it fails to start, so
+    /// after a failure `rebuild` builds a fresh copy and the next backend is
+    /// tried. A GPU that fails to start never fails the load.
+    #[allow(unused_variables, unused_mut)]
     fn select_gpu_model(
-        model: crate::model::LlamaModel,
+        mut model: crate::model::LlamaModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
+        rebuild: &dyn Fn() -> Result<crate::model::LlamaModel, EngineError>,
     ) -> Result<SelectedModel, EngineError> {
         let gpu_seq_len = match engine_config.max_context_len {
             Some(cap) if cap > 0 && cap < config.max_seq_len => {
@@ -2228,21 +2262,28 @@ impl Engine {
         };
 
         // Priority: CUDA > Vulkan > Metal > DX12 > per-op fallback
-        // Each gpu_only engine consumes the model, so only one can be tried.
+        // Each gpu_only engine consumes the model, so a failed one is followed
+        // by a rebuild before the next backend is tried.
 
         #[cfg(feature = "cuda")]
         {
-            if cudarc::driver::CudaContext::new(0).is_ok() {
+            if crate::backend::cuda::open_context(0).is_ok() {
                 if let Some(reason) =
                     crate::backend::cuda::gpu_only::GpuOnlyInference::unsupported_reason(&model)
                 {
                     tracing::warn!("fused CUDA engine skipped: {reason}; trying the next backend");
                 } else {
                     let architecture = model.architecture();
-                    match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
-                        model,
-                        gpu_seq_len,
-                    ) {
+                    // `from_model` compiles kernels through NVRTC, which panics
+                    // when it is missing; treat that like any other init failure.
+                    let started = crate::backend::cuda::catch_cuda_panic(|| {
+                        crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
+                            model,
+                            gpu_seq_len,
+                        )
+                    })
+                    .and_then(|result| result.map_err(|e| e.to_string()));
+                    match started {
                         Ok(gpu) => {
                             tracing::info!(
                                 "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
@@ -2258,12 +2299,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "CUDA GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "CUDA GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2303,12 +2344,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "Vulkan GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "Vulkan GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2348,12 +2389,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "Metal GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "Metal GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2393,12 +2434,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "DX12 GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "DX12 GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2439,12 +2480,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "Hailo inference init failed: {e}; the model was consumed during init, restart \
-                                 without --hailo"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "Hailo inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 } else {
@@ -2569,8 +2610,20 @@ impl Engine {
     }
 
     /// Get the backend.
+    ///
+    /// This is the per-op backend. When a fused GPU engine runs the whole
+    /// model, it is the CPU backend; use [`Engine::inference_backend_name`]
+    /// to find out where inference runs.
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.backend
+    }
+
+    /// Name of the backend that runs inference, such as `"cuda"`, `"metal"`
+    /// or `"cpu"`.
+    pub fn inference_backend_name(&self) -> &str {
+        self.model
+            .gpu_backend_name()
+            .unwrap_or_else(|| self.backend.name())
     }
 
     /// Take the engine apart into the pieces a long-lived service needs to
@@ -2746,22 +2799,29 @@ impl Engine {
     /// runs on that path too, through `Model::mtp_generate` ->
     /// `GpuInference::as_speculative` -> the shared
     /// `speculative::mtp_generate` policy.
+    ///
+    /// The fused CUDA engine consumes the model even when it fails to start;
+    /// `rebuild` then builds a fresh copy for the CPU fallback.
     fn select_deepseek_model(
         mut model: crate::model::deepseek::DeepSeekModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
         expert_store: Option<&Arc<crate::model::streaming::ExpertStore>>,
+        rebuild: &dyn Fn() -> Result<crate::model::deepseek::DeepSeekModel, EngineError>,
     ) -> Result<SelectedModel, EngineError> {
         // DSA (GLM-5.2 only; inert on plain DeepSeek/Kimi-K2 models, which
         // never load a DsaIndexer): `dsa_enabled: false` forces dense
         // attention regardless of loaded indexers; otherwise apply the
         // `--dsa-topk` override on top of the model's own metadata default
         // (already set by `DeepSeekModel::new`).
-        if !engine_config.dsa_enabled {
-            model.set_dsa_top_k(None);
-        } else if let Some(top_k) = engine_config.dsa_top_k {
-            model.set_dsa_top_k(Some(top_k));
-        }
+        let apply_dsa = |model: &mut crate::model::deepseek::DeepSeekModel| {
+            if !engine_config.dsa_enabled {
+                model.set_dsa_top_k(None);
+            } else if let Some(top_k) = engine_config.dsa_top_k {
+                model.set_dsa_top_k(Some(top_k));
+            }
+        };
+        apply_dsa(&mut model);
         if !engine_config.use_gpu {
             return Ok((
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -2782,12 +2842,16 @@ impl Engine {
                 .filter(|s| s.enabled)
                 .and_then(|s| s.vram_budget);
             let store = expert_store.map(Arc::clone);
-            match crate::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_model(
-                model,
-                gpu_seq_len,
-                store,
-                vram_budget,
-            ) {
+            match crate::backend::cuda::catch_cuda_panic(|| {
+                crate::backend::cuda::deepseek_gpu::DeepSeekGpuInference::from_model(
+                    model,
+                    gpu_seq_len,
+                    store,
+                    vram_budget,
+                )
+            })
+            .and_then(|started| started.map_err(|e| e.to_string()))
+            {
                 Ok(gpu) => {
                     let wrapper =
                         crate::backend::GpuModelWrapper::new(gpu, model_config, architecture);
@@ -2796,10 +2860,16 @@ impl Engine {
                         Box::new(wrapper),
                     ))
                 }
-                Err(e) => Err(EngineError::Other(format!(
-                    "DeepSeek GPU inference init failed: {e}; the model was consumed during \
-                         init, restart without --gpu"
-                ))),
+                Err(e) => {
+                    // The engine consumed the model; rebuild it for the CPU.
+                    tracing::warn!("DeepSeek GPU inference init failed: {e}; using the CPU");
+                    let mut model = rebuild()?;
+                    apply_dsa(&mut model);
+                    Ok((
+                        Arc::new(crate::backend::cpu::CpuBackend::new()),
+                        Box::new(model),
+                    ))
+                }
             }
         }
         #[cfg(not(feature = "cuda"))]
@@ -2807,6 +2877,7 @@ impl Engine {
             tracing::warn!("GPU requested but the cuda feature is not enabled; using CPU");
             let _ = config;
             let _ = expert_store;
+            let _ = rebuild;
             Ok((
                 Arc::new(crate::backend::cpu::CpuBackend::new()),
                 Box::new(model),
@@ -2863,11 +2934,15 @@ impl Engine {
                 Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
                 _ => model_config.max_seq_len,
             };
-            match crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model(
-                &v4_model,
-                gpu_seq_len,
-                expert_store.map(Arc::clone),
-            ) {
+            match crate::backend::cuda::catch_cuda_panic(|| {
+                crate::backend::cuda::v4_gpu::V4GpuInference::from_v4_model(
+                    &v4_model,
+                    gpu_seq_len,
+                    expert_store.map(Arc::clone),
+                )
+            })
+            .and_then(|started| started.map_err(|e| e.to_string()))
+            {
                 Ok(fused) => {
                     tracing::info!("DeepSeek-V4 on fused CUDA");
                     let wrapper = crate::backend::GpuModelWrapper::new(
@@ -2955,7 +3030,11 @@ impl Engine {
                 Some(cap) if cap > 0 && cap < model_config.max_seq_len => cap,
                 _ => model_config.max_seq_len,
             };
-            match crate::backend::cuda::v41_gpu::V41FusedEngine::from_model(model, gpu_seq_len) {
+            match crate::backend::cuda::catch_cuda_panic(|| {
+                crate::backend::cuda::v41_gpu::V41FusedEngine::from_model(model, gpu_seq_len)
+            })
+            .and_then(|started| started.map_err(|e| e.to_string()))
+            {
                 Ok(fused) => {
                     tracing::info!("DeepSeek-V4.1 on fused CUDA");
                     let wrapper = crate::backend::GpuModelWrapper::new(
@@ -3068,10 +3147,14 @@ impl Engine {
             // do not pay the per-token LM head. `min` keeps tiny-context
             // fixtures on the fused tier instead of degrading on the cap.
             let prefill_chunk = PREFILL_CHUNK.min(model_config.max_seq_len).max(1);
-            match crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(
-                model,
-                prefill_chunk,
-            ) {
+            match crate::backend::cuda::catch_cuda_panic(|| {
+                crate::backend::cuda::qwen4exp_gpu::Qwen4ExpGpuInference::from_model(
+                    model,
+                    prefill_chunk,
+                )
+            })
+            .and_then(|started| started.map_err(|e| e.to_string()))
+            {
                 Ok(fused) => {
                     tracing::info!("Qwen3.8-Flash-Next on fused CUDA");
                     let wrapper = crate::backend::GpuModelWrapper::new(
