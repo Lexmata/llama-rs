@@ -104,6 +104,67 @@ fn matvec_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
+/// Deterministic pseudo-random bytes for quantized weight blocks.
+fn pseudo_random_bytes(len: usize, seed: u64) -> Vec<u8> {
+    let mut s = seed | 1;
+    (0..len)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        })
+        .collect()
+}
+
+/// Q4_K blocks with sane f16 scales (random bytes would give inf/NaN in `d`/`dmin`).
+fn q4k_weights(k: usize, n: usize) -> Tensor {
+    let n_blocks = k * n / BlockQ4K::BLOCK_SIZE;
+    let mut raw = pseudo_random_bytes(n_blocks * BlockQ4K::TYPE_SIZE, 0x9e37_79b9);
+    for block in raw.as_chunks_mut::<{ BlockQ4K::TYPE_SIZE }>().0 {
+        block[0..2].copy_from_slice(&half::f16::from_f32(0.01).to_le_bytes());
+        block[2..4].copy_from_slice(&half::f16::from_f32(0.002).to_le_bytes());
+    }
+    Tensor::new(raw, vec![k, n], DType::Q4K).unwrap()
+}
+
+/// Benchmark the fused quantized vector-matrix product used for every weight
+/// multiply during single-token decode (`Linear::forward` -> `vec_mat_q`).
+/// Shapes are Qwen3-0.6B's FFN gate and output head.
+fn vec_mat_q_benchmark(c: &mut Criterion) {
+    let backend = CpuBackend::new();
+    let mut group = c.benchmark_group("vec_mat_q");
+    group.sample_size(10);
+
+    for (k, n) in [(1024usize, 3072usize), (1024, 151_936)] {
+        let weights = q4k_weights(k, n);
+        let xs: Vec<f32> = pseudo_random_bytes(k, 7)
+            .iter()
+            .map(|&b| b as f32 / 255.0 - 0.5)
+            .collect();
+        let x = Tensor::from_f32(&xs, vec![k]).unwrap();
+        group.throughput(Throughput::Elements((k * n) as u64));
+        for threads in [1usize, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            group.bench_with_input(
+                BenchmarkId::new(format!("q4k_t{threads}"), format!("{k}x{n}")),
+                &n,
+                |b, &n| {
+                    let mut out = Tensor::zeros(vec![n], DType::F32);
+                    b.iter(|| {
+                        pool.install(|| backend.vec_mat_q(&x, &weights, &mut out).unwrap());
+                        black_box(&out);
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 /// Benchmark matrix-matrix multiplication
 fn matmul_benchmark(c: &mut Criterion) {
     let backend = CpuBackend::new();
@@ -577,6 +638,7 @@ criterion_group!(
     benches,
     tensor_creation,
     matvec_benchmark,
+    vec_mat_q_benchmark,
     matmul_benchmark,
     softmax_benchmark,
     rms_norm_benchmark,
