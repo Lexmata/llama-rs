@@ -1850,7 +1850,7 @@ impl Engine {
             Self::select_deepseek_model(ds_model, &model_config, &config, expert_store.as_ref())?
         } else {
             reject_non_mla_gpu_streaming(&config)?;
-            let concrete_model = loader.build_model()?;
+            let concrete_model = loader.build_model_ref()?;
 
             // When CUDA is available we try to create a GpuModelWrapper first.
             // This runs the entire forward pass on GPU with pre-allocated scratch
@@ -1858,7 +1858,8 @@ impl Engine {
             // standard Backend-trait path incurs.  If GPU-only init fails we
             // fall back to the regular CudaBackend (per-op transfers) or CPU.
             if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)?
+                let rebuild = || Ok(loader.build_model_ref()?);
+                Self::select_gpu_model(concrete_model, &model_config, &config, &rebuild)?
             } else {
                 (
                     Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -2043,7 +2044,8 @@ impl Engine {
                     .map_err(crate::model::ModelError::ConfigError)?;
             }
             if config.use_gpu {
-                Self::select_gpu_model(concrete_model, &model_config, &config)?
+                let rebuild = || Ok(build_llama_model(&loader)?);
+                Self::select_gpu_model(concrete_model, &model_config, &config, &rebuild)?
             } else {
                 (
                     Arc::new(crate::backend::cpu::CpuBackend::new()),
@@ -2209,11 +2211,16 @@ impl Engine {
     /// Tries GPU-only inference first (all computation on GPU, ~386× fewer
     /// host↔device transfers), then falls back to the per-op CudaBackend,
     /// then to CPU.
-    #[allow(unused_variables)]
+    ///
+    /// A GPU-only engine consumes the model even when it fails to start, so
+    /// after a failure `rebuild` builds a fresh copy and the next backend is
+    /// tried. A GPU that fails to start never fails the load.
+    #[allow(unused_variables, unused_mut)]
     fn select_gpu_model(
-        model: crate::model::LlamaModel,
+        mut model: crate::model::LlamaModel,
         config: &ModelConfig,
         engine_config: &EngineConfig,
+        rebuild: &dyn Fn() -> Result<crate::model::LlamaModel, EngineError>,
     ) -> Result<SelectedModel, EngineError> {
         let gpu_seq_len = match engine_config.max_context_len {
             Some(cap) if cap > 0 && cap < config.max_seq_len => {
@@ -2228,21 +2235,28 @@ impl Engine {
         };
 
         // Priority: CUDA > Vulkan > Metal > DX12 > per-op fallback
-        // Each gpu_only engine consumes the model, so only one can be tried.
+        // Each gpu_only engine consumes the model, so a failed one is followed
+        // by a rebuild before the next backend is tried.
 
         #[cfg(feature = "cuda")]
         {
-            if cudarc::driver::CudaContext::new(0).is_ok() {
+            if crate::backend::cuda::open_context(0).is_ok() {
                 if let Some(reason) =
                     crate::backend::cuda::gpu_only::GpuOnlyInference::unsupported_reason(&model)
                 {
                     tracing::warn!("fused CUDA engine skipped: {reason}; trying the next backend");
                 } else {
                     let architecture = model.architecture();
-                    match crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
-                        model,
-                        gpu_seq_len,
-                    ) {
+                    // `from_model` compiles kernels through NVRTC, which panics
+                    // when it is missing; treat that like any other init failure.
+                    let started = crate::backend::cuda::catch_cuda_panic(|| {
+                        crate::backend::cuda::gpu_only::GpuOnlyInference::from_model(
+                            model,
+                            gpu_seq_len,
+                        )
+                    })
+                    .and_then(|result| result.map_err(|e| e.to_string()));
+                    match started {
                         Ok(gpu) => {
                             tracing::info!(
                                 "Using full GPU inference (attention + DeltaNet + MoE all on CUDA)"
@@ -2258,12 +2272,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "CUDA GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "CUDA GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2303,12 +2317,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "Vulkan GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "Vulkan GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2348,12 +2362,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "Metal GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "Metal GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2393,12 +2407,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "DX12 GPU inference init failed: {e}; the model was consumed during init, restart \
-                                 without --gpu"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "DX12 GPU inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 }
@@ -2439,12 +2453,12 @@ impl Engine {
                             ));
                         }
                         Err(e) => {
-                            // The engine consumed the model, so no other backend can take
-                            // it now; report rather than exit the host process.
-                            return Err(EngineError::Other(format!(
-                                "Hailo inference init failed: {e}; the model was consumed during init, restart \
-                                 without --hailo"
-                            )));
+                            // The engine consumed the model: build a fresh copy for
+                            // the next backend.
+                            tracing::warn!(
+                                "Hailo inference init failed: {e}; trying the next backend"
+                            );
+                            model = rebuild()?;
                         }
                     }
                 } else {
@@ -2569,8 +2583,20 @@ impl Engine {
     }
 
     /// Get the backend.
+    ///
+    /// This is the per-op backend. When a fused GPU engine runs the whole
+    /// model, it is the CPU backend; use [`Engine::inference_backend_name`]
+    /// to find out where inference runs.
     pub fn backend(&self) -> &Arc<dyn Backend> {
         &self.backend
+    }
+
+    /// Name of the backend that runs inference, such as `"cuda"`, `"metal"`
+    /// or `"cpu"`.
+    pub fn inference_backend_name(&self) -> &str {
+        self.model
+            .gpu_backend_name()
+            .unwrap_or_else(|| self.backend.name())
     }
 
     /// Take the engine apart into the pieces a long-lived service needs to

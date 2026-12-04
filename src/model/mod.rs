@@ -1063,6 +1063,13 @@ pub trait Model: Send + Sync {
         self.config().vocab_size
     }
 
+    /// Name of the GPU backend that runs this whole model, such as `"cuda"`
+    /// or `"metal"`. `None` for a model that runs its ops through the
+    /// engine's per-op backend.
+    fn gpu_backend_name(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Downcast hook for DeepSeek-specific capabilities. Default None; only
     /// DeepSeekModel overrides.
     fn as_deepseek(&self) -> Option<&deepseek::DeepSeekModel> {

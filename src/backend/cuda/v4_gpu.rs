@@ -2284,6 +2284,10 @@ impl V4GpuInference {
 }
 
 impl GpuInference for V4GpuInference {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         self.run_token(token_id)?;
         self.finish_logits()

@@ -135,6 +135,32 @@ pub struct CudaBackend {
     config: CudaConfig,
 }
 
+/// Run CUDA setup code, turning a panic into an error.
+///
+/// cudarc loads the CUDA driver (`libcuda`) and the runtime compiler
+/// (`libnvrtc`) on first use, and panics when either is missing: for example
+/// on a machine without the NVIDIA driver, or under WSL, which provides the
+/// driver but not NVRTC. Catching the panic lets callers fall back to another
+/// backend instead of taking the process down. The panic message is still
+/// printed by the panic hook.
+#[cfg(feature = "cuda")]
+pub fn catch_cuda_panic<T>(setup: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(setup)).map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        format!("CUDA setup panicked: {message}")
+    })
+}
+
+/// Open CUDA device `index`, without panicking when the driver is missing.
+#[cfg(feature = "cuda")]
+pub fn open_context(index: usize) -> Result<Arc<CudaContext>, String> {
+    catch_cuda_panic(|| CudaContext::new(index))?.map_err(|e| e.to_string())
+}
+
 impl CudaBackend {
     /// Create a new CUDA backend with default configuration
     pub fn new() -> Result<Self, BackendError> {
@@ -144,11 +170,13 @@ impl CudaBackend {
     /// Create a CUDA backend with custom configuration
     #[cfg(feature = "cuda")]
     pub fn with_config(config: CudaConfig) -> Result<Self, BackendError> {
-        let ctx = CudaContext::new(config.device_index)
+        let ctx = open_context(config.device_index)
             .map_err(|e| BackendError::InitializationFailed(format!("CUDA init failed: {}", e)))?;
         let stream = ctx.default_stream();
 
-        let kernels = CudaKernels::new(Arc::clone(&ctx))?;
+        // Compiling the kernels loads NVRTC, which panics when it is missing.
+        let kernels = catch_cuda_panic(|| CudaKernels::new(Arc::clone(&ctx)))
+            .map_err(BackendError::InitializationFailed)??;
 
         Ok(Self {
             ctx,

@@ -1632,6 +1632,10 @@ fn upload_layer_weights(
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for Dx12GpuInference {
+    fn backend_name(&self) -> &'static str {
+        "dx12"
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         Dx12GpuInference::forward(self, token_id)
     }

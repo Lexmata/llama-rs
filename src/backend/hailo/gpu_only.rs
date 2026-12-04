@@ -392,6 +392,10 @@ impl HailoGpuInference {
 }
 
 impl GpuInference for HailoGpuInference {
+    fn backend_name(&self) -> &'static str {
+        "hailo"
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         self.embed_token(token_id)?;
         self.run_layers()?;

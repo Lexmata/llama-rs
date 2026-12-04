@@ -4123,6 +4123,10 @@ impl GpuOnlyInference {
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for GpuOnlyInference {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         GpuOnlyInference::forward(self, token_id)
     }

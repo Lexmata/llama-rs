@@ -2087,6 +2087,10 @@ impl Qwen4ExpGpuInference {
 }
 
 impl GpuInference for Qwen4ExpGpuInference {
+    fn backend_name(&self) -> &'static str {
+        "cuda"
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         self.run_logits(&[token_id])
     }
