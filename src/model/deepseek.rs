@@ -947,11 +947,11 @@ impl DeepSeekModel {
         cache: &mut MlaKvCache,
         backend: &dyn Backend,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> ModelResult<(Vec<u32>, MtpStats)> {
         let mut driver = CpuMtpDriver::new(self, cache, backend)?;
-        mtp_generate(&mut driver, prompt, max_tokens, eos_token, sampler)
+        mtp_generate(&mut driver, prompt, max_tokens, eos_tokens, sampler)
     }
 }
 
@@ -1124,11 +1124,11 @@ impl SpeculativeBackend for CpuMtpDriver<'_> {
 
 impl Model for DeepSeekModel {
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        // The standard kv_cache stays unused (MLA K/V head dims differ);
-        // attention state lives in the context's mla_cache instead.
+        // The standard kv_cache is never read (MLA K/V head dims differ), so
+        // it is left unallocated; attention state lives in mla_cache.
         // `create_mla_cache` (not a bare `MlaKvCache::new`) so any loaded
         // DSA indexer's key cache gets allocated too.
-        let mut ctx = InferenceContext::new(&self.config, backend);
+        let mut ctx = InferenceContext::new_no_kv(&self.config, backend);
         ctx.mla_cache = Some(self.create_mla_cache());
         ctx
     }
@@ -1184,7 +1184,7 @@ impl Model for DeepSeekModel {
         prompt: &[u32],
         ctx: &mut InferenceContext,
         max_tokens: usize,
-        eos_token: u32,
+        eos_tokens: &[u32],
         sampler: &mut crate::sampling::Sampler,
     ) -> Option<ModelResult<(Vec<u32>, MtpStats)>> {
         if !self.has_mtp() {
@@ -1197,7 +1197,7 @@ impl Model for DeepSeekModel {
             cache,
             backend.as_ref(),
             max_tokens,
-            eos_token,
+            eos_tokens,
             sampler,
         ))
     }
@@ -1262,7 +1262,7 @@ impl DeepSeekModel {
 /// Slice a batched expert tensor (`[n_experts, out, in]` expert-major) into
 /// per-expert GGUF-convention `[in, out]` tensors, preserving the dtype
 /// (F32 / BF16 / F16). The bytes of each PyTorch row-major `[out, in]`
-/// block are identical to GGML column-major `[in, out]`, so this is a
+/// block are identical to column-major `[in, out]`, so this is a
 /// chunked byte copy with a shape stamp.
 pub(crate) fn split_experts(
     batched: &Tensor,
@@ -1379,7 +1379,7 @@ pub(crate) fn tensor_to_f32(t: Tensor) -> ModelResult<Tensor> {
     Ok(Tensor::from_f32(&f32_data, shape)?)
 }
 
-/// Assemble a [`DeepSeekModel`] from any [`ModelSource`] — the SafeTensors
+/// Assemble a [`DeepSeekModel`] from any `ModelSource` — the SafeTensors
 /// path (HF names via `TensorNameMapper`) and the GGUF path (native names)
 /// resolve to the same internal tensor names.
 pub fn build_deepseek_model(source: &dyn crate::model::ModelSource) -> ModelResult<DeepSeekModel> {
@@ -2380,12 +2380,7 @@ mod tests {
                 .unwrap();
             for _ in 0..6 {
                 let l = logits.as_f32().unwrap();
-                let t = l
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                let t = crate::sampling::argmax(l).unwrap() as u32;
                 plain.push(t);
                 logits = model
                     .forward_with_mla_cache(&[t], &mut cache, &backend)
@@ -2449,7 +2444,7 @@ mod tests {
             config.vocab_size,
         );
         let (mtp_tokens, stats) = model2
-            .generate_mtp(&prompt, &mut cache, &backend, 6, u32::MAX, &mut sampler)
+            .generate_mtp(&prompt, &mut cache, &backend, 6, &[], &mut sampler)
             .unwrap();
 
         // model2 must equal ITS OWN plain greedy (weights match the fixture).
@@ -2461,12 +2456,7 @@ mod tests {
                 .unwrap();
             for _ in 0..6 {
                 let l = logits.as_f32().unwrap();
-                let t = l
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-                    .unwrap()
-                    .0 as u32;
+                let t = crate::sampling::argmax(l).unwrap() as u32;
                 plain2.push(t);
                 logits = model2
                     .forward_with_mla_cache(&[t], &mut cache, &backend)
@@ -2480,7 +2470,7 @@ mod tests {
 
     /// In-memory ModelSource serving tensors under the loader's internal
     /// names, shaped exactly as SafeTensorsLoader delivers them (2D weights
-    /// transposed to GGML [in, out]; router as [hidden, n_experts]; batched
+    /// transposed to [in, out]; router as [hidden, n_experts]; batched
     /// expert tensors as [n_experts, out, in] expert-major).
     struct MockSource {
         config: ModelConfig,

@@ -160,7 +160,8 @@ impl Model for DeepSeekV4Model {
     }
 
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
-        let mut ctx = InferenceContext::new(&self.config, backend);
+        // Attention state lives in mla_v4_cache; the generic KV is never read.
+        let mut ctx = InferenceContext::new_no_kv(&self.config, backend);
         match self.create_cache() {
             Ok(cache) => ctx.mla_v4_cache = Some(cache),
             // Unreachable for builder-validated models; degrade to a

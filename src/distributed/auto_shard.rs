@@ -21,6 +21,9 @@ pub struct ShardCapabilities {
     pub num_gpu_devices: u32,
     pub total_ram_bytes: u64,
     pub free_ram_bytes: u64,
+    /// True when the shard could not read its VRAM at all, so the
+    /// `*_vram_bytes` fields are unknown rather than genuinely zero.
+    pub vram_probe_failed: bool,
 }
 
 /// Estimated memory requirements for a model
@@ -42,12 +45,7 @@ pub async fn probe_shard(
     name: &str,
     timeout: std::time::Duration,
 ) -> DistributedResult<ShardCapabilities> {
-    let endpoint = tonic::transport::Channel::from_shared(format!("http://{}", address))
-        .map_err(|e| {
-            DistributedError::Config(format!("invalid shard address '{}': {}", address, e))
-        })?
-        .connect_timeout(timeout)
-        .timeout(timeout);
+    let endpoint = super::transport::endpoint(address, timeout)?.timeout(timeout);
 
     let channel = endpoint.connect().await.map_err(|e| {
         DistributedError::Shard(format!(
@@ -78,6 +76,7 @@ pub async fn probe_shard(
         num_gpu_devices: response.num_gpu_devices,
         total_ram_bytes: response.total_ram_bytes,
         free_ram_bytes: response.free_ram_bytes,
+        vram_probe_failed: response.vram_probe_failed,
     })
 }
 
@@ -146,6 +145,21 @@ pub fn compute_vram_assignments(
         return Err(DistributedError::Config(format!(
             "model has {} layers but {} shards; each shard needs at least 1 layer",
             num_layers, n_shards
+        )));
+    }
+
+    // A shard that could not read its VRAM is refused before any weighting.
+    // Its bytes arrive as 0, identical on the wire to a genuinely empty
+    // device, and weighting on that would hand it `max(1)` = 1 byte against
+    // peers holding gigabytes. Failing here says WHICH shard and that the
+    // PROBE broke, so the operator looks at the driver instead of hunting for
+    // whatever is occupying a GPU that is in fact fine.
+    if let Some(bad) = capabilities.iter().find(|c| c.vram_probe_failed) {
+        return Err(DistributedError::Config(format!(
+            "shard '{}' at {} could not read its VRAM (probe failed); its free/total \
+             VRAM is unknown, not zero, so layers cannot be assigned by VRAM. \
+             Check the GPU driver on that host, or remove it from the cluster.",
+            bad.shard_name, bad.address
         )));
     }
 
@@ -298,6 +312,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
             ShardCapabilities {
                 shard_name: "gpu2".into(),
@@ -309,6 +324,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 32 * 1024 * 1024 * 1024,
                 free_ram_bytes: 16 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
         ];
         let assignments = compute_vram_assignments(&capabilities, &estimate).unwrap();
@@ -317,6 +333,101 @@ mod tests {
         assert!(assignments[0].len() >= 18 && assignments[0].len() <= 22);
         assert!(assignments[1].len() >= 8 && assignments[1].len() <= 12);
         assert_eq!(assignments[0].len() + assignments[1].len(), 30);
+    }
+
+    /// A shard reporting 0 free VRAM among healthy peers is REFUSED, not
+    /// silently starved. `all_zero_vram` requires every shard to report zero,
+    /// so a single zero leaves VRAM weighting active and that shard's weight
+    /// becomes `max(1)` = 1 byte against peers holding gigabytes — which
+    /// rounds to 0 layers and trips the minimum-one-layer guard.
+    ///
+    /// This is the partitioner's half of the contract that
+    /// `CudaBackend::mem_info`'s warning completes: the error names WHICH
+    /// shard, the log says WHY it reported zero (a `mem_get_info` failure
+    /// versus a genuinely empty device). Locking the refusal in matters
+    /// because the tempting "fix" — dropping the minimum-layer guard — would
+    /// convert this loud failure into a silently idle shard: it receives an
+    /// empty `30..30` range while its peers carry the entire model.
+    #[test]
+    fn a_single_zero_vram_shard_is_refused_not_silently_starved() {
+        let estimate = ModelMemoryEstimate {
+            bytes_per_layer: 100_000_000,
+            embedding_bytes: 256_000_000,
+            output_bytes: 256_000_000,
+            num_layers: 30,
+        };
+        let mk = |name: &str, free_gb: u64| ShardCapabilities {
+            shard_name: name.into(),
+            address: format!("{name}:50051"),
+            total_vram_bytes: 24 * 1024 * 1024 * 1024,
+            free_vram_bytes: free_gb * 1024 * 1024 * 1024,
+            gpu_name: "RTX 4090".into(),
+            backend_name: "cuda".into(),
+            num_gpu_devices: 1,
+            total_ram_bytes: 64 * 1024 * 1024 * 1024,
+            free_ram_bytes: 32 * 1024 * 1024 * 1024,
+            vram_probe_failed: false,
+        };
+        // gpu3's `mem_get_info` failed, so its capability response carries 0.
+        let capabilities = vec![mk("gpu1", 16), mk("gpu2", 16), mk("gpu3", 0)];
+
+        let err = compute_vram_assignments(&capabilities, &estimate)
+            .expect_err("a zero-VRAM shard among healthy peers must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gpu3"),
+            "the error must name the offending shard so an operator knows where \
+             to look, got: {msg}"
+        );
+        assert!(
+            msg.contains("0 layers"),
+            "the error must say the shard would get no layers, got: {msg}"
+        );
+    }
+
+    /// A shard whose VRAM probe FAILED must be reported as a failed probe, not
+    /// silently treated as a device with no VRAM. Both arrive as
+    /// `free_vram_bytes == 0` on the wire, and the resulting refusal used to
+    /// say only "would get 0 layers" — which sends an operator looking for a
+    /// full GPU rather than a broken driver.
+    #[test]
+    fn a_failed_vram_probe_is_reported_as_such_not_as_zero_vram() {
+        let estimate = ModelMemoryEstimate {
+            bytes_per_layer: 100_000_000,
+            embedding_bytes: 256_000_000,
+            output_bytes: 256_000_000,
+            num_layers: 30,
+        };
+        let mk = |name: &str, free_gb: u64, probe_failed: bool| ShardCapabilities {
+            shard_name: name.into(),
+            address: format!("{name}:50051"),
+            total_vram_bytes: 24 * 1024 * 1024 * 1024,
+            free_vram_bytes: free_gb * 1024 * 1024 * 1024,
+            gpu_name: "RTX 4090".into(),
+            backend_name: "cuda".into(),
+            num_gpu_devices: 1,
+            total_ram_bytes: 64 * 1024 * 1024 * 1024,
+            free_ram_bytes: 32 * 1024 * 1024 * 1024,
+            vram_probe_failed: probe_failed,
+        };
+        let capabilities = vec![
+            mk("gpu1", 16, false),
+            mk("gpu2", 16, false),
+            mk("gpu3", 0, true),
+        ];
+
+        let err = compute_vram_assignments(&capabilities, &estimate)
+            .expect_err("a shard whose VRAM probe failed must be refused");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("gpu3"),
+            "the error must name the shard whose probe failed, got: {msg}"
+        );
+        assert!(
+            msg.to_lowercase().contains("probe"),
+            "the error must say the VRAM PROBE failed, so the operator looks at \
+             the driver rather than at GPU occupancy, got: {msg}"
+        );
     }
 
     #[test]
@@ -339,6 +450,7 @@ mod tests {
                 num_gpu_devices: 0,
                 total_ram_bytes: 0,
                 free_ram_bytes: 0,
+                vram_probe_failed: false,
             },
             ShardCapabilities {
                 shard_name: "cpu2".into(),
@@ -350,6 +462,7 @@ mod tests {
                 num_gpu_devices: 0,
                 total_ram_bytes: 0,
                 free_ram_bytes: 0,
+                vram_probe_failed: false,
             },
         ];
         let assignments = compute_vram_assignments(&capabilities, &estimate).unwrap();
@@ -377,6 +490,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
             ShardCapabilities {
                 shard_name: "s2".into(),
@@ -388,6 +502,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
             ShardCapabilities {
                 shard_name: "s3".into(),
@@ -399,6 +514,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
         ];
         let result = compute_vram_assignments(&capabilities, &estimate);
@@ -424,6 +540,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
             ShardCapabilities {
                 shard_name: "s2".into(),
@@ -435,6 +552,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
             ShardCapabilities {
                 shard_name: "s3".into(),
@@ -446,6 +564,7 @@ mod tests {
                 num_gpu_devices: 1,
                 total_ram_bytes: 64 * 1024 * 1024 * 1024,
                 free_ram_bytes: 32 * 1024 * 1024 * 1024,
+                vram_probe_failed: false,
             },
         ];
         let assignments = compute_vram_assignments(&capabilities, &estimate).unwrap();
@@ -473,6 +592,7 @@ mod tests {
             num_gpu_devices: 1,
             total_ram_bytes: 64 * 1024 * 1024 * 1024,
             free_ram_bytes: 32 * 1024 * 1024 * 1024,
+            vram_probe_failed: false,
         }];
         let assignments = compute_vram_assignments(&capabilities, &estimate).unwrap();
         assert_eq!(assignments.len(), 1);

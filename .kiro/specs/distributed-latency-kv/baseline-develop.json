@@ -1,0 +1,61 @@
+{
+  "note": "Step 0 baseline snapshot for the distributed-latency-kv spec. Produced by `examples/distributed_baseline.rs` on develop (loopback multi-shard, synthetic layers, no GGUF/hardware). Absolute tokens/s is a mechanics number, not a model number; round_trips_per_token, *_wire_bytes_*, and kv_bytes_per_sequence are structural and transfer to real runs. Re-run after each spec step and diff.",
+  "command": "cargo run --release --features distributed --example distributed_baseline -- <shards> <layers> <prompt_tokens> <gen_tokens>",
+  "commit": "0468888",
+  "geometry": {
+    "hidden_size": 256,
+    "intermediate_size": 512,
+    "num_heads": 8,
+    "num_kv_heads": 8,
+    "head_dim": 32,
+    "max_seq_len": 512,
+    "wire_dtype": "f32",
+    "kv_cache": "fixed_f32"
+  },
+  "runs": [
+    {
+      "config": { "shards": 1, "layers": 8, "prompt_tokens": 16, "gen_tokens": 32 },
+      "metrics": {
+        "tokens_per_s": 22.6336,
+        "mean_token_latency_ms": 44.1816,
+        "prefill_wall_ms": 59.0022,
+        "decode_wall_ms": 1413.8270,
+        "round_trips_per_token": 1,
+        "decode_wire_bytes_per_token": 1040,
+        "prefill_wire_bytes_total": 16401,
+        "kv_bytes_per_sequence": 8388608
+      }
+    },
+    {
+      "config": { "shards": 2, "layers": 8, "prompt_tokens": 16, "gen_tokens": 32 },
+      "metrics": {
+        "tokens_per_s": 22.4821,
+        "mean_token_latency_ms": 44.4795,
+        "prefill_wall_ms": 31.5889,
+        "decode_wall_ms": 1423.3537,
+        "round_trips_per_token": 2,
+        "decode_wire_bytes_per_token": 2080,
+        "prefill_wire_bytes_total": 32802,
+        "kv_bytes_per_sequence": 8388608
+      }
+    },
+    {
+      "config": { "shards": 4, "layers": 8, "prompt_tokens": 16, "gen_tokens": 32 },
+      "metrics": {
+        "tokens_per_s": 21.8742,
+        "mean_token_latency_ms": 45.7157,
+        "prefill_wall_ms": 28.4896,
+        "decode_wall_ms": 1462.9124,
+        "round_trips_per_token": 4,
+        "decode_wire_bytes_per_token": 4160,
+        "prefill_wire_bytes_total": 65604,
+        "kv_bytes_per_sequence": 8388608
+      }
+    }
+  ],
+  "structural_observations": {
+    "round_trips_per_token": "== shard count; N serial network hops per decoded token (Tier 1.4 micro-batch target)",
+    "decode_wire_bytes_per_token": "1040 bytes/shard F32 == 256 hidden * 4 bytes + proto overhead; scales linearly with shards (Tier 1.1 reduced-precision-wire target, BF16 ~halves)",
+    "kv_bytes_per_sequence": "8 MiB total = num_layers(8) * num_kv_heads(8) * max_seq_len(512) * head_dim(32) * 2(K+V) * 4(f32); invariant to shard count since KV is distributed by layer (Tier 1.2 paged / 1.3 quant target)"
+  }
+}

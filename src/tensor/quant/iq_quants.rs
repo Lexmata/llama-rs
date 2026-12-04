@@ -1,6 +1,6 @@
 //! IQ (importance quantization) format dequantization and quantization
 //!
-//! Implements llama.cpp-compatible IQ formats: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+//! Implements the GGUF IQ formats: IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
 //! IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL.
 
 use super::blocks::*;
@@ -8,7 +8,7 @@ use super::iq_grids::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID
 use half::f16;
 
 // =============================================================================
-// Lookup Tables (from llama.cpp ggml-common.h)
+// Lookup Tables (from the GGUF format)
 // =============================================================================
 
 /// IQ4_NL codebook: 16 values mapping 4-bit index to dequantized magnitude.

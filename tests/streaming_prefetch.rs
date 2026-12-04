@@ -416,24 +416,28 @@ fn deferred_multi_chunk_lands_background_prefetch() {
         stats.prefetch_loads
     );
 
-    // OBSERVED union-span signal (post-review): the precondition above only
-    // proves the fixture is CAPABLE of a split (a constant comparison). This
-    // asserts THIS run actually fetched more distinct experts than fit in a
-    // single `floor_budget()` chunk (`FLOOR_BUDGET_CHUNK_CAPACITY` == 4) — so a
-    // prefill layer's routed union genuinely spanned >= 2 chunks, rather than
-    // the fixture merely being able to. `prefetch_loads` counts exactly the
-    // experts submitted from `chunks.skip(1)` and landed; it exceeding one
-    // chunk's capacity means the deferred tail alone carried more than a whole
-    // chunk. This ties a failure to the real cause ("the union didn't split")
-    // instead of the misleading "must land a prefetch" message above if a
-    // future fixture/router change collapsed the union back to one chunk.
+    // OBSERVED union-span signal: the precondition above only proves the
+    // fixture is CAPABLE of a split (a constant comparison). This asserts THIS
+    // run actually handed the pool more distinct experts than fit in a single
+    // `floor_budget()` chunk (`FLOOR_BUDGET_CHUNK_CAPACITY` == 4), so a
+    // prefill layer's routed union genuinely spanned >= 2 chunks.
+    //
+    // It counts `prefetch_submitted`, not `prefetch_loads`: submission happens
+    // synchronously on the forward thread when the deferred tail
+    // (`chunks.skip(1)`) hands its experts off, so it is exact; how many of
+    // those land is up to the pool's scheduling and the epoch cancellation
+    // that may race a queued job (the store's own docs say to assert
+    // engagement on this counter). Asserting the landed count made this test
+    // flake on slow Windows runners whatever the wait. Landing itself is
+    // still pinned by `prefetch_loads > 0` above.
     assert!(
-        stats.prefetch_loads > common::FLOOR_BUDGET_CHUNK_CAPACITY as u64,
-        "deferred tail (chunks.skip(1)) must carry more than one chunk's worth of \
+        stats.prefetch_submitted > common::FLOOR_BUDGET_CHUNK_CAPACITY as u64,
+        "deferred tail (chunks.skip(1)) must submit more than one chunk's worth of \
          experts (FLOOR_BUDGET_CHUNK_CAPACITY = {}) — proving a prefill layer's routed \
          union really spanned >= 2 budget chunks this run, not just that the fixture \
-         could; got prefetch_loads = {}",
+         could; got prefetch_submitted = {} (prefetch_loads = {})",
         common::FLOOR_BUDGET_CHUNK_CAPACITY,
+        stats.prefetch_submitted,
         stats.prefetch_loads
     );
 }

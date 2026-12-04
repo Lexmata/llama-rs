@@ -5,10 +5,10 @@ use serde::{Deserialize, Serialize};
 /// RoPE implementation type
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum RopeType {
-    /// Normal/LLaMA style: consecutive pairs (x[2i], x[2i+1])
+    /// Normal/LLaMA style: consecutive pairs (`x[2i]`, `x[2i+1]`)
     #[default]
     Normal,
-    /// NeoX/Qwen2 style: first half paired with second half (x[i], x[i+d/2])
+    /// NeoX/Qwen2 style: first half paired with second half (`x[i]`, `x[i+d/2]`)
     NeoX,
 }
 
@@ -29,8 +29,9 @@ pub struct RopeConfig {
     /// RoPE implementation type (Normal vs NeoX)
     pub rope_type: RopeType,
     /// MRoPE dimension sections (number of pairs per axis).
-    /// E.g., [11, 11, 10] means 3 axes with 22, 22, 20 dims each.
-    /// When present, frequency index resets per section.
+    /// E.g., [11, 11, 10] means 3 axes with 22, 22, 20 dims each. They only
+    /// choose the position axis per pair; for text positions MRoPE equals
+    /// plain RoPE (see `Attention::mrope_sections`).
     pub mrope_sections: Option<Vec<usize>>,
     /// YaRN: high-frequency boundary (in wavelength terms). DeepSeek default 32.
     pub yarn_beta_fast: f32,
@@ -103,8 +104,13 @@ pub struct AttentionLayerConfig {
     pub sliding_window: usize,
 }
 
-/// Full model configuration
+/// Full model configuration.
+///
+/// `#[non_exhaustive]`: new model families add fields (e.g. `v41_attn`),
+/// and each addition would otherwise break every downstream exhaustive
+/// literal. Construct with `..Default::default()` for the remaining fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ModelConfig {
     /// Vocabulary size
     pub vocab_size: usize,
@@ -178,6 +184,12 @@ pub struct ModelConfig {
     pub final_logit_softcap: f32,
     /// Sliding window attention size (0 = disabled)
     pub sliding_window: usize,
+    /// The GGUF's `<arch>.pooling_type`, read at load whatever integer type
+    /// it is stored as: how an embedding model's per-token states become
+    /// one vector (see `EmbeddingConfig::for_model`). `None` when the file
+    /// states none (a generative model).
+    #[serde(default)]
+    pub pooling_type: Option<i64>,
     /// Whether this architecture uses combined QKV tensor
     pub has_combined_qkv: bool,
     /// Whether this architecture uses LayerNorm instead of RMSNorm
@@ -217,6 +229,16 @@ pub struct ModelConfig {
     /// every other family.
     #[serde(default)]
     pub v4_attn: Option<V4AttnConfig>,
+    /// CSA2 compressed-attention parameters (DeepSeek V4.1). `None` for
+    /// every other family.
+    #[serde(default)]
+    pub v41_attn: Option<V41AttnConfig>,
+    /// QSA (Qwen Sparse Attention) geometry, qwen4exp only.
+    #[serde(default)]
+    pub qsa: Option<QsaConfig>,
+    /// qwen4exp per-layer schedule and hyper-connection geometry.
+    #[serde(default)]
+    pub qwen4exp: Option<Qwen4ExpConfig>,
 }
 
 /// Per-layer clamped-SwiGLU limits, DeepSeek V4 (`Expert` in the
@@ -257,8 +279,8 @@ impl SwigluClampConfig {
 /// Hybrid compressed-attention parameters (DeepSeek V4): the per-layer
 /// compress schedule plus the indexer geometry shared by all ratio-4
 /// (CSA) layers. Mirrors the loader's strictness: ratios validated to
-/// `{0, 4, 128}` at parse (upstream `deepseek4.cpp` accepts nothing
-/// else), indexer keys required iff any layer needs one.
+/// `{0, 4, 128}` at parse (nothing else is accepted), indexer keys required
+/// iff any layer needs one.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct V4AttnConfig {
     /// Per-layer compression ratio (`{arch}.attention.compress_ratios`),
@@ -290,6 +312,182 @@ pub struct V4AttnConfig {
     /// and fails loudly downstream, same as today.
     #[serde(default)]
     pub o_lora_rank: usize,
+}
+
+/// CSA2 compressed-attention parameters (DeepSeek V4.1): the per-layer
+/// compress schedule (`0` = dense, `1` = Reuse-group, `2` = compressing
+/// layer) plus the cross-layer KV/index sharing ids, the candidate-pool
+/// geometry, the indexer geometry, the compress-path rope base, the
+/// grouped-O geometry, and the engram/DSpark layer lists. Mirrors the
+/// loader's strictness: ratios validated to `{0, 1, 2}` at parse, every
+/// other key required on a V41 arch (a missing schedule is
+/// `MissingMetadata` — the per-layer mode is unknowable without it; a
+/// present-but-wrong-typed value is `InvalidMetadata`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct V41AttnConfig {
+    /// Per-layer compression ratio (`{arch}.attention.compress_ratios`),
+    /// length `== num_layers`.
+    pub compress_ratios: Vec<u32>,
+    /// KV-sharing source layers (`{arch}.attention.kv_source_layer_ids`).
+    pub kv_source: Vec<u32>,
+    /// Index-sharing source layers
+    /// (`{arch}.attention.index_source_layer_ids`).
+    pub index_source: Vec<u32>,
+    /// Candidate-pool source layer
+    /// (`{arch}.attention.candidate_source_layer_id`).
+    pub candidate_source: u32,
+    /// Candidate-pool top-k blocks
+    /// (`{arch}.attention.candidate_topk_blocks`).
+    pub candidate_topk_blocks: usize,
+    /// Candidate-pool block size
+    /// (`{arch}.attention.candidate_block_size`).
+    pub candidate_block_size: usize,
+    /// Indexer heads (`{arch}.attention.indexer.head_count`, 32).
+    pub index_n_heads: usize,
+    /// Indexer head dim (`{arch}.attention.indexer.key_length`, 128).
+    pub index_head_dim: usize,
+    /// Indexer top-k (`{arch}.attention.indexer.top_k`, 512).
+    pub index_top_k: usize,
+    /// Compress-path rope base
+    /// (`{arch}.attention.compress_rope_freq_base`, 160000.0).
+    pub compress_rope_base: f32,
+    /// Grouped-O output groups (`{arch}.attention.output_group_count`, 8).
+    ///
+    /// `#[serde(default)]`: a missing key deserializes to `0`, which the
+    /// downstream builder rejects loudly — the same failure as a
+    /// zero-valued key today, never a silently valid config. Contrast the
+    /// other V41 keys (schedule, sharing ids, candidate geometry, rope
+    /// base): those have no serde default and fail at parse time as
+    /// `MissingMetadata`/`InvalidMetadata` instead.
+    #[serde(default)]
+    pub o_groups: usize,
+    /// Per-group output LoRA rank (`{arch}.attention.output_lora_rank`,
+    /// 1024).
+    ///
+    /// `#[serde(default)]`: see `o_groups` — missing deserializes to `0`
+    /// and fails loudly downstream, same as today.
+    #[serde(default)]
+    pub o_lora_rank: usize,
+    /// Engram conditional-memory layers
+    /// (`{arch}.attention.engram_layer_ids`).
+    pub engram_layer_ids: Vec<u32>,
+    /// DSpark draft-target layers
+    /// (`{arch}.attention.dspark_target_layer_ids`).
+    ///
+    /// The field name drops the key's `_ids` suffix to match the
+    /// loader-local `V41IndexerParams` member it is copied from verbatim;
+    /// the GGUF metadata key keeps the suffix.
+    pub dspark_target_layers: Vec<u32>,
+}
+
+/// QSA (Qwen Sparse Attention) geometry, shared by every attention layer of a
+/// `qwen4exp` model. The keys live in the same `{arch}.attention.indexer.*`
+/// namespace DeepSeek's DSA indexer uses, hence the `index_` field names
+/// already used by [`V4AttnConfig`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct QsaConfig {
+    /// Indexer query heads (`{arch}.attention.indexer.head_count`).
+    pub index_n_heads: usize,
+    /// Indexer head dim; one shared key head
+    /// (`{arch}.attention.indexer.key_length`).
+    pub index_head_dim: usize,
+    /// Token budget (`{arch}.attention.indexer.top_k`, HF `indexer_budget`).
+    /// The indexer selects `index_top_k / compress_ratio` whole blocks.
+    pub index_top_k: usize,
+}
+
+/// `qwen4exp`'s per-layer schedule and residual geometry. The hyper-connection
+/// fields are the *low-rank* formulation: a silu-gated `down`/`up` bottleneck
+/// around a grouped RMS norm, collapsing the streams by their mean. That is
+/// **not** DeepSeek-V4's Sinkhorn-normalized [`MhcConfig`], which projects the
+/// mixer onto the doubly stochastic manifold.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Qwen4ExpConfig {
+    /// Per-layer QSA block size (`{arch}.attention.compress_ratios`), length
+    /// `num_layers`. `0` = that layer attends densely; `1..=64` = QSA with
+    /// blocks of that many tokens. The key is optional, so an absent key
+    /// leaves every layer dense.
+    pub compress_ratios: Vec<u32>,
+    /// `true` = Gated DeltaNet layer, `false` = QSA layer. Same length as
+    /// `num_layers`. From `{arch}.attention.recurrent_layers`, else derived
+    /// from `{arch}.full_attention_interval` (optional, default 4).
+    pub recurrent_layers: Vec<bool>,
+    /// `true` = the PLE n-gram table feeds this layer. Always a subset of
+    /// `recurrent_layers`: PLE on an attention layer is rejected.
+    pub ple_layers: Vec<bool>,
+    /// Hyper-connection residual streams
+    /// (`{arch}.hyper_connection.count`).
+    pub hc_count: usize,
+    /// Hyper-connection bottleneck rank
+    /// (`{arch}.hyper_connection.low_rank`). Recorded and range-checked by
+    /// the loader; the rank actually used comes from each block's `down`
+    /// projection shape, which [`crate::model::qwen4exp::build_qwen4exp_model`]
+    /// cross-checks against this value.
+    pub hc_low_rank: usize,
+
+    /// PLE n-gram length (`{arch}.ple.ngram_size`). Zero when the file has
+    /// no PLE layer, in which case every other `ple_*` field is inert.
+    pub ple_ngram_size: usize,
+    /// Heads hashed per n-gram (`{arch}.ple.heads_per_ngram`). The hash
+    /// emits `(ple_ngram_size - 1) * ple_heads_per_ngram` rows.
+    pub ple_heads_per_ngram: usize,
+    /// Depthwise causal conv kernel over the fused PLE signal
+    /// (`{arch}.ple.conv_kernel`), dilated by `ple_ngram_size`.
+    pub ple_conv_kernel: usize,
+    /// Hash multiplier per context position
+    /// (`{arch}.ple.layer_multipliers`, length `ple_ngram_size`).
+    pub ple_layer_multipliers: Vec<u64>,
+    /// Per-head row offset into the PLE table
+    /// (`{arch}.ple.head_offsets`), narrowed from the file's uint64 once it
+    /// is known to fit an int32 row index.
+    pub ple_head_offsets: Vec<u32>,
+    /// Per-head row count; the hash lands on
+    /// `mixed % ple_head_vocab_sizes[h] + ple_head_offsets[h]`
+    /// (`{arch}.ple.head_vocab_sizes`).
+    pub ple_head_vocab_sizes: Vec<u32>,
+    /// Token id that resets the n-gram window
+    /// (`{arch}.ple.eos_token_id`).
+    pub ple_eos_token_id: u32,
+    /// PLE table row width (`{arch}.embedding_length_per_layer_input`); the
+    /// product with the derived head count is `n_embd`, and
+    /// [`crate::model::qwen4exp::build_qwen4exp_model`] cross-checks that
+    /// against the PLE table's own row width and `hidden_size`.
+    pub ple_head_dim: usize,
+    /// Shared-expert FFN width (`{arch}.expert_shared_feed_forward_length`).
+    pub shared_expert_ff: usize,
+    /// Full-attention stride (`{arch}.full_attention_interval`), recorded
+    /// for the emitter; the schedule itself is `recurrent_layers`.
+    pub full_attention_interval: usize,
+    /// Routed-expert scale (`{arch}.expert_weights_scale`). Qwen4Exp has no
+    /// such scale — HF's `Qwen4ExpTextTopKRouter` only softmaxes, top-k's and
+    /// renormalizes, and the released GGUF carries no key — so this is always
+    /// `1.0` in practice. A parseable non-unit value is refused at build
+    /// rather than silently ignored.
+    pub expert_weights_scale: f32,
+}
+
+impl Default for Qwen4ExpConfig {
+    fn default() -> Self {
+        Self {
+            compress_ratios: Vec::new(),
+            recurrent_layers: Vec::new(),
+            ple_layers: Vec::new(),
+            hc_count: 0,
+            hc_low_rank: 0,
+            ple_ngram_size: 0,
+            ple_heads_per_ngram: 0,
+            ple_conv_kernel: 0,
+            ple_layer_multipliers: Vec::new(),
+            ple_head_offsets: Vec::new(),
+            ple_head_vocab_sizes: Vec::new(),
+            ple_eos_token_id: 0,
+            ple_head_dim: 0,
+            shared_expert_ff: 0,
+            full_attention_interval: 4,
+            // The default: an absent key means an unscaled MoE.
+            expert_weights_scale: 1.0,
+        }
+    }
 }
 
 impl Default for ModelConfig {
@@ -327,6 +525,7 @@ impl Default for ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -339,6 +538,9 @@ impl Default for ModelConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: SwigluClampConfig::default(),
         }
     }
@@ -426,6 +628,7 @@ impl ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -438,6 +641,9 @@ impl ModelConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -504,6 +710,7 @@ impl ModelConfig {
             attn_logit_softcap: 0.0,
             final_logit_softcap: 0.0,
             sliding_window: 0,
+            pooling_type: None,
             has_combined_qkv: false,
             uses_layer_norm: false,
             uses_gelu: false,
@@ -516,6 +723,9 @@ impl ModelConfig {
             kda: None,
             mhc: None,
             v4_attn: None,
+            v41_attn: None,
+            qsa: None,
+            qwen4exp: None,
             swiglu_clamp: crate::model::SwigluClampConfig::default(),
         }
     }
@@ -657,6 +867,69 @@ impl ModelConfig {
                 }
             })
             .collect()
+    }
+
+    /// Check `kv_source_layer`: one entry per layer, each pointing at a layer
+    /// that owns its own slot (`mapping[src] == src`). Attention indexes the
+    /// mapping and that slot's tensors for every layer, so a malformed
+    /// mapping must be refused at load rather than surface as a zero-length
+    /// slot mid-inference. `None` (no sharing) is always valid.
+    pub fn validate_kv_source_layer(&self) -> Result<(), String> {
+        let Some(mapping) = self.kv_source_layer.as_ref() else {
+            return Ok(());
+        };
+        if mapping.len() != self.num_layers {
+            return Err(format!(
+                "kv_source_layer has {} entries for {} layers",
+                mapping.len(),
+                self.num_layers
+            ));
+        }
+        if let Some(layers) = self.attention_layer_configs.as_ref()
+            && layers.len() != mapping.len()
+        {
+            return Err(format!(
+                "kv_source_layer has {} entries for {} attention layer configs",
+                mapping.len(),
+                layers.len()
+            ));
+        }
+        for (i, &src) in mapping.iter().enumerate() {
+            if src >= mapping.len() || mapping[src] != src {
+                return Err(format!(
+                    "kv_source_layer[{i}] = {src} does not name a layer that owns its KV slot"
+                ));
+            }
+            // A layer reading another layer's slot must agree on its shape.
+            if let Some(layers) = self.attention_layer_configs.as_ref() {
+                let (reader, owner) = (&layers[i], &layers[src]);
+                if (reader.num_kv_heads, reader.head_dim) != (owner.num_kv_heads, owner.head_dim) {
+                    return Err(format!(
+                        "kv_source_layer[{i}] = {src}: layer {i} has {} KV heads of {} dims \
+                         but its source has {} of {}",
+                        reader.num_kv_heads, reader.head_dim, owner.num_kv_heads, owner.head_dim
+                    ));
+                }
+                // Cached keys are stored rotated, so the reader must share the
+                // owner's attention type and RoPE.
+                if reader.layer_type != owner.layer_type
+                    || reader.rope_dims != owner.rope_dims
+                    || reader.rope_freq_base != owner.rope_freq_base
+                {
+                    return Err(format!(
+                        "kv_source_layer[{i}] = {src}: layer {i} ({:?}, rope base {}, {} dims) \
+                         cannot read keys cached by layer {src} ({:?}, rope base {}, {} dims)",
+                        reader.layer_type,
+                        reader.rope_freq_base,
+                        reader.rope_dims,
+                        owner.layer_type,
+                        owner.rope_freq_base,
+                        owner.rope_dims
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Build the CLA (cross-layer attention) KV-source mapping: every
@@ -1146,6 +1419,16 @@ mod tests {
     }
 
     #[test]
+    fn qwen4exp_config_defaults_are_inert() {
+        let cfg = ModelConfig::default();
+        assert!(cfg.qsa.is_none(), "no QSA config unless the arch sets one");
+        assert!(
+            cfg.qwen4exp.is_none(),
+            "no qwen4exp schedule unless the arch sets one"
+        );
+    }
+
+    #[test]
     fn test_dsa_config_layer_types() {
         let dsa = DsaConfig {
             index_n_heads: 32,
@@ -1172,6 +1455,30 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// Absent `o_groups`/`o_lora_rank` keys deserialize to `0` (never a
+    /// silently valid config — the downstream builder rejects them); every
+    /// other V41 key stays required at parse.
+    #[test]
+    fn v41_attn_missing_grouped_o_keys_deserialize_to_zero() {
+        let cfg: V41AttnConfig = serde_json::from_value(serde_json::json!({
+            "compress_ratios": [0],
+            "kv_source": [0],
+            "index_source": [0],
+            "candidate_source": 0,
+            "candidate_topk_blocks": 1,
+            "candidate_block_size": 1,
+            "index_n_heads": 32,
+            "index_head_dim": 128,
+            "index_top_k": 512,
+            "compress_rope_base": 160000.0,
+            "engram_layer_ids": [],
+            "dspark_target_layers": []
+        }))
+        .expect("V41AttnConfig without grouped-O keys must parse");
+        assert_eq!(cfg.o_groups, 0);
+        assert_eq!(cfg.o_lora_rank, 0);
     }
 
     #[test]
@@ -1295,6 +1602,76 @@ mod tests {
         assert_eq!(mapping[9], 4); // Global -> last global (4)
         assert_eq!(mapping[10], 3); // SWA -> 3
         assert_eq!(mapping[11], 3); // SWA -> 3
+    }
+
+    #[test]
+    fn kv_source_layer_validation() {
+        let mut cfg = ModelConfig {
+            num_layers: 4,
+            ..Default::default()
+        };
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(ModelConfig::build_cla_kv_source_mapping(4, 2));
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(vec![0, 0, 1, 3]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("kv_source_layer[2]")
+        );
+        cfg.kv_source_layer = Some(vec![0, 0, 9, 3]);
+        assert!(cfg.validate_kv_source_layer().is_err());
+        cfg.kv_source_layer = Some(vec![0, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("2 entries for 4")
+        );
+        // Heterogeneous: a shared slot must have the reader's geometry.
+        let layer = |heads, dim| AttentionLayerConfig {
+            layer_type: AttentionLayerType::Global,
+            head_dim: dim,
+            num_kv_heads: heads,
+            rope_freq_base: 10_000.0,
+            rope_dims: dim,
+            sliding_window: 0,
+        };
+        cfg.attention_layer_configs =
+            Some(vec![layer(2, 8), layer(2, 8), layer(1, 4), layer(2, 8)]);
+        cfg.kv_source_layer = Some(vec![0, 0, 2, 0]);
+        assert!(cfg.validate_kv_source_layer().is_ok());
+        cfg.kv_source_layer = Some(vec![0, 0, 0, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("kv_source_layer[2] = 0")
+        );
+        // Same geometry but a different RoPE base: the cached keys were
+        // rotated for the owner, so the reader cannot share them.
+        let mut other_rope = layer(2, 8);
+        other_rope.rope_freq_base = 1_000_000.0;
+        cfg.attention_layer_configs = Some(vec![layer(2, 8), other_rope, layer(1, 4), layer(2, 8)]);
+        cfg.kv_source_layer = Some(vec![0, 0, 2, 0]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("rope base")
+        );
+        let mut sliding = layer(2, 8);
+        sliding.layer_type = AttentionLayerType::Sliding;
+        cfg.attention_layer_configs = Some(vec![layer(2, 8), layer(2, 8), layer(1, 4), sliding]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("Sliding")
+        );
+        cfg.attention_layer_configs = Some(vec![layer(2, 8); 3]);
+        cfg.kv_source_layer = Some(vec![0, 1, 2, 3]);
+        assert!(
+            cfg.validate_kv_source_layer()
+                .unwrap_err()
+                .contains("3 attention layer configs")
+        );
     }
 
     #[test]

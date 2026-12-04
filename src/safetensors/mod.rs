@@ -7,11 +7,13 @@ pub(crate) mod fp8;
 pub(crate) mod loader;
 mod names;
 pub(crate) mod nvfp4;
+pub(crate) mod qwen3next;
+pub(crate) mod qwen4exp;
 pub(crate) mod reader;
 
 pub use loader::SafeTensorsLoader;
 
-pub use names::TensorNameMapper;
+pub use names::{TensorNameMapper, hf_to_internal};
 pub use reader::{SafeTensorInfo, SafeTensorsDtype, SafeTensorsFile, ShardedSafeTensors};
 
 /// Whether `hf_name` is a quantization scale companion rather than a

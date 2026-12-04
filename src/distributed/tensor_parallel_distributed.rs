@@ -15,7 +15,6 @@ use crate::tensor::Tensor;
 use super::DistributedError;
 use super::DistributedResult;
 use super::config::ShardSpec;
-use super::proto::shard_service_client::ShardServiceClient;
 use super::proto::{AllReduceOp, AllReduceRequest};
 use super::tensor_transfer::{tensor_from_proto, tensor_to_proto};
 
@@ -71,9 +70,11 @@ pub struct DistributedTP {
     /// TP group (for connect and rank 0 address)
     group: TPGroup,
     /// gRPC client to rank 0 (reducer). All ranks send to rank 0 for all-reduce.
-    rank0_client: Arc<Mutex<Option<ShardServiceClient<tonic::transport::Channel>>>>,
+    rank0_client: Arc<Mutex<Option<super::shard_auth::ShardClient>>>,
     /// Tokio runtime handle for blocking bridge
     runtime: tokio::runtime::Handle,
+    /// The root's proof, when rank 0 is a shard that joined a cluster.
+    credentials: Option<super::shard_auth::ShardCredentials>,
 }
 
 fn to_backend_error(e: DistributedError) -> BackendError {
@@ -83,7 +84,17 @@ fn to_backend_error(e: DistributedError) -> BackendError {
 impl DistributedTP {
     /// Create a new distributed TP instance.
     /// Call `connect` before using all-reduce.
-    pub fn new(rank: usize, group: &TPGroup, runtime: tokio::runtime::Handle) -> Self {
+    ///
+    /// `credentials` proves this rank to rank 0 when rank 0 is a shard that
+    /// joined a cluster: the cluster secret and any id naming this peer (a
+    /// joined shard accepts `AllReduce` from any holder of the secret; see
+    /// [`super::shard_auth`]). `None` for a shard listed without a secret.
+    pub fn new(
+        rank: usize,
+        group: &TPGroup,
+        runtime: tokio::runtime::Handle,
+        credentials: Option<super::shard_auth::ShardCredentials>,
+    ) -> Self {
         Self {
             rank,
             world_size: group.world_size,
@@ -91,6 +102,7 @@ impl DistributedTP {
             group: group.clone(),
             rank0_client: Arc::new(Mutex::new(None)),
             runtime,
+            credentials,
         }
     }
 
@@ -103,27 +115,24 @@ impl DistributedTP {
             .find(|m| m.rank == 0)
             .ok_or_else(|| DistributedError::Config("TP group has no rank 0".into()))?;
 
-        let endpoint =
-            tonic::transport::Channel::from_shared(format!("http://{}", rank0_member.address))
-                .map_err(|e| {
-                    DistributedError::Config(format!(
-                        "invalid address '{}': {}",
-                        rank0_member.address, e
-                    ))
-                })?
-                .connect_timeout(timeout)
-                .timeout(timeout);
-
-        let channel = endpoint.connect().await.map_err(|e| {
+        // The shared connect: every address the name resolves to in turn,
+        // the proof checked against the one that answered, with this
+        // client's channel-wide timeout.
+        let client = super::shard_auth::connect_tuned(
+            &rank0_member.address,
+            self.credentials.as_ref(),
+            timeout,
+            timeout,
+            |e| e.timeout(timeout),
+        )
+        .await
+        .map_err(|e| {
             DistributedError::Shard(format!(
-                "failed to connect to rank 0 '{}' at {}: {}",
-                rank0_member.name, rank0_member.address, e
+                "failed to connect to rank 0 '{}' at {}: {e}",
+                rank0_member.name, rank0_member.address
             ))
-        })?;
-
-        let client = ShardServiceClient::new(channel)
-            .max_decoding_message_size(super::MAX_MESSAGE_BYTES)
-            .max_encoding_message_size(super::MAX_MESSAGE_BYTES);
+        })?
+        .into_client()?;
 
         *self.rank0_client.lock().await = Some(client);
         Ok(())

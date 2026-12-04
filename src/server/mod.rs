@@ -31,6 +31,9 @@ pub mod batch;
 #[cfg(feature = "council")]
 pub mod council_handlers;
 mod handlers;
+#[allow(unused_imports)]
+pub(crate) use handlers::{EMPTY_PROMPT, PROMPT_NOT_TOKENIZABLE};
+pub mod jev;
 mod types;
 
 pub use api::{DistributedServing, ServerConfig, build_app_state, build_router, run_server};
@@ -39,7 +42,21 @@ pub use batch::{
     SharedBatchScheduler, new_batch_scheduler,
 };
 pub use handlers::{AppState, QueueFull, RequestQueue};
+pub use jev::{JevState, build_jev_router};
 pub use types::*;
+
+// Shared with `crate::cluster`'s gateway: the gateway calls the real OpenAI
+// handler in its parity test and reuses the chat-template, stop helpers and the
+// chunk framer, so its SSE output cannot drift from the server's. `cfg(test)`
+// keeps the aliased handler out of the library itself (it is only ever called
+// from the gateway's tests).
+#[cfg(all(feature = "cluster", test))]
+pub(crate) use handlers::chat_completions as handlers_chat_completions;
+#[cfg(feature = "cluster")]
+pub(crate) use handlers::{
+    chunk_event, forced_function, parse_tool_calls, render_chat_prompt, send_bounded,
+    send_with_stall_timeout,
+};
 
 #[cfg(feature = "rag")]
 pub use handlers::RagState;

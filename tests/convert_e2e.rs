@@ -111,6 +111,41 @@ fn converted_weights_match_the_source_values() {
     );
 }
 
+/// A bf16 export is a matching-precision file: the 3-D routed-expert
+/// tensors (the bulk of a MoE checkpoint) must be written BF16 rather than
+/// falling back to F32, while 1-D norms stay F32.
+#[test]
+fn a_bf16_export_keeps_3d_experts_bf16() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/qwen4exp/hf_reference");
+    let out_dir = tempfile::TempDir::new().unwrap();
+    let out = out_dir.path().join("bf16.gguf");
+    convert_directory(
+        &src,
+        &out,
+        &ConvertOptions {
+            target: llama_rs::gguf::GgmlType::BF16,
+            max_shard_bytes: None,
+            resume: false,
+            threads: None,
+        },
+    )
+    .unwrap();
+
+    let gguf = GgufFile::open(&out).unwrap();
+    let dtype = |n: &str| gguf.data.get_tensor(n).unwrap().dtype;
+    assert_eq!(
+        dtype("blk.2.ffn_down_exps.weight"),
+        llama_rs::gguf::GgmlType::BF16,
+        "3-D routed experts must carry bf16, not fall back to F32"
+    );
+    assert_eq!(
+        dtype("blk.2.hc_attn_norm.weight"),
+        llama_rs::gguf::GgmlType::F32,
+        "1-D norms stay F32"
+    );
+}
+
 /// Re-running over a finished output must skip the work, not redo it or
 /// corrupt it.
 #[test]

@@ -1,4 +1,4 @@
-//! llama-rs: A Rust implementation of llama.cpp
+//! llama-rs: A Rust implementation of the llama model family and GGUF format
 //!
 //! High-performance LLM inference engine with support for GGUF and ONNX models.
 //!
@@ -78,6 +78,9 @@ pub mod chat;
 pub mod cli_args;
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "cluster")]
+pub mod cluster;
+pub(crate) mod cluster_spec;
 pub mod config;
 pub mod convert;
 #[cfg(feature = "council")]
@@ -92,7 +95,7 @@ pub mod gguf;
 #[cfg(feature = "huggingface")]
 pub mod huggingface;
 pub mod io;
-#[cfg(feature = "cli")]
+pub mod jev;
 pub mod logging;
 pub mod model;
 #[cfg(feature = "onnx")]
@@ -102,6 +105,7 @@ pub mod safetensors;
 pub mod sampling;
 #[cfg(feature = "server")]
 pub mod server;
+pub(crate) mod sys_mem;
 pub mod tensor;
 pub mod tokenizer;
 
@@ -111,7 +115,7 @@ pub use backend::tensor_parallel::{
 };
 pub use backend::{Backend, BackendError, default_backend};
 pub use config::{Config, ConfigError};
-pub use engine::{ChatEngine, ChatTemplate, Engine, EngineConfig, EngineError};
+pub use engine::{ChatEngine, ChatTemplate, Engine, EngineConfig, EngineError, GrammarError};
 pub use gguf::{
     GgufBuilder, GgufData, GgufFile, GgufReader, GgufWriter, QuantizeOptions, QuantizeStats,
     TensorToWrite, quantize_model,

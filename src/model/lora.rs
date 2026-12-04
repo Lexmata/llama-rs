@@ -7,7 +7,7 @@
 //! where A ∈ R^(d×r), B ∈ R^(r×k), r << min(d,k), and α is a scaling factor.
 //!
 //! Reference: "LoRA: Low-Rank Adaptation of Large Language Models"
-//! https://arxiv.org/abs/2106.09685
+//! <https://arxiv.org/abs/2106.09685>
 
 use std::collections::HashMap;
 use std::path::Path;

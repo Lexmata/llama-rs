@@ -35,7 +35,7 @@ struct QuantEntry {
     shape: Vec<usize>,
 }
 
-struct Dx12WeightStore {
+pub(crate) struct Dx12WeightStore {
     f32_weights: HashMap<String, WeightEntry>,
     quant_weights: HashMap<String, QuantEntry>,
     total_bytes: usize,
@@ -44,7 +44,7 @@ struct Dx12WeightStore {
 }
 
 impl Dx12WeightStore {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             f32_weights: HashMap::new(),
             quant_weights: HashMap::new(),
@@ -101,10 +101,15 @@ impl Dx12WeightStore {
         Ok(())
     }
 
-    fn upload_auto(&mut self, ctx: &Dx12Context, name: &str, tensor: &Tensor) -> BackendResult<()> {
+    pub(crate) fn upload_auto(
+        &mut self,
+        ctx: &Dx12Context,
+        name: &str,
+        tensor: &Tensor,
+    ) -> BackendResult<()> {
         let dt = tensor.dtype();
         let is_2d = tensor.shape().len() >= 2;
-        if is_2d && dt.is_quantized() && matches!(dt, DType::Q8_0 | DType::Q4K | DType::Q6K) {
+        if is_2d && super::ops::dequant_shader(dt).is_some() {
             self.upload_quantized(ctx, name, tensor)
         } else {
             self.upload_f32(ctx, name, tensor)
@@ -121,6 +126,25 @@ impl Dx12WeightStore {
 
     fn contains(&self, name: &str) -> bool {
         self.f32_weights.contains_key(name) || self.quant_weights.contains_key(name)
+    }
+
+    /// Test accessor: whether `name` was stored in the quantized (GPU-dequant)
+    /// store.
+    #[cfg(test)]
+    pub(crate) fn has_quant(&self, name: &str) -> bool {
+        self.quant_weights.contains_key(name)
+    }
+
+    /// Test accessor: whether `name` was stored as F32.
+    #[cfg(test)]
+    pub(crate) fn has_f32(&self, name: &str) -> bool {
+        self.f32_weights.contains_key(name)
+    }
+
+    /// Test accessor: total bytes uploaded.
+    #[cfg(test)]
+    pub(crate) fn total_bytes(&self) -> usize {
+        self.total_bytes
     }
 }
 
@@ -195,8 +219,68 @@ fn bytes_of_f32(n: usize) -> u64 {
     (n * std::mem::size_of::<f32>()) as u64
 }
 
+/// Size of the shared dequant scratch: the largest quantized weight or
+/// resident MoE expert projection, at least 1.
+pub(crate) fn scratch_floats(numels: impl Iterator<Item = usize>) -> usize {
+    numels.max().unwrap_or(1).max(1)
+}
+
+/// Element counts of a MoE layer's resident expert projections (gate/up/down
+/// per expert); empty for dense layers or a streamed expert bank. Expert
+/// weights are uploaded lazily during forward, after the shared dequant
+/// scratch is sized.
+pub(crate) fn expert_projection_numels(ffn: &FfnLayer) -> Vec<usize> {
+    let FfnLayer::Moe(moe) = ffn else {
+        return Vec::new();
+    };
+    let Some(experts) = moe.experts.as_resident() else {
+        return Vec::new();
+    };
+    experts
+        .iter()
+        .flat_map(|e| [&e.gate_proj, &e.up_proj, &e.down_proj].map(|p| p.shape().iter().product()))
+        .collect()
+}
+
+/// Resolve the `(rotated_dims, freq_denominator, rope_offset)` triple for one
+/// head, mirroring `Attention::forward`'s partial-RoPE layout rules:
+/// `[nope|rope]` (rotate the last `rope_dims`) when `rope_partial_at_end`,
+/// otherwise `[rope|nope]`; `rope_freq_dim` is the frequency denominator when
+/// set (Gemma 4 global layers), else `rope_dims`. Full RoPE when `rope_dims`
+/// is zero or spans the whole head.
+pub(crate) fn partial_rope_geometry(
+    rope_dims: usize,
+    rope_freq_dim: usize,
+    rope_partial_at_end: bool,
+    head_dim: usize,
+) -> (usize, usize, usize) {
+    if rope_dims > 0 && rope_dims < head_dim {
+        let freq_dim = if rope_freq_dim > 0 {
+            rope_freq_dim
+        } else {
+            rope_dims
+        };
+        let offset = if rope_partial_at_end {
+            head_dim - rope_dims
+        } else {
+            0
+        };
+        (rope_dims, freq_dim, offset)
+    } else {
+        (head_dim, head_dim, 0)
+    }
+}
+
 impl Dx12GpuInference {
     pub fn from_model(model: LlamaModel, max_seq_len: usize) -> BackendResult<Self> {
+        if let Some(reason) = crate::backend::generic_gpu_unsupported(
+            &model,
+            "DX12",
+            crate::backend::GenericGpuCaps::DX12,
+            max_seq_len,
+        ) {
+            return Err(BackendError::InitializationFailed(reason));
+        }
         let (
             model_config,
             token_embedding,
@@ -278,12 +362,18 @@ impl Dx12GpuInference {
             dequant.as_f32()?.to_vec()
         };
 
-        let mut max_quant_elements = 0usize;
-        for w in weights.quant_weights.values() {
-            let numel: usize = w.shape.iter().product();
-            max_quant_elements = max_quant_elements.max(numel);
+        let mut scratch_numels: Vec<usize> = weights
+            .quant_weights
+            .values()
+            .map(|w| w.shape.iter().product())
+            .collect();
+        // Resident MoE experts are uploaded lazily during forward, after this
+        // scratch is sized, so account for them here or a large expert
+        // projection would overrun the shared dequant scratch.
+        for layer in &layers {
+            scratch_numels.extend(expert_projection_numels(&layer.ffn_layer));
         }
-        let dequant_scratch_floats = max_quant_elements.max(1);
+        let dequant_scratch_floats = scratch_floats(scratch_numels.into_iter());
 
         // Allocate persistent buffers (upload + default + readback)
         let hidden = ctx.create_persistent_buffer(config.hidden_size)?;
@@ -291,7 +381,10 @@ impl Dx12GpuInference {
         let residual = ctx.create_persistent_buffer(config.hidden_size)?;
         let ffn_gate = ctx.create_persistent_buffer(config.intermediate_size)?;
         let ffn_up = ctx.create_persistent_buffer(config.intermediate_size)?;
-        let ffn_down = ctx.create_persistent_buffer(config.intermediate_size)?;
+        // Used both as the gate*up product (intermediate wide) and as
+        // hidden-size scratch.
+        let ffn_down =
+            ctx.create_persistent_buffer(config.intermediate_size.max(config.hidden_size))?;
         let logits = ctx.create_persistent_buffer(config.vocab_size)?;
         let dequant_scratch = ctx.create_persistent_buffer(dequant_scratch_floats)?;
 
@@ -343,14 +436,32 @@ impl Dx12GpuInference {
         }
 
         let moe_hidden = ctx.create_persistent_buffer(config.hidden_size)?;
-        let moe_expert_gate = ctx.create_persistent_buffer(expert_intermediate)?;
-        let moe_expert_up = ctx.create_persistent_buffer(expert_intermediate)?;
-        let moe_expert_down = ctx.create_persistent_buffer(config.hidden_size)?;
+        // One expert's gate / up / gate*up activations: sized for the widest
+        // routed or shared expert in any layer, not the first routed one.
+        let widest_expert = layers
+            .iter()
+            .filter_map(|l| l.moe())
+            .flat_map(|m| {
+                m.experts
+                    .as_resident()
+                    .into_iter()
+                    .flatten()
+                    .chain(m.shared_experts.iter())
+                    .map(|e| e.gate_proj.shape()[1])
+            })
+            .max()
+            .unwrap_or(0)
+            .max(expert_intermediate);
+        let moe_expert_gate = ctx.create_persistent_buffer(widest_expert)?;
+        let moe_expert_up = ctx.create_persistent_buffer(widest_expert)?;
+        let moe_expert_down =
+            ctx.create_persistent_buffer(widest_expert.max(config.hidden_size))?;
         let moe_expert_out = ctx.create_persistent_buffer(config.hidden_size)?;
         let scratch_size = config
             .hidden_size
             .max(config.intermediate_size)
-            .max(expert_intermediate);
+            .max(expert_intermediate)
+            .max(widest_expert);
         let moe_temp = ctx.create_persistent_buffer(scratch_size)?;
 
         let rms_max_workgroups = ((config.hidden_size + 255) / 256).max(1);
@@ -702,8 +813,22 @@ impl Dx12GpuInference {
             BufRef::AttnV,
         )?;
 
+        // MRoPE sections are inert for text positions (they only choose the
+        // position axis per pair), so a Qwen 3.5 / 3.6 layer rotates like any
+        // other partial-RoPE layer here, as it does on the host.
         let rope_dims = attn.rope_dims;
-        self.dispatch_rope(num_heads, num_kv_heads, kl, self.pos, use_neox, rope_dims)?;
+        let (rot, freq_dim, rope_offset) =
+            partial_rope_geometry(rope_dims, attn.rope_freq_dim, attn.rope_partial_at_end, kl);
+        self.dispatch_rope(
+            num_heads,
+            num_kv_heads,
+            kl,
+            self.pos,
+            use_neox,
+            rot,
+            freq_dim,
+            rope_offset,
+        )?;
 
         // Read K/V from GPU, update KV caches
         let k_new = self
@@ -745,6 +870,7 @@ impl Dx12GpuInference {
             kv_len,
             scale,
             softcap,
+            attn.sliding_window,
         )?;
 
         let wo_bias_name = format!("blk.{}.attn_output.bias", layer_idx);
@@ -838,7 +964,6 @@ impl Dx12GpuInference {
     fn moe_forward(&mut self, layer_idx: usize) -> BackendResult<()> {
         let prefix = format!("blk.{}", layer_idx);
         let hs = self.config.hidden_size;
-        let expert_inter = self.config.expert_intermediate;
 
         let moe = self.layers[layer_idx]
             .moe()
@@ -894,7 +1019,7 @@ impl Dx12GpuInference {
                 .upload_auto(&self.ctx, &down_name, &expert.down_proj)?;
 
             self.linear_gpu(&gate_name, None, BufRef::HiddenNorm, BufRef::MoeGate)?;
-            self.dispatch_silu(&self.moe_expert_gate, expert_inter)?;
+            self.dispatch_silu(&self.moe_expert_gate, expert.gate_proj.shape()[1])?;
 
             self.linear_gpu(&up_name, None, BufRef::HiddenNorm, BufRef::MoeUp)?;
 
@@ -902,7 +1027,7 @@ impl Dx12GpuInference {
                 &self.moe_expert_gate,
                 &self.moe_expert_up,
                 &self.moe_expert_down,
-                expert_inter,
+                expert.gate_proj.shape()[1],
             )?;
 
             self.linear_gpu(&down_name, None, BufRef::MoeDown, BufRef::MoeOut)?;
@@ -938,13 +1063,16 @@ impl Dx12GpuInference {
                 let dn = format!("{}.ffn_down_shexp.{}.weight", prefix, se_idx);
 
                 self.linear_gpu(&gn, None, BufRef::HiddenNorm, BufRef::MoeGate)?;
-                self.dispatch_silu(&self.moe_expert_gate, expert_inter)?;
+                self.dispatch_silu(
+                    &self.moe_expert_gate,
+                    moe.shared_experts[se_idx].gate_proj.shape()[1],
+                )?;
                 self.linear_gpu(&un, None, BufRef::HiddenNorm, BufRef::MoeUp)?;
                 self.dispatch_mul(
                     &self.moe_expert_gate,
                     &self.moe_expert_up,
                     &self.moe_expert_down,
-                    expert_inter,
+                    moe.shared_experts[se_idx].gate_proj.shape()[1],
                 )?;
                 self.linear_gpu(&dn, None, BufRef::MoeDown, BufRef::MoeOut)?;
 
@@ -1077,21 +1205,25 @@ impl Dx12GpuInference {
             let n = if qw.shape.len() >= 2 { qw.shape[1] } else { 1 };
             let num_elements = k * n;
 
-            let (shader, block_size) = match qw.dtype {
-                DType::Q8_0 => ("dequant_q8_0", 32usize),
-                DType::Q4K => ("dequant_q4_k", 256usize),
-                DType::Q6K => ("dequant_q6_k", 256usize),
-                _ => {
-                    return Err(BackendError::OperationFailed(format!(
+            let (shader, block_size, _) =
+                super::ops::dequant_shader(qw.dtype).ok_or_else(|| {
+                    BackendError::OperationFailed(format!(
                         "Unsupported quant type {:?} for {}",
                         qw.dtype, weight_name
-                    )));
-                }
-            };
+                    ))
+                })?;
+
+            if num_elements > self.dequant_scratch_floats {
+                return Err(BackendError::OperationFailed(format!(
+                    "{}: {} quantized elements exceed the {}-element dequant scratch",
+                    weight_name, num_elements, self.dequant_scratch_floats
+                )));
+            }
 
             let num_blocks = num_elements / block_size;
-            let root_constants = [num_blocks as u32];
-            let wg = (num_blocks as u32, 1, 1);
+            let num_blocks = super::ops::checked_block_count(num_blocks)?;
+            let root_constants = [num_blocks];
+            let wg = Dx12Context::dequant_grid(num_blocks);
             self.ctx.dispatch_persistent(
                 shader,
                 &[&qw.buffer, &self.dequant_scratch],
@@ -1217,6 +1349,8 @@ impl Dx12GpuInference {
         pos: usize,
         use_neox: bool,
         rope_dims: usize,
+        rope_freq_dim: usize,
+        rope_offset: usize,
     ) -> BackendResult<()> {
         let root_constants = [
             num_q_heads as u32,
@@ -1227,6 +1361,8 @@ impl Dx12GpuInference {
             self.config.freq_scale.to_bits(),
             if use_neox { 1u32 } else { 0u32 },
             rope_dims as u32,
+            rope_freq_dim as u32,
+            rope_offset as u32,
         ];
 
         let max_heads = num_q_heads.max(num_k_heads);
@@ -1245,6 +1381,7 @@ impl Dx12GpuInference {
         kv_len: usize,
         scale: f32,
         softcap: f32,
+        sliding_window: usize,
     ) -> BackendResult<()> {
         let k_cache = self.k_caches[layer_idx]
             .as_ref()
@@ -1261,6 +1398,7 @@ impl Dx12GpuInference {
             kl as u32,
             scale.to_bits(),
             softcap.to_bits(),
+            sliding_window as u32,
         ];
 
         let wg = (num_heads as u32, 1, 1);
@@ -1494,6 +1632,10 @@ fn upload_layer_weights(
 // ---------------------------------------------------------------------------
 
 impl crate::backend::GpuInference for Dx12GpuInference {
+    fn backend_name(&self) -> &'static str {
+        "dx12"
+    }
+
     fn forward(&mut self, token_id: u32) -> crate::backend::BackendResult<Vec<f32>> {
         Dx12GpuInference::forward(self, token_id)
     }

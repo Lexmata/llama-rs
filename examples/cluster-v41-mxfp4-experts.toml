@@ -1,0 +1,37 @@
+# Expert-parallel cluster for the 4-bit MXFP4 V4.1-Flash GGUF.
+#
+# Same star shape and ranges as `cluster-v41-experts.toml`, but pointed at
+# the higher-precision MXFP4 checkpoint (the mixed-Q2 pack's 2-bit experts
+# degraded factual completions into CJK-flavoured tokens).
+#
+# Transport: expert workers speak plaintext, unauthenticated gRPC, so expose
+# their ports only on a trusted link.
+#
+# Workers (run one per remote host BEFORE the coordinator):
+#   llama-rs expert-shard \
+#     --model ~/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf \
+#     --experts 128-255 --port 50052 --name spark2
+#   llama-rs expert-shard \
+#     --model ~/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf \
+#     --experts 256-383 --port 50053 --name spark3
+#
+# Coordinator (no --streaming: expert-parallel owns the local range):
+#   LLAMA_RS_ENGRAM_DIR=~/models/DeepSeek-V4.1-Flash \
+#   llama-rs run <MXFP4-00001.gguf> --tokenizer <tokenizer.json> \
+#     --distributed examples/cluster-v41-mxfp4-experts.toml \
+#     -p "The capital of France is" -n 8 -t 0.0
+
+model_path = "~/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf"
+local_experts = [0, 128]
+
+[[expert_workers]]
+name = "spark2"
+address = "<worker2-host>:50052"
+expert_start = 128
+expert_end = 256
+
+[[expert_workers]]
+name = "spark3"
+address = "<worker3-host>:50053"
+expert_start = 256
+expert_end = 384

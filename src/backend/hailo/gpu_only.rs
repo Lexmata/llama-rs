@@ -62,6 +62,14 @@ impl HailoGpuInference {
         max_seq_len: usize,
         hailo_config: HailoConfig,
     ) -> BackendResult<Self> {
+        if let Some(reason) = crate::backend::generic_gpu_unsupported(
+            &model,
+            "Hailo",
+            crate::backend::GenericGpuCaps::HAILO,
+            max_seq_len,
+        ) {
+            return Err(BackendError::InitializationFailed(reason));
+        }
         let (
             config,
             token_embedding,
@@ -384,6 +392,10 @@ impl HailoGpuInference {
 }
 
 impl GpuInference for HailoGpuInference {
+    fn backend_name(&self) -> &'static str {
+        "hailo"
+    }
+
     fn forward(&mut self, token_id: u32) -> BackendResult<Vec<f32>> {
         self.embed_token(token_id)?;
         self.run_layers()?;

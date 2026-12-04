@@ -20,6 +20,39 @@ pub struct BertModel {
     embed_norm: Option<NormLayer>,
     layers: Vec<BertLayer>,
     architecture: Architecture,
+    /// The embedding tables as f32, for those stored quantized (F16, Q8_0,
+    /// ...): dequantized once, on the first encode, and kept -- never per
+    /// call. An f32 table is read in place and leaves its cell empty.
+    token_f32: std::sync::OnceLock<Result<Vec<f32>, String>>,
+    position_f32: std::sync::OnceLock<Result<Vec<f32>, String>>,
+    token_type_f32: std::sync::OnceLock<Result<Vec<f32>, String>>,
+}
+
+/// `table` as f32 values: in place when it is f32, else dequantized into
+/// `cell` exactly once -- concurrent first callers wait for that one
+/// dequantization (`OnceLock::get_or_init`) instead of each building its
+/// own full-size copy. A failure is kept too, and reported to every caller.
+fn f32_table<'a>(
+    table: &'a Tensor,
+    cell: &'a std::sync::OnceLock<Result<Vec<f32>, String>>,
+    backend: &dyn Backend,
+) -> ModelResult<&'a [f32]> {
+    if table.dtype() == DType::F32 {
+        return Ok(table.as_f32()?);
+    }
+    let values = cell.get_or_init(|| {
+        let mut dequant = Tensor::zeros(vec![table.numel()], DType::F32);
+        backend
+            .dequantize(table, &mut dequant)
+            .map_err(|e| e.to_string())?;
+        dequant
+            .as_f32()
+            .map(<[f32]>::to_vec)
+            .map_err(|e| e.to_string())
+    });
+    values
+        .as_deref()
+        .map_err(|e| ModelError::ConfigError(format!("dequantizing an embedding table: {e}")))
 }
 
 /// A single BERT encoder layer
@@ -179,34 +212,29 @@ impl BertModel {
             embed_norm,
             layers,
             architecture,
+            token_f32: std::sync::OnceLock::new(),
+            position_f32: std::sync::OnceLock::new(),
+            token_type_f32: std::sync::OnceLock::new(),
         })
     }
 
     /// Encode tokens and return hidden states for all positions.
-    /// Returns the hidden state of the [CLS] token (first position) by default.
+    /// Returns the hidden state of the `[CLS]` token (first position) by default.
     pub fn encode(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Vec<Tensor>> {
         let hidden_size = self.config.hidden_size;
         let vocab_size = self.config.vocab_size;
 
-        // Build embeddings
-        let emb_data = if self.token_embedding.dtype() == DType::F32 {
-            std::borrow::Cow::Borrowed(self.token_embedding.as_f32()?)
-        } else {
-            let numel = self.token_embedding.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            backend.dequantize(&self.token_embedding, &mut dequant)?;
-            std::borrow::Cow::Owned(dequant.as_f32()?.to_vec())
-        };
-
+        // The embedding tables as f32 (a quantized one dequantized once).
+        let emb_data = f32_table(&self.token_embedding, &self.token_f32, backend)?;
         let pos_data = self
             .position_embedding
             .as_ref()
-            .map(|p| p.as_f32())
+            .map(|p| f32_table(p, &self.position_f32, backend))
             .transpose()?;
         let type_data = self
             .token_type_embedding
             .as_ref()
-            .map(|t| t.as_f32())
+            .map(|t| f32_table(t, &self.token_type_f32, backend))
             .transpose()?;
 
         let mut hiddens: Vec<Tensor> = Vec::with_capacity(tokens.len());
@@ -273,6 +301,19 @@ impl Model for BertModel {
             return Err(ModelError::ConfigError("Empty input".into()));
         }
         Ok(hiddens[0].clone())
+    }
+
+    /// The encoder's states for every position (see [`Self::encode`]):
+    /// what embedding extraction pools.
+    fn encode_sequence(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+    ) -> ModelResult<Vec<Tensor>> {
+        if tokens.is_empty() {
+            return Err(ModelError::ConfigError("Empty input".into()));
+        }
+        self.encode(tokens, ctx.backend.as_ref())
     }
 
     fn config(&self) -> &ModelConfig {

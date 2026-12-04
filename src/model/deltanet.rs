@@ -1,7 +1,7 @@
 //! Gated DeltaNet (linear attention with delta rule) for Qwen3Next recurrent layers.
 //!
-//! Implements the autoregressive path of the delta rule following llama.cpp's
-//! `build_delta_net_autoregressive` and `build_qwen3next_linear_attn`.
+//! Implements the autoregressive path of the delta rule used by the
+//! Qwen3Next/Qwen3.8 Gated DeltaNet layers.
 //!
 //! The state update per value head:
 //!   S_t = S_{t-1} * exp(gate) + beta * (v - S_{t-1}^T @ k) ⊗ k^T
@@ -27,6 +27,35 @@ pub struct DeltaNetConfig {
     pub head_k_dim: usize,
     pub conv_kernel: usize,
     pub qkv_dim: usize,
+    /// Output-gate activation. Qwen3Next/Qwen3.5 use silu; Qwen3.8
+    /// (qwen4exp) uses sigmoid.
+    pub gate_activation: DeltaNetGateActivation,
+    /// Epsilon for the per-head L2 normalization of Q and K inside the GDN
+    /// layer. Every architecture uses [`DEFAULT_NORM_EPS`]: the reference's
+    /// delta-rule kernels L2-normalize with a hard-coded `eps=1e-6`, not the
+    /// model's `layer_norm_rms_epsilon` (that epsilon only scales the
+    /// post-recurrence gated output norm, `ssm_norm`).
+    ///
+    /// [`DEFAULT_NORM_EPS`]: DeltaNetConfig::DEFAULT_NORM_EPS
+    pub norm_eps: f32,
+}
+
+impl DeltaNetConfig {
+    /// The GDN Q/K L2 epsilon, matching the reference delta-rule kernels'
+    /// hard-coded `1e-6`.
+    pub const DEFAULT_NORM_EPS: f32 = 1e-6;
+}
+
+/// Output-gate activation for the gated DeltaNet.
+///
+/// [`Silu`](DeltaNetGateActivation::Silu) preserves the Qwen3Next/Qwen3.5
+/// behaviour and is the [`Default`]; [`Sigmoid`](DeltaNetGateActivation::Sigmoid)
+/// is qwen4exp-specific.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DeltaNetGateActivation {
+    #[default]
+    Silu,
+    Sigmoid,
 }
 
 /// Beta/alpha projection: combined or separate (Qwen3.5 uses separate tensors).
@@ -51,11 +80,11 @@ pub struct DeltaNetLayer {
     pub ssm_ba: BetaAlphaProjection,
     /// 1D convolution kernel [conv_kernel, qkv_dim]
     pub ssm_conv1d_weight: Tensor,
-    /// Decay multiplier per value head [num_v_heads] (negative values → state decays)
+    /// Decay multiplier per value head `[num_v_heads]` (negative values → state decays)
     pub ssm_a: Tensor,
-    /// Decay bias per value head [num_v_heads]
+    /// Decay bias per value head `[num_v_heads]`
     pub ssm_dt_bias: Tensor,
-    /// Per-head output RMS normalization [head_v_dim]
+    /// Per-head output RMS normalization `[head_v_dim]`
     pub ssm_norm: RMSNorm,
     /// Output projection [d_inner, hidden_size]
     pub ssm_out: Linear,
@@ -109,6 +138,32 @@ pub enum RecurrentConfig {
     Mamba2(super::mamba2::Mamba2Config),
 }
 
+impl RecurrentConfig {
+    /// `(conv_state, ssm_state)` f32 lengths of one recurrent layer's state.
+    pub fn layer_state_lens(&self) -> (usize, usize) {
+        match self {
+            Self::DeltaNet(c) => (
+                c.conv_kernel.saturating_sub(1) * c.qkv_dim,
+                c.num_v_heads * c.head_v_dim * c.head_k_dim,
+            ),
+            Self::Mamba(c) => (
+                c.conv_kernel.saturating_sub(1) * c.d_inner,
+                c.d_inner * c.d_state,
+            ),
+            Self::Mamba2(c) => (
+                c.conv_kernel.saturating_sub(1) * c.conv_channels(),
+                c.n_heads * c.head_dim * c.d_state,
+            ),
+        }
+    }
+
+    /// Bytes of one recurrent layer's state (both buffers, f32).
+    pub fn layer_state_bytes(&self) -> u64 {
+        let (conv, ssm) = self.layer_state_lens();
+        (conv + ssm) as u64 * 4
+    }
+}
+
 /// Recurrent state for all layers (Qwen3Next DeltaNet or Mamba).
 #[derive(Debug, Clone)]
 pub struct RecurrentState {
@@ -121,9 +176,8 @@ impl RecurrentState {
             .map(|i| {
                 if i < is_recurrent.len() && is_recurrent[i] {
                     Some(match config {
-                        RecurrentConfig::DeltaNet(c) => {
-                            let conv_len = (c.conv_kernel - 1) * c.qkv_dim;
-                            let ssm_len = c.num_v_heads * c.head_v_dim * c.head_k_dim;
+                        RecurrentConfig::DeltaNet(_) => {
+                            let (conv_len, ssm_len) = config.layer_state_lens();
                             RecurrentLayerState::DeltaNet(DeltaNetState {
                                 conv_state: vec![0.0; conv_len],
                                 ssm_state: vec![0.0; ssm_len],
@@ -152,9 +206,9 @@ impl RecurrentState {
 impl DeltaNetLayer {
     /// Forward pass for a single token (autoregressive decode).
     ///
-    /// x: [hidden_size]
+    /// x: `[hidden_size]`
     /// state: mutable DeltaNetState for this layer
-    /// Returns: [hidden_size]
+    /// Returns: `[hidden_size]`
     pub fn forward(
         &self,
         x: &Tensor,
@@ -181,8 +235,9 @@ impl DeltaNetLayer {
             BetaAlphaProjection::Combined(ba_proj) => {
                 // Combined ssm_ba projection (Qwen3Next): output is
                 // [beta_0..beta_{V-1}, alpha_0..alpha_{V-1}] in flat v-head
-                // order — matching the tiled Q/K expansion where v-head v
-                // pairs with k-head (v % num_k_heads).
+                // order, consumed per value head below. It is unrelated to the
+                // Q/K head expansion (HF repeats K heads per value head with
+                // `v / kv_ratio`).
                 let mut ba_raw = Tensor::zeros(vec![cfg.num_v_heads * 2], DType::F32);
                 ba_proj.forward(x, &mut ba_raw, backend)?;
                 let ba_data = ba_raw.as_f32()?;
@@ -230,7 +285,7 @@ impl DeltaNetLayer {
         let (q_raw, rest) = conv_silu.split_at_mut(q_dim);
         let (k_raw, v_raw) = rest.split_at_mut(k_dim);
 
-        let l2_eps = 1e-6_f32;
+        let l2_eps = cfg.norm_eps;
 
         // L2-normalize Q and K per head
         for h in 0..cfg.num_k_heads {
@@ -245,16 +300,19 @@ impl DeltaNetLayer {
             *q *= q_scale;
         }
 
-        // 7. Repeat Q and K if num_k_heads != num_v_heads. The v-head index is
-        // the OUTER dimension: v_head v maps to (k_head = v % num_k_heads, replica =
-        // v / num_k_heads). That matches a tiled layout [h0..h15, h0..h15, ...]
-        // rather than an interleaved [h0,h0,h1,h1,...] layout.
+        // 7. Repeat Q and K if num_k_heads != num_v_heads. The reference
+        // repeats each key head `kv_ratio` times in place:
+        // `query.repeat_interleave(num_v_heads // num_k_heads, dim=2)`
+        // (HF `Qwen4ExpTextGatedDeltaNet.forward`; the identical line is in
+        // `Qwen3NextGatedDeltaNet`). Expanded v-head `v` therefore maps to
+        // k-head `v / kv_ratio`, giving the interleaved layout
+        // [h0,h0,h0,h1,h1,h1,...], not a tiled [h0..hN,h0..hN,...].
         let q_expanded: Vec<f32>;
         let k_expanded: Vec<f32>;
         let kv_ratio = cfg.num_v_heads / cfg.num_k_heads.max(1);
         if cfg.num_k_heads != cfg.num_v_heads {
-            q_expanded = repeat_tile(q_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
-            k_expanded = repeat_tile(k_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
+            q_expanded = repeat_interleave(q_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
+            k_expanded = repeat_interleave(k_raw, cfg.num_k_heads, cfg.head_k_dim, kv_ratio);
         } else {
             q_expanded = q_raw.to_vec();
             k_expanded = k_raw.to_vec();
@@ -318,7 +376,7 @@ impl DeltaNetLayer {
             }
         }
 
-        // 9. Gated normalization: per-head rms_norm(output) * silu(z)
+        // 9. Gated normalization: per-head rms_norm(output) * gate(z)
         //
         // The norm weight has shape [head_v_dim] and is applied identically
         // within each value head. The z gate (from attn_gate projection) has
@@ -337,7 +395,8 @@ impl DeltaNetLayer {
             let rms_inv = 1.0 / (ss + norm_eps).sqrt();
             for d in 0..cfg.head_v_dim {
                 let normed = output[offset + d] * rms_inv * norm_w[d];
-                output[offset + d] = normed * silu(z_data[offset + d]);
+                output[offset + d] =
+                    normed * gate_activation(cfg.gate_activation, z_data[offset + d]);
             }
         }
 
@@ -355,7 +414,7 @@ impl DeltaNetLayer {
     /// the state positions for kernel taps 0..ks-2, and the current input qkv
     /// for the final tap (ks-1). The state is updated AFTER the convolution.
     ///
-    /// Conv weight layout (GGML): [kernel_size, channels] → data[ch * kernel_size + ki]
+    /// Conv weight layout: [kernel_size, channels] → data[ch * kernel_size + ki]
     fn apply_conv1d(&self, qkv: &[f32], state: &mut DeltaNetState) -> ModelResult<Vec<f32>> {
         let cfg = &self.config;
         let channels = cfg.qkv_dim;
@@ -390,14 +449,21 @@ impl DeltaNetLayer {
     }
 }
 
-/// Tile Q/K heads for GQA: [num_k_heads, head_dim] → [num_v_heads, head_dim]
-/// by repeating the entire tensor `repeat` times: [h0..h15, h0..h15, ...].
-/// v-head v maps to k-head (v % num_k_heads).
-fn repeat_tile(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
+/// Expand Q/K heads for GQA as `torch.repeat_interleave(repeat, dim=head)`:
+/// each of `num_heads` rows is repeated `repeat` times consecutively, so
+/// `[h0, h1]` with `repeat = 3` flattens to `[h0,h0,h0,h1,h1,h1]`.
+///
+/// The reference applies `repeat_interleave` to the `[.., num_k_heads,
+/// head_dim]` query/key in `Qwen4ExpTextGatedDeltaNet.forward` (and in
+/// `Qwen3NextGatedDeltaNet`), so expanded v-head `v` reads k-head
+/// `v / repeat`.
+fn repeat_interleave(data: &[f32], num_heads: usize, head_dim: usize, repeat: usize) -> Vec<f32> {
     let mut out = vec![0.0f32; num_heads * repeat * head_dim];
-    let block = num_heads * head_dim;
-    for r in 0..repeat {
-        out[r * block..(r + 1) * block].copy_from_slice(data);
+    for h in 0..num_heads {
+        for r in 0..repeat {
+            let dst = (h * repeat + r) * head_dim;
+            out[dst..dst + head_dim].copy_from_slice(&data[h * head_dim..(h + 1) * head_dim]);
+        }
     }
     out
 }
@@ -410,6 +476,14 @@ fn silu(x: f32) -> f32 {
 #[inline]
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn gate_activation(kind: DeltaNetGateActivation, x: f32) -> f32 {
+    match kind {
+        DeltaNetGateActivation::Silu => silu(x),
+        DeltaNetGateActivation::Sigmoid => sigmoid(x),
+    }
 }
 
 #[inline]
@@ -426,9 +500,92 @@ fn l2_normalize_inplace(v: &mut [f32], eps: f32) {
     }
 }
 
+/// Test-only constructor: a [`DeltaNetConfig`] whose gate activation is the
+/// enum default, so the default-behaviour test does not hard-code the variant.
+#[cfg(test)]
+impl DeltaNetConfig {
+    fn default_for_test() -> Self {
+        Self {
+            d_inner: 0,
+            d_state: 0,
+            num_v_heads: 0,
+            num_k_heads: 0,
+            head_v_dim: 0,
+            head_k_dim: 0,
+            conv_kernel: 0,
+            qkv_dim: 0,
+            gate_activation: DeltaNetGateActivation::default(),
+            norm_eps: Self::DEFAULT_NORM_EPS,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layer_state_lens_match_mamba_allocations() {
+        let mamba = MambaConfig {
+            d_inner: 12,
+            d_state: 5,
+            dt_rank: 3,
+            conv_kernel: 4,
+        };
+        let state = MambaState::new(&mamba);
+        let rc = RecurrentConfig::Mamba(mamba);
+        assert_eq!(
+            rc.layer_state_lens(),
+            (state.conv_state.len(), state.ssm_state.len())
+        );
+        let mamba2 = super::super::mamba2::Mamba2Config {
+            d_inner: 16,
+            d_state: 4,
+            n_heads: 4,
+            head_dim: 4,
+            n_groups: 2,
+            conv_kernel: 4,
+        };
+        let state = super::super::mamba2::Mamba2State::new(&mamba2);
+        let rc = RecurrentConfig::Mamba2(mamba2);
+        assert_eq!(
+            rc.layer_state_lens(),
+            (state.conv_state.len(), state.ssm_state.len())
+        );
+        assert_eq!(
+            rc.layer_state_bytes(),
+            4 * (state.conv_state.len() + state.ssm_state.len()) as u64
+        );
+    }
+
+    #[test]
+    fn delta_net_gate_activation_silu_is_the_default() {
+        assert_eq!(
+            DeltaNetConfig::default_for_test().gate_activation,
+            DeltaNetGateActivation::Silu
+        );
+    }
+
+    /// Qwen3Next/Qwen3.5 keep the pre-existing hardcoded GDN L2 epsilon
+    /// (`1e-6`); only Qwen4Exp swaps in the model's `layer_norm_rms_epsilon`.
+    #[test]
+    fn delta_net_norm_epsilon_defaults_to_1e_6() {
+        assert_eq!(DeltaNetConfig::DEFAULT_NORM_EPS, 1e-6);
+        assert_eq!(
+            DeltaNetConfig::default_for_test().norm_eps,
+            DeltaNetConfig::DEFAULT_NORM_EPS
+        );
+    }
+
+    #[test]
+    fn sigmoid_gate_differs_from_silu() {
+        // silu(2) = 2/(1+e^-2) ≈ 1.7616; sigmoid(2) ≈ 0.8808
+        let s = gate_activation(DeltaNetGateActivation::Silu, 2.0);
+        let g = gate_activation(DeltaNetGateActivation::Sigmoid, 2.0);
+        assert!((s - 1.7616).abs() < 1e-3, "silu got {s}");
+        assert!((g - 0.8808).abs() < 1e-3, "sigmoid got {g}");
+        assert!((s - g).abs() > 0.5, "the two gates must not coincide");
+    }
 
     #[test]
     fn test_silu() {
@@ -455,14 +612,18 @@ mod tests {
         assert!((v[1] - 0.8).abs() < 1e-4);
     }
 
+    /// The expansion must match the reference's `repeat_interleave`, not a
+    /// tiled repeat: for `[h0, h1]` (2 k-heads) and `kv_ratio = 3` the
+    /// expected flat stream is HF
+    /// `torch.tensor([[[[1,2],[3,4]]]]).repeat_interleave(3, dim=2)`
+    /// = `[1,2, 1,2, 1,2, 3,4, 3,4, 3,4]` (v-head `v` reads k-head `v / 3`).
     #[test]
-    fn test_repeat_tile() {
+    fn test_repeat_interleave_matches_hf() {
         let data = vec![1.0, 2.0, 3.0, 4.0]; // 2 heads, dim=2
-        let out = repeat_tile(&data, 2, 2, 3); // tile 3x → 6 heads
-        // Tiled: [h0, h1, h0, h1, h0, h1]
+        let out = repeat_interleave(&data, 2, 2, 3); // 3x → 6 heads
         assert_eq!(
             out,
-            vec![1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0]
+            vec![1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 3.0, 4.0, 3.0, 4.0, 3.0, 4.0]
         );
     }
 }

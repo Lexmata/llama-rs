@@ -18,6 +18,11 @@ fn main() {
         compile_council_proto();
     }
 
+    // Compile peer gRPC proto when the cluster feature is enabled
+    if env::var("CARGO_FEATURE_CLUSTER").is_ok() {
+        compile_peer_proto();
+    }
+
     // Compile Metal shaders when the metal feature is enabled (macOS only)
     #[cfg(target_os = "macos")]
     if env::var("CARGO_FEATURE_METAL").is_ok() {
@@ -307,11 +312,18 @@ fn compile_dx12_shaders() {
         "dequant_q8_0",
         "dequant_q4_k",
         "dequant_q6_k",
+        "dequant_q5_0",
         "attention",
         "attention_cached",
     ];
 
     let compiler = find_dxc_compiler();
+
+    // Shared helpers included by every dequant shader.
+    println!(
+        "cargo:rerun-if-changed={}",
+        shader_dir.join("dequant_common.hlsli").display()
+    );
 
     for shader_name in &shaders {
         let input = shader_dir.join(format!("{}.hlsl", shader_name));
@@ -427,6 +439,17 @@ fn compile_onnx_proto() {
 // Distributed gRPC protobuf compilation
 // =============================================================================
 
+/// The builder shared by every generated gRPC module: both server and client
+/// code, output under `OUT_DIR`. One place, so an option added for one proto
+/// cannot be silently missing from another (the generated `distributed.rs` is
+/// written by more than one `compile_*_proto`).
+fn tonic_configure() -> tonic_prost_build::Builder {
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
+}
+
 fn compile_distributed_proto() {
     let proto_path = Path::new("proto/distributed.proto");
     if !proto_path.exists() {
@@ -435,12 +458,28 @@ fn compile_distributed_proto() {
 
     println!("cargo:rerun-if-changed=proto/distributed.proto");
 
-    tonic_prost_build::configure()
-        .build_server(true)
-        .build_client(true)
-        .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
+    tonic_configure()
         .compile_protos(&[proto_path], &[Path::new("proto")])
         .expect("Failed to compile distributed protobuf");
+}
+
+// =============================================================================
+// Peer gRPC protobuf compilation
+// =============================================================================
+
+fn compile_peer_proto() {
+    let proto_path = Path::new("proto/peer.proto");
+    if !proto_path.exists() {
+        panic!("Peer proto file not found at proto/peer.proto");
+    }
+
+    println!("cargo:rerun-if-changed=proto/peer.proto");
+    // peer.proto imports distributed.proto, so its changes must retrigger too.
+    println!("cargo:rerun-if-changed=proto/distributed.proto");
+
+    tonic_configure()
+        .compile_protos(&[proto_path], &[Path::new("proto")])
+        .expect("Failed to compile peer protobuf");
 }
 
 // =============================================================================
@@ -455,10 +494,7 @@ fn compile_council_proto() {
 
     println!("cargo:rerun-if-changed=proto/council.proto");
 
-    tonic_prost_build::configure()
-        .build_server(true)
-        .build_client(true)
-        .out_dir(PathBuf::from(env::var("OUT_DIR").unwrap()))
+    tonic_configure()
         .compile_protos(&[proto_path], &[Path::new("proto")])
         .expect("Failed to compile council protobuf");
 }

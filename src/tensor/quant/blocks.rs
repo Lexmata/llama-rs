@@ -1,4 +1,4 @@
-//! Quantization block structures matching llama.cpp exactly
+//! Quantization block structures matching the GGUF layout exactly
 
 use bytemuck::{Pod, Zeroable};
 use half::f16;
@@ -296,8 +296,8 @@ impl BlockIQ4NL {
 /// One shared E8M0 scale byte (`e`, biased exponent, value 2^(e-127))
 /// followed by 16 bytes of packed E2M1 nibbles: byte `j` holds element
 /// `j` in its low nibble and element `j + 16` in its high nibble.
-/// Matches `block_mxfp4` in llama.cpp's ggml-common.h exactly (GGML type
-/// 39). Shipped by DeepSeek-V4 checkpoints for routed-expert weights
+/// Matches the GGUF `block_mxfp4` layout exactly (GGUF type 39). Shipped by
+/// DeepSeek-V4 checkpoints for routed-expert weights
 /// (`expert_dtype: fp4`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -308,6 +308,22 @@ pub struct BlockMxfp4 {
 impl BlockMxfp4 {
     pub const BLOCK_SIZE: usize = 32;
     pub const TYPE_SIZE: usize = 17; // 1 + 16 = 17
+}
+
+/// MXFP8: OCP microscaling FP8, 32 elements, 33 bytes.
+///
+/// One shared UE8M0 scale byte (`e`, biased exponent, value 2^(e-127);
+/// `0xFF` is NaN) followed by 32 E4M3 value bytes, one per element.
+/// Shipped by DeepSeek-V4.1 checkpoints for engram memory tables.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct BlockMxfp8 {
+    pub e: u8,        // UE8M0 shared scale
+    pub qs: [u8; 32], // 32 x E4M3 values, one byte each
+}
+impl BlockMxfp8 {
+    pub const BLOCK_SIZE: usize = 32;
+    pub const TYPE_SIZE: usize = 33; // 1 + 32 = 33
 }
 
 // Compile-time size assertions
@@ -334,4 +350,5 @@ const _: () = {
     assert!(std::mem::size_of::<BlockIQ4XS>() == BlockIQ4XS::TYPE_SIZE);
     assert!(std::mem::size_of::<BlockIQ4NL>() == BlockIQ4NL::TYPE_SIZE);
     assert!(std::mem::size_of::<BlockMxfp4>() == BlockMxfp4::TYPE_SIZE);
+    assert!(std::mem::size_of::<BlockMxfp8>() == BlockMxfp8::TYPE_SIZE);
 };

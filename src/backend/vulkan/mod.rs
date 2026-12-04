@@ -315,6 +315,13 @@ impl Backend for VulkanBackend {
         scale: f32,
         kv_len: usize,
     ) -> BackendResult<()> {
+        // The device kernel assumes value heads as wide as key heads; a model
+        // with `value_length != key_length` takes the CPU path instead.
+        if v_cache.shape().get(2) != q.shape().get(2) {
+            return crate::backend::cpu::ops::attention_cached(
+                q, k_cache, v_cache, out, scale, kv_len,
+            );
+        }
         ops::attention_cached(&self.ctx, q, k_cache, v_cache, out, scale, kv_len)
     }
 }

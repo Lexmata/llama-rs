@@ -6,7 +6,7 @@
 //! Key differences from GGUF loading:
 //!
 //! - **Shape transposition**: SafeTensors stores 2D weight matrices as
-//!   `[out_features, in_features]` (PyTorch convention). The internal GGML
+//!   `[out_features, in_features]` (PyTorch convention). The internal
 //!   convention is `[in_features, out_features]`. The raw bytes are identical;
 //!   only the shape metadata is swapped.
 //!
@@ -74,6 +74,14 @@ pub struct SafeTensorsLoader {
     /// first, so a `U8` tensor in an unrelated checkpoint is never
     /// reinterpreted as packed FP4.
     nvfp4_group_size: Option<usize>,
+    /// The parsed `config.json`, retained for the qwen4exp converter path:
+    /// its geometry is not fully represented in `ModelConfig` (indexer
+    /// split rows, PLE hash constants), so the converter reads it directly.
+    hf_config: HfConfig,
+    /// Qwen4Exp converter geometry; `None` for every other architecture.
+    qwen4exp: Option<super::qwen4exp::Qwen4ExpGeometry>,
+    /// Qwen3Next DeltaNet grouping; `None` for every other architecture.
+    qwen3next: Option<super::qwen3next::Qwen3NextGeometry>,
 }
 
 impl SafeTensorsLoader {
@@ -281,11 +289,26 @@ impl SafeTensorsLoader {
             architecture,
         );
 
+        let qwen4exp = if architecture == Architecture::Qwen4Exp {
+            Some(super::qwen4exp::Qwen4ExpGeometry::from_hf(&hf_config)?)
+        } else {
+            None
+        };
+
+        let qwen3next = if architecture == Architecture::Qwen3Next {
+            Some(super::qwen3next::Qwen3NextGeometry::from_hf(&hf_config)?)
+        } else {
+            None
+        };
+
         Ok(Self {
             files: Arc::new(files),
             name_mapper,
             config,
             architecture,
+            hf_config,
+            qwen4exp,
+            qwen3next,
             streaming: StreamingConfig::default(),
             expert_store: None,
             fp8_block,
@@ -309,9 +332,37 @@ impl SafeTensorsLoader {
             .filter_map(|hf| self.name_mapper.to_internal(hf))
             .map(|s| s.to_string())
             .collect();
+        if self.architecture == Architecture::Qwen4Exp {
+            // The two fused HF sources split into a primary plus a
+            // companion; the mapper holds the primary, so add the
+            // companions here (the converter plans from this list).
+            let extras: Vec<String> = names
+                .iter()
+                .filter_map(|n| super::qwen4exp::companion(n))
+                .collect();
+            names.extend(extras);
+        }
+        if self.architecture == Architecture::Qwen3Next {
+            let extras: Vec<String> = names
+                .iter()
+                .filter_map(|n| super::qwen3next::companion(n))
+                .collect();
+            names.extend(extras);
+        }
         names.sort();
         names.dedup();
         names
+    }
+
+    /// The parsed `config.json` (qwen4exp converter path).
+    pub(crate) fn hf_config(&self) -> &HfConfig {
+        &self.hf_config
+    }
+
+    /// Raw access to the sharded SafeTensors, for the qwen4exp converter's
+    /// int64 PLE hash buffers.
+    pub(crate) fn files(&self) -> &ShardedSafeTensors {
+        &self.files
     }
 
     /// HuggingFace names with no internal mapping, so the caller can report
@@ -509,14 +560,23 @@ impl SafeTensorsLoader {
 
     /// Whether this architecture requires Gemma-style norm weight offset (+1).
     ///
-    /// HuggingFace Gemma models store raw norm weights and apply `(1 + w)` in
-    /// the forward pass. GGUF bakes the +1 into the stored weights, so GGUF
-    /// loading is a no-op. For SafeTensors we must add +1 ourselves.
+    /// HF Gemma 1 / 2 / 3 store zero-centred norm gammas and compute
+    /// `x_hat * (1 + w)`; the shared `RMSNorm` computes `x_hat * w`, so those
+    /// load as `1 + w` (GGUF bakes the +1 in at conversion). Gemma 3n and
+    /// Gemma 4 compute `x_hat * w` with the stored gamma and load unchanged.
+    /// Established by running each transformers `*RMSNorm` with a zero
+    /// weight, and pinned by the `gemma` HF-parity fixture. A multimodal
+    /// `gemma3` config resolves to `Gemma3` through the GGUF-name fallback;
+    /// a text-only `gemma3_text` config does not (it loads as `Unknown`, an
+    /// unsupported family), and `GemmaEmbedding` is only reached from GGUF.
     fn needs_gemma_norm_offset(&self) -> bool {
-        // Disabled: empirically, both GGUF (unsloth) and SafeTensors (Google)
-        // store identical raw norm weights. The GGUF converter does NOT add +1
-        // for Gemma 4, and the downstream RMSNorm uses w * rms_norm(x) directly.
-        false
+        matches!(
+            self.architecture,
+            Architecture::Gemma
+                | Architecture::Gemma2
+                | Architecture::Gemma3
+                | Architecture::GemmaEmbedding
+        )
     }
 
     /// Check whether an internal tensor name refers to a norm weight that
@@ -546,6 +606,99 @@ fn expert_proj_hf_suffix(proj: ExpertProj) -> &'static str {
     }
 }
 
+/// GGUF dims for a qwen4exp `Copy` tensor: reverse a row-major HF shape,
+/// dropping the depthwise-conv singleton and squeezing a `[1, H]` gate.
+fn qwen4exp_gguf_dims(name: &str, shape: &[usize]) -> ModelResult<Vec<usize>> {
+    if name.ends_with(".ssm_conv1d.weight") || name.ends_with(".ple_conv1d.weight") {
+        // HF `(C, 1, K)` -> GGUF `[K, C]`.
+        if shape.len() != 3 || shape[1] != 1 {
+            return Err(ModelError::TensorShapeMismatch {
+                name: name.to_string(),
+                expected: vec![shape.first().copied().unwrap_or(0), 1, 0],
+                got: shape.to_vec(),
+            });
+        }
+        return Ok(vec![shape[2], shape[0]]);
+    }
+    if name.ends_with(".ffn_gate_inp_shexp.weight") {
+        // HF `[1, H]` -> GGUF `[H]`.
+        if shape.len() != 2 || shape[0] != 1 {
+            return Err(ModelError::TensorShapeMismatch {
+                name: name.to_string(),
+                expected: vec![1, shape.last().copied().unwrap_or(0)],
+                got: shape.to_vec(),
+            });
+        }
+        return Ok(vec![shape[1]]);
+    }
+    if shape.len() >= 2 {
+        return Ok(shape.iter().rev().copied().collect());
+    }
+    Ok(shape.to_vec())
+}
+
+/// SafeTensors dtype -> tensor dtype for the copy paths that keep the
+/// source bytes (qwen4exp, qwen3next).
+fn float_dtype(dtype: SafeTensorsDtype) -> ModelResult<crate::tensor::DType> {
+    match dtype {
+        SafeTensorsDtype::F32 => Ok(crate::tensor::DType::F32),
+        SafeTensorsDtype::BF16 => Ok(crate::tensor::DType::BF16),
+        SafeTensorsDtype::F16 => Ok(crate::tensor::DType::F16),
+        other => Err(ModelError::ConfigError(format!(
+            "source dtype {other:?} is not a float weight"
+        ))),
+    }
+}
+
+/// Whether `load_qwen3next_tensor` returns `name` as its HF bytes, unchanged
+/// (only then may a byte-range spec stand in for it).
+fn qwen3next_loads_raw(name: &str) -> bool {
+    use super::qwen3next::{Transform, transform_for};
+    let reshaped = [
+        ".attn_qkv.weight",
+        ".attn_gate.weight",
+        ".ssm_beta.weight",
+        ".ssm_alpha.weight",
+        ".ssm_conv1d.weight",
+        ".ffn_gate_inp_shexp.weight",
+    ];
+    !reshaped.iter().any(|s| name.ends_with(s)) && transform_for(name) == Transform::Copy
+}
+
+/// Dtype of a fused Qwen3Next DeltaNet projection, which the loader row-
+/// gathers byte for byte. Quantized sources (the FP8 Qwen3-Coder-Next
+/// release) would need their block scales gathered alongside, which this
+/// path does not do, so they are refused by name instead of as a generic
+/// "not a float weight".
+fn fused_deltanet_dtype(
+    hf_name: &str,
+    dtype: SafeTensorsDtype,
+) -> ModelResult<crate::tensor::DType> {
+    float_dtype(dtype).map_err(|_| {
+        ModelError::ConfigError(format!(
+            "qwen3_next: {hf_name} is {dtype:?}; quantized (e.g. FP8) fused DeltaNet \
+             projections are not supported, use the BF16 checkpoint"
+        ))
+    })
+}
+
+/// Read a SafeTensors payload as f32 for an element transform.
+fn float_to_f32(data: &[u8], dtype: SafeTensorsDtype) -> ModelResult<Vec<f32>> {
+    match dtype {
+        SafeTensorsDtype::F32 => Ok(data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()),
+        SafeTensorsDtype::BF16 => Ok(bf16_to_f32(data)),
+        SafeTensorsDtype::F16 => Ok(f16_to_f32(data)),
+        other => Err(ModelError::ConfigError(format!(
+            "cannot apply an element transform to dtype {other:?}"
+        ))),
+    }
+}
+
 /// Parse `blk.{L}.ffn_{gate|up|down}_exps.weight` into the layer number and
 /// the per-expert HF projection filename.
 fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str)> {
@@ -561,20 +714,33 @@ fn parse_batched_expert_name(internal_name: &str) -> Option<(usize, &'static str
     Some((layer_num, expert_proj_hf_suffix(proj)))
 }
 
-impl ModelSource for SafeTensorsLoader {
-    fn config(&self) -> &ModelConfig {
-        &self.config
+impl SafeTensorsLoader {
+    /// [`ModelSource::load_tensor`] without releasing the source pages.
+    fn load_tensor_mapped(&self, name: &str) -> ModelResult<Tensor> {
+        // Qwen4Exp has its own flat naming, two fused sources and three
+        // element transforms; it does not share the generic swap-only path.
+        if self.architecture == Architecture::Qwen4Exp {
+            return self.load_qwen4exp_tensor(name);
+        }
+        // Qwen3.5 shares the generic naming but needs element transforms
+        // (zero-centred norms, `A_log`) and the depthwise-conv reshape.
+        if self.architecture == Architecture::Qwen35
+            && let Some(t) = self.load_qwen35_special(name)?
+        {
+            return Ok(t);
+        }
+        // Qwen3Next de-groups its fused DeltaNet projections and applies
+        // the zero-centred-norm / A_log transforms on top of the generic path.
+        if self.architecture == Architecture::Qwen3Next {
+            return self.load_qwen3next_tensor(name);
+        }
+        self.load_tensor_generic(name)
     }
 
-    fn config_mut(&mut self) -> &mut ModelConfig {
-        &mut self.config
-    }
-
-    fn architecture(&self) -> Architecture {
-        self.architecture
-    }
-
-    fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+    /// The architecture-neutral load: name mapping, batched experts, FP8 /
+    /// MXFP8 / NVFP4 decoding, native half-precision 2-D weights and the
+    /// PyTorch `[out, in]` -> internal `[in, out]` shape swap.
+    fn load_tensor_generic(&self, name: &str) -> ModelResult<Tensor> {
         // Check if this is a batched MoE expert tensor (DeepSeek V2/V3)
         if self.is_batched_expert_tensor(name) {
             return self.load_batched_expert_tensor(name);
@@ -594,6 +760,64 @@ impl ModelSource for SafeTensorsLoader {
             .tensor_data(hf_name)
             .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
 
+        // DeepSeek-V4.1 MXFP8, before the V3 block-FP8 arm below. V4.1 does
+        // NOT use V3's block-FP8 convention: its companion is `<stem>.scale`
+        // (the `.weight` suffix replaced, not `_scale_inv` appended), the
+        // scales are UE8M0 rather than F32, and the tiling is 32x32 rather
+        // than the declared 128x128 block. Measured on the real release:
+        //
+        //   layers.0.attn.wq_a.weight  [1280, 5120] F8_E4M3
+        //   layers.0.attn.wq_a.scale   [40, 160]    F8_E8M0   (1280/40 = 32, 5120/160 = 32)
+        //
+        // Sent through the same `decode_mxfp8_2d` the engram tables and the
+        // DSpark sidecar already use, so there is one MXFP8 decoder in the
+        // crate rather than a second implementation to keep in step. Result is
+        // narrowed to BF16 for the same reason the V3 arm does it: keeping a
+        // 510 GB checkpoint's projections in F32 doubles resident memory.
+        if self.architecture == Architecture::DeepSeekV41 && info.dtype == SafeTensorsDtype::F8E4M3
+        {
+            let stem = hf_name.strip_suffix(".weight").unwrap_or(hf_name);
+            let scale_name = format!("{stem}.scale");
+            let scale_info = self.files.tensor_info(&scale_name).ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "{hf_name} is stored F8_E4M3 but its MXFP8 scale companion \
+                     {scale_name} is not present in this checkpoint"
+                ))
+            })?;
+            let scales = self
+                .files
+                .tensor_data(&scale_name)
+                .ok_or_else(|| ModelError::MissingTensor(scale_name.clone()))?;
+            if info.shape.len() != 2 || scale_info.shape.len() != 2 {
+                return Err(ModelError::ConfigError(format!(
+                    "{hf_name}: MXFP8 expects 2-D weight and scale, got {:?} and {:?}",
+                    info.shape, scale_info.shape
+                )));
+            }
+            // Grid built from the STORED [out, in] header shape, before the
+            // metadata swap below — applying the swap first would transpose
+            // the scale grid and silently corrupt every weight (the same trap
+            // the V3 arm documents).
+            let f32s = crate::model::engram::decode_mxfp8_2d(
+                hf_name,
+                data,
+                scales,
+                info.shape[0],
+                info.shape[1],
+                scale_info.shape[0],
+                scale_info.shape[1],
+            )
+            .map_err(|e| ModelError::ConfigError(e.to_string()))?;
+            let mut bytes = Vec::with_capacity(f32s.len() * 2);
+            for v in &f32s {
+                bytes.extend_from_slice(&half::bf16::from_f32(*v).to_bits().to_le_bytes());
+            }
+            let shape = vec![info.shape[1], info.shape[0]];
+            let mut tensor = Tensor::new(bytes, shape, crate::tensor::DType::BF16)?;
+            tensor.set_name(name);
+            return Ok(tensor);
+        }
+
         // Block-scaled FP8: dequantize to BF16 here, before anything
         // touches `info.shape`. The grid must be built from the STORED
         // PyTorch [out, in] header shape; the [in, out] swap below is
@@ -601,8 +825,8 @@ impl ModelSource for SafeTensorsLoader {
         // the grid and silently corrupt every weight. FP8 tensors are 2-D
         // projections in every checkpoint inspected (embeddings and all
         // layernorms stay BF16 even inside FP8 shards), so this
-        // deliberately bypasses the Gemma norm offset — which is a no-op
-        // anyway, see `needs_gemma_norm_offset`.
+        // deliberately bypasses the Gemma norm offset (`needs_gemma_norm_offset`),
+        // which only ever applies to 1-D norm gammas.
         if info.dtype == SafeTensorsDtype::F8E4M3 {
             let block = self.fp8_block_or_refuse(hf_name)?;
             let bf16 = fp8::load_fp8_tensor(&self.files, hf_name, info, data, block)
@@ -617,7 +841,7 @@ impl ModelSource for SafeTensorsLoader {
         // the same reason it sits here — the scale grid is indexed in
         // STORED `[out, in]` orientation, so it must be built before the
         // metadata swap. The stored header shape is `[out, in / 2]`, so
-        // the GGML shape comes from the grid's own logical column count
+        // the internal shape comes from the grid's own logical column count
         // rather than from `info.shape`, which would stamp a tensor half
         // as wide as the bytes it carries.
         if let Some(group_size) = self.nvfp4_group_size
@@ -683,8 +907,8 @@ impl ModelSource for SafeTensorsLoader {
             Self::apply_norm_offset(&mut f32_data);
         }
 
-        // Swap 2D shape from PyTorch [out, in] to GGML [in, out].
-        // GGML uses column-major storage: W[i,j] at index i + j*k.
+        // Swap 2D shape from PyTorch [out, in] to [in, out].
+        // Storage is column-major: W[i,j] at index i + j*k.
         // PyTorch uses row-major [out, in]: W[o,i] at index o*k + i.
         // These produce identical memory layouts, so only the shape metadata
         // needs to change — no data reordering required.
@@ -698,6 +922,33 @@ impl ModelSource for SafeTensorsLoader {
         tensor.set_name(name);
         Ok(tensor)
     }
+}
+
+impl ModelSource for SafeTensorsLoader {
+    fn config(&self) -> &ModelConfig {
+        &self.config
+    }
+
+    fn config_mut(&mut self) -> &mut ModelConfig {
+        &mut self.config
+    }
+
+    fn architecture(&self) -> Architecture {
+        self.architecture
+    }
+
+    fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+        let tensor = self.load_tensor_mapped(name)?;
+        // The returned tensor owns a copy of its bytes, so this process's
+        // mapping of the source range can go: without this, a streaming load
+        // keeps every tensor it has read resident as file-backed RSS until
+        // the loader is dropped (~3.8 GB of JEV-9B's 18 GB by the end of the
+        // load on a 15 GB host, more on a host with more free memory).
+        if let Some(hf_name) = self.name_mapper.to_hf(name) {
+            self.files.release_pages(hf_name);
+        }
+        Ok(tensor)
+    }
 
     fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
         match self.load_tensor(name) {
@@ -709,6 +960,26 @@ impl ModelSource for SafeTensorsLoader {
             // the caller build a different model in silence.
             Err(e) => Err(e),
         }
+    }
+
+    fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+        // Qwen4Exp splits fused sources and batched experts gather many HF
+        // tensors; neither is a plain header lookup, so ask the full path.
+        // Qwen3Next de-groups and transforms its DeltaNet tensors, so they
+        // are not a plain header lookup either.
+        if matches!(
+            self.architecture,
+            Architecture::Qwen4Exp | Architecture::Qwen3Next
+        ) || self.is_batched_expert_tensor(name)
+        {
+            return Ok(self.try_load_tensor(name)?.is_some());
+        }
+        // Every other tensor (the Qwen3.5 transformed ones included) is
+        // resolved exactly as `load_tensor` does: name map, then header.
+        Ok(self
+            .name_mapper
+            .to_hf(name)
+            .is_some_and(|hf| self.files.tensor_info(hf).is_some()))
     }
 
     fn streaming_config(&self) -> &StreamingConfig {
@@ -726,6 +997,11 @@ impl ModelSource for SafeTensorsLoader {
             // `try_per_expert_spec` instead.
             return None;
         }
+        if self.architecture == Architecture::Qwen3Next && !qwen3next_loads_raw(name) {
+            // The loader de-groups, reshapes or transforms these, so the raw
+            // HF bytes are not the tensor `load_tensor` returns.
+            return None;
+        }
         let hf_name = self.name_mapper.to_hf(name)?;
         self.streaming_spec(hf_name)
     }
@@ -737,12 +1013,438 @@ impl ModelSource for SafeTensorsLoader {
         proj: ExpertProj,
     ) -> Option<TensorSpec> {
         let proj_name = expert_proj_hf_suffix(proj);
-        let hf_name = self.expert_tensor_name(layer_idx, expert_idx, proj_name)?;
-        self.streaming_spec(&hf_name)
+        match self.expert_tensor_name(layer_idx, expert_idx, proj_name) {
+            Some(hf_name) => self.streaming_spec(&hf_name),
+            None => self.fused_expert_spec(layer_idx, expert_idx, proj),
+        }
     }
 }
 
 impl SafeTensorsLoader {
+    /// Streaming spec for one expert's projection inside the transformers-5
+    /// fused expert tensors (`mlp.experts.gate_up_proj` `[E, 2F, H]`, gate
+    /// rows first, and `mlp.experts.down_proj` `[E, H, F]`).
+    ///
+    /// Every per-expert slice of those tensors is one contiguous byte range
+    /// (gate = rows `[0, F)` of expert `e`, up = rows `[F, 2F)`, down = all
+    /// of expert `e`), so it streams exactly like a hub checkpoint's
+    /// separate `mlp.experts.{e}.*_proj.weight`: same dtype, same internal
+    /// `[in, out]` shape, and the per-expert HF name for errors and GPU
+    /// weight-store dispatch. `None` when the checkpoint has no fused
+    /// tensor for this layer, or the pair's headers do not describe dense
+    /// float `[E, 2F, H]` / `[E, H, F]` blocks with matching `E`, `F` and the
+    /// model's `H`.
+    ///
+    /// Only Qwen3Next is read this way: it is the one architecture whose
+    /// fused layout (gate rows before up rows, both `[out, in]`) is pinned
+    /// against its HF reference, so another architecture's fused tensors are
+    /// never sliced on an assumed layout.
+    fn fused_expert_spec(
+        &self,
+        layer_idx: usize,
+        expert_idx: usize,
+        proj: ExpertProj,
+    ) -> Option<TensorSpec> {
+        if self.architecture != Architecture::Qwen3Next {
+            return None;
+        }
+        // `tensor_spec` validates the header's byte span against its shape
+        // and dtype and refuses non-float payloads.
+        let layer = format!("model.layers.{layer_idx}.mlp.experts");
+        let gate_up = self.files.tensor_spec(&format!("{layer}.gate_up_proj"))?;
+        let down = self.files.tensor_spec(&format!("{layer}.down_proj"))?;
+        let [experts, two_f, hidden] = gate_up.shape[..] else {
+            return None;
+        };
+        let [down_experts, down_hidden, ff] = down.shape[..] else {
+            return None;
+        };
+        let consistent = ff.checked_mul(2) == Some(two_f)
+            && ff > 0
+            && ff == self.config.expert_intermediate_size
+            && experts == self.config.num_experts
+            && down_experts == experts
+            && hidden == self.config.hidden_size
+            && down_hidden == hidden
+            && gate_up.dtype == down.dtype;
+        if !consistent || expert_idx >= experts {
+            return None;
+        }
+        let whole = match proj {
+            ExpertProj::Gate | ExpertProj::Up => gate_up,
+            ExpertProj::Down => down,
+        };
+        let [_, rows, cols] = whole.shape[..] else {
+            return None;
+        };
+        if whole.dtype.block_size() != 1 {
+            return None;
+        }
+        let es = whole.dtype.size_for_elements(1);
+        let expert_bytes = rows.checked_mul(cols)?.checked_mul(es)?;
+        // The whole tensor must be exactly `E` experts of `expert_bytes`, so
+        // every per-expert slice below stays inside its checked span.
+        if experts.checked_mul(expert_bytes) != Some(whole.len) {
+            return None;
+        }
+        let (row_start, out_rows) = match proj {
+            ExpertProj::Down => (0, rows),
+            ExpertProj::Gate => (0, ff),
+            ExpertProj::Up => (ff, ff),
+        };
+        let offset = expert_idx
+            .checked_mul(expert_bytes)?
+            .checked_add(row_start.checked_mul(cols)?.checked_mul(es)?)?;
+        let len = out_rows.checked_mul(cols)?.checked_mul(es)?;
+        Some(TensorSpec {
+            shard: whole.shard,
+            offset: whole.offset.checked_add(u64::try_from(offset).ok()?)?,
+            len,
+            dtype: whole.dtype,
+            shape: vec![cols, out_rows],
+            name: format!(
+                "model.layers.{layer_idx}.mlp.experts.{expert_idx}.{}",
+                expert_proj_hf_suffix(proj)
+            ),
+            nvfp4: None,
+        })
+    }
+}
+
+impl SafeTensorsLoader {
+    /// Load one qwen4exp tensor in GGUF form: split the two fused sources,
+    /// apply the `1 + w` / `-exp` transforms, and declare the GGUF dims.
+    fn load_qwen4exp_tensor(&self, name: &str) -> ModelResult<Tensor> {
+        use super::qwen4exp::{Transform, transform_for};
+
+        if name.ends_with(".ffn_gate_exps.weight") || name.ends_with(".ffn_up_exps.weight") {
+            return self.load_fused_gate_up(name);
+        }
+
+        // Fused indexer q+k: HF `[Q + K, H]` -> q `[Q, H]`, k `[K, H]`,
+        // each declared GGUF `[H, rows]`. Axis 0 is contiguous.
+        if name.ends_with(".indexer.q_proj.weight") || name.ends_with(".indexer.k_proj.weight") {
+            let hf = self.mapped_hf_name(name)?;
+            let (dtype, shape, data) = self.checked_source(&hf)?;
+            if shape.len() != 2 {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: hf,
+                    expected: vec![0, 0],
+                    got: shape,
+                });
+            }
+            let geom = self
+                .qwen4exp
+                .as_ref()
+                .ok_or_else(|| ModelError::ConfigError("qwen4exp geometry missing".into()))?;
+            let q_rows = geom.index_q_rows;
+            if q_rows == 0 || q_rows >= shape[0] {
+                return Err(ModelError::ConfigError(format!(
+                    "qwen4exp: indexer q rows {q_rows} out of range for {shape:?}"
+                )));
+            }
+            let es = dtype.element_size();
+            let row = shape[1] * es;
+            let (start, end) = if name.ends_with(".indexer.q_proj.weight") {
+                (0, q_rows)
+            } else {
+                (q_rows, shape[0])
+            };
+            let mut t = Tensor::new(
+                data[start * row..end * row].to_vec(),
+                vec![shape[1], end - start],
+                float_dtype(dtype)?,
+            )?;
+            t.set_name(name);
+            return Ok(t);
+        }
+
+        let hf = self.mapped_hf_name(name)?;
+        let (dtype, shape, data) = self.checked_source(&hf)?;
+        match transform_for(name) {
+            Transform::Copy => {
+                let out_shape = qwen4exp_gguf_dims(name, &shape)?;
+                let mut t = Tensor::new(data.to_vec(), out_shape, float_dtype(dtype)?)?;
+                t.set_name(name);
+                Ok(t)
+            }
+            Transform::AddOne => {
+                let f32s = float_to_f32(data, dtype)?;
+                let out: Vec<f32> = f32s.iter().map(|v| v + 1.0).collect();
+                let mut t = Tensor::from_f32(&out, shape.clone())?;
+                t.set_name(name);
+                Ok(t)
+            }
+            Transform::NegExp => {
+                let f32s = float_to_f32(data, dtype)?;
+                let out: Vec<f32> = f32s.iter().map(|v| -v.exp()).collect();
+                let mut t = Tensor::from_f32(&out, shape.clone())?;
+                t.set_name(name);
+                Ok(t)
+            }
+        }
+    }
+
+    /// Load a Qwen3.5 tensor that needs more than the generic path: the
+    /// `1 + w` norms, `A_log -> -exp(A_log)`, and the depthwise conv
+    /// `(C, 1, K)` -> GGUF `[K, C]`. `None` for every other tensor, which
+    /// then takes the generic path unchanged.
+    fn load_qwen35_special(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        use super::qwen4exp::Transform;
+
+        let transform = super::names::qwen35_transform_for(name);
+        let is_conv = name.ends_with(".ssm_conv1d.weight");
+        if transform == Transform::Copy && !is_conv {
+            return Ok(None);
+        }
+        let hf = self.mapped_hf_name(name)?;
+        let (dtype, shape, data) = self.checked_source(&hf)?;
+        let f32s = float_to_f32(data, dtype)?;
+        let (out, out_shape): (Vec<f32>, Vec<usize>) = match transform {
+            Transform::AddOne => (f32s.iter().map(|v| v + 1.0).collect(), shape),
+            Transform::NegExp => (f32s.iter().map(|v| -v.exp()).collect(), shape),
+            Transform::Copy => (f32s, qwen4exp_gguf_dims(name, &shape)?),
+        };
+        let mut t = Tensor::from_f32(&out, out_shape)?;
+        t.set_name(name);
+        Ok(Some(t))
+    }
+
+    /// Load one Qwen3Next tensor in internal form.
+    ///
+    /// The DeltaNet's fused `in_proj_qkvz` / `in_proj_ba` are de-grouped
+    /// from per-key-head order into the flat `attn_qkv` / `attn_gate` /
+    /// `ssm_beta` / `ssm_alpha` the builder reads; the zero-centred norms and
+    /// `A_log` are transformed; everything else (attention, router, shared
+    /// and per-expert routed weights) goes through the generic path.
+    fn load_qwen3next_tensor(&self, name: &str) -> ModelResult<Tensor> {
+        use super::qwen3next::{Transform, ba_rows, qkvz_rows, transform_for};
+
+        let geom = self
+            .qwen3next
+            .ok_or_else(|| ModelError::ConfigError("qwen3next geometry missing".into()))?;
+
+        let fused = if name.ends_with(".attn_qkv.weight") || name.ends_with(".attn_gate.weight") {
+            let (qkv, z) = qkvz_rows(&geom);
+            let rows = if name.ends_with(".attn_qkv.weight") {
+                qkv
+            } else {
+                z
+            };
+            Some((rows, geom.qkvz_rows_total()))
+        } else if name.ends_with(".ssm_beta.weight") || name.ends_with(".ssm_alpha.weight") {
+            let (beta, alpha) = ba_rows(&geom);
+            let rows = if name.ends_with(".ssm_beta.weight") {
+                beta
+            } else {
+                alpha
+            };
+            Some((rows, geom.ba_rows_total()))
+        } else {
+            None
+        };
+        if let Some((ranges, total_rows)) = fused {
+            let hf = self.mapped_hf_name(name)?;
+            let (dtype, shape, data) = self.checked_source(&hf)?;
+            if shape.len() != 2 || shape[0] != total_rows || shape[1] != self.config.hidden_size {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: hf,
+                    expected: vec![total_rows, shape.last().copied().unwrap_or(0)],
+                    got: shape,
+                });
+            }
+            let out_dtype = fused_deltanet_dtype(&hf, dtype)?;
+            // `checked_source` reconciled `data` with `shape`, and every range
+            // lies inside `0..total_rows`, so the slices below are in bounds
+            // and the output is no larger than the source.
+            let row = shape[1] * dtype.element_size();
+            let out_rows: usize = ranges.iter().map(ExactSizeIterator::len).sum();
+            let mut out = Vec::with_capacity(out_rows * row);
+            for r in &ranges {
+                out.extend_from_slice(&data[r.start * row..r.end * row]);
+            }
+            let mut t = Tensor::new(out, vec![shape[1], out_rows], out_dtype)?;
+            t.set_name(name);
+            return Ok(t);
+        }
+
+        // transformers-5 fused experts. Hub checkpoints ship per-expert
+        // tensors instead, which the generic batched-expert path assembles.
+        let fused_experts = self.name_mapper.to_hf(name).is_some_and(|hf| {
+            hf.ends_with(".mlp.experts.gate_up_proj") || hf.ends_with(".mlp.experts.down_proj")
+        });
+        if fused_experts {
+            if name.ends_with(".ffn_down_exps.weight") {
+                // HF `[E, H, F]` -> internal `[F, H, E]`; bytes unchanged.
+                let hf = self.mapped_hf_name(name)?;
+                let (dtype, shape, data) = self.checked_source(&hf)?;
+                let expected = vec![
+                    self.config.num_experts,
+                    self.config.hidden_size,
+                    self.config.expert_intermediate_size,
+                ];
+                if shape != expected {
+                    return Err(ModelError::TensorShapeMismatch {
+                        name: hf,
+                        expected,
+                        got: shape,
+                    });
+                }
+                let dims: Vec<usize> = shape.iter().rev().copied().collect();
+                let mut t = Tensor::new(data.to_vec(), dims, float_dtype(dtype)?)?;
+                t.set_name(name);
+                return Ok(t);
+            }
+            return self.load_fused_gate_up(name);
+        }
+
+        if name.ends_with(".ssm_conv1d.weight") {
+            // HF depthwise conv `(C, 1, K)` -> internal `[K, C]`; the bytes
+            // are already channel-major with the K taps contiguous. The
+            // channels are `[q_all | k_all | v_all]`, the same order the
+            // de-grouped `attn_qkv` emits.
+            let hf = self.mapped_hf_name(name)?;
+            let (dtype, shape, data) = self.checked_source(&hf)?;
+            let channels =
+                geom.num_k_heads * (2 * geom.head_k_dim + geom.kv_ratio * geom.head_v_dim);
+            let expected = vec![channels, 1, self.config.ssm_conv_kernel];
+            if shape != expected {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: hf,
+                    expected,
+                    got: shape,
+                });
+            }
+            let mut t = Tensor::from_f32(&float_to_f32(data, dtype)?, vec![shape[2], shape[0]])?;
+            t.set_name(name);
+            return Ok(t);
+        }
+
+        if name.ends_with(".ffn_gate_inp_shexp.weight") {
+            // HF `[1, H]` -> internal `[H]`, f32 (the shared-expert gate is
+            // consumed as a raw f32 slice).
+            let hf = self.mapped_hf_name(name)?;
+            let (dtype, shape, data) = self.checked_source(&hf)?;
+            if shape != [1, self.config.hidden_size] {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: hf,
+                    expected: vec![1, self.config.hidden_size],
+                    got: shape,
+                });
+            }
+            let mut t = Tensor::from_f32(&float_to_f32(data, dtype)?, vec![shape[1]])?;
+            t.set_name(name);
+            return Ok(t);
+        }
+
+        let transform = transform_for(name);
+        if transform == Transform::Copy {
+            return self.load_tensor_generic(name);
+        }
+        let hf = self.mapped_hf_name(name)?;
+        let (dtype, shape, data) = self.checked_source(&hf)?;
+        if shape.len() != 1 {
+            return Err(ModelError::TensorShapeMismatch {
+                name: hf,
+                expected: vec![shape.iter().product()],
+                got: shape,
+            });
+        }
+        let f = float_to_f32(data, dtype)?;
+        let out: Vec<f32> = if transform == Transform::NegExp {
+            f.iter().map(|v| -v.exp()).collect()
+        } else {
+            f.iter().map(|v| v + 1.0).collect()
+        };
+        let mut t = Tensor::from_f32(&out, shape)?;
+        t.set_name(name);
+        Ok(t)
+    }
+
+    /// Fused routed-expert gate+up (transformers-5 layout, Qwen4Exp and
+    /// Qwen3Next): HF `[E, 2F, H]` with the gate rows first -> gate/up
+    /// `[E, F, H]`, each declared internal `[H, F, E]`. Axis 1 is strided,
+    /// so gather the two halves per expert.
+    fn load_fused_gate_up(&self, name: &str) -> ModelResult<Tensor> {
+        let hf = self.mapped_hf_name(name)?;
+        let (dtype, shape, data) = self.checked_source(&hf)?;
+        let two_f = self
+            .config
+            .expert_intermediate_size
+            .checked_mul(2)
+            .ok_or_else(|| {
+                ModelError::ConfigError(format!(
+                    "expert intermediate size {} overflows",
+                    self.config.expert_intermediate_size
+                ))
+            })?;
+        let expected = vec![self.config.num_experts, two_f, self.config.hidden_size];
+        if shape != expected || self.config.expert_intermediate_size == 0 {
+            return Err(ModelError::TensorShapeMismatch {
+                name: hf,
+                expected,
+                got: shape,
+            });
+        }
+        let half = shape[1] / 2;
+        let (start, end) = if name.ends_with(".ffn_gate_exps.weight") {
+            (0, half)
+        } else {
+            (half, 2 * half)
+        };
+        let es = dtype.element_size();
+        let (experts, mid, hidden) = (shape[0], shape[1], shape[2]);
+        let row = hidden * es;
+        let take = (end - start) * row;
+        let mut out = Vec::with_capacity(experts * take);
+        for e in 0..experts {
+            let base = e * mid * row + start * row;
+            out.extend_from_slice(&data[base..base + take]);
+        }
+        let mut t = Tensor::new(out, vec![hidden, end - start, experts], float_dtype(dtype)?)?;
+        t.set_name(name);
+        Ok(t)
+    }
+
+    fn mapped_hf_name(&self, internal: &str) -> ModelResult<String> {
+        self.name_mapper
+            .to_hf(internal)
+            .map(|s| s.to_string())
+            .ok_or_else(|| {
+                ModelError::MissingTensor(format!("{internal} (no HuggingFace mapping found)"))
+            })
+    }
+
+    fn checked_source(&self, hf_name: &str) -> ModelResult<(SafeTensorsDtype, Vec<usize>, &[u8])> {
+        let info = self
+            .files
+            .tensor_info(hf_name)
+            .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
+        let data = self
+            .files
+            .tensor_data(hf_name)
+            .ok_or_else(|| ModelError::MissingTensor(hf_name.to_string()))?;
+        // The header's shape is untrusted: the SafeTensors reader only checks
+        // that the data span lies inside the file, never that it matches the
+        // declared shape. Every caller below slices `data` with indices derived
+        // from `shape` (and one sizes a `Vec` from it), so reconcile the two
+        // here, once, before any index or capacity arithmetic.
+        let declared = info
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .and_then(|n| n.checked_mul(info.dtype.element_size()))
+            .ok_or_else(|| ModelError::ConfigError(format!("{hf_name}: shape overflows")))?;
+        if declared != data.len() {
+            return Err(ModelError::ConfigError(format!(
+                "{hf_name} declares {declared} bytes for shape {:?} but carries {}",
+                info.shape,
+                data.len()
+            )));
+        }
+        Ok((info.dtype, info.shape.clone(), data))
+    }
+
     /// Check if this internal tensor name represents a batched MoE expert tensor.
     ///
     /// DeepSeek V2/V3 HF models store 64 separate expert tensors:
@@ -962,11 +1664,11 @@ impl SafeTensorsLoader {
             }
         };
 
-        // GGML ne-order convention: [in_dim, out_dim, n_experts] — the
-        // expert axis is shape[2] (GGML's slowest-varying axis), matching
+        // The shape-vector convention is [in_dim, out_dim, n_experts] — the
+        // expert axis is shape[2] (the slowest-varying axis), matching
         // GGUF's own batched expert tensors so `extract_expert_tensor` (the
         // sole consumer) needs only one convention. Each PyTorch row-major
-        // [out, in] block is byte-identical to GGML [in, out]; bytes stay
+        // [out, in] block is byte-identical to [in, out]; bytes stay
         // expert-major (unchanged) — only the shape *metadata* changes here.
         let shape = vec![logical_in_dim, out_dim, n_experts];
         let mut tensor = Tensor::new(batched_data, shape, dtype)?;
@@ -1095,7 +1797,7 @@ pub(crate) mod tests {
 
         let embd = loader.load_tensor("token_embd.weight").unwrap();
         assert_eq!(embd.dtype(), crate::tensor::DType::BF16, "2D stays BF16");
-        // PyTorch [8, 64] -> GGML [64, 8]
+        // PyTorch [8, 64] -> [64, 8]
         assert_eq!(embd.shape(), &[64, 8]);
         assert_eq!(embd.data().len(), 512 * 2, "bf16 bytes, not f32");
 
@@ -1157,7 +1859,7 @@ pub(crate) mod tests {
 
         // Load the embedding tensor
         let embd = loader.load_tensor("token_embd.weight").unwrap();
-        // SafeTensors shape [8, 64] -> GGML shape [64, 8] (transposed)
+        // SafeTensors shape [8, 64] -> shape [64, 8] (transposed)
         assert_eq!(embd.shape(), &[64, 8]);
 
         // 1D norm tensor shape should not be transposed
@@ -1178,6 +1880,40 @@ pub(crate) mod tests {
 
         let loader = SafeTensorsLoader::load(dir_path).unwrap();
         assert!(loader.load_tensor("nonexistent.weight").is_err());
+    }
+
+    /// `has_tensor` answers from the header alone and agrees with
+    /// `try_load_tensor` on presence and absence.
+    #[test]
+    fn has_tensor_matches_try_load_without_reading() {
+        let dir = TempDir::new().unwrap();
+        write_config_json(dir.path(), "llama");
+        write_safetensors_file(
+            &dir.path().join("model.safetensors"),
+            &[
+                ("model.embed_tokens.weight", vec![8, 64], &vec![0.0; 512]),
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    vec![64, 64],
+                    &vec![0.0; 64 * 64],
+                ),
+            ],
+        );
+        let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+        for name in [
+            "token_embd.weight",
+            "blk.0.attn_q.weight",
+            "blk.0.attn_k.weight",
+            "nonexistent.weight",
+        ] {
+            assert_eq!(
+                loader.has_tensor(name).unwrap(),
+                loader.try_load_tensor(name).unwrap().is_some(),
+                "{name}"
+            );
+        }
+        assert!(loader.has_tensor("blk.0.attn_q.weight").unwrap());
+        assert!(!loader.has_tensor("blk.0.attn_k.weight").unwrap());
     }
 
     #[test]
@@ -1207,6 +1943,177 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    /// Write a SafeTensors file from raw `(name, dtype, shape, bytes)`.
+    fn write_raw_safetensors(
+        path: &std::path::Path,
+        tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
+    ) {
+        let mut data = Vec::new();
+        let mut header = serde_json::Map::new();
+        for (name, dtype, shape, bytes) in tensors {
+            let start = data.len();
+            data.extend_from_slice(bytes);
+            header.insert(
+                (*name).to_string(),
+                serde_json::json!({ "dtype": dtype, "shape": shape, "data_offsets": [start, data.len()] }),
+            );
+        }
+        let h = serde_json::to_string(&serde_json::Value::Object(header)).unwrap();
+        let mut f = std::fs::File::create(path).unwrap();
+        f.write_all(&(h.len() as u64).to_le_bytes()).unwrap();
+        f.write_all(h.as_bytes()).unwrap();
+        f.write_all(&data).unwrap();
+    }
+
+    fn f32_bytes(n: usize) -> Vec<u8> {
+        (0..n)
+            .flat_map(|i| (i as f32 * 0.01).to_le_bytes())
+            .collect()
+    }
+
+    /// Tiny Qwen3Next (hidden 16; DeltaNet 2 key heads x 4, 4 value heads x
+    /// 4, conv kernel 4 -> 32 conv channels, 48 qkvz rows; 4 experts, F 8)
+    /// with the given tensors.
+    fn qwen3next_loader(
+        arch: &str,
+        tensors: &[(&str, &str, Vec<usize>, Vec<u8>)],
+    ) -> (TempDir, SafeTensorsLoader) {
+        let dir = TempDir::new().unwrap();
+        let config = serde_json::json!({
+            "model_type": arch,
+            "hidden_size": 16, "intermediate_size": 24, "num_hidden_layers": 4,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
+            "partial_rotary_factor": 0.5, "rope_theta": 10000.0,
+            "max_position_embeddings": 64, "rms_norm_eps": 1e-6, "vocab_size": 32,
+            "full_attention_interval": 4, "linear_conv_kernel_dim": 4,
+            "linear_key_head_dim": 4, "linear_value_head_dim": 4,
+            "linear_num_key_heads": 2, "linear_num_value_heads": 4,
+            "num_experts": 4, "num_experts_per_tok": 2, "moe_intermediate_size": 8,
+            "shared_expert_intermediate_size": 8, "norm_topk_prob": true,
+        });
+        std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        write_raw_safetensors(&dir.path().join("model.safetensors"), tensors);
+        let loader = SafeTensorsLoader::load(dir.path()).unwrap();
+        (dir, loader)
+    }
+
+    /// The conv taps must match the config's kernel and the DeltaNet channel
+    /// count. Each bad case breaks exactly one of the two (with a matching
+    /// byte count), so dropping either check fails the test.
+    #[test]
+    fn qwen3next_conv1d_shape_is_checked_against_geometry() {
+        let name = "model.layers.0.linear_attn.conv1d.weight";
+        let (_d, ok) = qwen3next_loader(
+            "qwen3_next",
+            &[(name, "F32", vec![32, 1, 4], f32_bytes(128))],
+        );
+        let t = ok.load_tensor("blk.0.ssm_conv1d.weight").unwrap();
+        assert_eq!(t.shape(), &[4, 32]);
+        for bad_shape in [vec![32, 1, 2], vec![16, 1, 4]] {
+            let (_d, bad) = qwen3next_loader(
+                "qwen3_next",
+                &[(name, "F32", bad_shape.clone(), f32_bytes(64))],
+            );
+            assert!(
+                bad.load_tensor("blk.0.ssm_conv1d.weight").is_err(),
+                "{bad_shape:?} must be refused"
+            );
+        }
+    }
+
+    /// A fused DeltaNet projection whose rows disagree with the config is a
+    /// shape error, and a quantized one is refused by name.
+    #[test]
+    fn qwen3next_fused_deltanet_rejects_wrong_rows_and_quantized() {
+        let name = "model.layers.0.linear_attn.in_proj_qkvz.weight";
+        let (_d, ok) = qwen3next_loader(
+            "qwen3_next",
+            &[(name, "F32", vec![48, 16], f32_bytes(48 * 16))],
+        );
+        assert_eq!(
+            ok.load_tensor("blk.0.attn_qkv.weight").unwrap().shape(),
+            &[16, 32]
+        );
+        assert_eq!(
+            ok.load_tensor("blk.0.attn_gate.weight").unwrap().shape(),
+            &[16, 16]
+        );
+
+        let (_d, rows) = qwen3next_loader(
+            "qwen3_next",
+            &[(name, "F32", vec![44, 16], f32_bytes(44 * 16))],
+        );
+        assert!(matches!(
+            rows.load_tensor("blk.0.attn_qkv.weight"),
+            Err(ModelError::TensorShapeMismatch { .. })
+        ));
+
+        let (_d, fp8) = qwen3next_loader(
+            "qwen3_next",
+            &[(name, "F8_E4M3", vec![48, 16], vec![0u8; 48 * 16])],
+        );
+        let err = fp8
+            .load_tensor("blk.0.attn_qkv.weight")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not supported"), "{err}");
+    }
+
+    /// Fused-expert streaming specs: contiguous per-expert slices for a
+    /// consistent `[E, 2F, H]` / `[E, H, F]` pair, `None` when the pair
+    /// disagrees or the architecture's fused layout is not pinned.
+    #[test]
+    fn qwen3next_fused_expert_specs() {
+        let gu = "model.layers.0.mlp.experts.gate_up_proj";
+        let dn = "model.layers.0.mlp.experts.down_proj";
+        let good = [
+            (gu, "F32", vec![4, 16, 16], f32_bytes(4 * 16 * 16)),
+            (dn, "F32", vec![4, 16, 8], f32_bytes(4 * 16 * 8)),
+        ];
+        let (_d, ok) = qwen3next_loader("qwen3_next", &good);
+        let up = ok.try_per_expert_spec(0, 2, ExpertProj::Up).unwrap();
+        let gate = ok.try_per_expert_spec(0, 2, ExpertProj::Gate).unwrap();
+        let down = ok.try_per_expert_spec(0, 3, ExpertProj::Down).unwrap();
+        assert_eq!(up.shape, vec![16, 8]);
+        assert_eq!(up.len, 8 * 16 * 4);
+        // Expert 2 of `[4, 16, 16]` f32 starts 2 * 16 * 16 * 4 bytes in; its
+        // up half is F = 8 rows past its gate half. Expert 3 of `[4, 16, 8]`
+        // down starts 3 * 16 * 8 * 4 bytes in.
+        let gu_base = ok.files.tensor_spec(gu).unwrap().offset;
+        let dn_base = ok.files.tensor_spec(dn).unwrap().offset;
+        assert_eq!(gate.offset, gu_base + (2 * 16 * 16 * 4) as u64);
+        assert_eq!(up.offset, gate.offset + (8 * 16 * 4) as u64);
+        assert_eq!(down.offset, dn_base + (3 * 16 * 8 * 4) as u64);
+        assert_eq!(down.shape, vec![8, 16]);
+        assert!(ok.try_per_expert_spec(0, 4, ExpertProj::Gate).is_none());
+
+        // down's F (6) disagrees with gate_up's 2F (16).
+        let (_d, mismatch) = qwen3next_loader(
+            "qwen3_next",
+            &[
+                (gu, "F32", vec![4, 16, 16], f32_bytes(4 * 16 * 16)),
+                (dn, "F32", vec![4, 16, 6], f32_bytes(4 * 16 * 6)),
+            ],
+        );
+        assert!(mismatch.try_per_expert_spec(0, 0, ExpertProj::Up).is_none());
+
+        // The eager load cross-checks down's `[E, H, F]` against the config.
+        assert_eq!(
+            ok.load_tensor("blk.0.ffn_down_exps.weight")
+                .unwrap()
+                .shape(),
+            &[8, 16, 4]
+        );
+        assert!(matches!(
+            mismatch.load_tensor("blk.0.ffn_down_exps.weight"),
+            Err(ModelError::TensorShapeMismatch { .. })
+        ));
+
+        // Same tensors under another architecture: not sliced.
+        let (_d, other) = qwen3next_loader("qwen3_moe", &good);
+        assert!(other.try_per_expert_spec(0, 0, ExpertProj::Gate).is_none());
     }
 
     #[test]
@@ -1441,7 +2348,7 @@ pub(crate) mod tests {
 
         // The per-expert spec's transposed 2D shape must match what the
         // fused eager path (`load_batched_expert_tensor`) stamps per-expert:
-        // GGML ne-order [in_dim, out_dim, n_experts] sliced to [in_dim, out_dim].
+        // The shape-vector order [in_dim, out_dim, n_experts] sliced to [in_dim, out_dim].
         // gate/up: HF [out=8, in=4] -> transposed [in=4, out=8].
         let gate_spec = loader.try_per_expert_spec(0, 0, ExpertProj::Gate).unwrap();
         assert_eq!(gate_spec.shape, vec![4, 8]);

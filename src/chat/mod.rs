@@ -82,7 +82,9 @@ pub fn strip_trailing_end_of_turn(prompt: &str) -> &str {
 /// `eos`, `eot` and `eom` ids plus any vocabulary entry that spells one of the
 /// well-known end-of-turn markers.
 pub fn end_of_generation_ids(gguf: &GgufFile, tokenizer: &Tokenizer) -> Vec<u32> {
-    let mut ids = vec![tokenizer.special_tokens.eos_token_id];
+    // Only real ids: a model without an EOS contributes nothing (never the
+    // `NO_TOKEN` sentinel).
+    let mut ids = tokenizer.eos_ids();
     for key in ["tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"] {
         if let Some(id) = gguf.data.get_u32(key) {
             ids.push(id);
@@ -105,7 +107,7 @@ pub struct ChatSetup {
     pub tool_format: ToolFormat,
     pub eog_ids: Vec<u32>,
     /// `tokenizer.ggml.add_bos_token`: whether prompts get a BOS prepended.
-    /// Defaults to "yes" only when the GGUF names a BOS token at all.
+    /// [`Tokenizer::default_add_bos`], the policy `Engine` uses too.
     pub add_bos: bool,
 }
 
@@ -129,10 +131,8 @@ impl ChatSetup {
             (Some(_), Some(src)) => ToolFormat::detect(src),
             _ => ToolFormat::Generic,
         };
-        let add_bos = gguf
-            .data
-            .get_bool("tokenizer.ggml.add_bos_token")
-            .unwrap_or_else(|| gguf.data.get_u32("tokenizer.ggml.bos_token_id").is_some());
+        // The tokenizer's single BOS policy (it reads `add_bos_token` itself).
+        let add_bos = tokenizer.default_add_bos();
         Self {
             renderer,
             tool_format,

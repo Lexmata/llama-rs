@@ -33,6 +33,13 @@ pub enum SafeTensorsDtype {
     /// companion — see `safetensors::fp8`. Never enters the tensor
     /// system: the eager loader dequantizes it to BF16 at load time.
     F8E4M3,
+    /// OCP UE8M0 biased-exponent scale byte, wire tag `"F8_E8M0"`
+    /// (torch `float8_e8m0fnu`). Carried by the DeepSeek-V4.1 engram
+    /// tables (`*.engram.embed.scale`, `*.engram.wkv.scale`) as the
+    /// per-block scales for MXFP8 E4M3 weights. Opaque single bytes:
+    /// read raw by the engram tables, never decoded as a tensor (hence
+    /// `to_dtype` stays `None`, like `F8E4M3`).
+    F8E8M0,
 }
 
 impl SafeTensorsDtype {
@@ -57,6 +64,7 @@ impl SafeTensorsDtype {
             // header entry), which is what made every DeepSeek-V3-class
             // checkpoint unopenable.
             "F8_E4M3" => Ok(Self::F8E4M3),
+            "F8_E8M0" => Ok(Self::F8E8M0),
             _ => Err(SafeTensorsError::UnsupportedDtype(s.to_string())),
         }
     }
@@ -67,7 +75,7 @@ impl SafeTensorsDtype {
             Self::F32 | Self::I32 => 4,
             Self::F16 | Self::BF16 | Self::I16 => 2,
             Self::F64 | Self::I64 => 8,
-            Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3 => 1,
+            Self::I8 | Self::U8 | Self::Bool | Self::F8E4M3 | Self::F8E8M0 => 1,
         }
     }
 
@@ -96,6 +104,10 @@ impl SafeTensorsDtype {
             // warns when this bites. Revisit only when `TensorSpec` can
             // carry the companion grid.
             Self::F8E4M3 => None,
+            // UE8M0 scales are opaque bytes, not tensors: the engram
+            // tables slice them alongside their E4M3 weights (see the
+            // variant docs), so they stay out of the streaming layer too.
+            Self::F8E8M0 => None,
             Self::F64 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::U8 | Self::Bool => {
                 None
             }
@@ -117,8 +129,19 @@ impl SafeTensorInfo {
         self.data_end - self.data_start
     }
 
+    /// Element count of the declared shape, saturating at `usize::MAX` (the
+    /// header is untrusted; see [`Self::checked_n_elements`]).
     pub fn n_elements(&self) -> usize {
-        self.shape.iter().product()
+        self.checked_n_elements().unwrap_or(usize::MAX)
+    }
+
+    /// Element count of the declared shape, or `None` when the product
+    /// overflows (a wrapped count could otherwise match a short or empty
+    /// data span).
+    pub fn checked_n_elements(&self) -> Option<usize> {
+        self.shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
     }
 }
 
@@ -267,6 +290,44 @@ impl SafeTensorsFile {
         })
     }
 
+    /// Drop this process's mapping of `name`'s bytes (`MADV_DONTNEED`) once
+    /// they have been copied out, so a streaming load does not accumulate
+    /// the whole checkpoint as file-backed resident memory. The file stays
+    /// mapped: a later read faults the pages back in from the page cache
+    /// with the same contents. A no-op for unknown names and on platforms
+    /// without `madvise`.
+    pub fn release_pages(&self, name: &str) {
+        let Some(info) = self.tensors.get(name) else {
+            return;
+        };
+        let (Some(start), Some(end)) = (
+            self.data_offset.checked_add(info.data_start),
+            self.data_offset.checked_add(info.data_end),
+        ) else {
+            return;
+        };
+        if start >= end || end > self.mmap.len() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            // SAFETY: the mapping is a read-only, shared mapping of a file
+            // opened read-only, so MADV_DONTNEED cannot discard data: it only
+            // unmaps the pages from this process, and any later access
+            // (including through a slice still borrowed from `tensor_data`)
+            // refaults the identical file contents. memmap2 rounds the range
+            // out to page boundaries; a neighbouring tensor sharing a page
+            // just refaults too.
+            let _ = unsafe {
+                self.mmap.unchecked_advise_range(
+                    memmap2::UncheckedAdvice::DontNeed,
+                    start,
+                    end - start,
+                )
+            };
+        }
+    }
+
     /// Get the raw bytes for a tensor
     pub fn tensor_data(&self, name: &str) -> Option<&[u8]> {
         let info = self.tensors.get(name)?;
@@ -403,6 +464,17 @@ impl ShardedSafeTensors {
         shard.tensor_data(name)
     }
 
+    /// [`SafeTensorsFile::release_pages`] on the shard holding `name`.
+    pub fn release_pages(&self, name: &str) {
+        if let Some(shard) = self
+            .tensor_to_shard
+            .get(name)
+            .and_then(|&i| self.shards.get(i))
+        {
+            shard.release_pages(name);
+        }
+    }
+
     /// Get tensor metadata
     pub fn tensor_info(&self, name: &str) -> Option<&SafeTensorInfo> {
         let shard_idx = self.tensor_to_shard.get(name)?;
@@ -413,6 +485,14 @@ impl ShardedSafeTensors {
     /// Get all tensor names across all shards
     pub fn tensor_names(&self) -> Vec<String> {
         self.tensor_to_shard.keys().cloned().collect()
+    }
+
+    /// Every tensor's name and header across all shards, borrowed from the
+    /// already-parsed headers (no clone, no re-parse).
+    pub fn tensor_infos(&self) -> impl Iterator<Item = (&str, &SafeTensorInfo)> {
+        self.shards
+            .iter()
+            .flat_map(|shard| shard.tensors.iter().map(|(n, i)| (n.as_str(), i)))
     }
 
     /// Get the number of tensors across all shards
@@ -488,7 +568,7 @@ impl ShardedSafeTensors {
     }
 
     /// Lazy handle for a named tensor. Stamps the SAME transposed shape
-    /// the eager loader produces (2D [out,in] -> [in,out]; bytes unmoved).
+    /// the eager loader produces (2D `[out,in]` -> `[in,out]`; bytes unmoved).
     pub fn tensor_spec(&self, name: &str) -> Option<crate::model::streaming::TensorSpec> {
         let shard = self.shard_of(name)?;
         let info = self.shards.get(shard)?.tensor_info(name)?;
@@ -503,7 +583,9 @@ impl ShardedSafeTensors {
         // span only 200 bytes instead of 256). Reject the spec outright
         // rather than handing the streaming layer a slice whose length
         // doesn't match what its shape/dtype imply.
-        let expected_len = info.n_elements().checked_mul(info.dtype.element_size())?;
+        let expected_len = info
+            .checked_n_elements()?
+            .checked_mul(info.dtype.element_size())?;
         if len != expected_len {
             return None;
         }
@@ -579,6 +661,7 @@ pub(crate) fn write_test_safetensors(
             SafeTensorsDtype::U8 => "U8",
             SafeTensorsDtype::Bool => "BOOL",
             SafeTensorsDtype::F8E4M3 => "F8_E4M3",
+            SafeTensorsDtype::F8E8M0 => "F8_E8M0",
         };
 
         header_obj[name] = serde_json::json!({
@@ -1113,5 +1196,104 @@ mod tests {
         let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
         assert!(st.tensor_data("reversed").is_none());
         assert!(st.tensor_data("overflowing").is_none());
+    }
+
+    /// V41 engram scales ride the `F8_E8M0` wire tag (torch
+    /// `float8_e8m0fnu`): one opaque byte per scale, so it parses with
+    /// element size 1 and stays out of the streaming dtype map (scales
+    /// are read as raw bytes by the engram tables, never as tensors).
+    #[test]
+    fn f8_e8m0_parses_with_size_1() {
+        assert_eq!(
+            SafeTensorsDtype::from_str("F8_E8M0").unwrap(),
+            SafeTensorsDtype::F8E8M0
+        );
+        assert_eq!(SafeTensorsDtype::F8E8M0.element_size(), 1);
+        assert_eq!(SafeTensorsDtype::F8E8M0.to_dtype(), None);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        write_test_safetensors(
+            dir.path(),
+            &[("scale", vec![2], SafeTensorsDtype::F8E8M0, vec![127u8, 128])],
+        );
+        let st = SafeTensorsFile::open(dir.path().join("model.safetensors")).unwrap();
+        assert_eq!(st.tensor_data("scale"), Some([127u8, 128].as_slice()));
+    }
+
+    /// Resident kB of this process's mappings of `path` (Linux smaps).
+    #[cfg(target_os = "linux")]
+    fn mapped_rss_kb(path: &Path) -> u64 {
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let want = path.to_string_lossy().into_owned();
+        let mut in_map = false;
+        let mut total = 0;
+        for line in smaps.lines() {
+            let first = line.split_whitespace().next().unwrap_or("");
+            if first.contains('-') && first.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
+                in_map = line.trim_end().ends_with(want.as_str());
+            } else if in_map && let Some(rest) = line.strip_prefix("Rss:") {
+                total += rest
+                    .trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap();
+            }
+        }
+        total
+    }
+
+    /// `release_pages` drops a tensor's pages from this process's RSS and
+    /// the bytes read back unchanged afterwards.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn release_pages_drops_resident_pages_keeps_contents() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let n = 8 << 20;
+        let big: Vec<u8> = (0..n).map(|i| (i * 31 % 251) as u8).collect();
+        write_test_safetensors(
+            dir.path(),
+            &[("big", vec![n], SafeTensorsDtype::U8, big.clone())],
+        );
+        let path = dir.path().join("model.safetensors");
+        let st = SafeTensorsFile::open(&path).unwrap();
+
+        assert_eq!(st.tensor_data("big").unwrap(), big.as_slice());
+        let touched = mapped_rss_kb(&path);
+        assert!(
+            touched >= 7 * 1024,
+            "reading 8 MiB left only {touched} kB resident"
+        );
+
+        st.release_pages("big");
+        let released = mapped_rss_kb(&path);
+        assert!(
+            released < 1024,
+            "after release_pages {released} kB of the mapping is still resident"
+        );
+        assert_eq!(
+            st.tensor_data("big").unwrap(),
+            big.as_slice(),
+            "contents changed after release_pages"
+        );
+        // Unknown names are a no-op.
+        st.release_pages("missing");
+    }
+
+    /// A header whose shape product overflows must not wrap to a small
+    /// element count that matches its (empty) span and yield a spec.
+    #[test]
+    fn overflowing_shape_yields_no_streaming_spec() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let header = serde_json::json!({
+            "w": { "dtype": "F32", "shape": [8589934592u64, 8589934592u64], "data_offsets": [0, 0] }
+        })
+        .to_string();
+        let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header.as_bytes());
+        let path = dir.path().join("model.safetensors");
+        std::fs::write(&path, bytes).unwrap();
+        let files = ShardedSafeTensors::open(dir.path()).unwrap();
+        assert!(files.tensor_spec("w").is_none());
     }
 }

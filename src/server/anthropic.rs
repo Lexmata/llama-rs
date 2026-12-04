@@ -35,7 +35,9 @@ use crate::chat::{
 use crate::engine::ChatTemplate;
 use crate::sampling::{Sampler, SamplerConfig};
 
-use super::handlers::{AppState, OwnedQueueGuard, acquire_inference_slot_owned};
+use super::handlers::{
+    ABANDONED_STREAM, AppState, SlotError, acquire_inference_slot_typed, send_or_abandon,
+};
 
 // =============================================================================
 // Wire types
@@ -390,25 +392,24 @@ struct Snapshot {
 }
 
 impl Snapshot {
+    /// Built on the server's one consistent snapshot (every lock held
+    /// together, in the hot-swap's order), so this path never mixes models
+    /// either.
     async fn take(state: &AppState) -> Self {
-        let (vocab_size, max_seq_len) = {
-            let c = state.config.read().await;
-            (c.vocab_size, c.max_seq_len)
-        };
-        let tokenizer = state.tokenizer.read().await.clone();
+        let snap = super::handlers::snapshot(state).await;
         Self {
-            special_tokens: SpecialTokenText::from_tokenizer(&tokenizer),
-            tokenizer,
-            model: state.model.read().await.clone(),
-            backend: state.backend.read().await.clone(),
-            renderer: state.renderer.read().await.clone(),
-            template: state.chat_template.read().await.clone(),
-            tool_format: *state.tool_format.read().await,
-            eog_ids: state.eog_ids.read().await.clone(),
-            add_bos: *state.add_bos.read().await,
-            model_name: state.model_name.read().await.clone(),
-            vocab_size,
-            max_seq_len,
+            special_tokens: SpecialTokenText::from_tokenizer(&snap.tokenizer),
+            vocab_size: snap.config.vocab_size,
+            max_seq_len: snap.config.max_seq_len,
+            tokenizer: snap.tokenizer,
+            model: snap.model,
+            backend: snap.backend,
+            renderer: snap.renderer,
+            template: snap.chat_template,
+            tool_format: snap.tool_format,
+            eog_ids: snap.eog_ids,
+            add_bos: snap.add_bos,
+            model_name: snap.model_name,
         }
     }
 }
@@ -457,7 +458,10 @@ fn tokenize_prompt(
     prompt: &str,
     add_bos: bool,
 ) -> Result<Vec<u32>, crate::tokenizer::TokenizerError> {
-    let bos = tokenizer.get_token(tokenizer.special_tokens.bos_token_id);
+    let bos = tokenizer
+        .special_tokens
+        .bos()
+        .and_then(|id| tokenizer.get_token(id));
     let already = bos.is_some_and(|b| !b.is_empty() && prompt.starts_with(b));
     tokenizer.encode(prompt, add_bos && !already)
 }
@@ -466,7 +470,7 @@ fn tokenize_prompt(
 /// hundreds of KB of JSON, and BPE over it is pure CPU for long enough to
 /// stall every reactor thread if done inline.
 // The `Err` is an already-rendered HTTP response; boxing it would only add an
-// allocation on the 400 path (same reasoning as `acquire_inference_slot`).
+// allocation on the 400 path (same reasoning as `acquire_inference_slot_owned`).
 #[allow(clippy::result_large_err)]
 async fn prompt_tokens(
     snap: &Snapshot,
@@ -482,23 +486,25 @@ async fn prompt_tokens(
         let (prompt, initial_thinking, stops) =
             render_prompt(renderer.as_deref(), &template, prepared, &opts)
                 .map_err(|e| invalid(e.to_string()))?;
+        // A prompt that cannot be tokenized is the client's (a 400, as on
+        // the OpenAI paths); the detail stays in the log.
         let tokens = tokenize_prompt(&tokenizer, &prompt, add_bos).map_err(|e| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "api_error",
-                format!("tokenizer error: {e}"),
-            )
+            tracing::debug!("anthropic prompt tokenization failed: {e}");
+            invalid(super::handlers::PROMPT_NOT_TOKENIZABLE.to_string())
         })?;
         Ok((tokens, initial_thinking, stops))
     })
     .await;
     match joined {
         Ok(r) => r,
-        Err(e) => Err(api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "api_error",
-            format!("prompt task failed: {e}"),
-        )),
+        Err(e) => {
+            tracing::error!("anthropic prompt task failed: {e}");
+            Err(api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "api_error",
+                "internal task failed",
+            ))
+        }
     }
 }
 
@@ -576,12 +582,43 @@ pub async fn messages(
     };
     let schemas = std::mem::take(&mut prepared.schemas);
 
+    // Anthropic semantics: plain sampling at the requested temperature, no
+    // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
+    // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
+    // repetitive output (indentation, identifiers, JSON tool arguments).
+    // Out-of-range values are rejected rather than clamped: silently sampling
+    // from a mangled distribution looks like a bad model, not a bad request.
+    // Checked before admission: they depend only on the request, so a
+    // request that will be refused never takes a slot or a render pass.
+    let temperature = req.temperature.unwrap_or(1.0);
+    let top_p = req.top_p.unwrap_or(1.0);
+    // The one shared rule set every path applies (the message names the
+    // rule broken), then this API's own stricter temperature bound.
+    if let Err(rule) = crate::sampling::validate_sampling(temperature, top_p, 0.0, 0.0) {
+        return invalid(rule.to_string());
+    }
+    if temperature > 1.0 {
+        return invalid(format!(
+            "temperature: {temperature} is out of range; must be between 0 and 1"
+        ));
+    }
+
     // Admission first: a request that is going to be turned away with 429
     // must not pay for a render and tokenise pass, and everything below reads
     // model state that a hot-swap could otherwise change under us.
-    let (permit, guard) = match acquire_inference_slot_owned(state.clone()).await {
+    let (permit, guard) = match acquire_inference_slot_typed(state.clone()).await {
         Ok(v) => v,
-        Err(_) => {
+        // A server shutting down (503) is not a full queue, and its type is
+        // not the retryable `overloaded_error`: a client must not back off
+        // and retry a server going away.
+        Err(SlotError::ShuttingDown) => {
+            return api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "api_error",
+                "the server is shutting down",
+            );
+        }
+        Err(SlotError::QueueFull(_)) => {
             return api_error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -596,34 +633,18 @@ pub async fn messages(
             Ok(v) => v,
             Err(r) => return r,
         };
-    if prompt_tokens.len() + 1 > snap.max_seq_len {
+    // The same empty-prompt and prompt-fit rules (and texts) as every
+    // other path.
+    if prompt_tokens.is_empty() {
+        return invalid(super::handlers::EMPTY_PROMPT.to_string());
+    }
+    if let Some(msg) = super::handlers::prompt_overflow(prompt_tokens.len(), snap.max_seq_len) {
         return invalid(format!(
-            "prompt is {} tokens but the server's context window is {} tokens; \
-             start llama-rs-server with a larger --max-context-len or shorten the conversation",
-            prompt_tokens.len(),
-            snap.max_seq_len
+            "{msg}; start llama-rs-server with a larger --max-context-len or shorten the conversation"
         ));
     }
     let max_tokens = max_tokens.min(snap.max_seq_len - prompt_tokens.len());
 
-    // Anthropic semantics: plain sampling at the requested temperature, no
-    // repetition penalty. The engine's defaults (`repeat_penalty: 1.1`,
-    // `top_k: 40`) are tuned for chat and wreck a coding agent's exact,
-    // repetitive output (indentation, identifiers, JSON tool arguments).
-    // Out-of-range values are rejected rather than clamped: silently sampling
-    // from a mangled distribution looks like a bad model, not a bad request.
-    let temperature = req.temperature.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&temperature) {
-        return invalid(format!(
-            "temperature: {temperature} is out of range; must be between 0 and 1"
-        ));
-    }
-    let top_p = req.top_p.unwrap_or(1.0);
-    if !(0.0..=1.0).contains(&top_p) {
-        return invalid(format!(
-            "top_p: {top_p} is out of range; must be between 0 and 1"
-        ));
-    }
     let sampler_config = SamplerConfig {
         temperature,
         top_p,
@@ -650,7 +671,6 @@ pub async fn messages(
         eog_ids: snap.eog_ids,
         prompt_tokens,
         max_tokens,
-        max_seq_len: snap.max_seq_len,
         vocab_size: snap.vocab_size,
         sampler_config,
         parser,
@@ -659,11 +679,20 @@ pub async fn messages(
         user_stops: req.stop_sequences.clone().unwrap_or_default(),
     };
     let (tx, rx) = mpsc::channel::<WorkerMsg>(64);
-    tokio::task::spawn_blocking(move || worker.run(tx));
+    // Set when the worker gives up on a send (a stalled or gone client), so
+    // a stream that ends early is reported as abandoned, not a crash.
+    let abandoned = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let worker_abandoned = Arc::clone(&abandoned);
+    // The inference slot lives with the work: released when the generation
+    // ends, not when the client (the stream, or this handler) goes away.
+    tokio::task::spawn_blocking(move || {
+        let _slot = (permit, guard);
+        worker.run(tx, &worker_abandoned)
+    });
 
     if req.stream {
         let emitter = SseEmitter::new(msg_id, model_name, input_tokens);
-        let s = sse_stream(rx, emitter, permit, guard);
+        let s = sse_stream(rx, emitter, abandoned);
         let ping = Event::default().event("ping").data(r#"{"type":"ping"}"#);
         return Sse::new(s)
             .keep_alive(
@@ -674,9 +703,7 @@ pub async fn messages(
             .into_response();
     }
 
-    // Non-streaming: hold the slot until the worker is done.
-    let _permit = permit;
-    let _guard = guard;
+    // Non-streaming: the worker holds the slot until it is done.
     let (events, finish) = match collect_worker(rx).await {
         Ok(v) => v,
         Err(e) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "api_error", e),
@@ -740,49 +767,36 @@ enum WorkerMsg {
     Error(String),
 }
 
-/// A client that keeps its connection open but stops reading fills the
-/// channel and would park this blocking thread -- holding an inference slot --
-/// for as long as the socket lives. Give up on a send that stalls this long.
-const SEND_STALL_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// `blocking_send` with [`SEND_STALL_TIMEOUT`]. Returns false when the client
-/// is gone or has stopped consuming, which is the worker's cue to stop.
-fn send_bounded(tx: &mpsc::Sender<WorkerMsg>, msg: WorkerMsg) -> bool {
-    use tokio::sync::mpsc::error::TrySendError;
-    let deadline = std::time::Instant::now() + SEND_STALL_TIMEOUT;
-    let mut msg = msg;
-    loop {
-        match tx.try_send(msg) {
-            Ok(()) => return true,
-            Err(TrySendError::Closed(_)) => return false,
-            Err(TrySendError::Full(returned)) => {
-                if std::time::Instant::now() >= deadline {
-                    tracing::warn!("client stopped reading; abandoning generation");
-                    return false;
-                }
-                msg = returned;
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-}
-
-/// How often, in generated tokens, to check for a departed client while the
-/// parser is buffering (inside a tool call, or a Generic reply that may turn
-/// out to be a bare JSON call) and therefore sending nothing.
-const LIVENESS_EVERY: usize = 8;
-
 /// Decoded text for one token. Control tokens decode to `""`; when one spells
 /// a marker the parser cares about (Kimi/DeepSeek call delimiters, `<think>`)
 /// the marker text is substituted so the state machine still sees it.
-fn decoded_piece(piece: String, token_text: Option<&str>, parser: &ToolCallParser) -> String {
-    if piece.is_empty()
-        && let Some(s) = token_text
+#[cfg(test)]
+fn decoded_piece(mut piece: String, token_text: Option<&str>, parser: &ToolCallParser) -> String {
+    reinject_marker(&mut piece, token_text, parser);
+    piece
+}
+
+/// In place: the literal text of a marker the parser watches for, appended
+/// after whatever the token's decode produced (a U+FFFD for bytes it
+/// flushed, say). The caller calls it only for a token that decodes to
+/// nothing (special/control), so a marker is never doubled.
+fn reinject_marker(piece: &mut String, token_text: Option<&str>, parser: &ToolCallParser) {
+    if let Some(s) = token_text
         && parser.is_marker(s)
     {
-        return s.to_string();
+        piece.push_str(s);
     }
-    piece
+}
+
+/// The `(stop_reason, stop_sequence)` a parser `Stop` on `s` means: a
+/// caller-supplied stop sequence, else a template role marker (the model
+/// ended its turn).
+fn stop_reason_for(s: &str, user_stops: &[String]) -> (&'static str, Option<String>) {
+    if user_stops.iter().any(|u| u == s) {
+        ("stop_sequence", Some(s.to_string()))
+    } else {
+        ("end_turn", None)
+    }
 }
 
 struct Worker {
@@ -792,7 +806,6 @@ struct Worker {
     eog_ids: Vec<u32>,
     prompt_tokens: Vec<u32>,
     max_tokens: usize,
-    max_seq_len: usize,
     vocab_size: usize,
     sampler_config: SamplerConfig,
     parser: ToolCallParser,
@@ -800,105 +813,129 @@ struct Worker {
 }
 
 impl Worker {
-    fn run(mut self, tx: mpsc::Sender<WorkerMsg>) {
-        let mut ctx = self.model.create_context(self.backend.clone());
-        let mut sampler = Sampler::new(self.sampler_config.clone(), self.vocab_size);
-        let mut all_tokens = std::mem::take(&mut self.prompt_tokens);
-
-        // Prefill everything but the last token; the loop below feeds that one.
-        if all_tokens.len() > 1 {
-            let n = (all_tokens.len() - 1).min(self.max_seq_len);
-            if let Err(e) = self.model.forward(&all_tokens[..n], &mut ctx) {
-                send_bounded(&tx, WorkerMsg::Error(format!("prefill failed: {e}")));
-                return;
-            }
-        }
-
-        let bos = self.tokenizer.special_tokens.bos_token_id;
-        let mut pending_bytes = Vec::new();
-        let mut output_tokens = 0usize;
-        let mut since_send = 0usize;
+    fn run(mut self, tx: mpsc::Sender<WorkerMsg>, abandoned: &std::sync::atomic::AtomicBool) {
+        // Every message goes out through this: false (and the abandoned flag
+        // set for the stream) when the client is gone or stopped reading.
+        let send = |msg: WorkerMsg| send_or_abandon(&tx, msg, abandoned);
+        // The OpenAI server's decode step, with no stop patterns (the tool
+        // parser owns this path's stops): the same forward (chunked and
+        // cancellable first step), end-id handling, byte-safe decode into a
+        // reused buffer, fixed fault messages, and a sequence guard that
+        // releases a distributed model's shard sequence on every exit.
+        let no_stops: Vec<String> = Vec::new();
+        let mut dec = super::handlers::ServerDecoder::new(
+            Arc::clone(&self.model),
+            Arc::clone(&self.backend),
+            &self.tokenizer,
+            std::mem::take(&mut self.prompt_tokens),
+            Sampler::new(self.sampler_config.clone(), self.vocab_size),
+            None,
+            &no_stops,
+            &self.eog_ids,
+        );
+        let gone = || tx.is_closed();
+        let mut piece = String::new();
         let mut stop_reason = "max_tokens";
         let mut stop_sequence = None;
-        // Raw decoded output, kept for the opt-in dump below: the parsed events
-        // are what the client sees, and when a model's tool-call markup does
-        // not parse this is the only way to see what it actually wrote.
+        let mut stopped_by_marker = false;
+        // Set when a step fails: the held-back text still goes out, then an
+        // error event instead of `message_stop`.
+        let mut failure: Option<String> = None;
+        // Raw decoded output, kept for the opt-in debug log below: the parsed
+        // events are what the client sees, and when a model's tool-call
+        // markup does not parse this is the only way to see what it wrote.
         let dump_raw = std::env::var_os("LLAMA_RS_DUMP_RAW").is_some();
         let mut raw = String::new();
 
         'generate: for _ in 0..self.max_tokens {
-            let last = *all_tokens.last().unwrap_or(&bos);
-            let logits = match self.model.forward(&[last], &mut ctx) {
-                Ok(l) => l,
-                Err(e) => {
-                    send_bounded(&tx, WorkerMsg::Error(format!("forward pass failed: {e}")));
-                    return;
-                }
-            };
-            let next = sampler.sample(&logits, &all_tokens);
-            if self.eog_ids.contains(&next) {
-                stop_reason = "end_turn";
-                break;
+            // A client that went away ends the step (checked every step: a
+            // turn still buffering a tool call sends nothing).
+            piece.clear();
+            let end = dec.step(&mut piece, &gone);
+            // A marker token that decodes to nothing (special/control) is
+            // re-injected as its literal text, after what the token did
+            // produce (a U+FFFD for bytes it flushed, say); one that decodes
+            // as text already reached the parser.
+            if let Some(next) = dec.sampled
+                && self.tokenizer.decodes_silently(next)
+            {
+                reinject_marker(&mut piece, self.tokenizer.get_token(next), &self.parser);
             }
-            all_tokens.push(next);
-            output_tokens += 1;
-
-            let piece = self
-                .tokenizer
-                .decode_token_streaming(next, &mut pending_bytes)
-                .unwrap_or_default();
-            let piece = decoded_piece(piece, self.tokenizer.get_token(next), &self.parser);
+            // The step's text reaches the parser before its end is acted on,
+            // whatever the end (as in the OpenAI loop): text a stopping or
+            // failing step produced is real output.
             if dump_raw {
                 raw.push_str(&piece);
             }
-            let events = self.parser.push(&piece);
-            if events.is_empty() {
-                since_send += 1;
-                if since_send >= LIVENESS_EVERY {
-                    since_send = 0;
-                    if tx.is_closed() {
-                        return; // client went away while we were buffering
-                    }
-                }
-                continue;
-            }
-            since_send = 0;
-            for ev in events {
+            for ev in self.parser.push(&piece) {
                 let is_stop = matches!(ev, ParserEvent::Stop(_));
                 if let ParserEvent::Stop(ref s) = ev {
-                    if self.user_stops.contains(s) {
-                        stop_reason = "stop_sequence";
-                        stop_sequence = Some(s.clone());
-                    } else {
-                        // A template role marker: the model ended its turn.
-                        stop_reason = "end_turn";
-                    }
+                    (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
                 }
-                if !is_stop && !send_bounded(&tx, WorkerMsg::Event(ev)) {
+                if !is_stop && !send(WorkerMsg::Event(ev)) {
                     return; // client went away
                 }
                 if is_stop {
+                    stopped_by_marker = true;
                     break 'generate;
                 }
             }
+            match end {
+                None => {}
+                // No stop patterns here: a stop is the model's end id.
+                Some(super::handlers::StepEnd::Stop) => {
+                    stop_reason = "end_turn";
+                    break;
+                }
+                // The client went away: nobody reads the reply.
+                Some(super::handlers::StepEnd::Cancelled) => return,
+                // The shared epilogue below flushes the held-back text, then
+                // an error goes out instead of the finish.
+                Some(super::handlers::StepEnd::Fail { message, .. }) => {
+                    failure = Some(message);
+                    break;
+                }
+            }
         }
+        let output_tokens = dec.completion_tokens;
 
+        // A character the generation ended inside comes out as U+FFFD,
+        // never dropped (after a stop the text is already over).
+        if !stopped_by_marker && let Some(tail) = dec.finish() {
+            if dump_raw {
+                raw.push_str(&tail);
+            }
+            for ev in self.parser.push(&tail) {
+                // The tail can complete a stop too: report it the same way
+                // as in the loop.
+                if let ParserEvent::Stop(ref s) = ev {
+                    (stop_reason, stop_sequence) = stop_reason_for(s, &self.user_stops);
+                    break;
+                }
+                if !send(WorkerMsg::Event(ev)) {
+                    return;
+                }
+            }
+        }
         for ev in self.parser.finish() {
-            if !send_bounded(&tx, WorkerMsg::Event(ev)) {
+            if !send(WorkerMsg::Event(ev)) {
                 return;
             }
         }
         if dump_raw {
-            eprintln!("[anthropic raw] stop={stop_reason} tokens={output_tokens} output={raw:?}");
+            tracing::debug!(
+                "[anthropic raw] stop={stop_reason} tokens={output_tokens} output={raw:?}"
+            );
         }
-        send_bounded(
-            &tx,
-            WorkerMsg::Done(Finish {
-                stop_reason,
-                stop_sequence,
-                output_tokens,
-            }),
-        );
+        if let Some(message) = failure {
+            send(WorkerMsg::Error(message));
+            return;
+        }
+        send(WorkerMsg::Done(Finish {
+            stop_reason,
+            stop_sequence,
+            output_tokens,
+        }));
     }
 }
 
@@ -1175,18 +1212,17 @@ impl SseEmitter {
 
 struct SseState {
     rx: mpsc::Receiver<WorkerMsg>,
+    /// Set by the worker when it gave up on a send (see `send_bounded`).
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
     emitter: SseEmitter,
     queue: VecDeque<Frame>,
     done: bool,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-    _guard: OwnedQueueGuard,
 }
 
 fn sse_stream(
     rx: mpsc::Receiver<WorkerMsg>,
     emitter: SseEmitter,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    guard: OwnedQueueGuard,
+    abandoned: Arc<std::sync::atomic::AtomicBool>,
 ) -> impl Stream<Item = Result<Event, std::convert::Infallible>> {
     // `message_start` goes out before the first token so the client has the
     // message id immediately and a long prefill shows as pings after it, as
@@ -1196,11 +1232,10 @@ fn sse_stream(
     emitter.start(&mut queue);
     let init = SseState {
         rx,
+        abandoned,
         emitter,
         queue,
         done: false,
-        _permit: permit,
-        _guard: guard,
     };
     stream::unfold(init, |mut st| async move {
         loop {
@@ -1211,15 +1246,18 @@ fn sse_stream(
                 return None;
             }
             let msg = st.rx.recv().await;
-            st.done = apply_worker_msg(msg, &mut st.emitter, &mut st.queue);
+            let abandoned = st.abandoned.load(Ordering::Acquire);
+            st.done = apply_worker_msg(msg, abandoned, &mut st.emitter, &mut st.queue);
         }
     })
 }
 
 /// Feed one worker message (or channel closure, `None`) to the emitter.
+/// `abandoned`: the worker gave up on a send (a client that stopped reading).
 /// Returns true once the stream is finished.
 fn apply_worker_msg(
     msg: Option<WorkerMsg>,
+    abandoned: bool,
     emitter: &mut SseEmitter,
     queue: &mut VecDeque<Frame>,
 ) -> bool {
@@ -1237,9 +1275,15 @@ fn apply_worker_msg(
             true
         }
         None => {
-            // Worker dropped the sender without `Done`: a panic or an early
-            // return. Never leave the client waiting on a half-open stream.
-            emitter.error("generation ended unexpectedly".into(), queue);
+            // Worker dropped the sender without `Done`: it gave up on a
+            // client that stopped reading (already logged), or it failed.
+            // Never leave the client waiting on a half-open stream.
+            if abandoned {
+                emitter.error(ABANDONED_STREAM.into(), queue);
+            } else {
+                tracing::error!("anthropic generation worker ended without finishing");
+                emitter.error("generation ended unexpectedly".into(), queue);
+            }
             true
         }
     }
@@ -1401,10 +1445,11 @@ mod tests {
             "",
             "non-marker control tokens stay silent"
         );
+        // A marker token that flushed pending bytes (U+FFFD) still reaches
+        // the parser, after them.
         assert_eq!(
-            decoded_piece("hi".into(), Some("<think>"), &p),
-            "hi",
-            "real text is never replaced"
+            decoded_piece("\u{FFFD}".into(), Some("<think>"), &p),
+            "\u{FFFD}<think>"
         );
     }
 
@@ -1739,11 +1784,13 @@ mod tests {
         let mut q = VecDeque::new();
         assert!(!apply_worker_msg(
             Some(WorkerMsg::Event(ParserEvent::Text("par".into()))),
+            false,
             &mut em,
             &mut q
         ));
         assert!(apply_worker_msg(
             Some(WorkerMsg::Error("forward pass failed: boom".into())),
+            false,
             &mut em,
             &mut q
         ));
@@ -1763,8 +1810,18 @@ mod tests {
     fn worker_channel_closed_without_done_ends_stream_with_error_frame() {
         let mut em = SseEmitter::new("msg_1".into(), "m".into(), 1);
         let mut q = VecDeque::new();
-        assert!(apply_worker_msg(None, &mut em, &mut q));
+        assert!(apply_worker_msg(None, false, &mut em, &mut q));
         assert_eq!(names(&q), vec!["message_start", "error"]);
+        // A worker that abandoned a stalled client says so.
+        let mut em = SseEmitter::new("msg_1".into(), "m".into(), 1);
+        let mut q = VecDeque::new();
+        assert!(apply_worker_msg(None, true, &mut em, &mut q));
+        assert!(
+            q.back().unwrap().1["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("abandoned")
+        );
     }
 
     #[test]
@@ -1970,7 +2027,8 @@ mod handler_tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let body: Value = serde_json::from_str(&body_string(resp).await).unwrap();
         let msg = body["error"]["message"].as_str().unwrap();
-        assert!(msg.contains("context window is 4 tokens"), "{msg}");
+        // The shared prompt-fit message, plus this path's guidance.
+        assert!(msg.contains("4-token context"), "{msg}");
         assert!(msg.contains("--max-context-len"), "{msg}");
     }
 

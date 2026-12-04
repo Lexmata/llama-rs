@@ -46,6 +46,32 @@ pub struct Tensor {
     name: Option<String>,
 }
 
+/// An owned copy of `bytes` starting at an `align`-aligned address, as
+/// `(storage, start)` with `bytes` copied to `start..`. A `Vec<u8>` is only
+/// promised 1-byte alignment, so the copy is placed at the first aligned
+/// position inside a buffer `align - 1` bytes larger: aligned under any
+/// allocator. Every owned copy a tensor makes of its bytes (a misaligned
+/// view, copy-on-write, a view materialized by `reshape`) goes through
+/// this, so none loses the alignment.
+fn aligned_copy(bytes: &[u8], align: usize) -> (TensorStorage, usize) {
+    let mut buf = vec![0u8; bytes.len() + align - 1];
+    let start = buf.as_ptr().align_offset(align);
+    buf[start..start + bytes.len()].copy_from_slice(bytes);
+    (TensorStorage::owned(buf), start)
+}
+
+/// The alignment a typed slice of `dtype`'s elements needs: the element
+/// type's own alignment for the plain numeric types the accessors cast to,
+/// and 1 for block-quantized types (read as bytes).
+fn element_align(dtype: DType) -> usize {
+    match dtype {
+        DType::F64 | DType::I64 => 8,
+        DType::F32 | DType::I32 => 4,
+        DType::F16 | DType::BF16 | DType::I16 => 2,
+        _ => 1,
+    }
+}
+
 impl Tensor {
     /// Create a new tensor from raw data bytes with the given shape and dtype
     pub fn new(data: Vec<u8>, shape: Vec<usize>, dtype: DType) -> Result<Self, TensorError> {
@@ -97,6 +123,23 @@ impl Tensor {
                 got: storage.len(),
             });
         }
+
+        // A zero-copy view (into a mmap, say) can start at an offset that is
+        // not aligned for the element type: safetensors does not align each
+        // tensor, so one after an odd-length tensor is misaligned. The typed
+        // accessors refuse a misaligned slice (it would be undefined
+        // behaviour), so such a view takes an owned, aligned copy of its
+        // span here instead -- a copy only for the misaligned case.
+        let align = element_align(dtype);
+        let (storage, offset) = match storage {
+            TensorStorage::View { data, .. }
+                if !(data as usize).wrapping_add(offset).is_multiple_of(align) =>
+            {
+                let span = &storage.as_bytes()[offset..offset + required_size];
+                aligned_copy(span, align)
+            }
+            other => (other, offset),
+        };
 
         let strides = compute_strides(&shape);
 
@@ -216,11 +259,17 @@ impl Tensor {
     /// (memory-mapped) storage, which is never mutable in place.
     pub fn data_mut(&mut self) -> Option<&mut [u8]> {
         let size = self.dtype.size_for_elements(self.numel());
-        let offset = self.offset;
-        if let TensorStorage::Owned(data) = &mut self.storage {
-            // Clones the underlying Vec only when the Arc is shared.
-            Arc::make_mut(data);
+        if let TensorStorage::Owned(data) = &mut self.storage
+            && Arc::get_mut(data).is_none()
+        {
+            // Shared: a private copy of this tensor's span, kept aligned for
+            // its element type (a plain clone of the Vec need not be).
+            let span = &data[self.offset..self.offset + size];
+            let (storage, start) = aligned_copy(span, element_align(self.dtype));
+            self.storage = storage;
+            self.offset = start;
         }
+        let offset = self.offset;
         self.storage
             .as_bytes_mut()
             .map(|bytes| &mut bytes[offset..offset + size])
@@ -241,10 +290,23 @@ impl Tensor {
             return Err(TensorError::NotContiguous);
         }
 
+        // An empty tensor's byte buffer has a dangling pointer aligned only
+        // for `u8`; building a `&[T]` from it would be undefined behaviour.
+        if self.numel() == 0 {
+            return Ok(&[]);
+        }
         let data = self.data();
-        // SAFETY: dtype checked above pins the element layout to `T`, and
+        // A byte buffer (e.g. a view into a memory-mapped file at an odd
+        // offset) need not be aligned for `T`; refuse rather than build a
+        // misaligned slice.
+        if data.as_ptr().align_offset(std::mem::align_of::<T>()) != 0 {
+            return Err(TensorError::Misaligned {
+                align: std::mem::align_of::<T>(),
+            });
+        }
+        // SAFETY: dtype checked above pins the element layout to `T`,
         // contiguity guarantees the byte span covers exactly `numel`
-        // elements.
+        // elements, and the pointer is aligned for `T` (checked above).
         let slice = unsafe { std::slice::from_raw_parts(data.as_ptr() as *const T, self.numel()) };
         Ok(slice)
     }
@@ -274,8 +336,18 @@ impl Tensor {
         }
 
         let numel = self.numel();
+        // See `cast_contiguous`: no slice from an empty buffer's pointer.
+        if numel == 0 {
+            return Ok(&mut []);
+        }
         let data = self.data_mut().ok_or(TensorError::NotContiguous)?;
-        // SAFETY: We verified dtype is F32 and data is contiguous
+        if data.as_ptr().align_offset(std::mem::align_of::<f32>()) != 0 {
+            return Err(TensorError::Misaligned {
+                align: std::mem::align_of::<f32>(),
+            });
+        }
+        // SAFETY: We verified dtype is F32, data is contiguous and the
+        // pointer is aligned for f32
         let f32_slice =
             unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr() as *mut f32, numel) };
         Ok(f32_slice)
@@ -291,30 +363,18 @@ impl Tensor {
         self.strides == expected_strides
     }
 
-    /// Return a contiguous copy of this tensor if not already contiguous
+    /// This tensor, if it is contiguous (a cheap clone of the shared
+    /// storage).
+    ///
+    /// Every constructor produces row-major strides, so no tensor built
+    /// through the public API is strided; one that somehow is (its private
+    /// strides changed) is refused with [`TensorError::NotContiguous`]
+    /// rather than copied in storage order, which would misplace elements.
     pub fn contiguous(&self) -> Result<Self, TensorError> {
         if self.is_contiguous() {
             return Ok(self.clone());
         }
-
-        // For non-contiguous tensors, we need to copy data
-        // This is only supported for non-quantized types
-        if self.dtype.is_quantized() {
-            return Err(TensorError::NotContiguous);
-        }
-
-        // Create a new contiguous tensor with the same data
-        let new_storage = self.storage.to_owned();
-        let new_strides = compute_strides(&self.shape);
-
-        Ok(Self {
-            storage: new_storage,
-            shape: self.shape.clone(),
-            strides: new_strides,
-            dtype: self.dtype,
-            offset: self.offset,
-            name: self.name.clone(),
-        })
+        Err(TensorError::NotContiguous)
     }
 
     /// Reshape the tensor to a new shape
@@ -343,13 +403,20 @@ impl Tensor {
 
         let new_strides = compute_strides(&new_shape);
 
-        let storage = match &self.storage {
+        let (storage, offset) = match &self.storage {
             // Cheap Arc refcount bump; mutation goes through the
             // copy-on-write path in `data_mut`.
-            TensorStorage::Owned(_) => self.storage.clone(),
+            TensorStorage::Owned(_) => (self.storage.clone(), self.offset),
             // Views (memory-mapped) are never mutable in place; materialize
-            // an owned copy to preserve reshape's mutability guarantee.
-            TensorStorage::View { .. } => self.storage.to_owned(),
+            // an owned (aligned) copy of the span to preserve reshape's
+            // mutability guarantee.
+            TensorStorage::View { .. } => {
+                let size = self.dtype.size_for_elements(self.numel());
+                aligned_copy(
+                    &self.storage.as_bytes()[self.offset..self.offset + size],
+                    element_align(self.dtype),
+                )
+            }
         };
 
         Ok(Self {
@@ -357,7 +424,7 @@ impl Tensor {
             shape: new_shape,
             strides: new_strides,
             dtype: self.dtype,
-            offset: self.offset,
+            offset,
             name: self.name.clone(),
         })
     }
@@ -366,6 +433,52 @@ impl Tensor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A view at an odd byte offset is not f32-aligned: the typed
+    /// accessors refuse it instead of building a misaligned slice.
+    #[test]
+    fn misaligned_view_is_refused() {
+        let storage = TensorStorage::owned(vec![0u8; 9]);
+        // SAFETY: 1 + 2*4 bytes fit the 9-byte storage.
+        let t = unsafe { Tensor::from_storage(storage, vec![2], DType::F32, 1) }.unwrap();
+        assert!(matches!(
+            t.as_f32(),
+            Err(TensorError::Misaligned { align: 4 })
+        ));
+        let mut t = t;
+        assert!(matches!(
+            t.as_f32_mut(),
+            Err(TensorError::Misaligned { align: 4 }) | Err(TensorError::NotContiguous)
+        ));
+    }
+
+    /// A zero-copy view whose start is not aligned for its element type
+    /// (a safetensors tensor after an odd-length one) takes an aligned
+    /// owned copy, so the typed accessors read it instead of refusing.
+    #[test]
+    fn misaligned_view_takes_an_aligned_copy() {
+        let mut bytes = [0u8; 12];
+        // A misaligned start inside the buffer, whatever its own alignment.
+        let start = (0..4)
+            .find(|&o| !(bytes.as_ptr() as usize + o).is_multiple_of(4))
+            .unwrap();
+        bytes[start..start + 4].copy_from_slice(&1.5f32.to_le_bytes());
+        bytes[start + 4..start + 8].copy_from_slice(&(-2.0f32).to_le_bytes());
+        // SAFETY: `bytes` outlives the tensor (dropped at the end of the test).
+        let storage = unsafe { TensorStorage::view(bytes.as_ptr().add(start), 8) };
+        let t = unsafe { Tensor::from_storage(storage, vec![2], DType::F32, 0) }.unwrap();
+        assert_eq!(t.as_f32().unwrap(), &[1.5, -2.0]);
+        // Copy-on-write of a shared tensor and a reshape keep it aligned.
+        let shared = t.clone();
+        let mut written = t.reshape(vec![2]).unwrap();
+        written.as_f32_mut().unwrap()[0] = 3.0;
+        assert_eq!(written.as_f32().unwrap(), &[3.0, -2.0]);
+        assert_eq!(shared.as_f32().unwrap(), &[1.5, -2.0]);
+        let mut cow = shared.clone();
+        cow.as_f32_mut().unwrap()[1] = 4.0;
+        assert_eq!(cow.as_f32().unwrap(), &[1.5, 4.0]);
+        assert_eq!(shared.as_f32().unwrap(), &[1.5, -2.0]);
+    }
 
     #[test]
     fn test_compute_strides() {
@@ -527,6 +640,23 @@ mod tests {
         t.strides = vec![1, 2];
         assert!(!t.is_contiguous());
         assert!(matches!(t.as_i32(), Err(TensorError::NotContiguous)));
+    }
+
+    /// `contiguous` of a strided tensor is refused, never a storage-order
+    /// copy that would misplace its elements.
+    #[test]
+    fn contiguous_refuses_a_strided_tensor() {
+        let bytes: Vec<u8> = [1i32, 2, 3, 4, 5, 6]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut t = Tensor::new(bytes, vec![2, 3], DType::I32).unwrap();
+        assert_eq!(
+            t.contiguous().unwrap().as_i32().unwrap(),
+            &[1, 2, 3, 4, 5, 6]
+        );
+        t.strides = vec![1, 2];
+        assert!(matches!(t.contiguous(), Err(TensorError::NotContiguous)));
     }
 
     #[test]

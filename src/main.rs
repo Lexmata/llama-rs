@@ -48,9 +48,11 @@ enum Commands {
         #[arg(short, long)]
         output: String,
 
-        /// Quantization for ordinary 2-D weights. Routers and the MTP head
-        /// are always Q8_0, 1-D tensors stay F32, and anything the block
-        /// size cannot divide steps down a tier.
+        /// Quantization for ordinary weights: q4_k (default), q5_k, q6_k,
+        /// q8_0, f32, bf16, f16. Routers and the MTP head are forced to Q8_0
+        /// for block quantizations (bf16/f16 take the source dtype), 1-D
+        /// tensors stay F32, and anything the block size cannot divide steps
+        /// down a tier.
         #[arg(long, default_value = "q4_k")]
         quantize: String,
 
@@ -110,6 +112,11 @@ enum Commands {
         #[arg(long)]
         mtp: bool,
 
+        /// DSpark speculative decoding (DeepSeek V4.1 models with attached
+        /// draft weights from the ST sidecar; greedy sampling only)
+        #[arg(long)]
+        dspark: bool,
+
         /// Use Hailo AI accelerator for inference
         #[arg(long)]
         hailo: bool,
@@ -123,7 +130,8 @@ enum Commands {
         tokenizer: Option<String>,
 
         /// KV cache type: f32 (default), turboquant2 (2-bit MSE), turboquant3 (3-bit MSE),
-        /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL)
+        /// turboquant2-qjl (2-bit with QJL correction), turboquant3-qjl (3-bit with QJL).
+        /// TurboQuant applies to distributed shards only; single-node runs use f32.
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
 
@@ -198,6 +206,7 @@ enum Commands {
         tokenizer: Option<String>,
 
         /// KV cache type: f32 (default), turboquant2, turboquant3, turboquant2-qjl, turboquant3-qjl
+        /// (TurboQuant applies to distributed shards only; single-node runs use f32)
         #[arg(long, default_value = "f32")]
         kv_cache_type: String,
     },
@@ -314,9 +323,12 @@ enum Commands {
         #[arg(short, long, default_value = "50051")]
         port: u16,
 
-        /// Host address to bind to
-        #[arg(long, default_value = "0.0.0.0")]
-        host: String,
+        /// Host address to bind to (`::`: every IPv4 and IPv6 address;
+        /// `0.0.0.0`: every IPv4 one) [default: `::` for a shard that joins
+        /// (`--mdns`/`--root`; it then requires the cluster secret on every
+        /// state-changing call), `0.0.0.0` otherwise]
+        #[arg(long)]
+        host: Option<String>,
 
         /// Shard name (for identification in logs)
         #[arg(long, default_value = "shard")]
@@ -325,6 +337,84 @@ enum Commands {
         /// Use GPU acceleration if available
         #[arg(long)]
         gpu: bool,
+
+        /// Find the cluster's root node over mDNS and join it, instead of
+        /// waiting to be listed in a cluster TOML. The root is a node run with
+        /// `--distributed mdns[:CLUSTER[:N]][,OPTION...]` (or a TOML with
+        /// `[discovery]`).
+        #[arg(long)]
+        mdns: bool,
+
+        /// Join the root at this address by IP (`HOST`, `HOST:PORT`; the
+        /// root's join port defaults to 50050). With --mdns the shard also
+        /// joins here after --mdns-wait seconds (a no-op if it is the root
+        /// mDNS found; held off while another root holds the shard);
+        /// without it, the shard joins here directly.
+        #[arg(long, value_name = "HOST[:PORT]")]
+        root: Option<String>,
+
+        /// Seconds mDNS gets to find a root before falling back to --root
+        /// [default: 5]
+        #[arg(long)]
+        mdns_wait: Option<u64>,
+
+        /// Cluster name to join (with --mdns or --root) [default: default]
+        #[arg(long)]
+        cluster: Option<String>,
+
+        /// Pipeline-order hint when joining: shards are ordered by
+        /// (rank, name, address) [default: 0]
+        #[arg(long)]
+        rank: Option<u32>,
+
+        /// Host or IP the root should dial this shard at (default: the
+        /// `--host` this shard is bound to when that is one specific address,
+        /// else the address this shard's join arrived from)
+        #[arg(long)]
+        advertise_host: Option<String>,
+
+        /// The cluster's shared secret for joining (`env:VAR` or
+        /// `file:/path`, at least 32 bytes, the same as the root's)
+        /// [default: env:LLAMA_RS_CLUSTER_SECRET]
+        #[arg(long, value_name = "SPEC")]
+        secret: Option<String>,
+    },
+
+    /// List llama-rs cluster roots and gateways advertising on the local
+    /// network (mDNS)
+    #[cfg(feature = "distributed")]
+    Discover {
+        /// Seconds to listen for advertisements
+        #[arg(long, default_value = "3")]
+        timeout: u64,
+    },
+
+    /// Start a V41 expert-parallel worker serving one expert range
+    /// (e.g. `--experts 128-255` on `:50052`). The worker holds ONLY its
+    /// range resident and serves `DispatchExperts`/`GetCapabilities`; the
+    /// spark1 coordinator runs the rest.
+    #[cfg(feature = "distributed")]
+    #[command(name = "expert-shard")]
+    ExpertShard {
+        /// Path to the GGUF checkpoint on THIS worker's disk
+        #[arg(long)]
+        model: String,
+
+        /// Owned expert range, INCLUSIVE on both ends (e.g. `128-255`)
+        #[arg(long)]
+        experts: String,
+
+        /// Port to listen on
+        #[arg(short, long, default_value = "50052")]
+        port: u16,
+
+        /// Host address to bind to
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+
+        /// Worker name (for identification in logs and errors)
+        #[arg(long, default_value = "expert-shard")]
+        name: String,
     },
 
     /// Show status of a distributed inference cluster
@@ -508,31 +598,16 @@ enum RagAction {
     // =========================================================================
     // Knowledge Base Commands (Bedrock-style API)
     // =========================================================================
-    /// Create a new knowledge base
+    /// Create a declared knowledge base's table (`knowledge_bases` in the
+    /// config file, else `default`)
     #[command(name = "kb-create")]
     KbCreate {
-        /// Knowledge base name
+        /// Knowledge base id, as declared in the config file
         name: String,
-
-        /// Description
-        #[arg(short, long)]
-        description: Option<String>,
 
         /// Path to TOML config file
         #[arg(short, long)]
         config: Option<String>,
-
-        /// Chunking strategy: none, fixed, semantic, hierarchical
-        #[arg(long, default_value = "fixed")]
-        chunking: String,
-
-        /// Max tokens per chunk (for fixed/semantic chunking)
-        #[arg(long, default_value = "300")]
-        max_tokens: usize,
-
-        /// Overlap percentage (for fixed/hierarchical chunking)
-        #[arg(long, default_value = "20")]
-        overlap: u8,
     },
 
     /// Ingest data into a knowledge base
@@ -553,9 +628,38 @@ enum RagAction {
         #[arg(long)]
         pattern: Option<String>,
 
-        /// Recursive directory search
-        #[arg(long, default_value = "true")]
+        /// Recursive directory search (`--recursive=false` for the
+        /// directory's own files only; a bare `--recursive` is true)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
         recursive: bool,
+
+        /// Also remove the chunks of files once ingested from under the
+        /// directory that no longer exist on this host (deleted since, from
+        /// a directory that is still there). Leave off when other hosts or
+        /// pipelines ingest into the same knowledge base: a file absent
+        /// here may be theirs. A whole removed directory is not pruned:
+        /// `kb-delete --path` removes it.
+        #[arg(long)]
+        prune: bool,
+
+        /// Chunking strategy: none, fixed, semantic, hierarchical
+        #[arg(long, default_value = "fixed")]
+        chunking: String,
+
+        /// Max tokens per chunk (for fixed/semantic chunking)
+        #[arg(long, default_value = "300")]
+        max_tokens: usize,
+
+        /// Overlap percentage (for fixed/hierarchical chunking)
+        #[arg(long, default_value = "20")]
+        overlap: u8,
     },
 
     /// Query a knowledge base (retrieve only)
@@ -572,13 +676,14 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Maximum results
-        #[arg(short, long, default_value = "5")]
-        limit: usize,
+        /// Maximum results (default: the config's search.max_results)
+        #[arg(short, long)]
+        limit: Option<usize>,
 
-        /// Minimum similarity score
-        #[arg(long, default_value = "0.5")]
-        min_score: f32,
+        /// Minimum similarity score (default: the config's
+        /// search.min_similarity)
+        #[arg(long)]
+        min_score: Option<f32>,
     },
 
     /// Retrieve and generate (RAG pipeline)
@@ -595,17 +700,40 @@ enum RagAction {
         #[arg(short, long)]
         config: Option<String>,
 
-        /// Maximum results to retrieve
-        #[arg(short, long, default_value = "5")]
-        limit: usize,
+        /// Maximum results to retrieve (default: the config's
+        /// search.max_results)
+        #[arg(short, long)]
+        limit: Option<usize>,
 
         /// Custom prompt template (use {context} and {query} placeholders)
         #[arg(long)]
         prompt_template: Option<String>,
 
-        /// Show citations
-        #[arg(long, default_value = "true")]
+        /// Show citations (`--citations=false` to hide them)
+        #[arg(
+            long,
+            default_value_t = true,
+            action = clap::ArgAction::Set,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "true"
+        )]
         citations: bool,
+    },
+
+    /// Rebuild a knowledge base's indexes that differ from the config file
+    /// (after changing the distance metric, index type or index
+    /// parameters): built aside and swapped in, the old index serving
+    /// until then
+    #[command(name = "kb-reindex")]
+    KbReindex {
+        /// Knowledge base name
+        #[arg(short, long)]
+        name: String,
+
+        /// Path to TOML config file
+        #[arg(short, long)]
+        config: Option<String>,
     },
 
     /// Show knowledge base statistics
@@ -630,6 +758,18 @@ enum RagAction {
         /// Path to TOML config file
         #[arg(short, long)]
         config: Option<String>,
+
+        /// Delete only the chunks stored under this exact source (a
+        /// document id, or one file's `Source:` as kb-ingest printed it),
+        /// instead of the whole knowledge base
+        #[arg(long, conflicts_with = "path")]
+        source: Option<String>,
+
+        /// Delete only the chunks ingested from this file or directory
+        /// (a directory: every file under it), resolved the way kb-ingest
+        /// stored it (it need not still exist)
+        #[arg(long)]
+        path: Option<String>,
 
         /// Skip confirmation
         #[arg(long)]
@@ -728,6 +868,7 @@ fn main() {
             repeat_penalty,
             seed,
             mtp,
+            dspark,
             hailo: _hailo,
             hef_dir: _hef_dir,
             tokenizer,
@@ -744,6 +885,7 @@ fn main() {
             config.seed = seed.or(config.seed);
             config.tokenizer_path = tokenizer;
             config.use_mtp = mtp || config.use_mtp;
+            config.use_dspark = dspark || config.use_dspark;
             let model_path = resolve_model_path(&model, &cfg);
             // `--distributed`, `--gpu`, `--ctx-len`, `--dsa[-topk]` and the
             // streaming knobs are folded in by the shared group so this and
@@ -813,6 +955,8 @@ fn main() {
                 }
                 #[cfg(not(feature = "client"))]
                 {
+                    // Only the `client` build connects with these.
+                    let _ = (url, api_key);
                     eprintln!("Error: Remote chat requires the 'client' feature.");
                     eprintln!("Compile with: cargo build --features client");
                     std::process::exit(1);
@@ -964,8 +1108,111 @@ fn main() {
             host,
             name,
             gpu,
+            mdns,
+            root,
+            mdns_wait,
+            cluster,
+            rank,
+            advertise_host,
+            secret,
         } => {
-            run_shard_server(&host, port, &name, gpu);
+            // `--mdns-wait` is how long mDNS gets before the `--root`
+            // fallback: meaningless without mDNS.
+            if mdns_wait.is_some() && !mdns {
+                eprintln!(
+                    "Error: --mdns-wait only applies with --mdns (how long mDNS gets before \
+                     the --root fallback)"
+                );
+                std::process::exit(1);
+            }
+            // Joining requires the cluster secret; resolve it up front so a
+            // missing one is a clear startup error, not silent refusals.
+            let secret = if mdns || root.is_some() {
+                match llama_rs::distributed::discovery::resolve_secret(secret.as_deref()) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("Error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                // A listed shard has no root to prove itself to: a secret
+                // here would be silently unused, leaving the shard open
+                // while the operator believes it guarded.
+                if secret.is_some() {
+                    eprintln!(
+                        "Error: --secret is the cluster secret for JOINING (with --mdns or \
+                         --root); a shard listed in a cluster TOML takes none"
+                    );
+                    std::process::exit(1);
+                }
+                // Likewise every other join setting: given without a way to
+                // join, it would do nothing while the shard starts open.
+                let join_only: Vec<&str> = [
+                    ("--cluster", cluster.is_some()),
+                    ("--rank", rank.is_some()),
+                    ("--advertise-host", advertise_host.is_some()),
+                    // (`--mdns-wait` without `--mdns` was refused above.)
+                ]
+                .into_iter()
+                .filter_map(|(flag, given)| given.then_some(flag))
+                .collect();
+                if !join_only.is_empty() {
+                    eprintln!(
+                        "Error: {} only apply to a shard that joins (with --mdns or --root); \
+                         this shard would start as an open, listed shard",
+                        join_only.join(", ")
+                    );
+                    std::process::exit(1);
+                }
+                None
+            };
+            let join =
+                secret.map(|secret| {
+                    (
+                        llama_rs::distributed::ShardIdentity {
+                            secret,
+                            instance_id: None, // the server's, once it exists
+                            cluster: cluster.unwrap_or_else(|| {
+                                llama_rs::distributed::discovery::DEFAULT_CLUSTER.to_string()
+                            }),
+                            name: name.clone(),
+                            grpc_port: 0, // filled in once the port is bound
+                            rank: rank.unwrap_or(0),
+                            advertise_host,
+                            backend: if gpu { "gpu".into() } else { "cpu".into() },
+                        },
+                        llama_rs::distributed::JoinPlan {
+                            mdns,
+                            root,
+                            mdns_wait: std::time::Duration::from_secs(mdns_wait.unwrap_or(
+                                llama_rs::distributed::discovery::DEFAULT_MDNS_WAIT_SECS,
+                            )),
+                            root_watch: None,
+                        },
+                    )
+                });
+            // Dual-stack by default only for a joining shard: its service is
+            // guarded by the secret, and a root may dial it back over IPv6.
+            // A listed shard's service is open, so it stays IPv4-only
+            // unless the operator says otherwise.
+            let host =
+                host.unwrap_or_else(|| if join.is_some() { "::" } else { "0.0.0.0" }.to_string());
+            run_shard_server(&host, port, &name, gpu, join);
+        }
+        #[cfg(feature = "distributed")]
+        Commands::Discover { timeout } => {
+            run_discover(timeout);
+        }
+        #[cfg(feature = "distributed")]
+        Commands::ExpertShard {
+            model,
+            experts,
+            port,
+            host,
+            name,
+        } => {
+            run_expert_shard_server(&host, port, &name, &model, &experts);
         }
         #[cfg(feature = "distributed")]
         Commands::Cluster { config } => {
@@ -1133,6 +1380,7 @@ fn run_inference(
     let mut engine_config = config;
     engine_config.model_path = model_path.to_string();
     let use_mtp = engine_config.use_mtp;
+    let use_dspark = engine_config.use_dspark;
     let engine = Engine::load(engine_config)?;
 
     let raw_prompt = prompt.unwrap_or("Hello");
@@ -1140,10 +1388,10 @@ fn run_inference(
     print!("{}", raw_prompt);
     io::stdout().flush()?;
 
-    // MTP speculative decoding runs through the non-streaming generate()
-    // (the speculative loop verifies tokens in pairs, so per-token streaming
-    // does not apply).
-    if use_mtp {
+    // MTP/DSpark speculative decoding runs through the non-streaming
+    // generate() (the speculative loops verify tokens in blocks, so
+    // per-token streaming does not apply).
+    if use_mtp || use_dspark {
         let text = engine.generate(raw_prompt, n_predict)?;
         println!("{}", text);
         if let Some(store) = engine.expert_store() {
@@ -1873,12 +2121,7 @@ fn run_benchmark(
             let logits = model.forward(&[last_token], &mut ctx)?;
             // Simple argmax instead of full sampling
             let logits_data = logits.as_f32()?;
-            last_token = logits_data
-                .iter()
-                .enumerate()
-                .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
+            last_token = llama_rs::sampling::argmax(logits_data).map_or(0, |i| i as u32);
         }
         let gen_time = start.elapsed();
         gen_times.push(gen_time);
@@ -2243,11 +2486,9 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 // data that looks indexed but is not.
                 Err::<(), Box<dyn std::error::Error>>(
                     llama_rs::rag::RagError::EmbeddingError(format!(
-                        "rag index cannot generate embeddings for '{}': no embedding model is \
-                         wired into this command (it takes no --model argument). Indexing with \
-                         placeholder zero vectors would make every later `rag search` result \
-                         meaningless. Load a real EmbeddingGenerator (see \
-                         src/rag/embedding.rs) and pass it into this command before indexing.",
+                        "rag index cannot generate embeddings for '{}': this raw-table command \
+                         has no embedding model. Use `llama-rs rag kb-ingest`, which embeds with \
+                         the config file's embeddings.model.",
                         path
                     ))
                     .into(),
@@ -2282,12 +2523,9 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                 // without a real query vector.
                 Err::<(), Box<dyn std::error::Error>>(
                     llama_rs::rag::RagError::EmbeddingError(format!(
-                        "rag search cannot generate an embedding for query '{}': no embedding \
-                         model is wired into this command (it takes no --model argument). \
-                         Comparing against a placeholder zero vector would produce distances \
-                         that look like similarity scores but are meaningless. Load a real \
-                         EmbeddingGenerator (see src/rag/embedding.rs) and pass it into this \
-                         command before searching.",
+                        "rag search cannot generate an embedding for query '{}': this raw-table \
+                         command has no embedding model. Use `llama-rs rag kb-retrieve`, which \
+                         embeds with the config file's embeddings.model.",
                         query
                     ))
                     .into(),
@@ -2434,26 +2672,61 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             std::fs::write(&output, example_config())?;
             println!("Generated example configuration: {}", output);
             println!("\nEdit this file to configure your RAG database connection.");
-            println!("Then use: llama-rs rag init --config {}", output);
+            println!(
+                "Then create its knowledge bases' tables: llama-rs rag kb-create default --config {}",
+                output
+            );
+            println!(
+                "(one kb-create per id in knowledge_bases; the server creates missing ones too)"
+            );
         }
 
         // =====================================================================
         // Knowledge Base Commands
         // =====================================================================
-        RagAction::KbCreate {
+        RagAction::KbCreate { name, config } => {
+            rt.block_on(async {
+                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
+
+                let storage =
+                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
+                // The table and its indexes (an IVFFlat one waits for rows
+                // enough and is built by a later ingest).
+                let kb = KnowledgeBase::create(KnowledgeBaseConfig {
+                    name: name.clone(),
+                    storage,
+                    ..Default::default()
+                })
+                .await?;
+
+                println!("Created knowledge base: {}", kb.name());
+                println!("  Embedding dim: {}", kb.config().storage.embedding_dim());
+                println!("\nNext steps:");
+                println!("  llama-rs rag kb-ingest -n {} <path>", name);
+
+                Ok::<_, Box<dyn std::error::Error>>(())
+            })?;
+        }
+
+        RagAction::KbIngest {
             name,
-            description,
+            path,
             config,
+            pattern,
+            recursive,
+            prune,
             chunking,
             max_tokens,
             overlap,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{ChunkingStrategy, KnowledgeBaseBuilder};
+                use llama_rs::rag::{
+                    ChunkingStrategy, DataSource, KnowledgeBase, KnowledgeBaseConfig,
+                };
+                use std::path::Path;
 
-                // Load base config
-                let storage = RagConfig::load(config.as_deref())?;
-
+                let storage =
+                    RagConfig::load_cli(config.as_deref())?.declared_knowledge_base(&name)?;
                 // Parse chunking strategy
                 let chunking_strategy = match chunking.to_lowercase().as_str() {
                     "none" => ChunkingStrategy::None,
@@ -2470,54 +2743,29 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                         child_max_tokens: max_tokens,
                         child_overlap_percentage: overlap.min(50),
                     },
-                    _ => {
-                        eprintln!("Unknown chunking strategy: {}. Using 'fixed'.", chunking);
-                        ChunkingStrategy::FixedSize {
-                            max_tokens,
-                            overlap_percentage: overlap.min(50),
-                        }
+                    other => {
+                        return Err(format!(
+                            "unknown chunking strategy {other:?}; use none, fixed, semantic \
+                             or hierarchical"
+                        )
+                        .into());
                     }
                 };
 
-                let mut builder = KnowledgeBaseBuilder::new(&name)
-                    .storage(storage)
-                    .chunking(chunking_strategy);
-
-                if let Some(desc) = description {
-                    builder = builder.description(desc);
-                }
-
-                let kb = builder.create().await?;
-
-                println!("Created knowledge base: {}", kb.name());
-                println!("  Chunking: {:?}", kb.config().chunking);
-                println!("  Embedding dim: {}", kb.config().storage.embedding_dim());
-                println!("\nNext steps:");
-                println!("  llama-rs rag kb-ingest -n {} <path>", name);
-
-                Ok::<_, Box<dyn std::error::Error>>(())
-            })?;
-        }
-
-        RagAction::KbIngest {
-            name,
-            path,
-            config,
-            pattern,
-            recursive,
-        } => {
-            rt.block_on(async {
-                use llama_rs::rag::{DataSource, KnowledgeBase, KnowledgeBaseConfig};
-                use std::path::Path;
-
-                let storage = RagConfig::load(config.as_deref())?;
                 let kb_config = KnowledgeBaseConfig {
                     name: name.clone(),
                     storage,
+                    chunking: chunking_strategy,
                     ..Default::default()
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
+                // The embedding model before any DDL: a missing one stops
+                // the command before it creates a table.
+                llama_rs::rag::configured_model(&kb_config.storage)?;
+                let embedder = load_cli_embedder(&kb_config.storage).await?;
+                let kb = KnowledgeBase::create(kb_config)
+                    .await?
+                    .with_embedder(embedder);
 
                 let source_path = Path::new(&path);
                 let source = if source_path.is_file() {
@@ -2529,6 +2777,7 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
                         path: source_path.to_path_buf(),
                         pattern,
                         recursive,
+                        prune,
                     }
                 } else {
                     return Err(format!("Path not found: {}", path).into());
@@ -2536,8 +2785,20 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 
                 println!("Ingesting from: {}", path);
                 let result = kb.ingest(source).await?;
+                // As the server does after an ingest: build any index the
+                // table still lacks (an IVFFlat one once it has rows enough).
+                if result.chunks_created > 0
+                    && let Err(e) = kb.ensure_indexes().await
+                {
+                    tracing::warn!("building the knowledge base's indexes failed: {e}");
+                }
 
                 println!("\nIngestion complete:");
+                // What the chunks are stored under (a file's absolute path;
+                // a directory's files under this prefix): the `source` to
+                // filter by. A file is deleted with `kb-delete --source` (or
+                // `--path`), a directory with `kb-delete --path`.
+                println!("  Source: {}", result.metadata.source_id);
                 println!("  Documents processed: {}", result.documents_processed);
                 println!("  Chunks created: {}", result.chunks_created);
                 println!("  Total characters: {}", result.metadata.total_characters);
@@ -2561,21 +2822,19 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             min_score,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+                use llama_rs::rag::RetrievalConfig;
 
-                let storage = RagConfig::load(config.as_deref())?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), true).await? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
-
+                let store_defaults = RetrievalConfig::for_store(&kb.config().storage);
                 let retrieval_config = RetrievalConfig {
-                    max_results: limit,
-                    min_score,
-                    ..Default::default()
+                    max_results: limit.unwrap_or(store_defaults.max_results),
+                    min_score: min_score.unwrap_or(store_defaults.min_score),
+                    ..store_defaults
                 };
 
                 println!("Querying knowledge base '{}': \"{}\"", name, query);
@@ -2617,21 +2876,19 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             citations,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RetrievalConfig};
+                use llama_rs::rag::RetrievalConfig;
 
-                let storage = RagConfig::load(config.as_deref())?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), true).await? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
                 };
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
-
+                let store_defaults = RetrievalConfig::for_store(&kb.config().storage);
                 let retrieval_config = RetrievalConfig {
-                    max_results: limit,
+                    max_results: limit.unwrap_or(store_defaults.max_results),
                     prompt_template,
-                    ..Default::default()
+                    ..store_defaults
                 };
 
                 println!("Retrieve and Generate from '{}': \"{}\"", name, query);
@@ -2663,18 +2920,64 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
             })?;
         }
 
+        RagAction::KbReindex { name, config } => {
+            use llama_rs::rag::{IndexState, SearchType};
+            rt.block_on(async {
+                // Read-only for a missing table: nothing to reindex.
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
+                };
+                // Only a rebuild that ran to completion is success: a busy
+                // table, or an IVFFlat index still waiting for rows, leaves
+                // the outdated index in place -- an error, so a script
+                // never takes it for done.
+                match kb.reindex().await? {
+                    // A hybrid configuration on a table created as
+                    // semantic: its keyword index cannot exist (no keyword
+                    // column), so the indexes do not match it.
+                    IndexState::Complete
+                        if kb.config().storage.search_type() == SearchType::Hybrid
+                            && !kb.supports_keyword_search().await? =>
+                    {
+                        Err(format!(
+                            "knowledge base '{name}' is configured for hybrid search but its \
+                             table was created for semantic search and has no keyword column: \
+                             its keyword index cannot be built (recreate the table as hybrid)"
+                        )
+                        .into())
+                    }
+                    IndexState::Complete => {
+                        println!("Knowledge base '{name}': indexes match the configuration.");
+                        Ok::<_, Box<dyn std::error::Error>>(())
+                    }
+                    IndexState::Unmanaged => {
+                        println!(
+                            "Knowledge base '{name}': the table is the operator's own; its \
+                             indexes are not managed (nothing rebuilt)."
+                        );
+                        Ok(())
+                    }
+                    IndexState::Busy => Err(format!(
+                        "knowledge base '{name}': another session is building its indexes; \
+                         run kb-reindex again once it finishes"
+                    )
+                    .into()),
+                    IndexState::Waiting => Err(format!(
+                        "knowledge base '{name}': its IVFFlat index waits for rows enough \
+                         (10 per list) before it can be built; nothing rebuilt yet"
+                    )
+                    .into()),
+                }
+            })?;
+        }
+
         RagAction::KbStats { name, config } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
-
-                let storage = RagConfig::load(config.as_deref())?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
                 };
-
-                let kb = KnowledgeBase::connect(kb_config).await?;
                 let stats = kb.stats().await?;
 
                 println!("Knowledge Base: {}", stats.name);
@@ -2698,19 +3001,47 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
         RagAction::KbDelete {
             name,
             config,
+            source,
+            path,
             force,
         } => {
             rt.block_on(async {
-                use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig};
-
-                let storage = RagConfig::load(config.as_deref())?;
-                let kb_config = KnowledgeBaseConfig {
-                    name: name.clone(),
-                    storage,
-                    ..Default::default()
+                // Read-only: a declared knowledge base whose table does not
+                // exist yet is reported as empty, never created (no DDL).
+                let Some(kb) = open_declared_kb(&name, config.as_deref(), false).await? else {
+                    return Ok::<_, Box<dyn std::error::Error>>(());
                 };
+                // One source (`--source`, as stored) or one ingested path
+                // (`--path`, resolved as kb-ingest stored it).
+                let target = match (&source, &path) {
+                    (Some(source), _) => Some((format!("source {source:?}"), true)),
+                    (None, Some(path)) => Some((format!("path {path:?}"), false)),
+                    (None, None) => None,
+                };
+                if let Some((what, by_source)) = target {
+                    if !force {
+                        print!("Delete the chunks of {what} from '{name}'? [y/N] ");
+                        use std::io::{self, Write};
+                        io::stdout().flush()?;
+                        let mut input = String::new();
+                        io::stdin().read_line(&mut input)?;
+                        if !input.trim().eq_ignore_ascii_case("y") {
+                            println!("Cancelled.");
+                            return Ok(());
+                        }
+                    }
+                    // An empty value is refused (never "everything").
+                    let removed = if by_source {
+                        kb.delete_source(source.as_deref().unwrap_or_default())
+                            .await?
+                    } else {
+                        let path = path.as_deref().unwrap_or_default();
+                        kb.delete_path(std::path::Path::new(path)).await?
+                    };
+                    println!("Deleted {removed} chunks of {what} from '{name}'.");
+                    return Ok(());
+                }
 
-                let kb = KnowledgeBase::connect(kb_config).await?;
                 let stats = kb.stats().await?;
 
                 println!(
@@ -2748,8 +3079,132 @@ fn run_rag_command(action: RagAction) -> Result<(), Box<dyn std::error::Error>> 
 // =============================================================================
 
 #[cfg(feature = "distributed")]
-fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
+fn run_shard_server(
+    host: &str,
+    port: u16,
+    name: &str,
+    gpu: bool,
+    join: Option<(
+        llama_rs::distributed::ShardIdentity,
+        llama_rs::distributed::JoinPlan,
+    )>,
+) {
     use llama_rs::distributed::ShardServer;
+
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    rt.block_on(async {
+        // Bind first so the port a join announces is the one actually held
+        // (and `--port 0` picks a free one). The default `::` listens
+        // dual-stack, so a root that dials the shard back over IPv6 (it
+        // joined over IPv6) reaches it too.
+        let listener = match llama_rs::distributed::transport::bind_listener(host, port).await {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("Cannot bind {host}:{port}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let bound_addr = listener.local_addr().ok();
+        let bound = bound_addr.map(|a| a.port()).unwrap_or(port);
+
+        // A shard that joins holds the cluster secret, and serves only the
+        // root its joiner holds (published to `root`).
+        let mut join = join;
+        let server = match join.as_mut() {
+            Some((me, plan)) => {
+                let root = llama_rs::distributed::shard_auth::RootWatch::default();
+                plan.root_watch = Some(root.clone());
+                ShardServer::new(name, gpu)
+                    .with_secret(me.secret.clone())
+                    .with_cluster(me.cluster.clone())
+                    .with_root_watch(root)
+            }
+            None => ShardServer::new(name, gpu),
+        };
+        eprintln!(
+            "Starting shard server '{}' on {}",
+            name,
+            bound_addr.map_or_else(|| format!("{host}:{bound}"), |a| a.to_string())
+        );
+        let instance_id = server.instance_id().to_string();
+        let _joiner = match join {
+            Some((mut me, plan)) => {
+                me.grpc_port = bound;
+                me.instance_id = Some(instance_id);
+                // Bound to one specific interface: the root must dial that
+                // one, not whichever interface the Join happened to leave
+                // from (a multi-homed host -- interconnect plus LAN).
+                // (The same rule the cluster worker uses.)
+                if me.advertise_host.is_none() {
+                    me.advertise_host = bound_addr
+                        .and_then(|a| llama_rs::distributed::transport::advertisable_bind(a.ip()));
+                }
+                let how = match (plan.mdns, plan.root.as_deref()) {
+                    (true, Some(r)) => format!("over mDNS, falling back to {r}"),
+                    (true, None) => "over mDNS".to_string(),
+                    (false, Some(r)) => format!("at {r}"),
+                    (false, None) => unreachable!("join requires --mdns or --root"),
+                };
+                // `warn!` so it shows under the default filter, like the
+                // other startup lines.
+                tracing::warn!("Joining cluster '{}' {how}", me.cluster);
+                match llama_rs::distributed::discovery::spawn_shard_joiner(me, plan) {
+                    Ok(j) => Some(j),
+                    Err(e) => {
+                        tracing::error!("Cannot join the cluster: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            None => None,
+        };
+
+        if let Err(e) = server.serve_on(listener).await {
+            eprintln!("Shard server error: {}", e);
+            std::process::exit(1);
+        }
+    });
+}
+
+#[cfg(feature = "distributed")]
+fn run_discover(timeout: u64) {
+    let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
+    match rt.block_on(llama_rs::distributed::discovery::browse_roots(
+        std::time::Duration::from_secs(timeout),
+    )) {
+        Ok(roots) if roots.is_empty() => {
+            eprintln!("No llama-rs cluster roots or gateways found over mDNS in {timeout}s.");
+        }
+        Ok(roots) => {
+            for r in roots {
+                println!(
+                    "cluster '{}'  {} {}  join {}  protocol {}",
+                    r.cluster,
+                    r.role,
+                    r.instance,
+                    r.addresses.join(", "),
+                    r.protocol
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("mDNS discovery failed: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(feature = "distributed")]
+fn run_expert_shard_server(host: &str, port: u16, name: &str, model: &str, experts: &str) {
+    use llama_rs::distributed::{ExpertShardServer, parse_expert_range};
+
+    let (start, end) = match parse_expert_range(experts) {
+        Ok(range) => range,
+        Err(e) => {
+            eprintln!("Invalid --experts range: {}", e);
+            std::process::exit(1);
+        }
+    };
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {
@@ -2757,11 +3212,20 @@ fn run_shard_server(host: &str, port: u16, name: &str, gpu: bool) {
             .parse()
             .expect("Invalid host:port");
 
-        let server = ShardServer::new(name, gpu);
-        eprintln!("Starting shard server '{}' on {}", name, addr);
+        let server = match ExpertShardServer::load(name, std::path::Path::new(model), start, end) {
+            Ok(server) => server,
+            Err(e) => {
+                eprintln!("Expert shard server error: {}", e);
+                std::process::exit(1);
+            }
+        };
+        eprintln!(
+            "Starting expert shard server '{}' (experts {}..{}) on {}",
+            name, start, end, addr
+        );
 
         if let Err(e) = server.serve(addr).await {
-            eprintln!("Shard server error: {}", e);
+            eprintln!("Expert shard server error: {}", e);
             std::process::exit(1);
         }
     });
@@ -2773,7 +3237,8 @@ fn run_cluster_status(config_path: &str) {
     use llama_rs::distributed::proto::HealthRequest;
     use llama_rs::distributed::proto::shard_service_client::ShardServiceClient;
 
-    let config = match ClusterConfig::from_file(config_path) {
+    // The same specs `--distributed` takes, `mdns[:CLUSTER[:N]]` included.
+    let config = match ClusterConfig::from_spec(config_path) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("Error loading cluster config: {}", e);
@@ -2783,18 +3248,25 @@ fn run_cluster_status(config_path: &str) {
 
     let rt = tokio::runtime::Runtime::new().expect("Failed to create tokio runtime");
     rt.block_on(async {
-        eprintln!("Cluster status ({} shards):", config.shards.len());
+        eprintln!("Cluster status ({} listed shards):", config.shards.len());
         eprintln!("Model: {}", config.model_path);
+        if let Some(d) = &config.discovery {
+            eprintln!(
+                "Discovery: shards also join at runtime (cluster '{}', join port {}); \
+                 `llama-rs discover` lists running roots",
+                d.cluster, d.join_port
+            );
+        }
         eprintln!();
 
         for shard_spec in &config.shards {
             eprint!("  {} ({}) ... ", shard_spec.name, shard_spec.address);
 
-            let endpoint = match tonic::transport::Channel::from_shared(format!(
-                "http://{}",
-                shard_spec.address
-            )) {
-                Ok(e) => e.connect_timeout(config.connect_timeout()),
+            let endpoint = match llama_rs::distributed::transport::endpoint(
+                &shard_spec.address,
+                config.connect_timeout(),
+            ) {
+                Ok(e) => e,
                 Err(e) => {
                     eprintln!("INVALID ADDRESS: {}", e);
                     continue;
@@ -2804,7 +3276,7 @@ fn run_cluster_status(config_path: &str) {
             match endpoint.connect().await {
                 Ok(channel) => {
                     let mut client = ShardServiceClient::new(channel);
-                    match client.health(HealthRequest {}).await {
+                    match client.health(HealthRequest::default()).await {
                         Ok(resp) => {
                             let h = resp.into_inner();
                             if h.healthy {
@@ -2943,9 +3415,12 @@ fn run_convert(
         "q6_k" | "q6k" => GgmlType::Q6K,
         "q8_0" | "q8" => GgmlType::Q8_0,
         "f32" => GgmlType::F32,
+        "bf16" => GgmlType::BF16,
+        "f16" => GgmlType::F16,
         other => {
             return Err(format!(
-                "unknown quantization {other:?}; expected one of q4_k, q5_k, q6_k, q8_0, f32"
+                "unknown quantization {other:?}; expected one of q4_k, q5_k, q6_k, q8_0, \
+                 f32, bf16, f16"
             )
             .into());
         }
@@ -3032,4 +3507,96 @@ fn parse_size(spec: &str) -> Result<u64, Box<dyn std::error::Error>> {
     })?;
     n.checked_mul(mult)
         .ok_or_else(|| format!("size {spec:?} overflows").into())
+}
+
+/// A declared knowledge base for a read-only `llama-rs rag kb-*` command,
+/// opened without DDL: `None` (after saying so) when its table does not
+/// exist yet -- the knowledge base is empty -- so no read ever creates one.
+/// `embed`: attach the configured embedding model (a command that embeds
+/// a query), loaded only once the table is known to exist.
+#[cfg(feature = "rag")]
+async fn open_declared_kb(
+    name: &str,
+    config: Option<&str>,
+    embed: bool,
+) -> Result<Option<llama_rs::rag::KnowledgeBase>, Box<dyn std::error::Error>> {
+    use llama_rs::rag::{KnowledgeBase, KnowledgeBaseConfig, RagConfig};
+    let storage = RagConfig::load_cli(config)?.declared_knowledge_base(name)?;
+    if embed {
+        // A missing setting is reported before connecting to anything.
+        llama_rs::rag::configured_model(&storage)?;
+    }
+    let retrieval = llama_rs::rag::RetrievalConfig::for_store(&storage);
+    let kb = KnowledgeBase::connect(KnowledgeBaseConfig {
+        name: name.to_string(),
+        storage,
+        retrieval,
+        ..Default::default()
+    })
+    .await?;
+    if !kb.table_exists().await? {
+        println!("Knowledge base '{name}' has no documents yet.");
+        return Ok(None);
+    }
+    if embed {
+        let embedder = load_cli_embedder(&kb.config().storage).await?;
+        return Ok(Some(kb.with_embedder(embedder)));
+    }
+    Ok(Some(kb))
+}
+
+/// The embedding model `storage` names, loaded on the blocking pool.
+#[cfg(feature = "rag")]
+async fn load_cli_embedder(
+    storage: &llama_rs::rag::RagConfig,
+) -> Result<std::sync::Arc<dyn llama_rs::rag::TextEmbedder>, Box<dyn std::error::Error>> {
+    let storage = storage.clone();
+    Ok(tokio::task::spawn_blocking(move || llama_rs::rag::load_embedder(&storage)).await??)
+}
+
+#[cfg(all(test, feature = "rag"))]
+mod cli_tests {
+    use super::*;
+    use clap::Parser;
+
+    fn ingest_recursive(args: &[&str]) -> bool {
+        let mut argv = vec!["llama-rs", "rag", "kb-ingest", "-n", "kb", "docs"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).expect("parses").command {
+            Commands::Rag {
+                action: RagAction::KbIngest { recursive, .. },
+            } => recursive,
+            _ => panic!("kb-ingest expected"),
+        }
+    }
+
+    /// `--recursive` defaults to true, may be given bare (true), and can be
+    /// turned off with `--recursive=false`.
+    #[test]
+    fn recursive_takes_an_optional_value() {
+        assert!(ingest_recursive(&[]));
+        assert!(ingest_recursive(&["--recursive"]));
+        assert!(ingest_recursive(&["--recursive=true"]));
+        assert!(!ingest_recursive(&["--recursive=false"]));
+        // A bare flag before the path never takes the path as its value.
+        let argv = [
+            "llama-rs",
+            "rag",
+            "kb-ingest",
+            "--recursive",
+            "docs",
+            "-n",
+            "kb",
+        ];
+        let Commands::Rag {
+            action: RagAction::KbIngest {
+                recursive, path, ..
+            },
+        } = Cli::try_parse_from(argv).expect("parses").command
+        else {
+            panic!("kb-ingest expected");
+        };
+        assert!(recursive);
+        assert_eq!(path, "docs");
+    }
 }

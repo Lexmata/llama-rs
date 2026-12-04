@@ -240,12 +240,13 @@ jobs:
         with:
           key: ubuntu-vulkan
 
-      - name: Install Vulkan SDK and protoc
+      # The distro's Vulkan headers and shaderc `glslc` are all the build
+      # needs. LunarG's `vulkan-sdk` pins older headers that conflict with
+      # the newer `libvulkan-dev` the runner image already carries.
+      - name: Install Vulkan headers, glslc and protoc
         run: |
-          wget -qO- https://packages.lunarg.com/lunarg-signing-key-pub.asc | sudo tee /etc/apt/trusted.gpg.d/lunarg.asc
-          sudo wget -qO /etc/apt/sources.list.d/lunarg-vulkan-noble.list https://packages.lunarg.com/vulkan/lunarg-vulkan-noble.list
           sudo apt-get update
-          sudo apt-get install -y vulkan-sdk protobuf-compiler
+          sudo apt-get install -y libvulkan-dev glslc protobuf-compiler
 
       - name: Verify glslc
         run: glslc --version
