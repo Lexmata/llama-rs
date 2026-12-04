@@ -1065,29 +1065,104 @@ pub fn dot_q8_0(weights: &[BlockQ8_0], x: &[f32]) -> f32 {
     sum
 }
 
-/// Fused dot product: Q4_K blocks against f32 vector (256 elements/block)
+/// Unpack a Q4_K block's eight 6-bit sub-block scales and mins.
+#[inline]
+fn q4k_scales_mins(block: &BlockQ4K) -> ([u8; 8], [u8; 8]) {
+    let mut scales = [0u8; 8];
+    let mut mins = [0u8; 8];
+    for j in 0..4 {
+        scales[j] = block.scales[j] & 0x3F;
+        mins[j] = block.scales[j + 4] & 0x3F;
+    }
+    for j in 4..8 {
+        scales[j] = (block.scales[j + 4] & 0x0F) | ((block.scales[j - 4] >> 6) << 4);
+        mins[j] = ((block.scales[j + 4] >> 4) & 0x0F) | ((block.scales[j] >> 6) << 4);
+    }
+    (scales, mins)
+}
+
+/// Fused dot product: Q4_K blocks against f32 vector (256 elements/block).
+///
+/// This is the inner kernel of every quantized weight multiply during
+/// single-token decode, so it dominates CPU generation time.
+pub fn dot_q4_k(weights: &[BlockQ4K], x: &[f32]) -> f32 {
+    debug_assert!(x.len() >= weights.len() * BlockQ4K::BLOCK_SIZE);
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support before this
+            // #[target_feature(enable = "avx2,fma")] call, and the kernel
+            // asserts `x` covers every block before reading through pointers.
+            return unsafe { dot_q4_k_avx2(weights, x) };
+        }
+    }
+
+    dot_q4_k_scalar(weights, x)
+}
+
+/// AVX2+FMA Q4_K dot product.
+///
+/// Each 32-byte run of `qs` holds two 32-element sub-blocks (low nibbles,
+/// then high nibbles). Nibbles are widened to f32 eight at a time and turned
+/// into weights with one FMA (`q * d*scale - dmin*min`), then FMA'd into four
+/// independent accumulators to hide FMA latency.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_q4_k_avx2(weights: &[BlockQ4K], x: &[f32]) -> f32 {
+    assert!(x.len() >= weights.len() * BlockQ4K::BLOCK_SIZE);
+
+    let nibble = _mm256_set1_epi8(0x0F);
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let mut xp = x.as_ptr();
+
+    for block in weights {
+        let d = block.d.to_f32();
+        let dmin = block.dmin.to_f32();
+        let (scales, mins) = q4k_scales_mins(block);
+        let qs = block.qs.as_ptr();
+
+        for j in 0..4 {
+            let packed = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
+            let halves = [
+                _mm256_and_si256(packed, nibble),
+                _mm256_and_si256(_mm256_srli_epi16(packed, 4), nibble),
+            ];
+            for (h, q) in halves.into_iter().enumerate() {
+                let sub = 2 * j + h;
+                let dv = _mm256_set1_ps(d * scales[sub] as f32);
+                let mv = _mm256_set1_ps(dmin * mins[sub] as f32);
+                let lo = _mm256_castsi256_si128(q);
+                let hi = _mm256_extracti128_si256(q, 1);
+                let bytes8 = [lo, _mm_srli_si128(lo, 8), hi, _mm_srli_si128(hi, 8)];
+                for (k, b) in bytes8.into_iter().enumerate() {
+                    let qf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+                    let w = _mm256_fmsub_ps(qf, dv, mv);
+                    acc[k] = _mm256_fmadd_ps(w, _mm256_loadu_ps(xp.add(8 * k)), acc[k]);
+                }
+                xp = xp.add(32);
+            }
+        }
+    }
+
+    let s01 = _mm256_add_ps(acc[0], acc[1]);
+    let s23 = _mm256_add_ps(acc[2], acc[3]);
+    hsum_avx2(_mm256_add_ps(s01, s23))
+}
+
+/// Scalar Q4_K dot product (fallback).
 ///
 /// Separates the scale*q and dmin*min terms so that the inner loops only
 /// accumulate integer-weighted sums, multiplying by the per-sub-block
 /// scale/min factors once per 32-element group.
-pub fn dot_q4_k(weights: &[BlockQ4K], x: &[f32]) -> f32 {
+fn dot_q4_k_scalar(weights: &[BlockQ4K], x: &[f32]) -> f32 {
     let mut sum = 0.0f32;
     let mut x_off = 0;
 
     for block in weights {
         let d = block.d.to_f32();
         let dmin = block.dmin.to_f32();
-
-        let mut scales = [0u8; 8];
-        let mut mins = [0u8; 8];
-        for j in 0..4 {
-            scales[j] = block.scales[j] & 0x3F;
-            mins[j] = block.scales[j + 4] & 0x3F;
-        }
-        for j in 4..8 {
-            scales[j] = (block.scales[j + 4] & 0x0F) | ((block.scales[j - 4] >> 6) << 4);
-            mins[j] = ((block.scales[j + 4] >> 4) & 0x0F) | ((block.scales[j] >> 6) << 4);
-        }
+        let (scales, mins) = q4k_scales_mins(block);
 
         let mut qs_ptr = 0;
         let mut is = 0;
@@ -1710,5 +1785,66 @@ mod tests {
             (result - expected).abs() < 1e-5,
             "got {result}, expected {expected}"
         );
+    }
+
+    /// Random Q4_K blocks with finite scales (raw random bytes in `d`/`dmin`
+    /// would decode to inf/NaN).
+    fn q4k_blocks(n: usize, seed: u64) -> Vec<crate::tensor::quant::BlockQ4K> {
+        use crate::tensor::quant::BlockQ4K;
+        let mut s = seed | 1;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s as u8
+        };
+        (0..n)
+            .map(|i| {
+                let mut scales = [0u8; 12];
+                scales.iter_mut().for_each(|b| *b = next());
+                let mut qs = [0u8; 128];
+                qs.iter_mut().for_each(|b| *b = next());
+                BlockQ4K {
+                    d: half::f16::from_f32(0.01 + 0.003 * i as f32),
+                    dmin: half::f16::from_f32(0.004),
+                    scales,
+                    qs,
+                }
+            })
+            .collect()
+    }
+
+    /// The dispatched Q4_K dot product (SIMD on this host) must agree with
+    /// both the scalar kernel and a dequantize-then-dot reference.
+    #[test]
+    fn dot_q4_k_matches_scalar_and_dequant_reference() {
+        for n_blocks in [1usize, 2, 3, 4, 7] {
+            let blocks = q4k_blocks(n_blocks, 0xC0FFEE + n_blocks as u64);
+            let x = probe(n_blocks * 256);
+
+            let mut reference = 0.0f64;
+            let mut row = [0.0f32; 256];
+            for (b, xs) in blocks.iter().zip(x.as_chunks::<256>().0) {
+                crate::tensor::quant::dequantize_q4_k(b, &mut row);
+                reference += row
+                    .iter()
+                    .zip(xs)
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>();
+            }
+            let scale = x.iter().map(|v| v.abs() as f64).sum::<f64>().max(1.0);
+            let tol = 1e-5 * scale;
+
+            let scalar = super::dot_q4_k_scalar(&blocks, &x) as f64;
+            let dispatched = super::dot_q4_k(&blocks, &x) as f64;
+            assert!(
+                (scalar - reference).abs() < tol,
+                "scalar {scalar} vs reference {reference} ({n_blocks} blocks)"
+            );
+            assert!(
+                (dispatched - reference).abs() < tol,
+                "dispatched {dispatched} vs reference {reference} ({n_blocks} blocks)"
+            );
+        }
     }
 }
