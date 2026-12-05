@@ -1008,6 +1008,80 @@ pub fn vec_mat_q(a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()> 
     fused_vecmat_dispatch(b.dtype(), raw, x, out_data, k, n)
 }
 
+/// Inputs per tile are sized so a tile's activations stay in L2 while every
+/// column of the matrix is multiplied against them.
+const BATCH_TILE_BYTES: usize = 512 * 1024;
+
+/// [`vec_mat_q`] for several inputs against one quantized matrix.
+///
+/// Q4_K decodes each column once per tile of inputs and reuses it for every
+/// input in the tile ([`simd::dot_q4_k_batch`]), bit-identical per input to
+/// `vec_mat_q`. Other types run `vec_mat_q` per input.
+pub fn vec_mat_q_batch(xs: &[&Tensor], b: &Tensor, outs: &mut [Tensor]) -> BackendResult<()> {
+    if xs.len() != outs.len() {
+        return Err(BackendError::InvalidArgument(format!(
+            "vec_mat_q_batch: {} inputs but {} outputs",
+            xs.len(),
+            outs.len()
+        )));
+    }
+    if b.dtype() != DType::Q4K || xs.len() < 2 {
+        for (x, out) in xs.iter().zip(outs.iter_mut()) {
+            vec_mat_q(x, b, out)?;
+        }
+        return Ok(());
+    }
+    if b.ndim() != 2 {
+        return Err(BackendError::InvalidArgument(
+            "vec_mat_q_batch requires a 2D quantized matrix".into(),
+        ));
+    }
+    let (k, n) = (b.shape()[0], b.shape()[1]);
+    for (x, out) in xs.iter().zip(outs.iter()) {
+        check_dtype(x, DType::F32)?;
+        check_dtype(out, DType::F32)?;
+        if x.shape() != [k] {
+            return Err(BackendError::ShapeMismatch {
+                expected: vec![k],
+                got: x.shape().to_vec(),
+            });
+        }
+        if out.shape() != [n] {
+            return Err(BackendError::ShapeMismatch {
+                expected: vec![n],
+                got: out.shape().to_vec(),
+            });
+        }
+    }
+
+    let all: &[BlockQ4K] = bytemuck::cast_slice(b.data());
+    let bpc = k / 256;
+    let tile = (BATCH_TILE_BYTES / (k * 4)).clamp(4, 64);
+    // One tile's results, column-major: column j's outputs are contiguous.
+    let mut col_major = vec![0.0f32; n * tile];
+
+    for (x_tile, out_tile) in xs.chunks(tile).zip(outs.chunks_mut(tile)) {
+        let t = x_tile.len();
+        let x_refs = x_tile
+            .iter()
+            .map(|x| x.as_f32())
+            .collect::<Result<Vec<_>, _>>()?;
+        col_major[..n * t]
+            .par_chunks_mut(t)
+            .enumerate()
+            .for_each_init(Vec::new, |scratch, (j, col)| {
+                super::simd::dot_q4_k_batch(&all[j * bpc..(j + 1) * bpc], &x_refs, col, scratch);
+            });
+        for (i, out) in out_tile.iter_mut().enumerate() {
+            let o = out.as_f32_mut()?;
+            for (j, v) in o.iter_mut().enumerate() {
+                *v = col_major[j * t + i];
+            }
+        }
+    }
+    Ok(())
+}
+
 // =============================================================================
 // Fused Quantized Dispatch Helpers
 // =============================================================================

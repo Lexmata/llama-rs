@@ -690,34 +690,21 @@ impl LlamaModel {
                 let kv_slot = ctx.kv_cache.kv_source_layer[layer_idx];
                 let skip_kv = kv_slot != layer_idx;
 
-                // Collect owned post-attention states in token order.
-                let mut post_attn: Vec<Tensor> = Vec::with_capacity(hiddens.len());
-                for (token_offset, hidden) in hiddens.iter().enumerate() {
-                    let current_pos = ctx.position + token_offset;
-                    let recurrent_state = ctx
-                        .recurrent_state
-                        .as_mut()
-                        .and_then(|rs| rs.states[layer_idx].as_mut());
-                    // A streamed-MoE layer is never recurrent (its attention is
-                    // FullAttention and its FFN is a streamed MoE), so it must
-                    // never carry recurrent state into the batched path.
-                    debug_assert!(
-                        recurrent_state.is_none(),
-                        "streamed-MoE layer must not be recurrent"
-                    );
-                    let h = layer.forward_attention(
-                        hidden,
-                        &mut ctx.kv_cache.k_cache[kv_slot],
-                        &mut ctx.kv_cache.v_cache[kv_slot],
-                        current_pos,
-                        self.config.rope_config.freq_base,
-                        self.config.rope_config.freq_scale,
-                        backend,
-                        recurrent_state,
-                        skip_kv,
-                    )?;
-                    post_attn.push(h);
-                }
+                // Attention for all tokens in order, with the Q/K/V and
+                // output projections batched across tokens. Byte-identical to
+                // per-token `forward_attention` (attention itself still runs
+                // token by token, so each token sees the same KV-cache state).
+                let hidden_refs: Vec<&Tensor> = hiddens.iter().collect();
+                let post_attn = layer.forward_attention_batch(
+                    &hidden_refs,
+                    &mut ctx.kv_cache.k_cache[kv_slot],
+                    &mut ctx.kv_cache.v_cache[kv_slot],
+                    ctx.position,
+                    self.config.rope_config.freq_base,
+                    self.config.rope_config.freq_scale,
+                    backend,
+                    skip_kv,
+                )?;
 
                 // DEFERRED prefetch (best-effort). The routed ids of a
                 // streamed-MoE layer depend on its POST-attention hidden

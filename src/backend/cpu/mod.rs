@@ -165,6 +165,15 @@ impl Backend for CpuBackend {
         ops::vec_mat_q(a, b, out)
     }
 
+    fn vec_mat_q_batch(
+        &self,
+        xs: &[&Tensor],
+        b: &Tensor,
+        outs: &mut [Tensor],
+    ) -> BackendResult<()> {
+        ops::vec_mat_q_batch(xs, b, outs)
+    }
+
     fn rope(
         &self,
         q: &mut Tensor,

@@ -93,6 +93,29 @@ impl Linear {
         Ok(())
     }
 
+    /// [`Self::forward`] for several inputs: `outs[t] = xs[t] @ W + b`, each
+    /// equal to what `forward` produces. Quantized and half weights go
+    /// through [`Backend::vec_mat_q_batch`], which reuses the weights across
+    /// inputs; F32 weights run `forward` per input.
+    pub fn forward_batch(
+        &self,
+        xs: &[&Tensor],
+        outs: &mut [Tensor],
+        backend: &dyn Backend,
+    ) -> BackendResult<()> {
+        if self.weight.dtype() == crate::tensor::DType::F32 {
+            for (x, out) in xs.iter().zip(outs.iter_mut()) {
+                self.forward(x, out, backend)?;
+            }
+            return Ok(());
+        }
+        backend.vec_mat_q_batch(xs, &self.weight, outs)?;
+        for out in outs.iter_mut() {
+            self.apply_bias(out, backend)?;
+        }
+        Ok(())
+    }
+
     /// Apply bias to output tensor (if bias exists)
     pub fn apply_bias(&self, out: &mut Tensor, _backend: &dyn Backend) -> BackendResult<()> {
         if let Some(ref bias) = self.bias {
@@ -560,6 +583,94 @@ impl Attention {
             self.wv.forward(&x_vec, &mut v, backend)?;
         }
 
+        let attn_flat = self.attend(
+            &q_raw, k, v, k_cache, v_cache, pos, freq_base, freq_scale, backend, skip_kv,
+        )?;
+
+        // Output projection
+        let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
+        self.wo.forward(&attn_flat, &mut out, backend)?;
+
+        Ok(out)
+    }
+
+    /// [`Self::forward`] for consecutive tokens at positions `start_pos..`:
+    /// the Q/K/V and output projections run batched across tokens
+    /// ([`Linear::forward_batch`]), and [`Self::attend`] runs per token in
+    /// order, so each token sees exactly the KV-cache state `forward` would
+    /// give it. Each output equals `forward` for that token.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_batch(
+        &self,
+        xs: &[&Tensor],
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        start_pos: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        backend: &dyn Backend,
+        skip_kv: bool,
+    ) -> ModelResult<Vec<Tensor>> {
+        let n = xs.len();
+        let (kl, vl) = (self.key_length, self.value_length);
+        let zeros = |len: usize| -> Vec<Tensor> {
+            (0..n)
+                .map(|_| Tensor::zeros(vec![len], DType::F32))
+                .collect()
+        };
+        let mut q_raw = zeros(self.wq.out_features);
+        self.wq.forward_batch(xs, &mut q_raw, backend)?;
+        let mut k = zeros(self.num_kv_heads * kl);
+        let mut v = zeros(self.num_kv_heads * vl);
+        if !skip_kv {
+            self.wk.forward_batch(xs, &mut k, backend)?;
+            self.wv.forward_batch(xs, &mut v, backend)?;
+        }
+
+        let mut attn_flat = Vec::with_capacity(n);
+        for (i, ((q, k), v)) in q_raw.iter().zip(k).zip(v).enumerate() {
+            attn_flat.push(self.attend(
+                q,
+                k,
+                v,
+                k_cache,
+                v_cache,
+                start_pos + i,
+                freq_base,
+                freq_scale,
+                backend,
+                skip_kv,
+            )?);
+        }
+
+        let hidden_size = self.wo.out_features;
+        let refs: Vec<&Tensor> = attn_flat.iter().collect();
+        let mut out = zeros(hidden_size);
+        self.wo.forward_batch(&refs, &mut out, backend)?;
+        Ok(out)
+    }
+
+    /// Everything [`Self::forward`] does between the Q/K/V projections and
+    /// the output projection, for one token at `pos`: Q/gate split, QK norm,
+    /// V norm, RoPE, KV-cache write, attention over the cache, and the
+    /// attention gate. Returns the flat pre-output-projection vector.
+    #[allow(clippy::too_many_arguments)]
+    fn attend(
+        &self,
+        q_raw: &Tensor,
+        k: Tensor,
+        v: Tensor,
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        pos: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        backend: &dyn Backend,
+        skip_kv: bool,
+    ) -> ModelResult<Tensor> {
+        let kl = self.key_length;
+        let vl = self.value_length;
+
         // Split Q into q_proper and gate if attention gating is active
         // Per head in Q output: [q_proper(kl) | gate(vl)]
         let (q_proper_data, gate_data) = if self.has_attention_gate {
@@ -898,11 +1009,7 @@ impl Attention {
             attn_out.reshape(vec![self.num_heads * vl])?
         };
 
-        // Output projection
-        let mut out = Tensor::zeros(vec![hidden_size], DType::F32);
-        self.wo.forward(&attn_flat, &mut out, backend)?;
-
-        Ok(out)
+        Ok(attn_flat)
     }
 
     /// Apply per-head Q/K RMSNorm in place. Called either before or after
@@ -1195,6 +1302,47 @@ impl FeedForward {
         self.w_down.forward(&gate, out, backend)?;
 
         Ok(())
+    }
+}
+
+impl FeedForward {
+    /// [`Self::forward`] for several inputs, each output equal to what
+    /// `forward` produces for that input. The three projections run batched
+    /// (see [`Linear::forward_batch`]); the activation is the same per-token
+    /// code as `forward`.
+    pub fn forward_batch(
+        &self,
+        xs: &[&Tensor],
+        backend: &dyn Backend,
+    ) -> BackendResult<Vec<Tensor>> {
+        let n = xs.len();
+        let zeros = |len: usize| -> Vec<Tensor> {
+            (0..n)
+                .map(|_| Tensor::zeros(vec![len], DType::F32))
+                .collect()
+        };
+        let mut gate = zeros(self.intermediate_size);
+        let mut up = zeros(self.intermediate_size);
+        self.w_gate.forward_batch(xs, &mut gate, backend)?;
+        self.w_up.forward_batch(xs, &mut up, backend)?;
+
+        for (g, u) in gate.iter_mut().zip(up.iter()) {
+            let gate_data = g.as_f32_mut()?;
+            let up_data = u.as_f32()?;
+            if self.use_gelu {
+                for (g, u) in gate_data.iter_mut().zip(up_data.iter()) {
+                    let x = *g;
+                    *g = 0.5 * x * (1.0 + (0.797_884_6 * (x + 0.044715 * x * x * x)).tanh()) * u;
+                }
+            } else {
+                crate::backend::cpu::simd::silu_mul_inplace(gate_data, up_data);
+            }
+        }
+
+        let gate_refs: Vec<&Tensor> = gate.iter().collect();
+        let mut out = zeros(self.hidden_size);
+        self.w_down.forward_batch(&gate_refs, &mut out, backend)?;
+        Ok(out)
     }
 }
 
@@ -1642,6 +1790,10 @@ impl TransformerLayer {
     /// existing resident/decode caller is unaffected; the byte-identity test
     /// (`forward_attention_then_ffn_batch_equals_forward_single_token`)
     /// guarantees this half matches. Intentional — correctness over DRY.
+    ///
+    /// Prefill now uses [`Self::forward_attention_batch`]; this per-token
+    /// half stays as the reference the identity tests compare it against.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_attention(
         &self,
@@ -1747,6 +1899,73 @@ impl TransformerLayer {
         Ok(h)
     }
 
+    /// [`Self::forward_attention`] for consecutive tokens at positions
+    /// `start_pos..`, with the attention projections batched across tokens
+    /// ([`Attention::forward_batch`]). Only `FullAttention` layers reach it
+    /// (`qualifies_for_batched_prefill`); each output equals
+    /// `forward_attention` for that token
+    /// (`forward_attention_batch_equals_per_token` pins it).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_attention_batch(
+        &self,
+        xs: &[&Tensor],
+        k_cache: &mut Tensor,
+        v_cache: &mut Tensor,
+        start_pos: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        backend: &dyn Backend,
+        skip_kv: bool,
+    ) -> ModelResult<Vec<Tensor>> {
+        let AttentionLayer::FullAttention(attn) = &self.attn_layer else {
+            return Err(ModelError::ConfigError(
+                "forward_attention_batch requires FullAttention; gated by \
+                 qualifies_for_batched_prefill"
+                    .into(),
+            ));
+        };
+        let freq_base = if self.rope_freq_base_override > 0.0 {
+            self.rope_freq_base_override
+        } else {
+            freq_base
+        };
+
+        let mut norm_outs = Vec::with_capacity(xs.len());
+        for x in xs {
+            let mut norm_out = Tensor::zeros(x.shape().to_vec(), DType::F32);
+            self.attn_norm.forward(x, &mut norm_out, backend)?;
+            norm_outs.push(norm_out);
+        }
+        let refs: Vec<&Tensor> = norm_outs.iter().collect();
+        let attn_outs = attn.forward_batch(
+            &refs, k_cache, v_cache, start_pos, freq_base, freq_scale, backend, skip_kv,
+        )?;
+
+        let mut results = Vec::with_capacity(xs.len());
+        for (x, attn_out) in xs.iter().zip(attn_outs) {
+            let hidden_size = x.shape().last().copied().unwrap_or(0);
+            let mut h = attn_out;
+            if let Some(ref pan) = self.post_attn_norm {
+                let mut normed = Tensor::zeros(vec![hidden_size], DType::F32);
+                pan.forward(&h, &mut normed, backend)?;
+                h = normed;
+            }
+            let x_data = x.as_f32()?;
+            let x_start = if x.ndim() == 2 {
+                (x.shape()[0] - 1) * hidden_size
+            } else {
+                0
+            };
+            let h_data = h.as_f32_mut()?;
+            let x_slice = &x_data[x_start..x_start + hidden_size];
+            for (a, &xv) in h_data.iter_mut().zip(x_slice.iter()) {
+                *a += xv;
+            }
+            results.push(h);
+        }
+        Ok(results)
+    }
+
     /// FFN half of the serial-residual `forward`, batched across N tokens'
     /// post-attention residual states.
     ///
@@ -1808,16 +2027,23 @@ impl TransformerLayer {
                 let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
                 moe.forward_batch(&refs, backend)?
             }
-            // Dense/NoGate/Identity are all unreachable here: the batched
-            // caller (`Model::forward`) gates entry on
-            // `qualifies_for_batched_prefill`, which admits only streamed
-            // `Moe`/`DeepSeekMoe` layers. Surface any of them as a clear
-            // invariant violation rather than silently computing a per-token
-            // result down a path with no bit-identity oracle.
-            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => {
+            // Dense: the three projections batched across tokens; each
+            // output equals `FeedForward::forward` for that token (the
+            // `dense_ffn_batch_equals_per_token_forward` test pins it).
+            FfnLayer::Dense(ffn) => {
+                let refs: Vec<&Tensor> = ffn_norm_outs.iter().collect();
+                ffn.forward_batch(&refs, backend)
+                    .map_err(ModelError::Backend)?
+            }
+            // NoGate/Identity are unreachable here: the batched caller gates
+            // entry on `qualifies_for_batched_prefill`, which admits only
+            // streamed MoE and dense FFN layers. Surface either as a clear
+            // invariant violation rather than computing a result down a path
+            // with no identity test.
+            FfnLayer::NoGate(_) | FfnLayer::Identity => {
                 return Err(ModelError::ConfigError(
-                    "Dense/NoGate/Identity FFN should not reach forward_ffn_batch; \
-                     gated to Moe/DeepSeekMoe via qualifies_for_batched_prefill"
+                    "NoGate/Identity FFN should not reach forward_ffn_batch; \
+                     gated to Moe/DeepSeekMoe/Dense via qualifies_for_batched_prefill"
                         .into(),
                 ));
             }
@@ -1879,7 +2105,7 @@ impl TransformerLayer {
     }
 
     /// Whether this layer may take the batched-prefill path: a streamed-MoE
-    /// FFN with plain `FullAttention`, serial residual. Returns `false` for
+    /// or dense gated FFN with plain `FullAttention`, serial residual. Returns `false` for
     /// genuinely-streamed-MoE layers that are parallel-residual or recurrent —
     /// which is why the name is not a plain "is streamed MoE?" predicate.
     ///
@@ -1910,7 +2136,11 @@ impl TransformerLayer {
         match &self.ffn_layer {
             FfnLayer::Moe(m) => m.experts.is_streamed(),
             FfnLayer::DeepSeekMoe(m) => m.routed_experts.is_streamed(),
-            FfnLayer::Dense(_) | FfnLayer::NoGate(_) | FfnLayer::Identity => false,
+            // Dense FFNs batch their projections across tokens
+            // (`FeedForward::forward_batch`), so prefill reads each weight
+            // once per token tile instead of once per token.
+            FfnLayer::Dense(_) => true,
+            FfnLayer::NoGate(_) | FfnLayer::Identity => false,
         }
     }
 
@@ -3368,7 +3598,8 @@ mod tests {
     }
 
     /// Table test (finding I1): the batched-prefill gate must be TRUE only for
-    /// `FullAttention` + a STREAMED MoE/DeepSeekMoe FFN + `!parallel_residual`.
+    /// `FullAttention` + a STREAMED MoE/DeepSeekMoe or dense FFN +
+    /// `!parallel_residual`.
     /// Every recurrent/hybrid attention (DeltaNet, Mamba, Mamba2), every
     /// non-streamed / non-MoE FFN, and every parallel-residual layer must fall
     /// back to the safe per-token path. This gap previously let Qwen3-Next
@@ -3383,7 +3614,7 @@ mod tests {
             (streamed_moe, true),
             (streamed_ds, true),
             (resident_moe_ffn(), false),
-            (dense_ffn(), false),
+            (dense_ffn(), true),
             (FfnLayer::Identity, false),
         ];
 
@@ -3555,5 +3786,102 @@ mod tests {
             streamed.is_streamed(),
             "streamed bank must report is_streamed"
         );
+    }
+
+    /// Random Q4_K weights `[k, n]` with finite block scales.
+    fn q4k_linear(k: usize, n: usize, seed: u64) -> Linear {
+        use crate::tensor::quant::BlockQ4K;
+        let mut s = seed | 1;
+        let mut raw: Vec<u8> = (0..k * n / BlockQ4K::BLOCK_SIZE * BlockQ4K::TYPE_SIZE)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                s as u8
+            })
+            .collect();
+        for block in raw.as_chunks_mut::<{ BlockQ4K::TYPE_SIZE }>().0 {
+            block[0..2].copy_from_slice(&half::f16::from_f32(0.02).to_le_bytes());
+            block[2..4].copy_from_slice(&half::f16::from_f32(0.004).to_le_bytes());
+        }
+        Linear::new(Tensor::new(raw, vec![k, n], DType::Q4K).unwrap(), None).unwrap()
+    }
+
+    /// The dense FFN's batched forward must match per-token `forward` bit for
+    /// bit on Q4_K weights, so batched prefill changes no logits.
+    #[test]
+    fn dense_ffn_batch_equals_per_token_forward() {
+        const HIDDEN: usize = 256;
+        const INTER: usize = 512;
+        let ffn = FeedForward::new(
+            q4k_linear(HIDDEN, INTER, 11),
+            q4k_linear(HIDDEN, INTER, 23),
+            q4k_linear(INTER, HIDDEN, 37),
+        );
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let xs: Vec<Tensor> = (0..5)
+            .map(|t| {
+                let v: Vec<f32> = (0..HIDDEN)
+                    .map(|j| ((j * 7 + t * 13) as f32 * 0.11).sin())
+                    .collect();
+                Tensor::from_f32(&v, vec![HIDDEN]).unwrap()
+            })
+            .collect();
+        let refs: Vec<&Tensor> = xs.iter().collect();
+        let batched = ffn.forward_batch(&refs, &backend).unwrap();
+        for (t, x) in xs.iter().enumerate() {
+            let mut single = Tensor::zeros(vec![HIDDEN], DType::F32);
+            ffn.forward(x, &mut single, &backend).unwrap();
+            let (a, b) = (batched[t].as_f32().unwrap(), single.as_f32().unwrap());
+            assert!(
+                a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()),
+                "token {t}: batched FFN differs from per-token forward"
+            );
+        }
+    }
+
+    /// Batched attention half over several consecutive tokens must equal
+    /// per-token `forward_attention` bit for bit, including the KV cache it
+    /// leaves behind.
+    #[test]
+    fn forward_attention_batch_equals_per_token() {
+        const HIDDEN: usize = 8;
+        let layer = gemma_shaped_split_test_layer();
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let xs: Vec<Tensor> = (0..4)
+            .map(|t| {
+                let v: Vec<f32> = (0..HIDDEN)
+                    .map(|j| ((j + 3 * t) as f32 * 0.37).sin())
+                    .collect();
+                Tensor::from_f32(&v, vec![HIDDEN]).unwrap()
+            })
+            .collect();
+
+        let mut k_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_ref = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let expected: Vec<Tensor> = xs
+            .iter()
+            .enumerate()
+            .map(|(pos, x)| {
+                layer
+                    .forward_attention(
+                        x, &mut k_ref, &mut v_ref, pos, 10000.0, 1.0, &backend, None, false,
+                    )
+                    .unwrap()
+            })
+            .collect();
+
+        let mut k_b = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let mut v_b = Tensor::zeros(vec![2, 8, 4], DType::F32);
+        let refs: Vec<&Tensor> = xs.iter().collect();
+        let got = layer
+            .forward_attention_batch(&refs, &mut k_b, &mut v_b, 0, 10000.0, 1.0, &backend, false)
+            .unwrap();
+
+        for (t, (g, e)) in got.iter().zip(&expected).enumerate() {
+            assert_eq!(g.as_f32().unwrap(), e.as_f32().unwrap(), "token {t}");
+        }
+        assert_eq!(k_b.as_f32().unwrap(), k_ref.as_f32().unwrap(), "K cache");
+        assert_eq!(v_b.as_f32().unwrap(), v_ref.as_f32().unwrap(), "V cache");
     }
 }
