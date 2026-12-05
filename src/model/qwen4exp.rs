@@ -818,11 +818,7 @@ fn decode_blocks<B: bytemuck::Pod, const N: usize>(
     dst: &mut [f32],
     decode: fn(&B, &mut [f32; N]),
 ) {
-    debug_assert_eq!(
-        src.len() / std::mem::size_of::<B>() * N,
-        dst.len(),
-        "PLE row: source blocks and destination width disagree"
-    );
+    // `decode_ple_row` has already checked `src` holds exactly `dst`'s blocks.
     for (chunk, out) in src
         .chunks_exact(std::mem::size_of::<B>())
         .zip(dst.as_chunks_mut::<N>().0)
@@ -873,7 +869,13 @@ fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> 
                 *d = half::bf16::from_le_bytes(*c).to_f32();
             }
         }
-        other => return Err(unsupported_host_dtype("per_layer_token_embd", other)),
+        other => {
+            return Err(unsupported_ple_dtype(
+                "per_layer_token_embd",
+                other,
+                dst.len(),
+            ));
+        }
     }
     Ok(())
 }

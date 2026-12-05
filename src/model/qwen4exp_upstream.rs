@@ -48,7 +48,7 @@ use crate::model::config::ModelConfig;
 use crate::model::error::{ModelError, ModelResult};
 use crate::model::loader::ModelSource;
 use crate::model::streaming::{ExpertProj, ExpertStore, StreamingConfig, TensorSpec};
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Tensor};
 
 /// Gated-DeltaNet head geometry, from the config's `ssm.*` keys.
 #[derive(Debug, Clone, Copy)]
@@ -129,70 +129,67 @@ fn permute_groups(
     out
 }
 
-/// Bytes of one row (the GGUF `ne0` axis, `shape[0]`) of `t`.
-fn row_bytes(t: &Tensor) -> usize {
-    t.dtype().size_for_elements(t.shape()[0])
+/// A stored tensor's raw bytes, GGUF shape (`[ne0, ne1, ..]`) and dtype,
+/// borrowed from the mapping when the source has one.
+struct Stored<'b> {
+    bytes: &'b [u8],
+    shape: &'b [usize],
+    dtype: DType,
 }
 
-/// A fused tensor must be 2-D with exactly `rows` rows (`ne1`); anything else
-/// would split into the wrong weights.
-fn expect_rows(t: &Tensor, rows: usize, name: &str) -> ModelResult<()> {
-    if t.shape().len() != 2 || t.shape()[1] != rows {
-        return Err(ModelError::TensorShapeMismatch {
-            name: name.into(),
-            expected: vec![t.shape().first().copied().unwrap_or(0), rows],
-            got: t.shape().to_vec(),
-        });
+impl Stored<'_> {
+    /// Bytes of one row (the `ne0` axis).
+    fn row_bytes(&self) -> usize {
+        self.dtype.size_for_elements(self.shape[0])
     }
-    Ok(())
-}
 
-/// Rows `start..start + count` of a 2-D GGUF tensor (`shape = [ne0, ne1]`),
-/// as their own tensor. Row slicing never splits a quant block.
-fn slice_rows(t: &Tensor, start: usize, count: usize, name: &str) -> ModelResult<Tensor> {
-    let shape = t.shape();
-    if shape.len() != 2 || start + count > shape[1] {
-        return Err(ModelError::TensorShapeMismatch {
-            name: name.into(),
-            expected: vec![shape.first().copied().unwrap_or(0), start + count],
-            got: shape.to_vec(),
-        });
+    /// A fused tensor must be 2-D with exactly `rows` rows (`ne1`); anything
+    /// else would split into the wrong weights.
+    fn expect_rows(&self, rows: usize, name: &str) -> ModelResult<()> {
+        if self.shape.len() != 2 || self.shape[1] != rows {
+            return Err(ModelError::TensorShapeMismatch {
+                name: name.into(),
+                expected: vec![self.shape.first().copied().unwrap_or(0), rows],
+                got: self.shape.to_vec(),
+            });
+        }
+        Ok(())
     }
-    let rb = row_bytes(t);
-    let bytes = t.data()[start * rb..(start + count) * rb].to_vec();
-    Ok(Tensor::new(bytes, vec![shape[0], count], t.dtype())?.with_name(name.to_string()))
-}
 
-/// Rows `start..start + count` of a 2-D tensor with the value-head row groups
-/// (`head_rows` rows each, beginning `first_row` rows into the slice) put in
-/// HF order, in one copy. The result is named `name`.
-fn untile_rows(
-    t: &Tensor,
-    start: usize,
-    count: usize,
-    first_row: usize,
-    head_rows: usize,
-    src: &[usize],
-    name: &str,
-) -> ModelResult<Tensor> {
-    let shape = t.shape();
-    if shape.len() != 2 || start + count > shape[1] || first_row + src.len() * head_rows > count {
-        return Err(ModelError::TensorShapeMismatch {
-            name: name.into(),
-            expected: vec![shape.first().copied().unwrap_or(0), start + count],
-            got: shape.to_vec(),
-        });
+    /// Rows `start..start + count` as their own tensor, with the value-head
+    /// row groups (`head_rows` rows each, `first_row` rows into the slice) put
+    /// in HF order; `src` empty means no reorder. One copy of the kept rows;
+    /// row slicing never splits a quant block. The result is named `name`.
+    fn rows(
+        &self,
+        start: usize,
+        count: usize,
+        first_row: usize,
+        head_rows: usize,
+        src: &[usize],
+        name: &str,
+    ) -> ModelResult<Tensor> {
+        if self.shape.len() != 2
+            || start + count > self.shape[1]
+            || first_row + src.len() * head_rows > count
+        {
+            return Err(ModelError::TensorShapeMismatch {
+                name: name.into(),
+                expected: vec![self.shape.first().copied().unwrap_or(0), start + count],
+                got: self.shape.to_vec(),
+            });
+        }
+        let rb = self.row_bytes();
+        let slice = &self.bytes[start * rb..(start + count) * rb];
+        let mut out = slice.to_vec();
+        let group = head_rows * rb;
+        let base = first_row * rb;
+        for (g, &s) in src.iter().enumerate() {
+            let (dst, from) = (base + g * group, base + s * group);
+            out[dst..dst + group].copy_from_slice(&slice[from..from + group]);
+        }
+        Ok(Tensor::new(out, vec![self.shape[0], count], self.dtype)?.with_name(name.to_string()))
     }
-    let rb = row_bytes(t);
-    let slice = &t.data()[start * rb..(start + count) * rb];
-    let mut out = slice.to_vec();
-    let group = head_rows * rb;
-    let base = first_row * rb;
-    for (g, &s) in src.iter().enumerate() {
-        let (dst, from) = (base + g * group, base + s * group);
-        out[dst..dst + group].copy_from_slice(&slice[from..from + group]);
-    }
-    Ok(Tensor::new(out, vec![shape[0], count], t.dtype())?.with_name(name.to_string()))
 }
 
 /// A canonical name the adapter may synthesize, by its `blk.{layer}.` suffix.
@@ -264,6 +261,34 @@ impl<'a> UpstreamLayoutSource<'a> {
         }
     }
 
+    /// Run `f` on `name`'s stored bytes. A GGUF source lends its mapping (the
+    /// GGUF loader's `load_tensor` is a raw copy of exactly these bytes, so
+    /// the view is identical and the fused tensors are not copied whole just
+    /// to keep part of them); any other source loads the tensor.
+    fn with_stored<R>(
+        &self,
+        name: &str,
+        f: impl FnOnce(&Stored<'_>) -> ModelResult<R>,
+    ) -> ModelResult<R> {
+        if let Some(file) = self.inner.gguf()
+            && let Some((resolved, info)) = file.data.get_tensor_resolved(name)
+            && let Some(bytes) = file.tensor_data(resolved)
+        {
+            let shape: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+            return f(&Stored {
+                bytes,
+                shape: &shape,
+                dtype: DType::from(info.dtype),
+            });
+        }
+        let t = self.inner.load_tensor(name)?;
+        f(&Stored {
+            bytes: t.data(),
+            shape: t.shape(),
+            dtype: t.dtype(),
+        })
+    }
+
     /// The name this source rewrites `name` from, or `None` if it is passed
     /// through. Header lookups only: no tensor data is read.
     fn rewrite_of(&self, name: &str) -> ModelResult<Option<(usize, Canonical)>> {
@@ -311,33 +336,25 @@ impl<'a> UpstreamLayoutSource<'a> {
         let src = g.untile();
         let fused_name = format!("blk.{layer}.attn_qkv_gate.weight");
         let t = match kind {
-            Canonical::Qkv | Canonical::Gate => {
-                let w = self.inner.load_tensor(&fused_name)?;
-                expect_rows(&w, g.qkv_dim() + g.d_inner(), &fused_name)?;
+            Canonical::Qkv | Canonical::Gate => self.with_stored(&fused_name, |w| {
+                w.expect_rows(g.qkv_dim() + g.d_inner(), &fused_name)?;
                 if kind == Canonical::Qkv {
-                    untile_rows(
-                        &w,
-                        0,
-                        g.qkv_dim(),
-                        2 * g.key_dim(),
-                        g.head_v_dim,
-                        &src,
-                        name,
-                    )?
+                    w.rows(0, g.qkv_dim(), 2 * g.key_dim(), g.head_v_dim, &src, name)
                 } else {
-                    untile_rows(&w, g.qkv_dim(), g.d_inner(), 0, g.head_v_dim, &src, name)?
+                    w.rows(g.qkv_dim(), g.d_inner(), 0, g.head_v_dim, &src, name)
                 }
-            }
+            })?,
             Canonical::Beta | Canonical::Alpha => {
                 let ba_name = format!("blk.{layer}.ssm_beta_alpha.weight");
-                let w = self.inner.load_tensor(&ba_name)?;
-                expect_rows(&w, 2 * g.num_v_heads, &ba_name)?;
-                let start = if kind == Canonical::Beta {
-                    0
-                } else {
-                    g.num_v_heads
-                };
-                untile_rows(&w, start, g.num_v_heads, 0, 1, &src, name)?
+                self.with_stored(&ba_name, |w| {
+                    w.expect_rows(2 * g.num_v_heads, &ba_name)?;
+                    let start = if kind == Canonical::Beta {
+                        0
+                    } else {
+                        g.num_v_heads
+                    };
+                    w.rows(start, g.num_v_heads, 0, 1, &src, name)
+                })?
             }
             Canonical::PerHead => {
                 let t = self.inner.load_tensor(name)?;
@@ -359,21 +376,12 @@ impl<'a> UpstreamLayoutSource<'a> {
                 let data = permute_groups(t.data(), t.data().len(), 0, elem, &src);
                 Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string())
             }
-            Canonical::Conv => {
+            Canonical::Conv => self.with_stored(name, |t| {
                 // `[kernel, qkv_dim]`: one row per channel; the v channels
                 // follow the q and k channels.
-                let t = self.inner.load_tensor(name)?;
-                expect_rows(&t, g.qkv_dim(), name)?;
-                untile_rows(
-                    &t,
-                    0,
-                    g.qkv_dim(),
-                    2 * g.key_dim(),
-                    g.head_v_dim,
-                    &src,
-                    name,
-                )?
-            }
+                t.expect_rows(g.qkv_dim(), name)?;
+                t.rows(0, g.qkv_dim(), 2 * g.key_dim(), g.head_v_dim, &src, name)
+            })?,
             Canonical::Out => self.untile_out_columns(name, layer, &g, &src)?,
             Canonical::Hc { .. } => unreachable!("handled above"),
         };
@@ -383,19 +391,20 @@ impl<'a> UpstreamLayoutSource<'a> {
     /// `hc_{attn,ffn}_{down,inject}.weight` from a fused `*_down_inject`.
     fn split_hc(&self, layer: usize, attn: bool, down: bool, name: &str) -> ModelResult<Tensor> {
         let fused_name = hc_fused_name(layer, attn);
-        let fused = self.inner.load_tensor(&fused_name)?;
         let qe = self
             .config
             .qwen4exp
             .as_ref()
             .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
         let (low_rank, hc) = (qe.hc_low_rank, qe.hc_count);
-        expect_rows(&fused, low_rank + hc, &fused_name)?;
-        if down {
-            slice_rows(&fused, 0, low_rank, name)
-        } else {
-            slice_rows(&fused, low_rank, hc, name)
-        }
+        self.with_stored(&fused_name, |fused| {
+            fused.expect_rows(low_rank + hc, &fused_name)?;
+            if down {
+                fused.rows(0, low_rank, 0, 0, &[], name)
+            } else {
+                fused.rows(low_rank, hc, 0, 0, &[], name)
+            }
+        })
     }
 
     /// `ssm_out` (`[d_inner, n_embd]`, one row per output) with its input
@@ -430,7 +439,8 @@ impl<'a> UpstreamLayoutSource<'a> {
             t = crate::model::deepseek::tensor_to_f32(t)?;
         }
         let group = t.dtype().size_for_elements(g.head_v_dim);
-        let data = permute_groups(t.data(), row_bytes(&t), 0, group, src);
+        let stride = t.dtype().size_for_elements(t.shape()[0]);
+        let data = permute_groups(t.data(), stride, 0, group, src);
         Ok(Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string()))
     }
 }
@@ -657,7 +667,6 @@ pub(crate) fn write_published_layout(src: &std::path::Path, dst: &std::path::Pat
 mod tests {
     use super::*;
     use crate::model::config::Qwen4ExpConfig;
-    use crate::tensor::DType;
     use std::collections::HashMap;
 
     struct MockSource {
