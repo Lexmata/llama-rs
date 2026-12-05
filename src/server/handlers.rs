@@ -125,6 +125,9 @@ pub struct AppState {
     pub eog_ids: RwLock<Vec<u32>>,
     /// Whether prompts get a BOS token prepended (`tokenizer.ggml.add_bos_token`).
     pub add_bos: RwLock<bool>,
+    /// The last request's sequence, resumed by a request that shares its
+    /// prompt prefix (see [`PrefixCache`]).
+    pub(crate) prefix_cache: Arc<PrefixCache>,
 }
 
 /// An [`InferenceContext`] that releases its sequence when it goes away.
@@ -199,6 +202,76 @@ impl Drop for SequenceGuard {
                 sequence_id = self.ctx.sequence_id,
                 "releasing the sequence failed: {e}"
             );
+        }
+    }
+}
+
+/// The previous request's sequence, kept so the next request can resume it.
+///
+/// Agents and chat clients resend the whole conversation on every request,
+/// and each prompt starts with the previous one. Prefill is the slow part on
+/// a CPU, so re-reading the shared prefix on every turn makes a long agent
+/// episode quadratic. This slot keeps the last finished sequence's context
+/// and the tokens its KV cache holds; a request whose prompt shares a prefix
+/// rewinds that context to the shared part and prefills only the rest.
+///
+/// One slot, because a local model is served one request at a time
+/// (`max_concurrent` is forced to 1 unless the model is distributed, and a
+/// distributed model does not support rollback). Only models reporting
+/// [`Model::supports_speculative_rollback`] are cached: for them the generic
+/// KV cache is the whole sequence state, so rewinding it is exact.
+#[derive(Default)]
+pub(crate) struct PrefixCache {
+    slot: std::sync::Mutex<Option<CachedSequence>>,
+}
+
+struct CachedSequence {
+    /// The tokens whose keys and values `guard`'s KV cache holds, in order.
+    tokens: Vec<u32>,
+    guard: SequenceGuard,
+}
+
+impl PrefixCache {
+    /// The cached context rewound to the longest prefix it shares with
+    /// `prompt`, if it belongs to `model` and shares at least one token. At
+    /// least the prompt's last token is always left to forward, so the
+    /// caller gets fresh logits. The slot is emptied either way: a context
+    /// is never shared by two requests.
+    fn take(&self, model: &Arc<dyn Model>, prompt: &[u32]) -> Option<(SequenceGuard, usize)> {
+        let cached = self.slot.lock().ok()?.take()?;
+        if !Arc::ptr_eq(&cached.guard.model, model) || !model.supports_speculative_rollback() {
+            return None;
+        }
+        let shared = cached
+            .tokens
+            .iter()
+            .zip(prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
+        let keep = shared.min(prompt.len().saturating_sub(1));
+        if keep == 0 {
+            return None;
+        }
+        let mut guard = cached.guard;
+        guard.ctx.rewind_to(keep);
+        Some((guard, keep))
+    }
+
+    /// Keep `guard` for the next request; `tokens` are the ones its KV cache
+    /// holds (`guard.position` of them).
+    fn put(&self, guard: SequenceGuard, tokens: Vec<u32>) {
+        if !guard.model.supports_speculative_rollback() || tokens.is_empty() {
+            return;
+        }
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = Some(CachedSequence { tokens, guard });
+        }
+    }
+
+    /// Drop the cached sequence (the served model changed).
+    pub(crate) fn clear(&self) {
+        if let Ok(mut slot) = self.slot.lock() {
+            *slot = None;
         }
     }
 }
@@ -1091,6 +1164,8 @@ async fn reload_model(
         *eog_ids_w = chat_setup.eog_ids;
         *add_bos_w = chat_setup.add_bos;
     }
+    // The cached sequence belongs to the old model (and holds it in memory).
+    state.prefix_cache.clear();
 
     tracing::info!("Hot-swap complete: {} (ctx={})", name, ctx_size);
     Ok((name, ctx_size))
@@ -1113,6 +1188,7 @@ pub(crate) struct ServingSnapshot {
     pub(crate) tool_format: crate::chat::ToolFormat,
     pub(crate) eog_ids: Vec<u32>,
     pub(crate) add_bos: bool,
+    pub(crate) prefix_cache: Arc<PrefixCache>,
 }
 
 /// The answer when the served model cannot produce sentence embeddings: a
@@ -1151,6 +1227,7 @@ pub(crate) async fn snapshot(state: &AppState) -> ServingSnapshot {
         tool_format: *tool_format,
         eog_ids: eog_ids.clone(),
         add_bos: *add_bos,
+        prefix_cache: Arc::clone(&state.prefix_cache),
     }
 }
 
@@ -1364,6 +1441,7 @@ async fn generate_response(
         chat_template,
         backend,
         eog_ids,
+        prefix_cache,
         ..
     } = snap;
     let (vocab_size, max_seq_len) = (config.vocab_size, config.max_seq_len);
@@ -1431,6 +1509,7 @@ async fn generate_response(
             &stops,
             &eog_ids,
             &cancelled,
+            Some(prefix_cache),
         )
     })
     .await?
@@ -1475,7 +1554,15 @@ pub(crate) enum StepEnd {
 /// decode rule cannot reach one path and miss the other.
 pub(crate) struct ServerDecoder<'a> {
     model: Arc<dyn Model>,
-    ctx: SequenceGuard,
+    /// `Some` until drop, which hands it to `prefix_cache`.
+    ctx: Option<SequenceGuard>,
+    /// Where the finished sequence goes for the next request to resume.
+    prefix_cache: Option<Arc<PrefixCache>>,
+    /// Prompt tokens past a resumed prefix still to forward before the first
+    /// sample (all but the last; `constrained_step` forwards that one).
+    resume_gap: bool,
+    /// A step failed: the context may be half-updated, so it is not cached.
+    failed: bool,
     sampler: Sampler,
     grammar: Option<GrammarSampler>,
     render: crate::engine::ReplyRenderer,
@@ -1502,11 +1589,31 @@ impl<'a> ServerDecoder<'a> {
         grammar: Option<GrammarSampler>,
         stops: &'a [String],
         eog_ids: &'a [u32],
+        prefix_cache: Option<Arc<PrefixCache>>,
     ) -> Self {
-        let ctx = SequenceGuard::new(model.clone(), backend);
+        let resumed = prefix_cache
+            .as_ref()
+            .and_then(|cache| cache.take(&model, &prompt_tokens));
+        let resume_gap = resumed
+            .as_ref()
+            .is_some_and(|(_, keep)| keep + 1 < prompt_tokens.len());
+        let ctx = match resumed {
+            Some((guard, keep)) => {
+                tracing::debug!(
+                    reused = keep,
+                    prompt = prompt_tokens.len(),
+                    "resuming cached prompt prefix"
+                );
+                guard
+            }
+            None => SequenceGuard::new(model.clone(), backend),
+        };
         Self {
             model,
-            ctx,
+            ctx: Some(ctx),
+            prefix_cache,
+            resume_gap,
+            failed: false,
             sampler,
             grammar,
             render: crate::engine::ReplyRenderer::default(),
@@ -1528,6 +1635,35 @@ impl<'a> ServerDecoder<'a> {
         out: &mut String,
         cancelled: &dyn Fn() -> bool,
     ) -> Option<StepEnd> {
+        let end = self.step_inner(out, cancelled);
+        if matches!(end, Some(StepEnd::Fail { .. })) {
+            self.failed = true;
+        }
+        end
+    }
+
+    /// Forward the prompt tokens between a resumed prefix and the last
+    /// prompt token, leaving the context where a fresh one is after
+    /// `constrained_step` forwarded all but the last token: one forward of
+    /// the last token away from the first sample. `Ok(false)`: cancelled.
+    fn forward_resume_gap(
+        &mut self,
+        cancelled: &dyn Fn() -> bool,
+    ) -> crate::model::ModelResult<bool> {
+        self.resume_gap = false;
+        let ctx = self.ctx.as_deref_mut().expect("context present until drop");
+        let gap = &self.all_tokens[ctx.position..self.all_tokens.len() - 1];
+        if gap.is_empty() {
+            return Ok(true);
+        }
+        if cancelled() {
+            return Ok(false);
+        }
+        self.model.forward(gap, ctx)?;
+        Ok(true)
+    }
+
+    fn step_inner(&mut self, out: &mut String, cancelled: &dyn Fn() -> bool) -> Option<StepEnd> {
         self.sampled = None;
         // Tokens that already end in EOS have nothing more to generate, as in
         // the engine's decode loop (a routed request), so the two paths
@@ -1537,9 +1673,16 @@ impl<'a> ServerDecoder<'a> {
         if crate::engine::ends_in_eos(self.tokenizer, &self.all_tokens) {
             return Some(StepEnd::Stop);
         }
+        if self.resume_gap {
+            match self.forward_resume_gap(cancelled) {
+                Ok(true) => {}
+                Ok(false) => return Some(StepEnd::Cancelled),
+                Err(e) => return Some(server_fault("prompt prefill", &e)),
+            }
+        }
         let core = crate::engine::constrained_step(
             self.model.as_ref(),
-            &mut self.ctx,
+            self.ctx.as_deref_mut().expect("context present until drop"),
             &self.all_tokens,
             &mut self.sampler,
             self.grammar.as_ref(),
@@ -1591,6 +1734,21 @@ impl<'a> ServerDecoder<'a> {
     }
 }
 
+impl Drop for ServerDecoder<'_> {
+    /// Hand the sequence to the prefix cache unless a step failed or a panic
+    /// is unwinding (either may have left the KV cache half-written).
+    fn drop(&mut self) {
+        let (Some(cache), Some(guard)) = (self.prefix_cache.take(), self.ctx.take()) else {
+            return;
+        };
+        if self.failed || std::thread::panicking() {
+            return;
+        }
+        let held = guard.position.min(self.all_tokens.len());
+        cache.put(guard, self.all_tokens[..held].to_vec());
+    }
+}
+
 /// The generation loop of [`generate_response`], run on the blocking pool.
 #[allow(clippy::too_many_arguments)]
 fn generate_blocking(
@@ -1604,6 +1762,7 @@ fn generate_blocking(
     stops: &[String],
     eog_ids: &[u32],
     cancelled: &std::sync::atomic::AtomicBool,
+    prefix_cache: Option<Arc<PrefixCache>>,
 ) -> Result<(String, usize, usize, String), Box<dyn std::error::Error + Send + Sync>> {
     let prompt_len = prompt_tokens.len();
     let mut dec = ServerDecoder::new(
@@ -1615,6 +1774,7 @@ fn generate_blocking(
         grammar,
         stops,
         eog_ids,
+        prefix_cache,
     );
     let mut response_text = String::new();
     let is_cancelled = || cancelled.load(std::sync::atomic::Ordering::Acquire);
@@ -1847,6 +2007,7 @@ async fn stream_chat_completion(
         chat_template,
         backend,
         eog_ids,
+        prefix_cache,
         ..
     } = snapshot(&state).await;
     let prompt = render_chat_prompt(&request.messages, &chat_template, request.tools.as_deref());
@@ -1954,6 +2115,7 @@ async fn stream_chat_completion(
             grammar,
             &stops,
             &eog_ids,
+            Some(prefix_cache),
         );
         let prompt_len = dec_prompt_len;
         let gone = || tx.is_closed();
@@ -3565,6 +3727,188 @@ pub(in crate::server) mod tests {
     /// These pin that `SequenceGuard` does it on drop, on early return and on
     /// unwind, because those are the paths a served request actually takes
     /// when a client hangs up or a forward fails.
+    /// The prefix cache must be invisible except for speed: a resumed
+    /// request generates exactly what a fresh context would, however its
+    /// prompt relates to the cached one.
+    mod prefix_cache {
+        use super::*;
+        use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelResult};
+        use crate::sampling::{Sampler, SamplerConfig};
+        use crate::tokenizer::{TokenType, Tokenizer};
+        use crate::tensor::Tensor;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const VOCAB: usize = 12;
+        const KL: usize = 4;
+
+        /// Keeps each token in its KV cache (as a real model keeps its keys)
+        /// and returns logits that hash, in order, every token the cache
+        /// holds up to the current position. A context rewound or resumed
+        /// wrongly, or stale cells left past a rewind, change the output.
+        struct HistoryModel {
+            config: ModelConfig,
+            forwarded: Arc<AtomicUsize>,
+        }
+
+        impl Model for HistoryModel {
+            fn forward(&self, tokens: &[u32], ctx: &mut InferenceContext) -> ModelResult<Tensor> {
+                {
+                    let k = ctx.kv_cache.k_cache[0].as_f32_mut().unwrap();
+                    for (i, &t) in tokens.iter().enumerate() {
+                        k[(ctx.position + i) * KL] = t as f32;
+                    }
+                }
+                ctx.position += tokens.len();
+                ctx.kv_cache.seq_len = ctx.position;
+                self.forwarded.fetch_add(tokens.len(), Ordering::SeqCst);
+                let k = ctx.kv_cache.k_cache[0].as_f32().unwrap();
+                let h = (0..ctx.position).fold(7u64, |h, p| {
+                    h.wrapping_mul(31).wrapping_add(k[p * KL] as u64 + 1)
+                });
+                let mut logits = vec![0.0f32; VOCAB];
+                logits[3 + (h % (VOCAB as u64 - 3)) as usize] = 1.0;
+                Ok(Tensor::from_f32(&logits, vec![VOCAB]).unwrap())
+            }
+            fn config(&self) -> &ModelConfig {
+                &self.config
+            }
+            fn architecture(&self) -> Architecture {
+                Architecture::Llama
+            }
+            fn supports_speculative_rollback(&self) -> bool {
+                true
+            }
+        }
+
+        fn history_model() -> (Arc<dyn Model>, Arc<AtomicUsize>) {
+            let forwarded = Arc::new(AtomicUsize::new(0));
+            let model = HistoryModel {
+                config: ModelConfig {
+                    vocab_size: VOCAB,
+                    hidden_size: KL,
+                    num_layers: 1,
+                    num_heads: 1,
+                    num_kv_heads: 1,
+                    head_dim: KL,
+                    key_length: KL,
+                    value_length: KL,
+                    max_seq_len: 64,
+                    ..Default::default()
+                },
+                forwarded: Arc::clone(&forwarded),
+            };
+            (Arc::new(model), forwarded)
+        }
+
+        /// Greedy-generate `n` tokens for `prompt` through `ServerDecoder`.
+        fn generate(
+            model: &Arc<dyn Model>,
+            cache: Option<&Arc<PrefixCache>>,
+            prompt: &[u32],
+            n: usize,
+        ) -> Vec<u32> {
+            let vocab: Vec<String> = ["<s>", "</s>", "<pad>"]
+                .into_iter()
+                .map(String::from)
+                .chain((3..VOCAB).map(|i| format!("t{i}")))
+                .collect();
+            let vocab_refs: Vec<&str> = vocab.iter().map(String::as_str).collect();
+            let tokenizer = Tokenizer::for_test(&vocab_refs, vec![TokenType::Normal; VOCAB]);
+            let backend: Arc<dyn Backend> = Arc::new(crate::backend::cpu::CpuBackend::new());
+            let mut dec = ServerDecoder::new(
+                Arc::clone(model),
+                backend,
+                &tokenizer,
+                prompt.to_vec(),
+                Sampler::new(SamplerConfig::greedy(), VOCAB),
+                None,
+                &[],
+                &[],
+                cache.cloned(),
+            );
+            let mut out = String::new();
+            let mut sampled = Vec::new();
+            for _ in 0..n {
+                if dec.step(&mut out, &|| false).is_some() {
+                    break;
+                }
+                sampled.extend(dec.sampled);
+            }
+            sampled
+        }
+
+        /// What a context that never saw a cache generates.
+        fn fresh(prompt: &[u32], n: usize) -> (Vec<u32>, usize) {
+            let (model, forwarded) = history_model();
+            let out = generate(&model, None, prompt, n);
+            (out, forwarded.load(Ordering::SeqCst))
+        }
+
+        #[test]
+        fn a_follow_up_turn_resumes_and_generates_what_a_fresh_context_does() {
+            let (model, forwarded) = history_model();
+            let cache = Arc::new(PrefixCache::default());
+            let turn1: Vec<u32> = vec![3, 4, 5, 6, 7, 8];
+            let reply = generate(&model, Some(&cache), &turn1, 5);
+            assert_eq!(reply, fresh(&turn1, 5).0);
+
+            // The agent pattern: the next prompt is the whole previous turn,
+            // its reply, and a new tool result.
+            let turn2: Vec<u32> = turn1
+                .iter()
+                .chain(&reply)
+                .chain(&[9, 10, 11])
+                .copied()
+                .collect();
+            let before = forwarded.load(Ordering::SeqCst);
+            let resumed = generate(&model, Some(&cache), &turn2, 5);
+            let resumed_cost = forwarded.load(Ordering::SeqCst) - before;
+
+            let (want, fresh_cost) = fresh(&turn2, 5);
+            assert_eq!(resumed, want, "resuming changed the output");
+            assert!(
+                resumed_cost + turn1.len() <= fresh_cost,
+                "the shared prefix was forwarded again ({resumed_cost} vs fresh {fresh_cost})"
+            );
+        }
+
+        #[test]
+        fn a_prompt_that_diverges_early_overwrites_the_stale_cells() {
+            let (model, _) = history_model();
+            let cache = Arc::new(PrefixCache::default());
+            let first: Vec<u32> = vec![3, 4, 5, 6, 7, 8, 9, 10];
+            generate(&model, Some(&cache), &first, 6);
+            let diverging: Vec<u32> = vec![3, 4, 11, 10, 9];
+            assert_eq!(
+                generate(&model, Some(&cache), &diverging, 6),
+                fresh(&diverging, 6).0
+            );
+        }
+
+        #[test]
+        fn repeating_a_prompt_still_forwards_its_last_token() {
+            let (model, _) = history_model();
+            let cache = Arc::new(PrefixCache::default());
+            let prompt: Vec<u32> = vec![5, 6, 7, 8];
+            let a = generate(&model, Some(&cache), &prompt, 4);
+            let b = generate(&model, Some(&cache), &prompt, 4);
+            assert_eq!(a, b);
+            assert_eq!(b, fresh(&prompt, 4).0);
+        }
+
+        #[test]
+        fn another_model_never_gets_the_cached_context() {
+            let (model, _) = history_model();
+            let (other, _) = history_model();
+            let cache = Arc::new(PrefixCache::default());
+            let prompt: Vec<u32> = vec![3, 4, 5, 6];
+            generate(&model, Some(&cache), &prompt, 3);
+            assert!(cache.take(&other, &prompt).is_none());
+            // ...and the mismatch emptied the slot rather than keeping it.
+            assert!(cache.take(&model, &prompt).is_none());
+        }
+    }
+
     mod sequence_guard {
         use crate::backend::cpu::CpuBackend;
         use crate::model::{Architecture, InferenceContext, Model, ModelConfig, ModelResult};
@@ -4007,6 +4351,7 @@ pub(in crate::server) mod tests {
             tool_format: RwLock::new(chat_setup.tool_format),
             eog_ids: RwLock::new(chat_setup.eog_ids),
             add_bos: RwLock::new(chat_setup.add_bos),
+            prefix_cache: Default::default(),
         });
         (state, dir)
     }
