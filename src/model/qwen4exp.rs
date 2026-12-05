@@ -64,6 +64,7 @@ use crate::model::error::{ModelError, ModelResult};
 use crate::model::hf_config::HfConfig;
 use crate::model::layers::{FfnLayer, Linear, RMSNorm};
 use crate::model::loader::{ModelSource, load_deltanet_layer, load_moe_layer};
+use crate::model::qwen4exp_upstream::UpstreamLayoutSource;
 use crate::model::rope_yarn::{RopePairing, apply_yarn_rope};
 use crate::model::{
     Architecture, InferenceContext, Model, RecurrentConfig, RecurrentLayerState, RecurrentState,
@@ -648,7 +649,8 @@ impl PleStorage {
 
 impl PleTable {
     /// Wrap owned row bytes. `row_width` is the per-row element count; the
-    /// byte length must hold a whole number of rows. F32/F16/BF16 only.
+    /// byte length must hold a whole number of rows. F32/F16/BF16, or a
+    /// block-quantized dtype whose block divides `row_width`.
     /// `#[cfg(test)]` on purpose: production tables come from the GGUF mapping
     /// via [`from_gguf`](Self::from_gguf), so there is no non-test caller.
     #[cfg(test)]
@@ -658,8 +660,12 @@ impl PleTable {
                 "PLE table row_width must be nonzero".into(),
             ));
         }
-        if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(unsupported_host_dtype("per_layer_token_embd", dtype));
+        if !ple_row_dtype_supported(dtype, row_width) {
+            return Err(unsupported_ple_dtype(
+                "per_layer_token_embd",
+                dtype,
+                row_width,
+            ));
         }
         let row_bytes = dtype.size_for_elements(row_width);
         if row_bytes == 0 || !bytes.len().is_multiple_of(row_bytes) {
@@ -701,8 +707,8 @@ impl PleTable {
                 "PLE table {resolved} has a zero dimension {row_width}x{rows}"
             )));
         }
-        if !matches!(dtype, DType::F32 | DType::F16 | DType::BF16) {
-            return Err(unsupported_host_dtype(&resolved, dtype));
+        if !ple_row_dtype_supported(dtype, row_width) {
+            return Err(unsupported_ple_dtype(&resolved, dtype, row_width));
         }
         Ok(Self {
             rows,
@@ -728,8 +734,9 @@ impl PleTable {
     }
 
     /// Decode `row_indices` into `out`, row-major: row `i` lands at
-    /// `out[i * row_width..(i + 1) * row_width]`. F16/BF16 are converted to
-    /// F32 on read. An index past the last row is an error, not a panic.
+    /// `out[i * row_width..(i + 1) * row_width]`. F16/BF16 and block-quantized
+    /// rows are decoded to F32 on read. An index past the last row is an
+    /// error, not a panic.
     pub fn gather(&self, row_indices: &[u32], out: &mut [f32]) -> ModelResult<()> {
         let expect = row_indices
             .len()
@@ -766,10 +773,87 @@ impl PleTable {
     }
 }
 
-/// Decode one stored row into `dst` (F32/F16/BF16). Reads via
-/// `from_le_bytes`, so an unaligned mmap offset is fine.
-fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> {
+/// Block-quantized dtypes a PLE row can be stored in. [`decode_ple_row`]
+/// decodes exactly these (a test pins the two together); the published
+/// Qwen4-35B-A3B GGUFs store the table IQ4_NL.
+const PLE_QUANT_DTYPES: [DType; 12] = [
+    DType::Q4_0,
+    DType::Q4_1,
+    DType::Q5_0,
+    DType::Q5_1,
+    DType::Q8_0,
+    DType::IQ4NL,
+    DType::MXFP4,
+    DType::Q2K,
+    DType::Q3K,
+    DType::Q4K,
+    DType::Q5K,
+    DType::Q6K,
+];
+
+/// Whether a PLE table stored as `dtype` can be decoded row by row: the float
+/// types always, a listed block-quantized type when its block divides
+/// `row_width` (so a row is a whole number of blocks; Qwen4-35B-A3B's
+/// 128-wide IQ4_NL rows are four 32-element blocks).
+fn ple_row_dtype_supported(dtype: DType, row_width: usize) -> bool {
     match dtype {
+        DType::F32 | DType::F16 | DType::BF16 => true,
+        d if PLE_QUANT_DTYPES.contains(&d) => row_width.is_multiple_of(d.block_size()),
+        _ => false,
+    }
+}
+
+fn unsupported_ple_dtype(name: &str, got: DType, row_width: usize) -> ModelError {
+    ModelError::ConfigError(format!(
+        "{name} must be F32, F16, BF16 or one of {PLE_QUANT_DTYPES:?} with a block that divides \
+         the {row_width}-wide row, got {got:?}"
+    ))
+}
+
+/// Decode whole `B` blocks of `N` elements from `src` into `dst`, one block at
+/// a time on the stack: no allocation, and `pod_read_unaligned` makes an
+/// unaligned mmap offset safe.
+fn decode_blocks<B: bytemuck::Pod, const N: usize>(
+    src: &[u8],
+    dst: &mut [f32],
+    decode: fn(&B, &mut [f32; N]),
+) {
+    // `decode_ple_row` has already checked `src` holds exactly `dst`'s blocks.
+    for (chunk, out) in src
+        .chunks_exact(std::mem::size_of::<B>())
+        .zip(dst.as_chunks_mut::<N>().0)
+    {
+        decode(&bytemuck::pod_read_unaligned(chunk), out);
+    }
+}
+
+/// Decode one stored row into `dst`, allocation-free (it runs per token, per
+/// PLE head). Float types read via `from_le_bytes` and quantized rows decode
+/// block by block, so an unaligned mmap offset is fine either way.
+fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> {
+    use crate::tensor::quant as q;
+    // `gather` sizes both from the table's row width; a disagreement would
+    // leave a stale tail in `dst`, since every arm below zips the two.
+    if src.len() != dtype.size_for_elements(dst.len()) {
+        return Err(ModelError::ConfigError(format!(
+            "PLE row of {} bytes cannot decode to {} {dtype:?} values",
+            src.len(),
+            dst.len()
+        )));
+    }
+    match dtype {
+        DType::Q4_0 => decode_blocks(src, dst, q::dequantize_q4_0),
+        DType::Q4_1 => decode_blocks(src, dst, q::dequantize_q4_1),
+        DType::Q5_0 => decode_blocks(src, dst, q::dequantize_q5_0),
+        DType::Q5_1 => decode_blocks(src, dst, q::dequantize_q5_1),
+        DType::Q8_0 => decode_blocks(src, dst, q::dequantize_q8_0),
+        DType::IQ4NL => decode_blocks(src, dst, q::dequantize_iq4_nl),
+        DType::MXFP4 => decode_blocks(src, dst, q::dequantize_mxfp4),
+        DType::Q2K => decode_blocks(src, dst, q::dequantize_q2_k),
+        DType::Q3K => decode_blocks(src, dst, q::dequantize_q3_k),
+        DType::Q4K => decode_blocks(src, dst, q::dequantize_q4_k),
+        DType::Q5K => decode_blocks(src, dst, q::dequantize_q5_k),
+        DType::Q6K => decode_blocks(src, dst, q::dequantize_q6_k),
         DType::F32 => {
             for (d, c) in dst.iter_mut().zip(src.as_chunks::<4>().0) {
                 *d = f32::from_le_bytes(*c);
@@ -785,7 +869,13 @@ fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> 
                 *d = half::bf16::from_le_bytes(*c).to_f32();
             }
         }
-        other => return Err(unsupported_host_dtype("per_layer_token_embd", other)),
+        other => {
+            return Err(unsupported_ple_dtype(
+                "per_layer_token_embd",
+                other,
+                dst.len(),
+            ));
+        }
     }
     Ok(())
 }
@@ -3350,6 +3440,11 @@ pub fn load_qwen4exp_layers_in(
     let eps = config.norm_eps;
     let n_embd = config.hidden_size;
     let hc = qe.hc_count;
+    // Published GGUFs (Qwen4-35B-A3B) fuse the HC/GDN projections and tile the
+    // GDN value heads; the adapter presents them in the canonical HF layout and
+    // passes our own layout through untouched.
+    let upstream = UpstreamLayoutSource::new(source, config);
+    let source: &dyn ModelSource = &upstream;
 
     let mut layers = Vec::with_capacity(range.len());
     let mut hc_blocks: Vec<(String, usize)> = Vec::with_capacity(range.len() * 2);
@@ -4864,6 +4959,52 @@ pub(crate) mod tests {
         let mut out = [0.0f32; 2];
         table.gather(&[1], &mut out).unwrap();
         assert_eq!(out, [3.0, 4.0]);
+    }
+
+    /// The published Qwen4-35B-A3B GGUFs store the PLE table block-quantized
+    /// (IQ4_NL); a row of whole blocks decodes to the block dequantizer's
+    /// values, row by row.
+    #[test]
+    fn ple_table_decodes_block_quantized_rows() {
+        use crate::tensor::quant::{dequantize_iq4_nl, quantize_iq4_nl};
+        // Three 64-wide rows of two IQ4_NL blocks each (the real table's rows
+        // are four blocks), so a row spans more than one block.
+        let values: Vec<[f32; 32]> = (0..6)
+            .map(|b| std::array::from_fn(|i| (b * 32 + i) as f32 * 0.03 - 2.0))
+            .collect();
+        let blocks: Vec<_> = values.iter().map(quantize_iq4_nl).collect();
+        let bytes = bytemuck::cast_slice(&blocks).to_vec();
+        let table = PleTable::from_bytes(bytes, 64, DType::IQ4NL).unwrap();
+        assert_eq!(table.rows(), 3);
+        let mut out = vec![0.0f32; 128];
+        table.gather(&[2, 0], &mut out).unwrap();
+        let mut want = [0.0f32; 32];
+        for (slot, block) in [4usize, 5, 0, 1].into_iter().enumerate() {
+            dequantize_iq4_nl(&blocks[block], &mut want);
+            assert_eq!(&out[slot * 32..(slot + 1) * 32], &want, "slot {slot}");
+        }
+    }
+
+    /// Every dtype the load check accepts must decode: the accept list and the
+    /// decoder's match cannot drift apart.
+    #[test]
+    fn every_accepted_ple_quant_dtype_decodes() {
+        for dtype in PLE_QUANT_DTYPES {
+            let width = dtype.block_size();
+            assert!(ple_row_dtype_supported(dtype, width), "{dtype:?}");
+            let src = vec![0u8; dtype.size_for_elements(width)];
+            let mut dst = vec![f32::NAN; width];
+            decode_ple_row(&src, dtype, &mut dst).unwrap();
+            assert!(dst.iter().all(|v| v.is_finite()), "{dtype:?} left {dst:?}");
+        }
+        assert!(!ple_row_dtype_supported(DType::IQ4XS, 256));
+    }
+
+    /// A quant block that straddles a row cannot be decoded row by row.
+    #[test]
+    fn ple_table_rejects_a_block_wider_than_the_row() {
+        let err = PleTable::from_bytes(vec![0u8; 34], 16, DType::Q8_0).unwrap_err();
+        assert!(err.to_string().contains("divides the 16-wide row"), "{err}");
     }
 
     #[test]
@@ -7235,6 +7376,52 @@ pub(crate) mod tests {
                 .as_path(),
         )
         .unwrap();
+        assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
+        let model = build_qwen4exp_model(&loader).unwrap();
+        assert_hf_reference_parity(&model, &reference);
+    }
+
+    /// The published Qwen4 GGUF layout (fused `hc_*_down_inject`,
+    /// `attn_qkv_gate`, `ssm_beta_alpha`; GDN value heads tiled over the key
+    /// heads) must load to the same model: rewrite the HF fixture into that
+    /// layout and run the identical HF-parity assertions. The fixture's 6
+    /// value heads over 2 key heads make the tiling a real permutation, so a
+    /// missing adapter, a wrong offset or a wrong inverse fails here.
+    #[test]
+    fn published_layout_matches_the_hf_reference() {
+        let ref_dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/qwen4exp/hf_reference"
+        );
+        let reference: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(format!("{ref_dir}/reference.json")).unwrap())
+                .unwrap();
+        let out = tempfile::TempDir::new().unwrap();
+        let published = out.path().join("tiny_published.gguf");
+        crate::model::qwen4exp_upstream::write_published_layout(
+            &std::path::Path::new(ref_dir).join("model_hf.gguf"),
+            &published,
+        );
+
+        // The rewrite really is the published layout: canonical names gone,
+        // fused ones present, and the stored head order differs from HF's.
+        let file = crate::gguf::GgufFile::open(&published).unwrap();
+        let names: Vec<&str> = file.data.tensors.iter().map(|t| t.name.as_str()).collect();
+        assert!(names.contains(&"blk.0.attn_qkv_gate.weight"));
+        assert!(names.contains(&"blk.0.ssm_beta_alpha.weight"));
+        assert!(names.contains(&"blk.0.hc_ffn_down_inject.weight"));
+        assert!(!names.contains(&"blk.0.attn_qkv.weight"));
+        assert!(!names.contains(&"blk.0.hc_attn_inject.weight"));
+        let canonical =
+            crate::gguf::GgufFile::open(std::path::Path::new(ref_dir).join("model_hf.gguf"))
+                .unwrap();
+        assert_ne!(
+            file.tensor_data("blk.0.ssm_a").unwrap(),
+            canonical.tensor_data("blk.0.ssm_a").unwrap(),
+            "the tiling must be a real permutation for this fixture"
+        );
+
+        let loader = ModelLoader::load(published.as_path()).unwrap();
         assert_eq!(loader.architecture(), Architecture::Qwen4Exp);
         let model = build_qwen4exp_model(&loader).unwrap();
         assert_hf_reference_parity(&model, &reference);

@@ -147,11 +147,13 @@ impl GgmlType {
             | Self::IQ3XXS
             | Self::IQ3S
             | Self::IQ4XS
-            | Self::IQ4NL
             | Self::IQ1S
             | Self::IQ1M => 256,
             Self::TQ1_0 => 256,
             Self::TQ2_0 => 256,
+            // IQ4_NL is the 32-element non-linear block: an f16 scale and
+            // 16 bytes of nibbles (`BlockIQ4NL`, 18 bytes).
+            Self::IQ4NL => 32,
             Self::MXFP4 => 32,
         }
     }
@@ -184,12 +186,43 @@ impl GgmlType {
             Self::IQ3XXS => 98,
             Self::IQ3S => 110,
             Self::IQ4XS => 136,
-            Self::IQ4NL => 132,
+            Self::IQ4NL => 18,
             Self::IQ1S => 50,
             Self::IQ1M => 56,
             Self::TQ1_0 => 54,
             Self::TQ2_0 => 66,
             Self::MXFP4 => 17,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GgmlType;
+    use crate::tensor::DType;
+
+    /// The on-disk sizing (`data_size` = elements / block_size * type_size)
+    /// must agree with the tensor dtype's, or a mapped tensor is sliced short
+    /// or long. IQ4_NL was once sized as a 256-element/132-byte block here
+    /// while `DType` (and the 18-byte `BlockIQ4NL`) used 32/18, so the last
+    /// ~8% of every IQ4_NL tensor read as truncated.
+    #[test]
+    fn ggml_type_sizes_match_dtype_sizes() {
+        for id in 0u32..64 {
+            let Ok(ggml) = GgmlType::try_from(id) else {
+                continue;
+            };
+            let dtype = DType::from(ggml);
+            assert_eq!(
+                ggml.block_size(),
+                dtype.block_size(),
+                "{ggml:?} block size disagrees with {dtype:?}"
+            );
+            assert_eq!(
+                ggml.type_size(),
+                dtype.block_bytes(),
+                "{ggml:?} type size disagrees with {dtype:?}"
+            );
         }
     }
 }

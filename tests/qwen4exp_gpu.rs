@@ -1,4 +1,4 @@
-//! CUDA parity for Qwen3.8-Flash-Next (`qwen4exp`).
+//! CUDA parity for the `qwen4exp` architecture (Qwen3.8-Flash-Next, Qwen4-35B-A3B).
 //!
 //! `select_qwen4exp_model` builds the CPU model and, when `--gpu` is passed,
 //! tries the fused `qwen4exp_gpu.rs` engine first, then the per-op CUDA backend
@@ -303,9 +303,11 @@ const REAL_LOGIT_REL_TOL: f32 = 1e-3;
 /// The real Q4_K_M checkpoint, opt-in via `QWEN4EXP_REAL_MODEL`. Loads the
 /// same file resident on CPU, then on the GPU-forwarded fused engine, then on
 /// the per-op path with its quantized weights pre-uploaded (one at a time), and
-/// asserts every greedy token stream matches. Only the token stream is required
-/// to match: the GPU paths may differ from CPU in the last f32 bits, and a
-/// near-tie would legitimately flip an argmax.
+/// asserts every greedy token stream matches. The per-op arm needs every
+/// device-resident weight in VRAM at once and is skipped, with a message, when
+/// the device cannot hold them (`QWEN4EXP_REQUIRE_PER_OP=1` makes that fail).
+/// Only the token stream is required to match: the GPU paths may differ from
+/// CPU in the last f32 bits, and a near-tie would legitimately flip an argmax.
 #[test]
 fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
@@ -341,8 +343,8 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     let cpu_load = cpu_load_start.elapsed().as_secs_f64();
     let (cpu_tokens, cpu_prefill, cpu_final) = greedy_timed(&cpu, &prompt, 16, "qwen4exp real cpu");
     eprintln!("qwen4exp real cpu load={cpu_load:.2}s");
-    // Drop the ~28 GB CPU engine before the CUDA arm loads a second copy, so a
-    // single 121 GB node never holds two resident copies.
+    // Drop the CPU engine (~28-33 GB for the real checkpoints) before the CUDA
+    // arm loads a second copy, so a node never holds two resident copies.
     drop(cpu);
 
     // Device-only cross-check that the fused tier was entered: "cpu" is also
@@ -400,8 +402,40 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // quantized source. Build the model again against an explicit `CudaBackend`
     // and pre-upload the checkpoint's weights so the quantized store and the
     // `vec_mat_q*` kernels are actually exercised. Loaded after the fused engine
-    // is dropped so only one 28 GB copy is resident at a time.
+    // is dropped so only one resident copy exists at a time.
     drop(gpu);
+    // The per-op tier uploads a device copy of every matmul weight, so it needs
+    // every device-resident weight (all but the host-only PLE table) in VRAM
+    // at once, plus its scratch. Qwen4-35B-A3B's Q4_K_M cannot fit that on a
+    // 24 GB card: say so and stop here rather than report an OOM as a parity
+    // failure. The CPU-vs-fused arm above has already run.
+    let checkpoint_bytes: usize = {
+        let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
+        // The PLE table stays host-side (mmap-backed); the per-op tier never
+        // uploads it.
+        gguf.data
+            .tensors
+            .iter()
+            .filter(|t| t.name != "per_layer_token_embd.weight")
+            .map(|t| t.data_size())
+            .sum()
+    };
+    let free = device_free_bytes().expect("a present device must report free memory");
+    // Headroom for the per-op scratch and the KV cache.
+    let needed = checkpoint_bytes + (1usize << 30);
+    if free < needed {
+        let per_op_required = std::env::var("QWEN4EXP_REQUIRE_PER_OP").ok().as_deref() == Some("1");
+        assert!(
+            !per_op_required,
+            "QWEN4EXP_REQUIRE_PER_OP=1 but the device has {free} free bytes; the \
+             per-op arm needs {needed} ({checkpoint_bytes} of weights + 1 GiB)"
+        );
+        eprintln!(
+            "Skipping the per-op arm: {free} free device bytes, needs {needed} \
+             ({checkpoint_bytes} of weights + 1 GiB)"
+        );
+        return;
+    }
     let (per_op, mut per_op_ctx, per_op_backend) = per_op_cuda_model(&path, true);
     assert!(
         per_op_backend.has_gpu_weight("blk.0.attn_qkv.weight"),
@@ -416,12 +450,14 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // passing while exercising only the dense path.
     {
         let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
+        // The published Qwen4 layout stores the GDN qkv fused with z
+        // (`attn_qkv_gate`); the loader splits it into `attn_qkv` at load.
         let info = gguf
             .data
             .tensors
             .iter()
-            .find(|t| t.name == "blk.0.attn_qkv.weight")
-            .expect("the real checkpoint must carry blk.0.attn_qkv.weight");
+            .find(|t| t.name == "blk.0.attn_qkv.weight" || t.name == "blk.0.attn_qkv_gate.weight")
+            .expect("the real checkpoint must carry blk.0.attn_qkv(_gate).weight");
         assert!(
             info.dtype.block_size() > 1,
             "the quantized per-op arm needs a quantized checkpoint; \

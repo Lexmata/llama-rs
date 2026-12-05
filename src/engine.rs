@@ -3156,7 +3156,7 @@ impl Engine {
             .and_then(|started| started.map_err(|e| e.to_string()))
             {
                 Ok(fused) => {
-                    tracing::info!("Qwen3.8-Flash-Next on fused CUDA");
+                    tracing::info!("qwen4exp (Qwen3.8-Flash-Next / Qwen4) on fused CUDA");
                     let wrapper = crate::backend::GpuModelWrapper::new(
                         fused,
                         model_config.clone(),
