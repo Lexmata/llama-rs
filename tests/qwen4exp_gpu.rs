@@ -1,4 +1,4 @@
-//! CUDA parity for Qwen3.8-Flash-Next (`qwen4exp`).
+//! CUDA parity for the `qwen4exp` architecture (Qwen3.8-Flash-Next, Qwen4-35B-A3B).
 //!
 //! `select_qwen4exp_model` builds the CPU model and, when `--gpu` is passed,
 //! tries the fused `qwen4exp_gpu.rs` engine first, then the per-op CUDA backend
@@ -303,7 +303,9 @@ const REAL_LOGIT_REL_TOL: f32 = 1e-3;
 /// The real Q4_K_M checkpoint, opt-in via `QWEN4EXP_REAL_MODEL`. Loads the
 /// same file resident on CPU, then on the GPU-forwarded fused engine, then on
 /// the per-op path with its quantized weights pre-uploaded (one at a time), and
-/// asserts every greedy token stream matches. Only the token stream is required
+/// asserts every greedy token stream matches. The per-op arm needs every
+/// device-resident weight in VRAM at once and is skipped, with a message, when
+/// the device cannot hold them (`QWEN4EXP_REQUIRE_PER_OP=1` makes that fail). Only the token stream is required
 /// to match: the GPU paths may differ from CPU in the last f32 bits, and a
 /// near-tie would legitimately flip an argmax.
 #[test]
@@ -341,8 +343,8 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     let cpu_load = cpu_load_start.elapsed().as_secs_f64();
     let (cpu_tokens, cpu_prefill, cpu_final) = greedy_timed(&cpu, &prompt, 16, "qwen4exp real cpu");
     eprintln!("qwen4exp real cpu load={cpu_load:.2}s");
-    // Drop the ~28 GB CPU engine before the CUDA arm loads a second copy, so a
-    // single 121 GB node never holds two resident copies.
+    // Drop the CPU engine (~28-33 GB for the real checkpoints) before the CUDA
+    // arm loads a second copy, so a node never holds two resident copies.
     drop(cpu);
 
     // Device-only cross-check that the fused tier was entered: "cpu" is also
@@ -400,7 +402,7 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // quantized source. Build the model again against an explicit `CudaBackend`
     // and pre-upload the checkpoint's weights so the quantized store and the
     // `vec_mat_q*` kernels are actually exercised. Loaded after the fused engine
-    // is dropped so only one 28 GB copy is resident at a time.
+    // is dropped so only one resident copy exists at a time.
     drop(gpu);
     // The per-op tier uploads a device copy of every matmul weight, so it needs
     // every device-resident weight (all but the host-only PLE table) in VRAM

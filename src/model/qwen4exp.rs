@@ -3443,7 +3443,7 @@ pub fn load_qwen4exp_layers_in(
     // Published GGUFs (Qwen4-35B-A3B) fuse the HC/GDN projections and tile the
     // GDN value heads; the adapter presents them in the canonical HF layout and
     // passes our own layout through untouched.
-    let upstream = UpstreamLayoutSource::new(source);
+    let upstream = UpstreamLayoutSource::new(source, config);
     let source: &dyn ModelSource = &upstream;
 
     let mut layers = Vec::with_capacity(range.len());

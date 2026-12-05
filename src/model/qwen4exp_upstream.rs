@@ -118,13 +118,14 @@ fn permute_groups(
     group_bytes: usize,
     src: &[usize],
 ) -> Vec<u8> {
-    let mut out = data.to_vec();
-    for (rec_out, rec_in) in out.chunks_exact_mut(stride).zip(data.chunks_exact(stride)) {
-        for (g, &s) in src.iter().enumerate() {
-            let dst = offset + g * group_bytes;
-            let from = offset + s * group_bytes;
-            rec_out[dst..dst + group_bytes].copy_from_slice(&rec_in[from..from + group_bytes]);
+    let mut out = Vec::with_capacity(data.len());
+    for rec in data.chunks_exact(stride) {
+        let end = offset + src.len() * group_bytes;
+        out.extend_from_slice(&rec[..offset]);
+        for &s in src {
+            out.extend_from_slice(&rec[offset + s * group_bytes..offset + (s + 1) * group_bytes]);
         }
+        out.extend_from_slice(&rec[end..]);
     }
     out
 }
@@ -253,10 +254,13 @@ pub(crate) struct UpstreamLayoutSource<'a> {
 }
 
 impl<'a> UpstreamLayoutSource<'a> {
-    pub(crate) fn new(inner: &'a dyn ModelSource) -> Self {
+    /// Wrap `inner`, splitting with the geometry in `config` -- the same
+    /// config the caller builds the layers from, so the split and the builder
+    /// cannot disagree. Owned only because `config_mut` must hand out `&mut`.
+    pub(crate) fn new(inner: &'a dyn ModelSource, config: &ModelConfig) -> Self {
         Self {
             inner,
-            config: inner.config().clone(),
+            config: config.clone(),
             warned_out_f32: AtomicBool::new(false),
         }
     }
@@ -416,32 +420,40 @@ impl<'a> UpstreamLayoutSource<'a> {
         g: &GdnGeometry,
         src: &[usize],
     ) -> ModelResult<Tensor> {
-        let mut t = self.inner.load_tensor(name)?;
-        if t.shape().len() != 2 || t.shape()[0] != g.d_inner() {
-            return Err(ModelError::TensorShapeMismatch {
-                name: name.into(),
-                expected: vec![g.d_inner(), t.shape().get(1).copied().unwrap_or(0)],
-                got: t.shape().to_vec(),
-            });
-        }
-        let block = t.dtype().block_size().max(1);
-        if !g.head_v_dim.is_multiple_of(block) {
+        self.with_stored(name, |t| {
+            if t.shape.len() != 2 || t.shape[0] != g.d_inner() {
+                return Err(ModelError::TensorShapeMismatch {
+                    name: name.into(),
+                    expected: vec![g.d_inner(), t.shape.get(1).copied().unwrap_or(0)],
+                    got: t.shape.to_vec(),
+                });
+            }
+            let block = t.dtype.block_size().max(1);
+            if g.head_v_dim.is_multiple_of(block) {
+                // Whole blocks per head: reorder the stored bytes in one copy.
+                let group = t.dtype.size_for_elements(g.head_v_dim);
+                let data = permute_groups(t.bytes, t.row_bytes(), 0, group, src);
+                return Ok(
+                    Tensor::new(data, t.shape.to_vec(), t.dtype)?.with_name(name.to_string())
+                );
+            }
             if !self.warned_out_f32.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     first_layer = layer,
-                    dtype = ?t.dtype(),
+                    dtype = ?t.dtype,
                     head_v_dim = g.head_v_dim,
                     "qwen4exp: ssm_out quant blocks straddle value heads; dequantizing every \
                      such ssm_out to F32 to restore the HF head order (exact, but ~4x the \
                      memory of a 4-bit weight)"
                 );
             }
-            t = crate::model::deepseek::tensor_to_f32(t)?;
-        }
-        let group = t.dtype().size_for_elements(g.head_v_dim);
-        let stride = t.dtype().size_for_elements(t.shape()[0]);
-        let data = permute_groups(t.data(), stride, 0, group, src);
-        Ok(Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string()))
+            let owned = Tensor::new(t.bytes.to_vec(), t.shape.to_vec(), t.dtype)?;
+            let f = crate::model::deepseek::tensor_to_f32(owned)?;
+            let group = f.dtype().size_for_elements(g.head_v_dim);
+            let stride = f.dtype().size_for_elements(f.shape()[0]);
+            let data = permute_groups(f.data(), stride, 0, group, src);
+            Ok(Tensor::new(data, f.shape().to_vec(), f.dtype())?.with_name(name.to_string()))
+        })
     }
 }
 
@@ -780,7 +792,7 @@ mod tests {
             .collect();
         let bytes = bytemuck::cast_slice(&blocks).to_vec();
         let src = source(Tensor::new(bytes, vec![256, 2], DType::Q8_0).unwrap());
-        let up = UpstreamLayoutSource::new(&src);
+        let up = UpstreamLayoutSource::new(&src, &src.config);
         let t = up.load_tensor("blk.0.ssm_out.weight").unwrap();
         assert_eq!(t.dtype(), DType::Q8_0);
         // Decode and compare against the stored blocks moved into HF order.
@@ -811,7 +823,7 @@ mod tests {
         dequantize_q8_k(&block, &mut decoded);
         let bytes = bytemuck::bytes_of(&block).to_vec();
         let src = source(Tensor::new(bytes, vec![256, 1], DType::Q8K).unwrap());
-        let up = UpstreamLayoutSource::new(&src);
+        let up = UpstreamLayoutSource::new(&src, &src.config);
         let t = up.load_tensor("blk.0.ssm_out.weight").unwrap();
         assert_eq!(t.dtype(), DType::F32);
         let held = [0usize, 2, 1, 3];
@@ -837,7 +849,7 @@ mod tests {
             tensors,
             config: config(),
         };
-        let up = UpstreamLayoutSource::new(&src);
+        let up = UpstreamLayoutSource::new(&src, &src.config);
         assert_eq!(
             up.load_tensor("blk.0.hc_attn_down.weight").unwrap().data(),
             w.data()
@@ -860,7 +872,7 @@ mod tests {
         let beta = Tensor::from_f32(&vec![0.5; 32 * 4], vec![32, 4]).unwrap();
         src.tensors
             .insert("blk.0.ssm_beta.weight".to_string(), beta.clone());
-        let up = UpstreamLayoutSource::new(&src);
+        let up = UpstreamLayoutSource::new(&src, &src.config);
         // Not stored: absent through every entry point.
         assert!(!up.has_tensor("blk.0.ssm_a").unwrap());
         assert!(up.try_load_tensor("blk.0.ssm_a").unwrap().is_none());
@@ -891,7 +903,7 @@ mod tests {
             tensors,
             config: config(),
         };
-        let up = UpstreamLayoutSource::new(&src);
+        let up = UpstreamLayoutSource::new(&src, &src.config);
         assert!(up.load_tensor("blk.0.attn_qkv.weight").is_err());
         assert!(up.load_tensor("blk.0.hc_ffn_down.weight").is_err());
         // `has_tensor` reports the rewrite without reading (or validating) data.
