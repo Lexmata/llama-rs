@@ -403,9 +403,9 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // is dropped so only one 28 GB copy is resident at a time.
     drop(gpu);
     // The per-op tier uploads a device copy of every matmul weight, so it needs
-    // every device-resident weight in VRAM at once (all but the host-only PLE
-    // table). Qwen4-35B-A3B's Q4_K_M needs ~21 GB of that on top of the
-    // per-op scratch, which a 24 GB card: say so and stop here rather than reporting an OOM as a parity
+    // every device-resident weight (all but the host-only PLE table) in VRAM
+    // at once, plus its scratch. Qwen4-35B-A3B's Q4_K_M cannot fit that on a
+    // 24 GB card: say so and stop here rather than report an OOM as a parity
     // failure. The CPU-vs-fused arm above has already run.
     let checkpoint_bytes: usize = {
         let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
@@ -419,16 +419,18 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
             .sum()
     };
     let free = device_free_bytes().expect("a present device must report free memory");
-    if free < checkpoint_bytes {
+    // Headroom for the per-op scratch and the KV cache.
+    let needed = checkpoint_bytes + (1usize << 30);
+    if free < needed {
         let per_op_required = std::env::var("QWEN4EXP_REQUIRE_PER_OP").ok().as_deref() == Some("1");
         assert!(
             !per_op_required,
-            "QWEN4EXP_REQUIRE_PER_OP=1 but the device has {free} free bytes for a \
-             {checkpoint_bytes}-byte checkpoint"
+            "QWEN4EXP_REQUIRE_PER_OP=1 but the device has {free} free bytes; the \
+             per-op arm needs {needed} ({checkpoint_bytes} of weights + 1 GiB)"
         );
         eprintln!(
-            "Skipping the per-op arm: {free} free device bytes cannot hold the \
-             {checkpoint_bytes}-byte checkpoint"
+            "Skipping the per-op arm: {free} free device bytes, needs {needed} \
+             ({checkpoint_bytes} of weights + 1 GiB)"
         );
         return;
     }

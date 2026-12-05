@@ -818,6 +818,11 @@ fn decode_blocks<B: bytemuck::Pod, const N: usize>(
     dst: &mut [f32],
     decode: fn(&B, &mut [f32; N]),
 ) {
+    debug_assert_eq!(
+        src.len() / std::mem::size_of::<B>() * N,
+        dst.len(),
+        "PLE row: source blocks and destination width disagree"
+    );
     for (chunk, out) in src
         .chunks_exact(std::mem::size_of::<B>())
         .zip(dst.as_chunks_mut::<N>().0)
@@ -831,6 +836,15 @@ fn decode_blocks<B: bytemuck::Pod, const N: usize>(
 /// block by block, so an unaligned mmap offset is fine either way.
 fn decode_ple_row(src: &[u8], dtype: DType, dst: &mut [f32]) -> ModelResult<()> {
     use crate::tensor::quant as q;
+    // `gather` sizes both from the table's row width; a disagreement would
+    // leave a stale tail in `dst`, since every arm below zips the two.
+    if src.len() != dtype.size_for_elements(dst.len()) {
+        return Err(ModelError::ConfigError(format!(
+            "PLE row of {} bytes cannot decode to {} {dtype:?} values",
+            src.len(),
+            dst.len()
+        )));
+    }
     match dtype {
         DType::Q4_0 => decode_blocks(src, dst, q::dequantize_q4_0),
         DType::Q4_1 => decode_blocks(src, dst, q::dequantize_q4_1),

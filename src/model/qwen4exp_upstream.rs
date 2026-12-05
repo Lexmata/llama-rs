@@ -163,27 +163,36 @@ fn slice_rows(t: &Tensor, start: usize, count: usize, name: &str) -> ModelResult
     Ok(Tensor::new(bytes, vec![shape[0], count], t.dtype())?.with_name(name.to_string()))
 }
 
-/// Reorder the value-head row groups (`head_rows` rows each) that start at
-/// row `first_row` of a 2-D tensor into HF order. The result is named `name`.
+/// Rows `start..start + count` of a 2-D tensor with the value-head row groups
+/// (`head_rows` rows each, beginning `first_row` rows into the slice) put in
+/// HF order, in one copy. The result is named `name`.
 fn untile_rows(
     t: &Tensor,
+    start: usize,
+    count: usize,
     first_row: usize,
     head_rows: usize,
     src: &[usize],
     name: &str,
 ) -> ModelResult<Tensor> {
-    let rb = row_bytes(t);
-    let group = head_rows * rb;
-    let total = t.data().len();
-    if t.shape().len() != 2 || first_row * rb + src.len() * group > total {
+    let shape = t.shape();
+    if shape.len() != 2 || start + count > shape[1] || first_row + src.len() * head_rows > count {
         return Err(ModelError::TensorShapeMismatch {
             name: name.into(),
-            expected: vec![t.shape()[0], first_row + src.len() * head_rows],
-            got: t.shape().to_vec(),
+            expected: vec![shape.first().copied().unwrap_or(0), start + count],
+            got: shape.to_vec(),
         });
     }
-    let data = permute_groups(t.data(), total, first_row * rb, group, src);
-    Ok(Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string()))
+    let rb = row_bytes(t);
+    let slice = &t.data()[start * rb..(start + count) * rb];
+    let mut out = slice.to_vec();
+    let group = head_rows * rb;
+    let base = first_row * rb;
+    for (g, &s) in src.iter().enumerate() {
+        let (dst, from) = (base + g * group, base + s * group);
+        out[dst..dst + group].copy_from_slice(&slice[from..from + group]);
+    }
+    Ok(Tensor::new(out, vec![shape[0], count], t.dtype())?.with_name(name.to_string()))
 }
 
 /// A canonical name the adapter may synthesize, by its `blk.{layer}.` suffix.
@@ -264,17 +273,29 @@ impl<'a> UpstreamLayoutSource<'a> {
         let Some(kind) = Canonical::of(suffix) else {
             return Ok(None);
         };
-        let fused = match kind {
+        let stored = self.inner.has_tensor(name)?;
+        let marker = format!("blk.{layer}.attn_qkv_gate.weight");
+        let rewritten = match kind {
+            // Synthesized from a fused tensor: only when the canonical name is
+            // not itself stored (our own layout) and the fused one is.
             Canonical::Hc { attn, .. } => {
-                // Our own layout stores the canonical name: leave it alone.
-                if self.inner.has_tensor(name)? {
-                    return Ok(None);
-                }
-                hc_fused_name(layer, attn)
+                !stored && self.inner.has_tensor(&hc_fused_name(layer, attn))?
             }
-            _ => format!("blk.{layer}.attn_qkv_gate.weight"),
+            Canonical::Qkv | Canonical::Gate => !stored && self.inner.has_tensor(&marker)?,
+            Canonical::Beta | Canonical::Alpha => {
+                !stored
+                    && self.inner.has_tensor(&marker)?
+                    && self
+                        .inner
+                        .has_tensor(&format!("blk.{layer}.ssm_beta_alpha.weight"))?
+            }
+            // Stored under the same name, only reordered: the tensor must
+            // exist, and the fused qkv/z marks the layer's heads as tiled.
+            Canonical::PerHead | Canonical::Conv | Canonical::Out => {
+                stored && self.inner.has_tensor(&marker)?
+            }
         };
-        Ok(self.inner.has_tensor(&fused)?.then_some((layer, kind)))
+        Ok(rewritten.then_some((layer, kind)))
     }
 
     /// The tensor this source synthesizes for `name`, `Ok(None)` when `name`
@@ -294,11 +315,17 @@ impl<'a> UpstreamLayoutSource<'a> {
                 let w = self.inner.load_tensor(&fused_name)?;
                 expect_rows(&w, g.qkv_dim() + g.d_inner(), &fused_name)?;
                 if kind == Canonical::Qkv {
-                    let qkv = slice_rows(&w, 0, g.qkv_dim(), name)?;
-                    untile_rows(&qkv, 2 * g.key_dim(), g.head_v_dim, &src, name)?
+                    untile_rows(
+                        &w,
+                        0,
+                        g.qkv_dim(),
+                        2 * g.key_dim(),
+                        g.head_v_dim,
+                        &src,
+                        name,
+                    )?
                 } else {
-                    let z = slice_rows(&w, g.qkv_dim(), g.d_inner(), name)?;
-                    untile_rows(&z, 0, g.head_v_dim, &src, name)?
+                    untile_rows(&w, g.qkv_dim(), g.d_inner(), 0, g.head_v_dim, &src, name)?
                 }
             }
             Canonical::Beta | Canonical::Alpha => {
@@ -310,8 +337,7 @@ impl<'a> UpstreamLayoutSource<'a> {
                 } else {
                     g.num_v_heads
                 };
-                let half = slice_rows(&w, start, g.num_v_heads, name)?;
-                untile_rows(&half, 0, 1, &src, name)?
+                untile_rows(&w, start, g.num_v_heads, 0, 1, &src, name)?
             }
             Canonical::PerHead => {
                 let t = self.inner.load_tensor(name)?;
@@ -338,7 +364,15 @@ impl<'a> UpstreamLayoutSource<'a> {
                 // follow the q and k channels.
                 let t = self.inner.load_tensor(name)?;
                 expect_rows(&t, g.qkv_dim(), name)?;
-                untile_rows(&t, 2 * g.key_dim(), g.head_v_dim, &src, name)?
+                untile_rows(
+                    &t,
+                    0,
+                    g.qkv_dim(),
+                    2 * g.key_dim(),
+                    g.head_v_dim,
+                    &src,
+                    name,
+                )?
             }
             Canonical::Out => self.untile_out_columns(name, layer, &g, &src)?,
             Canonical::Hc { .. } => unreachable!("handled above"),
@@ -806,6 +840,29 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// In a published layer, a tensor the file does not carry is absent (not
+    /// an error), and a projection stored unfused passes through: every name
+    /// is checked against its own source, not just the layer's qkv/z marker.
+    #[test]
+    fn published_layer_reports_absent_and_unfused_tensors_faithfully() {
+        let mut src = source(Tensor::from_f32(&vec![0.0; 256], vec![256, 1]).unwrap());
+        let beta = Tensor::from_f32(&vec![0.5; 32 * 4], vec![32, 4]).unwrap();
+        src.tensors
+            .insert("blk.0.ssm_beta.weight".to_string(), beta.clone());
+        let up = UpstreamLayoutSource::new(&src);
+        // Not stored: absent through every entry point.
+        assert!(!up.has_tensor("blk.0.ssm_a").unwrap());
+        assert!(up.try_load_tensor("blk.0.ssm_a").unwrap().is_none());
+        // Stored unfused (no `ssm_beta_alpha`): served as stored.
+        assert!(up.has_tensor("blk.0.ssm_beta.weight").unwrap());
+        assert_eq!(
+            up.load_tensor("blk.0.ssm_beta.weight").unwrap().data(),
+            beta.data()
+        );
+        // The reordered `ssm_out` is not handed out as a lazy spec.
+        assert!(up.try_tensor_spec("blk.0.ssm_out.weight").is_none());
     }
 
     /// A fused tensor whose row count disagrees with the config is refused,
