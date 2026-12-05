@@ -305,9 +305,9 @@ const REAL_LOGIT_REL_TOL: f32 = 1e-3;
 /// the per-op path with its quantized weights pre-uploaded (one at a time), and
 /// asserts every greedy token stream matches. The per-op arm needs every
 /// device-resident weight in VRAM at once and is skipped, with a message, when
-/// the device cannot hold them (`QWEN4EXP_REQUIRE_PER_OP=1` makes that fail). Only the token stream is required
-/// to match: the GPU paths may differ from CPU in the last f32 bits, and a
-/// near-tie would legitimately flip an argmax.
+/// the device cannot hold them (`QWEN4EXP_REQUIRE_PER_OP=1` makes that fail).
+/// Only the token stream is required to match: the GPU paths may differ from
+/// CPU in the last f32 bits, and a near-tie would legitimately flip an argmax.
 #[test]
 fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     if !cuda_available() {
