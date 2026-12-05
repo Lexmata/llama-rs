@@ -3,9 +3,11 @@
 //!
 //! The published GGUFs for the first open Qwen4 checkpoint (e.g.
 //! `ggml-org/Qwen4-35B-A3B-GGUF`) differ from the layout our own converter
-//! emits (`tests/fixtures/qwen4exp/hf_reference/make_hf_gguf.py`) in two ways,
-//! both established by comparing the GGUF bytes against the HF SafeTensors
-//! (`Qwen/Qwen4-35B-A3B`, layer 0; the BF16 tensors match bit-for-bit):
+//! emits (`tests/fixtures/qwen4exp/hf_reference/make_hf_gguf.py`) in two ways.
+//! Both were read off the files by comparing the GGUF bytes against the HF
+//! SafeTensors (`Qwen/Qwen4-35B-A3B`, layer 0), and both are pinned in-crate by
+//! `published_layout_matches_the_hf_reference`, which rewrites the tiny HF
+//! fixture into this layout and runs the HF-parity oracle on it:
 //!
 //! 1. **Fused projections.** Three pairs of weights are concatenated along the
 //!    output axis, first part first:
@@ -29,10 +31,16 @@
 //!
 //! Quantized rows are moved as whole byte runs, so the reorder adds no
 //! rounding. The one exception is `ssm_out`, whose head reorder permutes
-//! *columns*: when a quant block straddles a head boundary the tensor is
-//! dequantized to F32 first (a warning names the layer).
+//! *columns*: when a quant block straddles a head boundary (a 256-element
+//! K-quant over 128-wide heads) the tensor is dequantized to F32 first. That
+//! is exact but larger (~4x a 4-bit weight); the published Q4_K_M stores
+//! `ssm_out` as Q8_0, whose 32-element blocks never straddle. The forward
+//! cannot instead consume the tiled order by reordering key heads alone, since
+//! tiled slots `p` and `p + NK` share a key head while the forward pairs each
+//! key head with `R` consecutive value heads.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::gguf::GgufFile;
 use crate::model::Architecture;
@@ -126,6 +134,19 @@ fn row_bytes(t: &Tensor) -> usize {
     t.dtype().size_for_elements(t.shape()[0])
 }
 
+/// A fused tensor must be 2-D with exactly `rows` rows (`ne1`); anything else
+/// would split into the wrong weights.
+fn expect_rows(t: &Tensor, rows: usize, name: &str) -> ModelResult<()> {
+    if t.shape().len() != 2 || t.shape()[1] != rows {
+        return Err(ModelError::TensorShapeMismatch {
+            name: name.into(),
+            expected: vec![t.shape().first().copied().unwrap_or(0), rows],
+            got: t.shape().to_vec(),
+        });
+    }
+    Ok(())
+}
+
 /// Rows `start..start + count` of a 2-D GGUF tensor (`shape = [ne0, ne1]`),
 /// as their own tensor. Row slicing never splits a quant block.
 fn slice_rows(t: &Tensor, start: usize, count: usize, name: &str) -> ModelResult<Tensor> {
@@ -143,30 +164,76 @@ fn slice_rows(t: &Tensor, start: usize, count: usize, name: &str) -> ModelResult
 }
 
 /// Reorder the value-head row groups (`head_rows` rows each) that start at
-/// row `first_row` of a 2-D tensor into HF order.
+/// row `first_row` of a 2-D tensor into HF order. The result is named `name`.
 fn untile_rows(
-    t: Tensor,
+    t: &Tensor,
     first_row: usize,
     head_rows: usize,
     src: &[usize],
+    name: &str,
 ) -> ModelResult<Tensor> {
-    let rb = row_bytes(&t);
+    let rb = row_bytes(t);
     let group = head_rows * rb;
     let total = t.data().len();
-    if first_row * rb + src.len() * group > total {
+    if t.shape().len() != 2 || first_row * rb + src.len() * group > total {
         return Err(ModelError::TensorShapeMismatch {
-            name: t.name().unwrap_or("gdn tensor").to_string(),
+            name: name.into(),
             expected: vec![t.shape()[0], first_row + src.len() * head_rows],
             got: t.shape().to_vec(),
         });
     }
     let data = permute_groups(t.data(), total, first_row * rb, group, src);
-    let name = t.name().map(str::to_string);
-    let out = Tensor::new(data, t.shape().to_vec(), t.dtype())?;
-    Ok(match name {
-        Some(n) => out.with_name(n),
-        None => out,
-    })
+    Ok(Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string()))
+}
+
+/// A canonical name the adapter may synthesize, by its `blk.{layer}.` suffix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Canonical {
+    /// `hc_{tag}_down.weight` / `hc_{tag}_inject.weight` (`tag` = attn | ffn).
+    Hc {
+        attn: bool,
+        down: bool,
+    },
+    Qkv,
+    Gate,
+    Beta,
+    Alpha,
+    /// `ssm_a` / `ssm_dt.bias`: one element per value head.
+    PerHead,
+    Conv,
+    Out,
+}
+
+impl Canonical {
+    /// Pure name match; no I/O.
+    fn of(suffix: &str) -> Option<Self> {
+        Some(match suffix {
+            "hc_attn_down.weight" => Self::Hc {
+                attn: true,
+                down: true,
+            },
+            "hc_attn_inject.weight" => Self::Hc {
+                attn: true,
+                down: false,
+            },
+            "hc_ffn_down.weight" => Self::Hc {
+                attn: false,
+                down: true,
+            },
+            "hc_ffn_inject.weight" => Self::Hc {
+                attn: false,
+                down: false,
+            },
+            "attn_qkv.weight" => Self::Qkv,
+            "attn_gate.weight" => Self::Gate,
+            "ssm_beta.weight" => Self::Beta,
+            "ssm_alpha.weight" => Self::Alpha,
+            "ssm_a" | "ssm_dt.bias" => Self::PerHead,
+            "ssm_conv1d.weight" => Self::Conv,
+            "ssm_out.weight" => Self::Out,
+            _ => return None,
+        })
+    }
 }
 
 /// Wraps a [`ModelSource`] so a published-layout qwen4exp GGUF reads as the
@@ -174,6 +241,9 @@ fn untile_rows(
 pub(crate) struct UpstreamLayoutSource<'a> {
     inner: &'a dyn ModelSource,
     config: ModelConfig,
+    /// Set once the F32 `ssm_out` fallback has been reported, so a model whose
+    /// every GDN layer takes it warns once rather than per layer.
+    warned_out_f32: AtomicBool,
 }
 
 impl<'a> UpstreamLayoutSource<'a> {
@@ -181,54 +251,78 @@ impl<'a> UpstreamLayoutSource<'a> {
         Self {
             inner,
             config: inner.config().clone(),
+            warned_out_f32: AtomicBool::new(false),
         }
     }
 
-    fn geometry(&self) -> ModelResult<GdnGeometry> {
-        GdnGeometry::from_config(&self.config)
-    }
-
-    /// The tensor this source synthesizes for `name`, `Ok(None)` when `name`
-    /// is not one it translates (the caller then delegates).
-    fn translate(&self, name: &str) -> ModelResult<Option<Tensor>> {
+    /// The name this source rewrites `name` from, or `None` if it is passed
+    /// through. Header lookups only: no tensor data is read.
+    fn rewrite_of(&self, name: &str) -> ModelResult<Option<(usize, Canonical)>> {
         let Some((layer, suffix)) = split_block_name(name) else {
             return Ok(None);
         };
-        if let Some(t) = self.translate_hc(layer, suffix)? {
-            return Ok(Some(t));
-        }
-        let fused = format!("blk.{layer}.attn_qkv_gate.weight");
-        if !self.inner.has_tensor(&fused)? {
+        let Some(kind) = Canonical::of(suffix) else {
             return Ok(None);
+        };
+        let fused = match kind {
+            Canonical::Hc { attn, .. } => {
+                // Our own layout stores the canonical name: leave it alone.
+                if self.inner.has_tensor(name)? {
+                    return Ok(None);
+                }
+                hc_fused_name(layer, attn)
+            }
+            _ => format!("blk.{layer}.attn_qkv_gate.weight"),
+        };
+        Ok(self.inner.has_tensor(&fused)?.then_some((layer, kind)))
+    }
+
+    /// The tensor this source synthesizes for `name`, `Ok(None)` when `name`
+    /// is passed through (the caller then delegates).
+    fn translate(&self, name: &str) -> ModelResult<Option<Tensor>> {
+        let Some((layer, kind)) = self.rewrite_of(name)? else {
+            return Ok(None);
+        };
+        if let Canonical::Hc { attn, down } = kind {
+            return self.split_hc(layer, attn, down, name).map(Some);
         }
-        let g = self.geometry()?;
+        let g = GdnGeometry::from_config(&self.config)?;
         let src = g.untile();
-        let t = match suffix {
-            "attn_qkv.weight" => {
-                let w = self.inner.load_tensor(&fused)?;
-                let qkv = slice_rows(&w, 0, g.qkv_dim(), name)?;
-                untile_rows(qkv, 2 * g.key_dim(), g.head_v_dim, &src)?
+        let fused_name = format!("blk.{layer}.attn_qkv_gate.weight");
+        let t = match kind {
+            Canonical::Qkv | Canonical::Gate => {
+                let w = self.inner.load_tensor(&fused_name)?;
+                expect_rows(&w, g.qkv_dim() + g.d_inner(), &fused_name)?;
+                if kind == Canonical::Qkv {
+                    let qkv = slice_rows(&w, 0, g.qkv_dim(), name)?;
+                    untile_rows(&qkv, 2 * g.key_dim(), g.head_v_dim, &src, name)?
+                } else {
+                    let z = slice_rows(&w, g.qkv_dim(), g.d_inner(), name)?;
+                    untile_rows(&z, 0, g.head_v_dim, &src, name)?
+                }
             }
-            "attn_gate.weight" => {
-                let w = self.inner.load_tensor(&fused)?;
-                let z = slice_rows(&w, g.qkv_dim(), g.d_inner(), name)?;
-                untile_rows(z, 0, g.head_v_dim, &src)?
-            }
-            "ssm_beta.weight" | "ssm_alpha.weight" => {
-                let w = self
-                    .inner
-                    .load_tensor(&format!("blk.{layer}.ssm_beta_alpha.weight"))?;
-                let start = if suffix == "ssm_beta.weight" {
+            Canonical::Beta | Canonical::Alpha => {
+                let ba_name = format!("blk.{layer}.ssm_beta_alpha.weight");
+                let w = self.inner.load_tensor(&ba_name)?;
+                expect_rows(&w, 2 * g.num_v_heads, &ba_name)?;
+                let start = if kind == Canonical::Beta {
                     0
                 } else {
                     g.num_v_heads
                 };
                 let half = slice_rows(&w, start, g.num_v_heads, name)?;
-                untile_rows(half, 0, 1, &src)?
+                untile_rows(&half, 0, 1, &src, name)?
             }
-            "ssm_a" | "ssm_dt.bias" => {
+            Canonical::PerHead => {
                 let t = self.inner.load_tensor(name)?;
-                if t.numel() != g.num_v_heads || t.dtype().is_quantized() {
+                if t.dtype().is_quantized() {
+                    return Err(ModelError::ConfigError(format!(
+                        "{name} is block-quantized ({:?}); a per-head vector must be F32, F16 \
+                         or BF16 to reorder its heads",
+                        t.dtype()
+                    )));
+                }
+                if t.numel() != g.num_v_heads {
                     return Err(ModelError::TensorShapeMismatch {
                         name: name.into(),
                         expected: vec![g.num_v_heads],
@@ -239,61 +333,35 @@ impl<'a> UpstreamLayoutSource<'a> {
                 let data = permute_groups(t.data(), t.data().len(), 0, elem, &src);
                 Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string())
             }
-            "ssm_conv1d.weight" => {
+            Canonical::Conv => {
                 // `[kernel, qkv_dim]`: one row per channel; the v channels
                 // follow the q and k channels.
                 let t = self.inner.load_tensor(name)?;
-                if t.shape().len() != 2 || t.shape()[1] != g.qkv_dim() {
-                    return Err(ModelError::TensorShapeMismatch {
-                        name: name.into(),
-                        expected: vec![t.shape().first().copied().unwrap_or(0), g.qkv_dim()],
-                        got: t.shape().to_vec(),
-                    });
-                }
-                untile_rows(t, 2 * g.key_dim(), g.head_v_dim, &src)?
+                expect_rows(&t, g.qkv_dim(), name)?;
+                untile_rows(&t, 2 * g.key_dim(), g.head_v_dim, &src, name)?
             }
-            "ssm_out.weight" => self.untile_out_columns(name, layer, &g, &src)?,
-            _ => return Ok(None),
+            Canonical::Out => self.untile_out_columns(name, layer, &g, &src)?,
+            Canonical::Hc { .. } => unreachable!("handled above"),
         };
         Ok(Some(t))
     }
 
     /// `hc_{attn,ffn}_{down,inject}.weight` from a fused `*_down_inject`.
-    fn translate_hc(&self, layer: usize, suffix: &str) -> ModelResult<Option<Tensor>> {
-        let (tag, is_down) = match suffix {
-            "hc_attn_down.weight" => ("hc_attn", true),
-            "hc_attn_inject.weight" => ("hc_attn", false),
-            "hc_ffn_down.weight" => ("hc_ffn", true),
-            "hc_ffn_inject.weight" => ("hc_ffn", false),
-            _ => return Ok(None),
-        };
-        let own = format!("blk.{layer}.{suffix}");
-        if self.inner.has_tensor(&own)? {
-            return Ok(None);
-        }
-        let fused_name = format!("blk.{layer}.{tag}_down_inject.weight");
-        let Some(fused) = self.inner.try_load_tensor(&fused_name)? else {
-            return Ok(None);
-        };
+    fn split_hc(&self, layer: usize, attn: bool, down: bool, name: &str) -> ModelResult<Tensor> {
+        let fused_name = hc_fused_name(layer, attn);
+        let fused = self.inner.load_tensor(&fused_name)?;
         let qe = self
             .config
             .qwen4exp
             .as_ref()
             .ok_or_else(|| ModelError::MissingMetadata("qwen4exp config".into()))?;
         let (low_rank, hc) = (qe.hc_low_rank, qe.hc_count);
-        if fused.shape().len() != 2 || fused.shape()[1] != low_rank + hc {
-            return Err(ModelError::TensorShapeMismatch {
-                name: fused_name,
-                expected: vec![fused.shape().first().copied().unwrap_or(0), low_rank + hc],
-                got: fused.shape().to_vec(),
-            });
-        }
-        let t = if is_down {
-            slice_rows(&fused, 0, low_rank, &own)?
+        expect_rows(&fused, low_rank + hc, &fused_name)?;
+        if down {
+            slice_rows(&fused, 0, low_rank, name)
         } else {
-            slice_rows(&fused, low_rank, hc, &own)?
-        };
-        Ok(Some(t))
+            slice_rows(&fused, low_rank, hc, name)
+        }
     }
 
     /// `ssm_out` (`[d_inner, n_embd]`, one row per output) with its input
@@ -315,18 +383,27 @@ impl<'a> UpstreamLayoutSource<'a> {
         }
         let block = t.dtype().block_size().max(1);
         if !g.head_v_dim.is_multiple_of(block) {
-            tracing::warn!(
-                layer,
-                dtype = ?t.dtype(),
-                "qwen4exp: ssm_out quant blocks straddle value heads; dequantizing to F32 \
-                 to restore the HF head order"
-            );
+            if !self.warned_out_f32.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    first_layer = layer,
+                    dtype = ?t.dtype(),
+                    head_v_dim = g.head_v_dim,
+                    "qwen4exp: ssm_out quant blocks straddle value heads; dequantizing every \
+                     such ssm_out to F32 to restore the HF head order (exact, but ~4x the \
+                     memory of a 4-bit weight)"
+                );
+            }
             t = crate::model::deepseek::tensor_to_f32(t)?;
         }
         let group = t.dtype().size_for_elements(g.head_v_dim);
         let data = permute_groups(t.data(), row_bytes(&t), 0, group, src);
         Ok(Tensor::new(data, t.shape().to_vec(), t.dtype())?.with_name(name.to_string()))
     }
+}
+
+fn hc_fused_name(layer: usize, attn: bool) -> String {
+    let tag = if attn { "hc_attn" } else { "hc_ffn" };
+    format!("blk.{layer}.{tag}_down_inject.weight")
 }
 
 /// `blk.{layer}.{suffix}` -> `(layer, suffix)`.
@@ -367,7 +444,7 @@ impl ModelSource for UpstreamLayoutSource<'_> {
         if self.inner.has_tensor(name)? {
             return Ok(true);
         }
-        Ok(self.translate(name)?.is_some())
+        Ok(self.rewrite_of(name)?.is_some())
     }
 
     fn streaming_config(&self) -> &StreamingConfig {
@@ -380,8 +457,9 @@ impl ModelSource for UpstreamLayoutSource<'_> {
 
     fn try_tensor_spec(&self, name: &str) -> Option<TensorSpec> {
         // A lazy spec would point at the stored (fused / tiled) bytes, so a
-        // name this source rewrites must not hand one out.
-        match self.translate(name) {
+        // name this source rewrites must not hand one out. A header lookup
+        // that cannot answer is treated the same way: no lazy handle.
+        match self.rewrite_of(name) {
             Ok(None) => self.inner.try_tensor_spec(name),
             _ => None,
         }
@@ -401,30 +479,234 @@ impl ModelSource for UpstreamLayoutSource<'_> {
     }
 }
 
+/// Rewrite a canonical-layout qwen4exp GGUF (all-F32, like the tiny HF
+/// fixture) into the published layout: fuse the three projection pairs and
+/// tile every per-value-head tensor. Test-only: it is the inverse of
+/// [`UpstreamLayoutSource`] and lets the HF-parity oracle run on the published
+/// layout.
+#[cfg(test)]
+pub(crate) fn write_published_layout(src: &std::path::Path, dst: &std::path::Path) {
+    use crate::gguf::{GgmlType, GgufWriter, TensorToWrite};
+    use std::collections::HashMap;
+
+    let file = GgufFile::open(src).expect("open canonical fixture");
+    let u32_of = |k: &str| match file.data.metadata.get(k) {
+        Some(crate::gguf::MetadataValue::Uint32(v)) => *v as usize,
+        other => panic!("{k}: {other:?}"),
+    };
+    let (nk, nv) = (
+        u32_of("qwen4exp.ssm.group_count"),
+        u32_of("qwen4exp.ssm.time_step_rank"),
+    );
+    let (d_state, d_inner) = (
+        u32_of("qwen4exp.ssm.state_size"),
+        u32_of("qwen4exp.ssm.inner_size"),
+    );
+    let (hv, r) = (d_inner / nv, nv / nk);
+    let key_dim = nk * d_state;
+    // Stored slot p holds HF head R * (p % NK) + p / NK.
+    let held: Vec<usize> = (0..nv).map(|p| r * (p % nk) + p / nk).collect();
+
+    let mut f32_of: HashMap<String, (Vec<u64>, Vec<f32>)> = HashMap::new();
+    for info in &file.data.tensors {
+        assert_eq!(info.dtype, GgmlType::F32, "{} must be F32", info.name);
+        let bytes = file.tensor_data(&info.name).expect("tensor bytes");
+        let vals = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        f32_of.insert(info.name.clone(), (info.dims.clone(), vals));
+    }
+    // Rows (ne1) of width ne0, groups of `group` rows from `first`, tiled.
+    let tile_rows = |v: &[f32], ne0: usize, first: usize, group: usize| -> Vec<f32> {
+        let mut out = v.to_vec();
+        for (p, &h) in held.iter().enumerate() {
+            let (d, s) = ((first + p * group) * ne0, (first + h * group) * ne0);
+            out[d..d + group * ne0].copy_from_slice(&v[s..s + group * ne0]);
+        }
+        out
+    };
+
+    let mut out: Vec<TensorToWrite> = Vec::new();
+    let mut names: Vec<&String> = f32_of.keys().collect();
+    names.sort();
+    let put = |out: &mut Vec<TensorToWrite>, name: String, dims: Vec<u64>, v: &[f32]| {
+        let bytes = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        out.push(TensorToWrite::new(name, dims, GgmlType::F32, bytes));
+    };
+    for name in names {
+        let (dims, v) = &f32_of[name];
+        let ne0 = dims[0] as usize;
+        let Some((layer, suffix)) = split_block_name(name) else {
+            put(&mut out, name.clone(), dims.clone(), v);
+            continue;
+        };
+        let p = format!("blk.{layer}");
+        match suffix {
+            "hc_attn_down.weight" | "hc_ffn_down.weight" => {
+                let tag = &suffix[..suffix.len() - "_down.weight".len()];
+                let (idims, inj) = &f32_of[&format!("{p}.{tag}_inject.weight")];
+                let fused: Vec<f32> = v.iter().chain(inj).copied().collect();
+                let rows = dims[1] + idims[1];
+                put(
+                    &mut out,
+                    format!("{p}.{tag}_down_inject.weight"),
+                    vec![dims[0], rows],
+                    &fused,
+                );
+            }
+            "attn_qkv.weight" => {
+                let (gdims, z) = &f32_of[&format!("{p}.attn_gate.weight")];
+                let mut fused = tile_rows(v, ne0, 2 * key_dim, hv);
+                fused.extend(tile_rows(z, ne0, 0, hv));
+                put(
+                    &mut out,
+                    format!("{p}.attn_qkv_gate.weight"),
+                    vec![dims[0], dims[1] + gdims[1]],
+                    &fused,
+                );
+            }
+            "ssm_beta.weight" => {
+                let (_, a) = &f32_of[&format!("{p}.ssm_alpha.weight")];
+                let mut fused = tile_rows(v, ne0, 0, 1);
+                fused.extend(tile_rows(a, ne0, 0, 1));
+                put(
+                    &mut out,
+                    format!("{p}.ssm_beta_alpha.weight"),
+                    vec![dims[0], 2 * nv as u64],
+                    &fused,
+                );
+            }
+            "ssm_a" | "ssm_dt.bias" => {
+                put(&mut out, name.clone(), dims.clone(), &tile_rows(v, 1, 0, 1));
+            }
+            "ssm_conv1d.weight" => {
+                put(
+                    &mut out,
+                    name.clone(),
+                    dims.clone(),
+                    &tile_rows(v, ne0, 2 * key_dim, hv),
+                );
+            }
+            "ssm_out.weight" => {
+                // Columns: tile the head groups inside every row.
+                let mut t = v.clone();
+                for (row_out, row_in) in t.chunks_exact_mut(ne0).zip(v.chunks_exact(ne0)) {
+                    for (pp, &h) in held.iter().enumerate() {
+                        row_out[pp * hv..(pp + 1) * hv]
+                            .copy_from_slice(&row_in[h * hv..(h + 1) * hv]);
+                    }
+                }
+                put(&mut out, name.clone(), dims.clone(), &t);
+            }
+            "hc_attn_inject.weight"
+            | "hc_ffn_inject.weight"
+            | "attn_gate.weight"
+            | "ssm_alpha.weight" => {}
+            _ => put(&mut out, name.clone(), dims.clone(), v),
+        }
+    }
+
+    let mut w = GgufWriter::create(dst).expect("create published fixture");
+    for (k, v) in &file.data.metadata {
+        w.add_metadata(k.clone(), v.clone());
+    }
+    for t in out {
+        w.add_tensor(t);
+    }
+    w.write().expect("write published fixture");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::config::Qwen4ExpConfig;
     use crate::tensor::DType;
+    use std::collections::HashMap;
 
-    #[test]
-    fn untile_inverts_the_published_head_order() {
-        // NK = 2 key heads, NV = 4 value heads (R = 2): stored slots hold HF
-        // heads [0, 2, 1, 3] (slot p holds R * (p % NK) + p / NK).
-        let g = GdnGeometry {
-            num_k_heads: 2,
-            num_v_heads: 4,
-            head_k_dim: 1,
-            head_v_dim: 1,
-        };
-        let stored_holds: Vec<usize> = (0..4).map(|p| 2 * (p % 2) + p / 2).collect();
-        assert_eq!(stored_holds, vec![0, 2, 1, 3]);
-        let src = g.untile();
-        let restored: Vec<usize> = src.iter().map(|&s| stored_holds[s]).collect();
-        assert_eq!(restored, vec![0, 1, 2, 3]);
+    struct MockSource {
+        tensors: HashMap<String, Tensor>,
+        config: ModelConfig,
+    }
+
+    impl ModelSource for MockSource {
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+        fn config_mut(&mut self) -> &mut ModelConfig {
+            &mut self.config
+        }
+        fn architecture(&self) -> Architecture {
+            Architecture::Qwen4Exp
+        }
+        fn load_tensor(&self, name: &str) -> ModelResult<Tensor> {
+            self.tensors
+                .get(name)
+                .cloned()
+                .ok_or_else(|| ModelError::MissingTensor(name.to_string()))
+        }
+        fn try_load_tensor(&self, name: &str) -> ModelResult<Option<Tensor>> {
+            Ok(self.tensors.get(name).cloned())
+        }
+        fn has_tensor(&self, name: &str) -> ModelResult<bool> {
+            Ok(self.tensors.contains_key(name))
+        }
+    }
+
+    /// 2 key heads, 4 value heads (R = 2), `head_v_dim` 64 so a 256-wide
+    /// K-quant row straddles heads while a 32-wide Q8_0 block does not.
+    fn config() -> ModelConfig {
+        ModelConfig {
+            ssm_n_group: 2,
+            ssm_dt_rank: 4,
+            ssm_d_state: 64,
+            ssm_d_inner: 256,
+            qwen4exp: Some(Qwen4ExpConfig {
+                hc_count: 4,
+                hc_low_rank: 8,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `ssm_out` `[d_inner = 256, rows]` whose columns hold the head index of
+    /// the published slot they came from: column block `p` holds `held[p]`.
+    fn tiled_out(rows: usize) -> (Vec<f32>, Vec<f32>) {
+        let held = [0usize, 2, 1, 3];
+        let mut canonical = Vec::new();
+        let mut stored = Vec::new();
+        for row in 0..rows {
+            for h in 0..4 {
+                canonical.extend((0..64).map(|i| (row * 1000 + h * 100 + i) as f32 * 0.01));
+            }
+            for &h in &held {
+                stored.extend((0..64).map(|i| (row * 1000 + h * 100 + i) as f32 * 0.01));
+            }
+        }
+        (canonical, stored)
+    }
+
+    fn source(out: Tensor) -> MockSource {
+        let mut tensors = HashMap::new();
+        tensors.insert("blk.0.ssm_out.weight".to_string(), out);
+        // Only the presence of the fused qkv/z marks the layer as published.
+        let g = GdnGeometry::from_config(&config()).unwrap();
+        let rows = g.qkv_dim() + g.d_inner();
+        tensors.insert(
+            "blk.0.attn_qkv_gate.weight".to_string(),
+            Tensor::from_f32(&vec![0.0; 32 * rows], vec![32, rows]).unwrap(),
+        );
+        MockSource {
+            tensors,
+            config: config(),
+        }
     }
 
     #[test]
-    fn untile_matches_the_real_checkpoint_order() {
+    fn untile_inverts_the_real_checkpoint_order() {
         // Qwen4-35B-A3B: 16 key heads, 32 value heads. The stored order of
         // `ssm_beta` rows read off the real GGUF is b0 b2 .. b30 b1 b3 .. b31.
         let g = GdnGeometry {
@@ -441,23 +723,121 @@ mod tests {
         assert_eq!(restored, (0..32).collect::<Vec<_>>());
     }
 
+    /// Q8_0 blocks (32) divide `head_v_dim` (64): the columns are reordered
+    /// as whole blocks and the weight stays Q8_0.
+    #[test]
+    fn ssm_out_block_aligned_quant_stays_quantized() {
+        use crate::tensor::quant::{dequantize_q8_0, quantize_q8_0};
+        let (_, stored) = tiled_out(2);
+        let blocks: Vec<_> = stored
+            .as_chunks::<32>()
+            .0
+            .iter()
+            .map(quantize_q8_0)
+            .collect();
+        let bytes = bytemuck::cast_slice(&blocks).to_vec();
+        let src = source(Tensor::new(bytes, vec![256, 2], DType::Q8_0).unwrap());
+        let up = UpstreamLayoutSource::new(&src);
+        let t = up.load_tensor("blk.0.ssm_out.weight").unwrap();
+        assert_eq!(t.dtype(), DType::Q8_0);
+        // Decode and compare against the stored blocks moved into HF order.
+        let held = [0usize, 2, 1, 3];
+        let got: &[crate::tensor::quant::BlockQ8_0] = bytemuck::cast_slice(t.data());
+        let mut a = [0.0f32; 32];
+        let mut b = [0.0f32; 32];
+        for row in 0..2 {
+            for h in 0..4 {
+                let slot = held.iter().position(|&x| x == h).unwrap();
+                for j in 0..2 {
+                    dequantize_q8_0(&got[row * 8 + h * 2 + j], &mut a);
+                    dequantize_q8_0(&blocks[row * 8 + slot * 2 + j], &mut b);
+                    assert_eq!(a, b, "row {row} head {h} block {j}");
+                }
+            }
+        }
+    }
+
+    /// A 256-element K-quant block straddles 64-wide heads: the weight is
+    /// decoded to F32 (exactly the stored values) and then reordered.
+    #[test]
+    fn ssm_out_straddling_quant_falls_back_to_f32() {
+        use crate::tensor::quant::{dequantize_q8_k, quantize_q8_k};
+        let (_, stored) = tiled_out(1);
+        let block = quantize_q8_k(&stored.as_chunks::<256>().0[0]);
+        let mut decoded = [0.0f32; 256];
+        dequantize_q8_k(&block, &mut decoded);
+        let bytes = bytemuck::bytes_of(&block).to_vec();
+        let src = source(Tensor::new(bytes, vec![256, 1], DType::Q8K).unwrap());
+        let up = UpstreamLayoutSource::new(&src);
+        let t = up.load_tensor("blk.0.ssm_out.weight").unwrap();
+        assert_eq!(t.dtype(), DType::F32);
+        let held = [0usize, 2, 1, 3];
+        let got = t.as_f32().unwrap();
+        for h in 0..4 {
+            let slot = held.iter().position(|&x| x == h).unwrap();
+            assert_eq!(
+                &got[h * 64..(h + 1) * 64],
+                &decoded[slot * 64..(slot + 1) * 64]
+            );
+        }
+    }
+
+    /// Names outside a published layer, and layers in our own layout, pass
+    /// through; `has_tensor` and `try_tensor_spec` answer from headers.
+    #[test]
+    fn own_layout_passes_through() {
+        let mut tensors = HashMap::new();
+        let w = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], vec![2, 2]).unwrap();
+        tensors.insert("blk.0.hc_attn_down.weight".to_string(), w.clone());
+        tensors.insert("blk.0.ssm_a".to_string(), w.clone());
+        let src = MockSource {
+            tensors,
+            config: config(),
+        };
+        let up = UpstreamLayoutSource::new(&src);
+        assert_eq!(
+            up.load_tensor("blk.0.hc_attn_down.weight").unwrap().data(),
+            w.data()
+        );
+        assert_eq!(up.load_tensor("blk.0.ssm_a").unwrap().data(), w.data());
+        assert!(!up.has_tensor("blk.0.attn_qkv.weight").unwrap());
+        assert!(
+            up.try_load_tensor("blk.1.ffn_up_exps.weight")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// A fused tensor whose row count disagrees with the config is refused,
+    /// not split into the wrong weights.
+    #[test]
+    fn fused_tensor_with_wrong_row_count_is_refused() {
+        let mut tensors = HashMap::new();
+        tensors.insert(
+            "blk.0.attn_qkv_gate.weight".to_string(),
+            Tensor::from_f32(&vec![0.0; 32 * 7], vec![32, 7]).unwrap(),
+        );
+        tensors.insert(
+            "blk.0.hc_ffn_down_inject.weight".to_string(),
+            Tensor::from_f32(&vec![0.0; 32 * 11], vec![32, 11]).unwrap(),
+        );
+        let src = MockSource {
+            tensors,
+            config: config(),
+        };
+        let up = UpstreamLayoutSource::new(&src);
+        assert!(up.load_tensor("blk.0.attn_qkv.weight").is_err());
+        assert!(up.load_tensor("blk.0.hc_ffn_down.weight").is_err());
+        // `has_tensor` reports the rewrite without reading (or validating) data.
+        assert!(up.has_tensor("blk.0.attn_gate.weight").unwrap());
+    }
+
     #[test]
     fn permute_groups_keeps_bytes_outside_the_groups() {
         // Two 6-byte records: 2 fixed bytes then two 2-byte groups swapped.
         let data = [9, 9, 1, 1, 2, 2, 8, 8, 3, 3, 4, 4];
         let out = permute_groups(&data, 6, 2, 2, &[1, 0]);
         assert_eq!(out, vec![9, 9, 2, 2, 1, 1, 8, 8, 4, 4, 3, 3]);
-    }
-
-    #[test]
-    fn slice_rows_takes_whole_quant_rows() {
-        // Q8_0 rows of 32 elements are 34 bytes each.
-        let rows: Vec<u8> = (0..3u8).flat_map(|r| std::iter::repeat_n(r, 34)).collect();
-        let t = Tensor::new(rows, vec![32, 3], DType::Q8_0).unwrap();
-        let s = slice_rows(&t, 1, 2, "x").unwrap();
-        assert_eq!(s.shape(), &[32, 2]);
-        assert!(s.data()[..34].iter().all(|&b| b == 1));
-        assert!(s.data()[34..].iter().all(|&b| b == 2));
     }
 
     #[test]

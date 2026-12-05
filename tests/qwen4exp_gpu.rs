@@ -403,13 +403,20 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // is dropped so only one 28 GB copy is resident at a time.
     drop(gpu);
     // The per-op tier uploads a device copy of every matmul weight, so it needs
-    // roughly the whole checkpoint in VRAM (the fused tier does not hold the
-    // host-only PLE table). Qwen4-35B-A3B's 33 GB Q4_K_M cannot fit a 24 GB
-    // card: say so and stop here rather than reporting an OOM as a parity
+    // every device-resident weight in VRAM at once (all but the host-only PLE
+    // table). Qwen4-35B-A3B's Q4_K_M needs ~21 GB of that on top of the
+    // per-op scratch, which a 24 GB card: say so and stop here rather than reporting an OOM as a parity
     // failure. The CPU-vs-fused arm above has already run.
     let checkpoint_bytes: usize = {
         let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
-        gguf.data.tensors.iter().map(|t| t.data_size()).sum()
+        // The PLE table stays host-side (mmap-backed); the per-op tier never
+        // uploads it.
+        gguf.data
+            .tensors
+            .iter()
+            .filter(|t| t.name != "per_layer_token_embd.weight")
+            .map(|t| t.data_size())
+            .sum()
     };
     let free = device_free_bytes().expect("a present device must report free memory");
     if free < checkpoint_bytes {
