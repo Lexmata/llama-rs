@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Qwen4-35B-A3B.** The published `qwen4exp` GGUFs (`ggml-org/Qwen4-35B-A3B-GGUF`) load and run on CPU and on the fused CUDA engine. Their layout fuses the hyper-connection down/inject, GDN qkv/z and beta/alpha projections and tiles the GDN value heads over the key heads; a load-time adapter (`model/qwen4exp_upstream.rs`) splits them and restores the HF head order, so every forward path sees the layout the HF oracle pins. On the Q4_K_M with an RTX 4090, CPU and fused CUDA greedy streams are byte-identical (logits ≤ 1.7e-6 relative) and fused decode is 1.9× faster than CPU.
+- The PLE table may be block-quantized (the Qwen4 GGUFs ship it IQ4_NL); rows are decoded from the mapping on gather.
+- The CPU dequantizer dispatches IQ4_NL.
+
+### Fixed
+
+- `GgmlType` sized IQ4_NL as a 256-element/132-byte block instead of 32 elements/18 bytes, so every mapped IQ4_NL tensor was sliced ~8% short. A test now pins every `GgmlType` block/type size to `DType`'s.
+- The `qwen4exp` real-checkpoint test accepts the fused `attn_qkv_gate` name and skips its per-op arm with a message when the device cannot hold the whole checkpoint.
+
 ## [0.24.0] - 2026-12-04
 
 ### Added

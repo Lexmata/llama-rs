@@ -402,6 +402,29 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // `vec_mat_q*` kernels are actually exercised. Loaded after the fused engine
     // is dropped so only one 28 GB copy is resident at a time.
     drop(gpu);
+    // The per-op tier uploads a device copy of every matmul weight, so it needs
+    // roughly the whole checkpoint in VRAM (the fused tier does not hold the
+    // host-only PLE table). Qwen4-35B-A3B's 33 GB Q4_K_M cannot fit a 24 GB
+    // card: say so and stop here rather than reporting an OOM as a parity
+    // failure. The CPU-vs-fused arm above has already run.
+    let checkpoint_bytes: usize = {
+        let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
+        gguf.data.tensors.iter().map(|t| t.data_size()).sum()
+    };
+    let free = device_free_bytes().expect("a present device must report free memory");
+    if free < checkpoint_bytes {
+        let per_op_required = std::env::var("QWEN4EXP_REQUIRE_PER_OP").ok().as_deref() == Some("1");
+        assert!(
+            !per_op_required,
+            "QWEN4EXP_REQUIRE_PER_OP=1 but the device has {free} free bytes for a \
+             {checkpoint_bytes}-byte checkpoint"
+        );
+        eprintln!(
+            "Skipping the per-op arm: {free} free device bytes cannot hold the \
+             {checkpoint_bytes}-byte checkpoint"
+        );
+        return;
+    }
     let (per_op, mut per_op_ctx, per_op_backend) = per_op_cuda_model(&path, true);
     assert!(
         per_op_backend.has_gpu_weight("blk.0.attn_qkv.weight"),
@@ -416,12 +439,14 @@ fn qwen4exp_real_checkpoint_cpu_and_gpu_greedy_streams_match() {
     // passing while exercising only the dense path.
     {
         let gguf = llama_rs::gguf::GgufFile::open(&path).expect("the real checkpoint must open");
+        // The published Qwen4 layout stores the GDN qkv fused with z
+        // (`attn_qkv_gate`); the loader splits it into `attn_qkv` at load.
         let info = gguf
             .data
             .tensors
             .iter()
-            .find(|t| t.name == "blk.0.attn_qkv.weight")
-            .expect("the real checkpoint must carry blk.0.attn_qkv.weight");
+            .find(|t| t.name == "blk.0.attn_qkv.weight" || t.name == "blk.0.attn_qkv_gate.weight")
+            .expect("the real checkpoint must carry blk.0.attn_qkv(_gate).weight");
         assert!(
             info.dtype.block_size() > 1,
             "the quantized per-op arm needs a quantized checkpoint; \
