@@ -3537,7 +3537,7 @@ pub(in crate::server) mod tests {
                 .expect("the semaphore is open");
 
             {
-                let mut parked = Box::pin(acquire_inference_slot_owned(Arc::clone(&state)));
+                let mut parked = std::pin::pin!(acquire_inference_slot_owned(Arc::clone(&state)));
                 // Poll once so it reserves the slot and parks on the semaphore.
                 let poll = futures::poll!(parked.as_mut());
                 assert!(poll.is_pending(), "the permit is held, so this must park");
