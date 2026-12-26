@@ -832,6 +832,8 @@ impl Worker {
             None,
             &no_stops,
             &self.eog_ids,
+            // Prefix reuse is wired for the OpenAI endpoints only so far.
+            None,
         );
         let gone = || tx.is_closed();
         let mut piece = String::new();
