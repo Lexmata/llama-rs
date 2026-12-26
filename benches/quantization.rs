@@ -165,6 +165,69 @@ fn vec_mat_q_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
+/// Batched quantized vector-matrix products (`vec_mat_q_batch`), as dense
+/// prefill runs them: 32 tokens against Qwen3-1.7B's FFN gate and down
+/// shapes. Throughput counts weight elements times tokens, so it compares
+/// directly with `vec_mat_q`.
+fn vec_mat_q_batch_benchmark(c: &mut Criterion) {
+    let backend = CpuBackend::new();
+    let mut group = c.benchmark_group("vec_mat_q_batch");
+    group.sample_size(10);
+    const TOKENS: usize = 32;
+
+    for (k, n) in [(2048usize, 6144usize), (6144, 2048)] {
+        let weights = q4k_weights(k, n);
+        let xs: Vec<Tensor> = (0..TOKENS)
+            .map(|t| {
+                let v: Vec<f32> = pseudo_random_bytes(k, 7 + t as u64)
+                    .iter()
+                    .map(|&b| b as f32 / 255.0 - 0.5)
+                    .collect();
+                Tensor::from_f32(&v, vec![k]).unwrap()
+            })
+            .collect();
+        let refs: Vec<&Tensor> = xs.iter().collect();
+        group.throughput(Throughput::Elements((k * n * TOKENS) as u64));
+        for threads in [1usize, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            let mut outs: Vec<Tensor> = (0..TOKENS)
+                .map(|_| Tensor::zeros(vec![n], DType::F32))
+                .collect();
+            group.bench_function(
+                BenchmarkId::new(format!("q4k_t{threads}_x{TOKENS}"), format!("{k}x{n}")),
+                |b| {
+                    b.iter(|| {
+                        pool.install(|| {
+                            backend.vec_mat_q_batch(&refs, &weights, &mut outs).unwrap()
+                        });
+                        black_box(&outs);
+                    });
+                },
+            );
+            group.bench_function(
+                BenchmarkId::new(
+                    format!("q4k_t{threads}_x{TOKENS}_pertoken"),
+                    format!("{k}x{n}"),
+                ),
+                |b| {
+                    b.iter(|| {
+                        pool.install(|| {
+                            for (x, o) in refs.iter().zip(outs.iter_mut()) {
+                                backend.vec_mat_q(x, &weights, o).unwrap();
+                            }
+                        });
+                        black_box(&outs);
+                    });
+                },
+            );
+        }
+    }
+    group.finish();
+}
+
 /// Benchmark matrix-matrix multiplication
 fn matmul_benchmark(c: &mut Criterion) {
     let backend = CpuBackend::new();
@@ -639,6 +702,7 @@ criterion_group!(
     tensor_creation,
     matvec_benchmark,
     vec_mat_q_benchmark,
+    vec_mat_q_batch_benchmark,
     matmul_benchmark,
     softmax_benchmark,
     rms_norm_benchmark,

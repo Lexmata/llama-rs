@@ -1150,6 +1150,104 @@ unsafe fn dot_q4_k_avx2(weights: &[BlockQ4K], x: &[f32]) -> f32 {
     hsum_avx2(_mm256_add_ps(s01, s23))
 }
 
+/// Q4_K dot products of one weight column against several input vectors:
+/// `out[t] = dot_q4_k(weights, xs[t])`, bit-identical per token.
+///
+/// Batched prefill multiplies every token by the same column, so on the SIMD
+/// path the column is decoded to f32 weights once (into `scratch`) and each
+/// token then runs only the load+FMA half of the kernel, in the same order
+/// and accumulator layout as [`dot_q4_k`].
+pub fn dot_q4_k_batch(
+    weights: &[BlockQ4K],
+    xs: &[&[f32]],
+    out: &mut [f32],
+    scratch: &mut Vec<f32>,
+) {
+    debug_assert_eq!(xs.len(), out.len());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if has_avx2_fma() {
+            let n = weights.len() * BlockQ4K::BLOCK_SIZE;
+            scratch.resize(n, 0.0);
+            // SAFETY: has_avx2_fma() confirmed AVX2+FMA support before these
+            // #[target_feature(enable = "avx2,fma")] calls; both kernels
+            // assert their slices cover `n` elements before pointer reads.
+            unsafe {
+                decode_q4_k_avx2(weights, &mut scratch[..n]);
+                for (o, x) in out.iter_mut().zip(xs) {
+                    *o = dot_decoded_q4_k_avx2(&scratch[..n], x);
+                }
+            }
+            return;
+        }
+    }
+
+    let _ = scratch;
+    for (o, x) in out.iter_mut().zip(xs) {
+        *o = dot_q4_k(weights, x);
+    }
+}
+
+/// Decode Q4_K blocks to the f32 weights [`dot_q4_k_avx2`] forms in
+/// registers (`q * d*scale - dmin*min`, one FMA), in element order.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn decode_q4_k_avx2(weights: &[BlockQ4K], w: &mut [f32]) {
+    assert!(w.len() >= weights.len() * BlockQ4K::BLOCK_SIZE);
+
+    let nibble = _mm256_set1_epi8(0x0F);
+    let mut wp = w.as_mut_ptr();
+    for block in weights {
+        let d = block.d.to_f32();
+        let dmin = block.dmin.to_f32();
+        let (scales, mins) = q4k_scales_mins(block);
+        let qs = block.qs.as_ptr();
+        for j in 0..4 {
+            let packed = _mm256_loadu_si256(qs.add(32 * j) as *const __m256i);
+            let halves = [
+                _mm256_and_si256(packed, nibble),
+                _mm256_and_si256(_mm256_srli_epi16(packed, 4), nibble),
+            ];
+            for (h, q) in halves.into_iter().enumerate() {
+                let sub = 2 * j + h;
+                let dv = _mm256_set1_ps(d * scales[sub] as f32);
+                let mv = _mm256_set1_ps(dmin * mins[sub] as f32);
+                let lo = _mm256_castsi256_si128(q);
+                let hi = _mm256_extracti128_si256(q, 1);
+                let bytes8 = [lo, _mm_srli_si128(lo, 8), hi, _mm_srli_si128(hi, 8)];
+                for (k, b) in bytes8.into_iter().enumerate() {
+                    let qf = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(b));
+                    _mm256_storeu_ps(wp.add(8 * k), _mm256_fmsub_ps(qf, dv, mv));
+                }
+                wp = wp.add(32);
+            }
+        }
+    }
+}
+
+/// The accumulation half of [`dot_q4_k_avx2`] over pre-decoded weights:
+/// same four accumulators, same element-to-accumulator mapping, same final
+/// reduction, so the result is bit-identical.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn dot_decoded_q4_k_avx2(w: &[f32], x: &[f32]) -> f32 {
+    assert!(x.len() >= w.len() && w.len().is_multiple_of(32));
+
+    let mut acc = [_mm256_setzero_ps(); 4];
+    let (wp, xp) = (w.as_ptr(), x.as_ptr());
+    for g in (0..w.len()).step_by(32) {
+        for (k, a) in acc.iter_mut().enumerate() {
+            let i = g + 8 * k;
+            *a = _mm256_fmadd_ps(_mm256_loadu_ps(wp.add(i)), _mm256_loadu_ps(xp.add(i)), *a);
+        }
+    }
+
+    let s01 = _mm256_add_ps(acc[0], acc[1]);
+    let s23 = _mm256_add_ps(acc[2], acc[3]);
+    hsum_avx2(_mm256_add_ps(s01, s23))
+}
+
 /// Scalar Q4_K dot product (fallback).
 ///
 /// Separates the scale*q and dmin*min terms so that the inner loops only
@@ -1845,6 +1943,32 @@ mod tests {
                 (dispatched - reference).abs() < tol,
                 "dispatched {dispatched} vs reference {reference} ({n_blocks} blocks)"
             );
+        }
+    }
+
+    /// Every token of the batched Q4_K kernel must be bit-identical to the
+    /// single-vector kernel, so batched prefill computes exactly what the
+    /// per-token path does.
+    #[test]
+    fn dot_q4_k_batch_is_bit_identical_to_single() {
+        for n_blocks in [1usize, 3, 8] {
+            let blocks = q4k_blocks(n_blocks, 0xBA7C4 + n_blocks as u64);
+            let xs: Vec<Vec<f32>> = (0..5)
+                .map(|t| probe(n_blocks * 256 + t).into_iter().skip(t).collect())
+                .collect();
+            let refs: Vec<&[f32]> = xs.iter().map(Vec::as_slice).collect();
+            let mut out = vec![0.0f32; refs.len()];
+            let mut scratch = Vec::new();
+            super::dot_q4_k_batch(&blocks, &refs, &mut out, &mut scratch);
+            for (t, x) in refs.iter().enumerate() {
+                let single = super::dot_q4_k(&blocks, x);
+                assert_eq!(
+                    out[t].to_bits(),
+                    single.to_bits(),
+                    "token {t}, {n_blocks} blocks: batch {} vs single {single}",
+                    out[t]
+                );
+            }
         }
     }
 }

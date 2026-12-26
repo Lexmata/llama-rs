@@ -117,6 +117,29 @@ pub trait Backend: Send + Sync {
     /// Quantized vector-matrix multiply (fused dequant + vec_mat for performance)
     fn vec_mat_q(&self, a: &Tensor, b: &Tensor, out: &mut Tensor) -> BackendResult<()>;
 
+    /// [`Backend::vec_mat_q`] for several input vectors against the same
+    /// matrix (`outs[t] = xs[t] @ b`), as batched prefill needs. Each output
+    /// must equal what `vec_mat_q` produces for that input. The default runs
+    /// `vec_mat_q` per input; backends override it to reuse the weights.
+    fn vec_mat_q_batch(
+        &self,
+        xs: &[&Tensor],
+        b: &Tensor,
+        outs: &mut [Tensor],
+    ) -> BackendResult<()> {
+        if xs.len() != outs.len() {
+            return Err(BackendError::InvalidArgument(format!(
+                "vec_mat_q_batch: {} inputs but {} outputs",
+                xs.len(),
+                outs.len()
+            )));
+        }
+        for (x, out) in xs.iter().zip(outs.iter_mut()) {
+            self.vec_mat_q(x, b, out)?;
+        }
+        Ok(())
+    }
+
     // =========================================================================
     // Position embeddings
     // =========================================================================
