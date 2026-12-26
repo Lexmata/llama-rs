@@ -8,41 +8,9 @@ cbuffer Params : register(b0) {
 ByteAddressBuffer raw : register(t0);
 RWStructuredBuffer<float> result : register(u0);
 
-float half_to_float_manual(uint h) {
-    uint sign = (h & 0x8000) << 16;
-    uint expo = (h >> 10) & 0x1F;
-    uint mant = h & 0x3FF;
-    if (expo == 0) {
-        if (mant == 0) return asfloat(sign);
-        while ((mant & 0x400) == 0) { mant <<= 1; expo--; }
-        expo++; mant &= 0x3FF;
-    } else if (expo == 31) {
-        return asfloat(sign | 0x7F800000 | (mant << 13));
-    }
-    return asfloat(sign | ((expo + 112) << 23) | (mant << 13));
-}
+#include "dequant_common.hlsli"
 
-uint read_byte(uint byte_offset) {
-    uint word = raw.Load(byte_offset & ~3);
-    return (word >> ((byte_offset & 3) * 8)) & 0xFF;
-}
-
-int read_i8(uint byte_offset) {
-    int v = (int)read_byte(byte_offset);
-    if (v >= 128) v -= 256;
-    return v;
-}
-
-uint read_u16(uint byte_offset) {
-    return read_byte(byte_offset) | (read_byte(byte_offset + 1) << 8);
-}
-
-[numthreads(256, 1, 1)]
-void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint block_idx = gid.x;
-    uint elem_idx = gtid.x;
-    if (block_idx >= (uint)num_blocks) return;
-
+void dequant_block(uint block_idx, uint elem_idx) {
     uint base = block_idx * 210;
     uint ql_base = base;
     uint qh_base = base + 128;
@@ -82,3 +50,5 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     int q = (int)(ql_val | (qh_val << 4)) - 32;
     result[block_idx * 256 + elem_idx] = d * (float)scale * (float)q;
 }
+
+DEQUANT_MAIN(256)

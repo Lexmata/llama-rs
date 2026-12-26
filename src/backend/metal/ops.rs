@@ -730,6 +730,14 @@ pub fn attention_cached(
     scale: f32,
     kv_len: usize,
 ) -> BackendResult<()> {
+    // The shader holds a 256-wide head and reads V with the key stride, so
+    // wider heads and a value width different from the key width take the
+    // exact host kernel instead.
+    if q.shape().last().copied().unwrap_or(0) > 256
+        || v_cache.shape().last() != k_cache.shape().last()
+    {
+        return crate::backend::cpu::ops::attention_cached(q, k_cache, v_cache, out, scale, kv_len);
+    }
     let q_data = q.as_f32()?;
     let k_data = k_cache.as_f32()?;
     let v_data = v_cache.as_f32()?;
@@ -754,6 +762,7 @@ pub fn attention_cached(
         max_seq_len: i32,
         head_dim: i32,
         scale: f32,
+        softcap: f32,
     }
 
     let params = AttentionCachedParams {
@@ -763,6 +772,7 @@ pub fn attention_cached(
         max_seq_len: max_seq_len as i32,
         head_dim: head_dim as i32,
         scale,
+        softcap: 0.0,
     };
     let param_bytes = bytemuck::bytes_of(&params);
 
@@ -836,6 +846,7 @@ pub fn rope(
         freq_base: f32,
         freq_scale: f32,
         use_neox: i32,
+        rope_dims: i32,
     }
 
     let params = RopeParams {
@@ -846,6 +857,7 @@ pub fn rope(
         freq_base,
         freq_scale,
         use_neox: if use_neox { 1 } else { 0 },
+        rope_dims: head_dim as i32,
     };
     let param_bytes = bytemuck::bytes_of(&params);
 
@@ -853,7 +865,7 @@ pub fn rope(
 
     // Dispatch: one threadgroup per head, threads per threadgroup = head_dim/2
     let threadgroup_count = MTLSize::new(max_heads as u64, 1, 1);
-    let threadgroup_size = MTLSize::new(64.min(head_dim as u64 / 2), 1, 1);
+    let threadgroup_size = MTLSize::new(64.min(head_dim as u64 / 2).max(1), 1, 1);
 
     ctx.dispatch_threadgroups(
         "rope",

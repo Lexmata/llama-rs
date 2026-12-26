@@ -1,0 +1,105 @@
+syntax = "proto3";
+package peer;
+
+import "distributed.proto";
+
+// Router <-> worker contract. Imports distributed.proto so Forward and
+// Configure reuse the SAME messages the coordinator already uses -- redeclaring
+// them would let the pipeline wire silently diverge.
+service Peer {
+  rpc Hello(HelloRequest) returns (HelloResponse);
+  rpc Generate(GenerateRequest) returns (stream TokenChunk);
+  rpc Forward(distributed.ForwardRequest) returns (distributed.ForwardResponse);
+  rpc Configure(distributed.ConfigureRequest) returns (distributed.ConfigureResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message HelloRequest { uint32 peer_protocol_version = 1; bytes client_nonce = 2; }
+message HelloResponse {
+  uint32 peer_protocol_version = 1;
+  bytes  server_nonce = 2;
+  string instance_uuid = 3;
+  string role = 4;            // "replica" | "pipeline"
+  string model = 5;
+  string layers = 6;          // "all" | "0-23"
+  uint32 context_window = 7;
+  uint32 max_inflight = 8;    // replica workers report 1
+  // HMAC(secret, "hello" || client_nonce || server_nonce || uuid || version
+  // || role || bound_address || cluster); see src/cluster/auth.rs.
+  bytes  proof = 9;
+  // The worker's local address on this connection (what the gateway dialed,
+  // as the worker sees it). Covered by `proof`, so a relay is caught.
+  string bound_address = 10;
+  // The worker's discovery name (cluster), covered by `proof`: a gateway
+  // admits only a worker of its own cluster, even a seed, even when two
+  // clusters share a secret.
+  string cluster = 11;
+}
+
+// Gateway membership: a worker that found a gateway (over mDNS or by IP)
+// asks to be routed to. The gateway dials the worker back, runs the Hello
+// challenge, and only then admits it.
+service Gateway {
+  rpc Join(PeerJoinRequest) returns (PeerJoinResponse);
+}
+
+message PeerJoinRequest {
+  uint32 peer_protocol_version = 1;
+  string cluster = 2;          // discovery name; a gateway admits only its own
+  uint32 peer_port = 3;        // the worker's Peer service port
+  string advertise_host = 4;   // optional; else the IP the Join came from
+  bytes  worker_nonce = 5;     // the gateway proves the secret over it
+  string instance_uuid = 6;    // the worker's Hello instance id
+  // HMAC(secret, "join-claim" || cluster || worker_nonce || uuid || peer_port
+  // || advertise_host || issued_at_ms || gateway_address ||
+  // peer_protocol_version): checked before the gateway does any work.
+  bytes  claim = 7;
+  // When the worker made this claim (ms since the Unix epoch), and the
+  // literal ip:port of the gateway it dialed; both covered by `claim`. The
+  // gateway acts on a claim once, within a few minutes of its own clock, and
+  // only when it was made for this gateway -- so a claim captured off the
+  // wire, or collected by a fake gateway, cannot be replayed.
+  uint64 issued_at_ms = 8;
+  string gateway_address = 9;
+}
+
+message PeerJoinResponse {
+  bool   accepted = 1;
+  string message = 2;
+  bytes  gateway_nonce = 3;
+  // HMAC(secret, "join" || cluster || worker_nonce || gateway_nonce || uuid
+  // || gateway_id || accepted || message), every field length-prefixed: on
+  // an acceptance, and on a refusal of a claim that verified (a refusal of
+  // one that did not carries no proof).
+  bytes  proof = 4;
+  // The gateway's per-run id (the `id` it advertises over mDNS), covered by
+  // `proof`, so a worker knows which gateway run answered at an address.
+  string gateway_id = 5;
+}
+
+message SamplingParams {
+  float temperature = 1;
+  float top_p = 2;
+  uint32 top_k = 3;
+  float frequency_penalty = 4;
+  float presence_penalty = 5;
+  float repetition_penalty = 6;
+  optional uint64 seed = 7;
+  uint32 max_tokens = 8;
+  repeated uint32 stop_token_ids = 9;
+  // GBNF, or the reserved marker "@json" selecting the built-in structural-JSON
+  // grammar (the OpenAI tools path). Sampling-time, so it lives on the worker.
+  optional string grammar = 10;
+}
+
+message GenerateRequest {
+  repeated uint32 token_ids = 1;
+  SamplingParams sampling = 2;
+  uint64 sequence_id = 3;
+  uint32 position = 4;
+}
+
+message TokenChunk { uint32 token_id = 1; bool done = 2; string stop_reason = 3; }
+
+message StatusRequest {}
+message StatusResponse { uint32 in_flight = 1; uint64 tokens_generated = 2; }

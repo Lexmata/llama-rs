@@ -36,6 +36,69 @@ service ShardService {
     rpc AllReduce(AllReduceRequest) returns (AllReduceResponse);
 }
 
+// Runs on the ROOT (coordinator) node while it forms a cluster from shards
+// that join it. The root advertises `_llama-rs._tcp.local.` over mDNS; a shard
+// started with `--mdns` browses for it, or one started with `--root ADDR`
+// dials it by IP, and calls Join with the port its own ShardService listens
+// on. The root dials the shard back at the address the Join arrived from, so
+// a multi-homed shard never has to guess which interface the root can reach.
+service ClusterService {
+    rpc Join(JoinRequest) returns (JoinResponse);
+}
+
+message JoinRequest {
+    // The cluster the shard wants to be part of; must match the root's.
+    string cluster = 1;
+    // Shard name, for logs and for a deterministic pipeline order.
+    string shard_name = 2;
+    // Port the shard's ShardService listens on.
+    uint32 grpc_port = 3;
+    // Explicit host to dial back instead of the Join's peer address
+    // (empty = use the peer address).
+    string advertise_host = 4;
+    // Optional pipeline-order hint: shards sort by (rank, name, address).
+    uint32 rank = 5;
+    uint32 protocol_version = 6;
+    string backend_name = 7;
+    // Random per shard process. The root keys membership by it, so the same
+    // shard joining twice (over mDNS and by IP, from two interfaces) is one
+    // member. A root that verifies new members (every root does) refuses a
+    // join without one: it has nothing to check at the dial-back address.
+    string instance_id = 8;
+    // Ask only for the root's id (JoinResponse.root_id); nothing is joined.
+    bool probe = 9;
+    // A fresh random nonce the root proves the secret over (JoinResponse.proof).
+    bytes nonce = 10;
+    // HMAC(secret, "shard-join-claim" || every other field of this message):
+    // the root checks it before doing anything else.
+    bytes claim = 11;
+    // The literal ip:port the shard dialed, covered by `claim`: the root
+    // checks it is its own side of the connection, so a claim collected by a
+    // fake root cannot be replayed to the real one.
+    string root_address = 12;
+    // When the shard made this claim (ms since the Unix epoch), covered by
+    // `claim`. The root accepts a claim once (it remembers the nonce) and
+    // only within a few minutes of its own clock, so a captured claim cannot
+    // be replayed.
+    uint64 issued_at_ms = 13;
+}
+
+message JoinResponse {
+    bool accepted = 1;
+    string message = 2;
+    // The address the root will dial for this shard.
+    string assigned_address = 3;
+    // The root's random per-run id -- the same `id` it advertises over
+    // mDNS -- so a shard knows which root holds it however it was reached.
+    string root_id = 4;
+    // HMAC(secret, "root-join-proof" || cluster || nonce || root_id ||
+    // accepted || message || assigned_address), every field length-prefixed,
+    // on every reply to a verified claim: the shard trusts (and records)
+    // only what a root holding the secret said, and none of it can be
+    // rewritten on the way.
+    bytes proof = 5;
+}
+
 // ---------------------------------------------------------------------------
 // Tensor serialization
 // ---------------------------------------------------------------------------
@@ -103,6 +166,14 @@ message LoadLocalRequest {
     // Configure names and still be different models.
     string expected_architecture = 13;
     uint32 expected_vocab_size = 14;
+    // V41 discriminator bit: `expected_architecture` is the GGUF key
+    // namespace, and V4.1 shares V4's (`"deepseek4"`), so the string alone
+    // cannot tell a V4 plan from a V4.1 plan. The coordinator sets this
+    // from the planned `Architecture` VALUE (`== DeepSeekV41`); the shard
+    // reconstructs the expected value the same way and compares values.
+    // proto3 default (false) means "V4 or any non-V41 architecture", which
+    // is exactly what an older coordinator meant by `"deepseek4"`.
+    bool expected_is_v41 = 15;
 }
 
 message LoadResponse {
@@ -139,6 +210,21 @@ message ForwardRequest {
     // (stage i on sequence j while stage i+1 finishes j-1). `position == 0`
     // starts the sequence: whatever the shard held for this id is dropped.
     uint64 sequence_id = 7;
+    // The tokens of THIS chunk, one per hidden row, for architectures whose
+    // forward needs the token ids. `qwen4exp` is the only one today: its PLE
+    // n-gram hash is keyed by the preceding token window. The shard appends
+    // them to its per-sequence PLE history, so the wire carries only the
+    // current chunk, never the accumulated history. Empty (and ignored) for
+    // every other architecture.
+    repeated uint32 tokens = 8;
+    // Reply with only the LAST row of the output hidden state (and that row's
+    // selection). The coordinator sets it on the final stage only: every
+    // intermediate stage must hand all T rows on, but the coordinator reads
+    // just the last row for logits, so the final hop of a T-row prefill
+    // carries one row instead of T. A shard that predates the field ignores
+    // it and answers all T rows, which the coordinator also accepts -- so
+    // this is a bandwidth hint, not a protocol change.
+    bool last_row_only = 9;
 }
 
 // One row's DSA selection in force. `present = false` means none.
@@ -178,7 +264,11 @@ message ResetResponse {
 // Health and status
 // ---------------------------------------------------------------------------
 
-message HealthRequest {}
+message HealthRequest {
+    // A fresh random nonce from the caller; a shard holding the cluster
+    // secret answers `HealthResponse.proof` over it.
+    bytes nonce = 1;
+}
 
 message HealthResponse {
     bool healthy = 1;
@@ -199,6 +289,39 @@ message HealthResponse {
     uint32 sequences_live = 9;
     uint32 max_sequences = 10;
     uint64 sequences_evicted = 11;
+    // Random per shard process; the root uses it to recognise one shard
+    // reached under two addresses (listed and joined). Empty from older shards.
+    string instance_id = 12;
+    // From a shard holding the cluster secret (one that joined), and only for
+    // a request carrying a 32-byte nonce: HMAC(secret, "shard-health" ||
+    // nonce || instance_id || bound_address || cluster || healthy ||
+    // layer_start || layer_end || layers_loaded || busy_ms || holder_checked
+    // || holder_root || loading), `cluster` being
+    // the one the shard joined (and the root forms): the figures recovery and
+    // the health monitor act on are covered too. The coordinator trusts -- and
+    // mints a session token for -- only an instance id proven this way at the
+    // address it dialed, so neither an endpoint repeating another shard's id
+    // nor a relay forwarding the nonce to a real shard gets anything.
+    bytes proof = 13;
+    // The shard's local address on this connection (what the caller dialed,
+    // as the shard sees it), covered by `proof`.
+    string bound_address = 14;
+    // How long (ms) the forward (or other short call) now holding the shard
+    // has been running; 0 when idle -- and while a layer load streams (a
+    // reload may take minutes and is not a stuck call). A busy shard answers
+    // from cached figures, so this is what tells a long call from a stuck one.
+    uint64 busy_ms = 15;
+    // Whether this shard accepts state-changing calls only from the root
+    // that holds it (it joined a cluster), and that root's id (empty: none
+    // right now -- it let its root go, or is re-joining). Covered by
+    // `proof`, so the health monitor can tell a shard that stopped accepting
+    // this root's calls from a healthy one.
+    bool holder_checked = 16;
+    string holder_root = 17;
+    // A load (streamed or local) is running on this shard: it may hold the
+    // state lock for minutes without counting as busy (`busy_ms`), so calls
+    // queued behind it are slow, not refused. Covered by `proof`.
+    bool loading = 18;
 }
 
 // ---------------------------------------------------------------------------
@@ -234,6 +357,35 @@ message ConfigureRequest {
     // then attend over nothing, or continue a sequence it never reset, must
     // refuse instead. Both sides compare this and fail loudly on a mismatch.
     uint32 protocol_version = 16;
+    // Precision of hidden-state activations on the wire, as the DType wire tag
+    // (`tensor_transfer::dtype_to_u32`): 0 = F32 (default, byte-identical to
+    // the pre-reduced-precision behaviour), 1 = F16, 2 = BF16. The shard
+    // decodes incoming hidden states to F32 for compute and encodes its
+    // response back to this same precision, so it applies symmetrically to
+    // both directions. proto3 default 0 keeps an older coordinator on F32.
+    // A mismatch is caught by `protocol_version` above, bumped for this field.
+    uint32 wire_dtype = 17;
+    // KV-cache quantization for this shard's dense layers, per Req 1.3:
+    //   0 = F32 (default, unquantized, byte-identical to the historical path)
+    //   1 = TurboQuant MSE  (Hadamard rotation + scalar quant, biased)
+    //   2 = TurboQuant prod (MSE + QJL correction, unbiased)
+    // `kv_cache_bits` is the quantizer bit-width (2 or 3) and is ignored when
+    // the type is F32. A shard whose backend cannot honour the requested type
+    // refuses at Configure (loud), never silently falls back. proto3 default 0
+    // keeps an older coordinator on the F32 cache; the `protocol_version` bump
+    // guards a peer that would otherwise ignore these fields.
+    uint32 kv_cache_type = 18;
+    uint32 kv_cache_bits = 19;
+    // The planned model's architecture as a small code, for the identities the
+    // streamed `LoadLayers` path must distinguish from the generic dense
+    // builder it uses. `Configure` carries only flat dimensions, which
+    // `qwen4exp` and a Llama plan can share, so the shard needs this to refuse
+    // a range it cannot build as `TransformerLayer`s. Kept numeric (not the
+    // `as_str()` string) so `ConfigureRequest` stays `Copy`. See
+    // `distributed::ARCH_CODE_*`: 0 = unspecified (an older coordinator or an
+    // architecture the generic path handles), 1 = qwen4exp. The
+    // `protocol_version` bump guards the field.
+    uint32 architecture_code = 20;
 }
 
 message ConfigureResponse {
@@ -265,6 +417,15 @@ message CapabilitiesResponse {
     uint64 total_ram_bytes = 6;
     // Free system RAM in bytes
     uint64 free_ram_bytes = 7;
+    // True when the backend could not read its VRAM at all (e.g. a CUDA
+    // `cuMemGetInfo` failure), meaning the *_vram_bytes fields above are
+    // UNKNOWN rather than genuinely zero.
+    //
+    // The polarity is deliberate: proto3 defaults this to false, and false is
+    // exactly what every shard predating this field meant -- it only ever sent
+    // real readings or a true zero. A newer coordinator therefore reads an
+    // older shard correctly instead of treating all of them as broken.
+    bool vram_probe_failed = 8;
 }
 
 // ---------------------------------------------------------------------------
@@ -294,4 +455,35 @@ message AllReduceResponse {
     TensorData tensor = 1;
     bool success = 2;
     string error = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Expert-parallel dispatch (V41 MoE, Plan 3)
+// ---------------------------------------------------------------------------
+
+// Expert service runs on each expert worker node. The coordinator fans MoE
+// expert execution out to workers owning remote expert ranges and runs its
+// own local range directly. Field names/numbers are frozen: wire compat is
+// forever.
+service ExpertService {
+    rpc DispatchExperts(DispatchExpertsRequest) returns (DispatchExpertsResponse);
+    rpc GetCapabilities(ExpertCapabilitiesRequest) returns (ExpertCapabilitiesResponse);
+}
+message DispatchExpertsRequest {
+    uint32 layer_idx = 1;
+    repeated uint32 expert_ids = 2;
+    TensorData hidden = 3;
+}
+message DispatchExpertsResponse {
+    // Field number 4 is deliberate, not a typo: the shape was copied from
+    // `AllReduceResponse`, and field numbers are frozen wire compat — never
+    // renumber to close the gap.
+    repeated TensorData outputs = 4;
+}
+message ExpertCapabilitiesRequest {}
+message ExpertCapabilitiesResponse {
+    uint32 expert_protocol_version = 1;
+    uint32 expert_start = 2;
+    uint32 expert_end = 3;
+    uint32 num_layers = 4;
 }

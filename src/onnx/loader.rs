@@ -226,16 +226,38 @@ impl OnnxModelLoader {
         )?;
 
         let use_neox_rope = matches!(self.config.rope_config.rope_type, RopeType::NeoX);
-        let attention = Attention::with_rope_type(
+        // A partial rotary factor (StableLM, Phi, GLM4, ...) rotates only the
+        // leading `n_dims` of each head, as the SafeTensors path does.
+        let head_dim = self.config.head_dim;
+        let rope_dims = match self.config.rope_config.n_dims {
+            0 => head_dim,
+            n => n.min(head_dim),
+        };
+        let attention = Attention::with_kv_dims(
             wq,
             wk,
             wv,
             wo,
             self.config.num_heads,
             self.config.num_kv_heads,
-            self.config.head_dim,
+            head_dim,
+            head_dim,
+            head_dim,
+            rope_dims,
             use_neox_rope,
+            false,
         );
+
+        // Mistral / Mixtral slide on every layer, as on the GGUF and
+        // SafeTensors paths.
+        let mut attention = attention;
+        if matches!(
+            self.architecture,
+            Architecture::Mistral | Architecture::Mixtral
+        ) && self.config.sliding_window > 0
+        {
+            attention.set_sliding_window(self.config.sliding_window);
+        }
 
         // FFN normalization
         let ffn_norm_weight =

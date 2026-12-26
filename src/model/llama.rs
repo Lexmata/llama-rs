@@ -14,6 +14,7 @@ use crate::tensor::{DType, Tensor};
 
 use super::config::ModelConfig;
 use super::deltanet::DeltaNetConfig;
+use super::deltanet::DeltaNetGateActivation;
 use super::deltanet::RecurrentConfig;
 use super::error::{ModelError, ModelResult};
 use super::layers::{Linear, NormLayer, TransformerLayer};
@@ -55,6 +56,78 @@ pub static BATCHED_PREFILL_LAYER_COUNT: std::sync::atomic::AtomicUsize =
 #[cfg(any(test, debug_assertions, feature = "diagnostics"))]
 pub static PREFETCH_INVOCATION_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+
+/// Rows converted per batch by `LlamaModel::embed_rows` for non-F32 tables.
+const EMBED_BATCH_ROWS: usize = 64;
+
+/// The recurrent-layer configuration a model with `config` uses for its
+/// DeltaNet / Mamba / Mamba2 layers, or `None` when it has no SSM
+/// hyperparameters. Shared by [`LlamaModel::new`] and by memory estimates
+/// that run before any layer is built.
+pub fn recurrent_config_for(
+    config: &ModelConfig,
+    architecture: Architecture,
+) -> Option<RecurrentConfig> {
+    if !config.has_ssm() {
+        return None;
+    }
+    Some(if architecture == Architecture::Mamba2 {
+        let n_heads = config.ssm_dt_rank.max(1);
+        RecurrentConfig::Mamba2(super::mamba2::Mamba2Config {
+            d_inner: config.ssm_d_inner,
+            d_state: config.ssm_d_state,
+            n_heads,
+            head_dim: config.ssm_d_inner / n_heads,
+            n_groups: config.ssm_n_group.max(1),
+            conv_kernel: config.ssm_conv_kernel.max(1),
+        })
+    } else if architecture == Architecture::Mamba {
+        RecurrentConfig::Mamba(super::mamba::MambaConfig {
+            d_inner: config.ssm_d_inner,
+            d_state: config.ssm_d_state,
+            dt_rank: config.ssm_dt_rank,
+            conv_kernel: config.ssm_conv_kernel.max(1),
+        })
+    } else {
+        let d_inner = config.ssm_d_inner;
+        let d_state = config.ssm_d_state;
+        let num_v_heads = config.ssm_dt_rank;
+        let num_k_heads = config.ssm_n_group.max(1);
+        let head_v_dim = d_inner / num_v_heads.max(1);
+        let head_k_dim = d_state;
+        let conv_kernel = config.ssm_conv_kernel;
+        let q_dim = num_k_heads * head_k_dim;
+        let k_dim = num_k_heads * head_k_dim;
+        let qkv_dim = q_dim + k_dim + d_inner;
+        RecurrentConfig::DeltaNet(DeltaNetConfig {
+            d_inner,
+            d_state,
+            num_v_heads,
+            num_k_heads,
+            head_v_dim,
+            head_k_dim,
+            conv_kernel,
+            qkv_dim,
+            gate_activation: if architecture == Architecture::Qwen4Exp {
+                DeltaNetGateActivation::Sigmoid
+            } else {
+                DeltaNetGateActivation::Silu
+            },
+            norm_eps: if architecture == Architecture::Qwen4Exp {
+                config.norm_eps
+            } else {
+                DeltaNetConfig::DEFAULT_NORM_EPS
+            },
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// LM-head applications on this thread, so a test can tell a lazy
+    /// `forward_verify` from one that computes every position's logits.
+    pub(crate) static LM_HEAD_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// LLaMA model implementation
 pub struct LlamaModel {
@@ -110,46 +183,8 @@ impl LlamaModel {
         let recurrent_mask: Vec<bool> = layers.iter().map(|l| l.is_recurrent()).collect();
         let has_recurrent = recurrent_mask.iter().any(|&r| r);
 
-        let recurrent_config = if has_recurrent && config.has_ssm() {
-            Some(if architecture == Architecture::Mamba2 {
-                let n_heads = config.ssm_dt_rank.max(1);
-                RecurrentConfig::Mamba2(super::mamba2::Mamba2Config {
-                    d_inner: config.ssm_d_inner,
-                    d_state: config.ssm_d_state,
-                    n_heads,
-                    head_dim: config.ssm_d_inner / n_heads,
-                    n_groups: config.ssm_n_group.max(1),
-                    conv_kernel: config.ssm_conv_kernel.max(1),
-                })
-            } else if architecture == Architecture::Mamba {
-                RecurrentConfig::Mamba(super::mamba::MambaConfig {
-                    d_inner: config.ssm_d_inner,
-                    d_state: config.ssm_d_state,
-                    dt_rank: config.ssm_dt_rank,
-                    conv_kernel: config.ssm_conv_kernel.max(1),
-                })
-            } else {
-                let d_inner = config.ssm_d_inner;
-                let d_state = config.ssm_d_state;
-                let num_v_heads = config.ssm_dt_rank;
-                let num_k_heads = config.ssm_n_group.max(1);
-                let head_v_dim = d_inner / num_v_heads.max(1);
-                let head_k_dim = d_state;
-                let conv_kernel = config.ssm_conv_kernel;
-                let q_dim = num_k_heads * head_k_dim;
-                let k_dim = num_k_heads * head_k_dim;
-                let qkv_dim = q_dim + k_dim + d_inner;
-                RecurrentConfig::DeltaNet(DeltaNetConfig {
-                    d_inner,
-                    d_state,
-                    num_v_heads,
-                    num_k_heads,
-                    head_v_dim,
-                    head_k_dim,
-                    conv_kernel,
-                    qkv_dim,
-                })
-            })
+        let recurrent_config = if has_recurrent {
+            recurrent_config_for(&config, architecture)
         } else {
             None
         };
@@ -187,6 +222,27 @@ impl LlamaModel {
     /// Get transformer layers
     pub fn layers(&self) -> &[TransformerLayer] {
         &self.layers
+    }
+
+    /// The first layer whose dense feed-forward is wider than the
+    /// model-wide `intermediate_size` (the fused GPU engines size their FFN
+    /// buffers from the latter, and read each layer's own weight shape, so
+    /// only a wider layer overflows), if any.
+    pub fn first_irregular_ffn_width(&self) -> Option<(usize, usize)> {
+        use super::layers::FfnLayer;
+        self.layers.iter().enumerate().find_map(|(i, l)| {
+            let width = match &l.ffn_layer {
+                FfnLayer::Dense(f) => f.intermediate_size,
+                FfnLayer::NoGate(f) => f.intermediate_size,
+                _ => return None,
+            };
+            (width > self.config.intermediate_size).then_some((i, width))
+        })
+    }
+
+    /// Whether the model carries Gemma 4 per-layer input embeddings (PLIE).
+    pub fn has_per_layer_embeddings(&self) -> bool {
+        self.per_layer_token_embd.is_some()
     }
 
     /// Decompose the model into its parts for GPU hybrid inference.
@@ -239,22 +295,117 @@ impl LlamaModel {
         &self.token_embedding
     }
 
-    /// Dequantize the embedding table once and return it as a `Cow`.
+    /// Gather and convert only the embedding rows for `tokens`.
     ///
-    /// For F32 embeddings this borrows the existing data (zero-copy).
-    /// For quantized embeddings this dequantizes once into an owned `Vec`.
-    fn dequantize_embeddings<'a>(
-        &'a self,
-        backend: &dyn Backend,
-    ) -> ModelResult<std::borrow::Cow<'a, [f32]>> {
-        if self.token_embedding.dtype() == DType::F32 {
-            Ok(std::borrow::Cow::Borrowed(self.token_embedding.as_f32()?))
-        } else {
-            let numel = self.token_embedding.numel();
-            let mut dequant = Tensor::zeros(vec![numel], DType::F32);
-            backend.dequantize(&self.token_embedding, &mut dequant)?;
-            Ok(std::borrow::Cow::Owned(dequant.as_f32()?.to_vec()))
+    /// Returns a flat `[tokens.len() * hidden_size]` f32 buffer. Only the
+    /// requested rows are converted (F32 copy, or per-row dequantization for
+    /// F16/BF16/quantized tables), so a large vocabulary is never expanded to
+    /// f32 as a whole. Out-of-range token ids return an error.
+    ///
+    /// If a row is not a whole number of quantization blocks (unsupported
+    /// hidden size for that dtype), falls back to dequantizing the full table.
+    ///
+    /// The table lives in host memory, so conversion always runs on the CPU
+    /// backend (never a device backend per row), in batches of
+    /// [`EMBED_BATCH_ROWS`] rows through two reused scratch tensors.
+    fn embed_rows(&self, tokens: &[u32]) -> ModelResult<Vec<f32>> {
+        let backend = crate::backend::cpu::CpuBackend::new();
+        let hidden_size = self.config.hidden_size;
+        let vocab_size = self.config.vocab_size;
+        let dtype = self.token_embedding.dtype();
+
+        for &token in tokens {
+            if token as usize >= vocab_size {
+                return Err(ModelError::InvalidMetadata {
+                    key: "token".into(),
+                    message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
+                });
+            }
         }
+
+        let out_len =
+            tokens
+                .len()
+                .checked_mul(hidden_size)
+                .ok_or_else(|| ModelError::InvalidMetadata {
+                    key: "embedding".into(),
+                    message: "Embedding output size overflows usize".into(),
+                })?;
+        let mut output = Vec::with_capacity(out_len);
+
+        let bounds_err = |token: u32, end: usize, len: usize| ModelError::InvalidMetadata {
+            key: "embedding".into(),
+            message: format!(
+                "Embedding index out of bounds: token={}, src_end={}, embedding_len={}",
+                token, end, len
+            ),
+        };
+
+        if dtype == DType::F32 {
+            let table = self.token_embedding.as_f32()?;
+            for &token in tokens {
+                let start = token as usize * hidden_size;
+                let end = start + hidden_size;
+                let row = table
+                    .get(start..end)
+                    .ok_or_else(|| bounds_err(token, end, table.len()))?;
+                output.extend_from_slice(row);
+            }
+            return Ok(output);
+        }
+
+        let block = dtype.block_size();
+        if !hidden_size.is_multiple_of(block) {
+            // Row is not a whole number of blocks: use the whole-table path.
+            let mut dequant = Tensor::zeros(vec![self.token_embedding.numel()], DType::F32);
+            backend.dequantize(&self.token_embedding, &mut dequant)?;
+            let table = dequant.as_f32()?;
+            for &token in tokens {
+                let start = token as usize * hidden_size;
+                let end = start + hidden_size;
+                let row = table
+                    .get(start..end)
+                    .ok_or_else(|| bounds_err(token, end, table.len()))?;
+                output.extend_from_slice(row);
+            }
+            return Ok(output);
+        }
+
+        let row_bytes = hidden_size / block * dtype.block_bytes();
+        let data = self.token_embedding.data();
+        // Scratch pair sized for the current batch; reallocated only when
+        // the batch size changes (at most once, for the final short batch).
+        let mut scratch: Option<(Tensor, Tensor)> = None;
+        for batch in tokens.chunks(EMBED_BATCH_ROWS) {
+            let rows = batch.len();
+            if scratch
+                .as_ref()
+                .is_some_and(|(src, _)| src.numel() != rows * hidden_size)
+            {
+                scratch = None;
+            }
+            let (src, dst) = scratch.get_or_insert_with(|| {
+                (
+                    Tensor::zeros(vec![rows * hidden_size], dtype),
+                    Tensor::zeros(vec![rows * hidden_size], DType::F32),
+                )
+            });
+            let src_bytes = src.data_mut().ok_or_else(|| ModelError::InvalidMetadata {
+                key: "embedding".into(),
+                message: "embedding scratch buffer is not writable".into(),
+            })?;
+            for (slot, &token) in src_bytes.chunks_exact_mut(row_bytes).zip(batch) {
+                let start = token as usize * row_bytes;
+                let end = start + row_bytes;
+                let bytes = data
+                    .get(start..end)
+                    .ok_or_else(|| bounds_err(token, end, data.len()))?;
+                slot.copy_from_slice(bytes);
+            }
+            backend.dequantize(src, dst)?;
+            output.extend_from_slice(dst.as_f32()?);
+        }
+        Ok(output)
     }
 
     /// Dequantize the per-layer token embedding table once and return as `Cow`.
@@ -386,47 +537,14 @@ impl LlamaModel {
     }
 
     /// Get token embedding for given token IDs (public for testing)
-    pub fn embed_tokens(&self, tokens: &[u32], backend: &dyn Backend) -> ModelResult<Tensor> {
+    ///
+    /// `_backend` is unused: the embedding table is host memory and its rows
+    /// are always converted on the CPU (see `embed_rows`).
+    pub fn embed_tokens(&self, tokens: &[u32], _backend: &dyn Backend) -> ModelResult<Tensor> {
         let hidden_size = self.config.hidden_size;
-        let vocab_size = self.config.vocab_size;
         let seq_len = tokens.len();
 
-        let embedding_data = self.dequantize_embeddings(backend)?;
-
-        let mut output = vec![0.0f32; seq_len * hidden_size];
-
-        // GGUF stores embeddings with shape listed as [hidden_size, vocab_size]
-        // but in GGML convention, this means the data is laid out as [vocab_size][hidden_size]
-        // i.e., each row is a token's embedding vector
-        // So embedding for token t starts at t * hidden_size
-        for (i, &token) in tokens.iter().enumerate() {
-            let token_idx = token as usize;
-            if token_idx >= vocab_size {
-                return Err(ModelError::InvalidMetadata {
-                    key: "token".into(),
-                    message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
-                });
-            }
-
-            let src_start = token_idx * hidden_size;
-            let src_end = src_start + hidden_size;
-
-            if src_end > embedding_data.len() {
-                return Err(ModelError::InvalidMetadata {
-                    key: "embedding".into(),
-                    message: format!(
-                        "Embedding index out of bounds: token_idx={}, src_end={}, embedding_len={}",
-                        token_idx,
-                        src_end,
-                        embedding_data.len()
-                    ),
-                });
-            }
-
-            let dst_start = i * hidden_size;
-            output[dst_start..dst_start + hidden_size]
-                .copy_from_slice(&embedding_data[src_start..src_end]);
-        }
+        let output = self.embed_rows(tokens)?;
 
         if seq_len == 1 {
             Tensor::from_f32(&output, vec![hidden_size])
@@ -448,6 +566,8 @@ impl LlamaModel {
 
     /// Compute logits from hidden state
     fn compute_logits(&self, hidden: &Tensor, backend: &dyn Backend) -> ModelResult<Tensor> {
+        #[cfg(test)]
+        LM_HEAD_CALLS.with(|c| c.set(c.get() + 1));
         // Apply final normalization (shared with hidden-state extraction).
         let normed = self.apply_final_norm(hidden, backend)?;
 
@@ -491,25 +611,13 @@ impl LlamaModel {
             });
         }
 
-        let embedding_data = self.dequantize_embeddings(backend)?;
         let hidden_size = self.config.hidden_size;
-        let vocab_size = self.config.vocab_size;
+        let embedding_data = self.embed_rows(tokens)?;
 
-        // Build per-token hidden states from embeddings
+        // Build per-token hidden states from the gathered embedding rows
         let mut hiddens: Vec<Tensor> = Vec::with_capacity(num_tokens);
-        for &token in tokens {
-            let token_idx = token as usize;
-            if token_idx >= vocab_size {
-                return Err(ModelError::InvalidMetadata {
-                    key: "token".into(),
-                    message: format!("Token ID {} exceeds vocab size {}", token, vocab_size),
-                });
-            }
-            let src = token_idx * hidden_size;
-            hiddens.push(Tensor::from_f32(
-                &embedding_data[src..src + hidden_size],
-                vec![hidden_size],
-            )?);
+        for row in embedding_data.chunks_exact(hidden_size) {
+            hiddens.push(Tensor::from_f32(row, vec![hidden_size])?);
         }
 
         if std::env::var("LLAMA_DEBUG").is_ok() && ctx.position == 0 {
@@ -747,6 +855,12 @@ impl LlamaModel {
 }
 
 impl Model for LlamaModel {
+    /// Only a model without recurrent layers: DeltaNet/SSM state is not
+    /// rewound by moving `ctx.position` back.
+    fn supports_speculative_rollback(&self) -> bool {
+        !self.recurrent_mask.iter().any(|&r| r)
+    }
+
     fn create_context(&self, backend: Arc<dyn Backend>) -> InferenceContext {
         self.create_context(backend)
     }
@@ -757,6 +871,25 @@ impl Model for LlamaModel {
         let backend = ctx.backend.as_ref();
         // Compute logits from the last token's hidden state.
         self.compute_logits(hiddens.last().unwrap(), backend)
+    }
+
+    /// All of `tokens` through the layer stack in one call; the LM head runs
+    /// lazily, only for the positions `on_logits` examines.
+    fn forward_verify(
+        &self,
+        tokens: &[u32],
+        ctx: &mut InferenceContext,
+        on_logits: &mut dyn FnMut(&Tensor) -> bool,
+    ) -> ModelResult<()> {
+        let hiddens = self.run_layers(tokens, ctx, None)?;
+        let backend = ctx.backend.as_ref();
+        for hidden in &hiddens {
+            let logits = self.compute_logits(hidden, backend)?;
+            if !on_logits(&logits) {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Real hidden-state embedding: run the full transformer stack, then apply
@@ -800,6 +933,153 @@ mod tests {
     use super::*;
     use crate::backend::cpu::CpuBackend;
     use crate::model::layers::{Attention, AttentionLayer, FeedForward, FfnLayer, RMSNorm};
+
+    fn bf16_bytes(v: f32) -> [u8; 2] {
+        let b = v.to_bits();
+        [(b >> 16) as u8, (b >> 24) as u8]
+    }
+
+    fn bf16_table_model() -> (LlamaModel, Vec<f32>) {
+        let mut model = tiny_llama();
+        let (vocab, hidden) = (10usize, 8usize);
+        model.config.vocab_size = vocab;
+        model.config.hidden_size = hidden;
+        // Values exactly representable in bf16.
+        let vals: Vec<f32> = (0..vocab * hidden).map(|i| i as f32 * 0.25).collect();
+        let bytes: Vec<u8> = vals.iter().flat_map(|&v| bf16_bytes(v)).collect();
+        model.token_embedding = Tensor::new(bytes, vec![vocab, hidden], DType::BF16).unwrap();
+        (model, vals)
+    }
+
+    #[test]
+    fn embed_rows_bf16_matches_full_dequant() {
+        let (model, _) = bf16_table_model();
+        let backend = CpuBackend::new();
+        let mut full = Tensor::zeros(vec![80], DType::F32);
+        backend
+            .dequantize(&model.token_embedding, &mut full)
+            .unwrap();
+        let full = full.as_f32().unwrap().to_vec();
+
+        let got = model.embed_rows(&[7, 0, 7]).unwrap();
+        let mut want = Vec::new();
+        for t in [7usize, 0, 7] {
+            want.extend_from_slice(&full[t * 8..(t + 1) * 8]);
+        }
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn embed_rows_rejects_out_of_range_token() {
+        let (model, _) = bf16_table_model();
+        assert!(model.embed_rows(&[10]).is_err());
+        assert!(model.embed_rows(&[0, u32::MAX]).is_err());
+    }
+
+    fn table_model(vocab: usize, hidden: usize, table: Tensor) -> LlamaModel {
+        let mut model = tiny_llama();
+        model.config.vocab_size = vocab;
+        model.config.hidden_size = hidden;
+        model.token_embedding = table;
+        model
+    }
+
+    fn gather(vals: &[f32], hidden: usize, tokens: &[u32]) -> Vec<f32> {
+        tokens
+            .iter()
+            .flat_map(|&t| vals[t as usize * hidden..(t as usize + 1) * hidden].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn embed_rows_f32_copies_rows() {
+        let (vocab, hidden) = (5usize, 4usize);
+        let vals: Vec<f32> = (0..vocab * hidden).map(|i| i as f32 - 7.5).collect();
+        let table = Tensor::from_f32(&vals, vec![vocab, hidden]).unwrap();
+        let model = table_model(vocab, hidden, table);
+        let tokens = [4u32, 1, 4, 0];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    #[test]
+    fn embed_rows_f16_converts_rows() {
+        let (vocab, hidden) = (6usize, 8usize);
+        // Values exactly representable in f16.
+        let vals: Vec<f32> = (0..vocab * hidden)
+            .map(|i| i as f32 * 0.125 - 3.0)
+            .collect();
+        let bytes: Vec<u8> = vals
+            .iter()
+            .flat_map(|&v| half::f16::from_f32(v).to_le_bytes())
+            .collect();
+        let table = Tensor::new(bytes, vec![vocab, hidden], DType::F16).unwrap();
+        let model = table_model(vocab, hidden, table);
+        let tokens = [5u32, 2, 0, 2];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    /// Q8_0 table built by hand (block = f16 scale + 32 i8), one block per
+    /// row, checked against independently computed `d * q` values.
+    fn q8_0_table(vocab: usize, hidden: usize) -> (Tensor, Vec<f32>) {
+        let mut bytes = Vec::new();
+        let mut vals = Vec::new();
+        for b in 0..vocab * hidden / 32 {
+            let d = 0.5f32 + b as f32 * 0.25;
+            bytes.extend_from_slice(&half::f16::from_f32(d).to_le_bytes());
+            for i in 0..32 {
+                let q = i as i8 - 16 + b as i8;
+                bytes.push(q as u8);
+                vals.push(d * q as f32);
+            }
+        }
+        let table = Tensor::new(bytes, vec![vocab, hidden], DType::Q8_0).unwrap();
+        (table, vals)
+    }
+
+    #[test]
+    fn embed_rows_q8_0_dequantizes_rows() {
+        let (vocab, hidden) = (4usize, 32usize);
+        let (table, vals) = q8_0_table(vocab, hidden);
+        let model = table_model(vocab, hidden, table);
+        let tokens = [3u32, 0, 3, 1];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    /// Rows that are not whole blocks take the whole-table fallback.
+    #[test]
+    fn embed_rows_q8_0_partial_block_rows_fall_back() {
+        let (vocab, hidden) = (4usize, 16usize);
+        let (table, vals) = q8_0_table(vocab, hidden);
+        let model = table_model(vocab, hidden, table);
+        let tokens = [1u32, 3, 2, 0];
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, hidden, &tokens)
+        );
+    }
+
+    /// More tokens than one batch: full batches plus a short tail reuse and
+    /// then resize the scratch pair without mixing rows up.
+    #[test]
+    fn embed_rows_spans_multiple_batches() {
+        let (model, vals) = bf16_table_model();
+        let tokens: Vec<u32> = (0..EMBED_BATCH_ROWS * 2 + 7)
+            .map(|i| ((i * 7) % 10) as u32)
+            .collect();
+        assert_eq!(
+            model.embed_rows(&tokens).unwrap(),
+            gather(&vals, 8, &tokens)
+        );
+    }
 
     #[test]
     fn test_llama_config() {

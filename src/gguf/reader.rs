@@ -16,6 +16,9 @@ use super::types::{GgufData, GgufHeader, MetadataArray, MetadataValue, TensorInf
 pub struct GgufReader<R> {
     reader: R,
     version: u32,
+    /// Total source length, captured at open so a file-controlled length
+    /// can be bounded against what is actually left to read.
+    end: u64,
 }
 
 impl GgufReader<BufReader<File>> {
@@ -42,7 +45,40 @@ impl<R: Read + Seek> GgufReader<R> {
             return Err(GgufError::UnsupportedVersion(version));
         }
 
-        Ok(Self { reader, version })
+        let pos = reader.stream_position()?;
+        let end = reader.seek(std::io::SeekFrom::End(0))?;
+        reader.seek(std::io::SeekFrom::Start(pos))?;
+        Ok(Self {
+            reader,
+            version,
+            end,
+        })
+    }
+
+    /// Bytes left to read. Every element of a file-controlled length costs
+    /// at least one byte, so a count above this is malformed; refusing it
+    /// stops a tiny crafted file from requesting a multi-gigabyte
+    /// allocation (CWE-789) or overflowing a `Vec` capacity (CWE-770).
+    fn remaining_bytes(&mut self) -> Result<u64, GgufError> {
+        let pos = self.reader.stream_position()?;
+        Ok(self.end.saturating_sub(pos))
+    }
+
+    /// Read a version-dependent length/count and refuse one that cannot fit
+    /// in the bytes remaining.
+    fn read_bounded_count(&mut self, what: &str) -> Result<usize, GgufError> {
+        let count = if self.version == GGUF_VERSION_V1 {
+            self.read_u32()? as u64
+        } else {
+            self.read_u64()?
+        };
+        let remaining = self.remaining_bytes()?;
+        if count > remaining {
+            return Err(GgufError::InvalidData(format!(
+                "{what} length {count} exceeds the {remaining} bytes remaining"
+            )));
+        }
+        Ok(count as usize)
     }
 
     /// Read the complete GGUF file and return parsed data
@@ -75,7 +111,9 @@ impl<R: Read + Seek> GgufReader<R> {
         }
 
         // Read tensor info
-        let mut tensors = Vec::with_capacity(tensor_count as usize);
+        // Not pre-allocated from the header count (CWE-789); the loop
+        // fails on EOF rather than trusting it.
+        let mut tensors = Vec::new();
         for _ in 0..tensor_count {
             let info = self.read_tensor_info()?;
             tensors.push(info);
@@ -226,12 +264,7 @@ impl<R: Read + Seek> GgufReader<R> {
     }
 
     fn read_string(&mut self) -> Result<String, GgufError> {
-        // String length depends on version
-        let len = if self.version == GGUF_VERSION_V1 {
-            self.read_u32()? as usize
-        } else {
-            self.read_u64()? as usize
-        };
+        let len = self.read_bounded_count("string")?;
 
         let mut buf = vec![0u8; len];
         self.reader.read_exact(&mut buf).map_err(|e| {
@@ -274,15 +307,19 @@ impl<R: Read + Seek> GgufReader<R> {
         let element_type_id = self.read_u32()?;
         let element_type = GgufMetadataValueType::try_from(element_type_id)
             .map_err(GgufError::InvalidMetadataType)?;
+        // Refused, like the writer: recursion here is unbounded (CWE-674),
+        // and no legitimate file nests arrays.
+        if element_type == GgufMetadataValueType::Array {
+            return Err(GgufError::InvalidData(
+                "nested metadata arrays are not supported".into(),
+            ));
+        }
 
-        // Array length depends on version
-        let len = if self.version == GGUF_VERSION_V1 {
-            self.read_u32()? as usize
-        } else {
-            self.read_u64()? as usize
-        };
+        let len = self.read_bounded_count("metadata array")?;
 
-        let mut values = Vec::with_capacity(len);
+        // Not pre-allocated: even a bounded length can be large on a large
+        // file, and the loop fails on EOF rather than trusting the count.
+        let mut values = Vec::new();
         for _ in 0..len {
             let value = match element_type {
                 GgufMetadataValueType::Uint8 => MetadataValue::Uint8(self.read_u8()?),
@@ -298,8 +335,7 @@ impl<R: Read + Seek> GgufReader<R> {
                 GgufMetadataValueType::Int64 => MetadataValue::Int64(self.read_i64()?),
                 GgufMetadataValueType::Float64 => MetadataValue::Float64(self.read_f64()?),
                 GgufMetadataValueType::Array => {
-                    // Nested arrays
-                    MetadataValue::Array(self.read_metadata_array()?)
+                    unreachable!("nested metadata arrays are rejected before the element loop")
                 }
             };
             values.push(value);
@@ -312,6 +348,13 @@ impl<R: Read + Seek> GgufReader<R> {
         let name = self.read_string()?;
 
         let n_dims = self.read_u32()?;
+        // GGML tensors have at most four dimensions; a larger claim is
+        // malformed and would otherwise pre-size a huge vector (CWE-789).
+        if n_dims > 4 {
+            return Err(GgufError::InvalidData(format!(
+                "tensor n_dims {n_dims} exceeds the maximum 4"
+            )));
+        }
 
         // Read dimensions (always u64 in v2+, u32 in v1)
         let mut dims = Vec::with_capacity(n_dims as usize);

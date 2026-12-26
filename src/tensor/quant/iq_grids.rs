@@ -1,4 +1,4 @@
-//! IQ grid lookup tables from llama.cpp ggml-common.h
+//! IQ grid lookup tables from the GGUF format
 
 #![allow(clippy::unreadable_literal)]
 

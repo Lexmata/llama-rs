@@ -63,6 +63,20 @@ pub mod gpu_only;
 pub mod kernels;
 #[cfg(feature = "cuda")]
 mod memory;
+/// Fused Qwen3.8-Flash-Next engine. `Engine::select_qwen4exp_model` tries it
+/// first under `--gpu`, before the per-op CUDA path and CPU.
+#[cfg(feature = "cuda")]
+pub(crate) mod qwen4exp_gpu;
+/// Fused DeepSeek-V4.1-Flash engine. Separate from [`v4_gpu`] because the
+/// V4 engine's per-layer state layout is keyed to V4's ratio vocabulary
+/// `{0, 4, 128}`; V4.1's is `{0, 1, 2}` (see the module docs).
+#[cfg(feature = "cuda")]
+pub(crate) mod v41_gpu;
+/// Host-side V4.1 MoE routing helpers for the fused CUDA forward path
+/// (CAI-65). Kept separate from [`v41_gpu`] so the routing contract is
+/// pinned next to the GPU code without touching the fused engine module.
+#[cfg(feature = "cuda")]
+pub(crate) mod v41_moe;
 #[cfg(feature = "cuda")]
 pub mod v4_gpu;
 #[cfg(feature = "cuda")]
@@ -121,6 +135,32 @@ pub struct CudaBackend {
     config: CudaConfig,
 }
 
+/// Run CUDA setup code, turning a panic into an error.
+///
+/// cudarc loads the CUDA driver (`libcuda`) and the runtime compiler
+/// (`libnvrtc`) on first use, and panics when either is missing: for example
+/// on a machine without the NVIDIA driver, or under WSL, which provides the
+/// driver but not NVRTC. Catching the panic lets callers fall back to another
+/// backend instead of taking the process down. The panic message is still
+/// printed by the panic hook.
+#[cfg(feature = "cuda")]
+pub fn catch_cuda_panic<T>(setup: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(setup)).map_err(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown panic");
+        format!("CUDA setup panicked: {message}")
+    })
+}
+
+/// Open CUDA device `index`, without panicking when the driver is missing.
+#[cfg(feature = "cuda")]
+pub fn open_context(index: usize) -> Result<Arc<CudaContext>, String> {
+    catch_cuda_panic(|| CudaContext::new(index))?.map_err(|e| e.to_string())
+}
+
 impl CudaBackend {
     /// Create a new CUDA backend with default configuration
     pub fn new() -> Result<Self, BackendError> {
@@ -130,11 +170,13 @@ impl CudaBackend {
     /// Create a CUDA backend with custom configuration
     #[cfg(feature = "cuda")]
     pub fn with_config(config: CudaConfig) -> Result<Self, BackendError> {
-        let ctx = CudaContext::new(config.device_index)
+        let ctx = open_context(config.device_index)
             .map_err(|e| BackendError::InitializationFailed(format!("CUDA init failed: {}", e)))?;
         let stream = ctx.default_stream();
 
-        let kernels = CudaKernels::new(Arc::clone(&ctx))?;
+        // Compiling the kernels loads NVRTC, which panics when it is missing.
+        let kernels = catch_cuda_panic(|| CudaKernels::new(Arc::clone(&ctx)))
+            .map_err(BackendError::InitializationFailed)??;
 
         Ok(Self {
             ctx,
@@ -161,20 +203,48 @@ impl CudaBackend {
         format!("CUDA Device {}", self.config.device_index)
     }
 
-    /// Total device memory in bytes, or 0 if the driver refuses to say.
-    pub fn total_memory(&self) -> usize {
-        self.ctx
-            .mem_get_info()
-            .map(|(_free, total)| total)
-            .unwrap_or(0)
+    /// Free and total device memory in bytes, from a single driver query, or
+    /// `None` if the driver could not report it (any `mem_get_info` error).
+    ///
+    /// `None` rather than `(0, 0)` on purpose: a failed probe and a genuinely
+    /// empty device are different facts, and callers that conflate them
+    /// mis-report hardware. [`Self::total_memory`] and [`Self::free_memory`]
+    /// keep flattening to 0 for convenience, so reach for those only where the
+    /// distinction genuinely does not matter.
+    ///
+    /// Prefer this over calling [`Self::free_memory`] and
+    /// [`Self::total_memory`] in sequence: those issue independent queries, so
+    /// the pair can be torn and yield a `free` larger than `total`.
+    pub fn mem_info(&self) -> Option<(usize, usize)> {
+        match self.ctx.mem_get_info() {
+            Ok((free, total)) => Some((free, total)),
+            Err(e) => {
+                tracing::warn!(
+                    device_index = self.config.device_index,
+                    error = %e,
+                    "cuMemGetInfo failed; VRAM for this device is unknown"
+                );
+                None
+            }
+        }
     }
 
-    /// Currently free device memory in bytes, or 0 if the driver refuses to say.
+    /// Total device memory in bytes, or 0 if the driver cannot report it (any
+    /// `mem_get_info` error, logged by [`Self::mem_info`]).
+    ///
+    /// Cannot distinguish an unreadable device from an empty one; use
+    /// [`Self::mem_info`] when that matters.
+    pub fn total_memory(&self) -> usize {
+        self.mem_info().map_or(0, |(_free, total)| total)
+    }
+
+    /// Currently free device memory in bytes, or 0 if the driver cannot report
+    /// it (any `mem_get_info` error, logged by [`Self::mem_info`]).
+    ///
+    /// Cannot distinguish an unreadable device from an empty one; use
+    /// [`Self::mem_info`] when that matters.
     pub fn free_memory(&self) -> usize {
-        self.ctx
-            .mem_get_info()
-            .map(|(free, _total)| free)
-            .unwrap_or(0)
+        self.mem_info().map_or(0, |(free, _total)| free)
     }
 
     #[cfg(not(feature = "cuda"))]
@@ -226,10 +296,82 @@ impl CudaBackend {
         Ok(())
     }
 
+    /// Upload a DeepSeek-V4.1 model's matmul weights for the dispatched
+    /// fused engine (CAI-65): dense attention projections, the router, the
+    /// shared expert, and the head become GPU-resident, so the forward's
+    /// `vec_mat`/`vec_mat_q` calls hit the GPU kernels instead of the CPU
+    /// fallback. The model stays CPU-orchestrated (activation-sized
+    /// transfers only). Routed experts are not pre-uploaded (see
+    /// `upload_deepseek_v41_weights`).
+    #[cfg(feature = "cuda")]
+    pub fn load_v41_weights(
+        &mut self,
+        model: &crate::model::deepseek_v41::DeepSeekV41Model,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_deepseek_v41_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
+    /// Upload a Qwen3.8-Flash-Next (`qwen4exp`) model's matmul weights for the
+    /// per-op CUDA path. The model stays CPU-orchestrated (activation-sized
+    /// transfers); the forward's `vec_mat`/`vec_mat_q` calls hit the GPU
+    /// kernels by tensor name. Unlike V4.1, routed experts are uploaded
+    /// per-expert (qwen4exp has no fused/streamed expert path) — see
+    /// `upload_qwen4exp_weights`.
+    #[cfg(feature = "cuda")]
+    pub fn load_qwen4exp_weights(
+        &mut self,
+        model: &crate::model::qwen4exp::Qwen4ExpModel,
+    ) -> Result<(), BackendError> {
+        let store = dequant_weights::upload_qwen4exp_weights(Arc::clone(&self.stream), model)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
+    /// Upload one layer range's `qwen4exp` matmul weights for a pipeline
+    /// shard's per-op CUDA path. A shard owns only its range (`local_load`) and
+    /// never the head, which the coordinator holds, so this is the range-aware
+    /// counterpart of [`Self::load_qwen4exp_weights`]: it uploads only the
+    /// layers it is handed, not all 48.
+    #[cfg(feature = "cuda")]
+    pub fn load_qwen4exp_layer_weights(
+        &mut self,
+        layers: &[crate::model::qwen4exp::Qwen4ExpLayer],
+    ) -> Result<(), BackendError> {
+        let store =
+            dequant_weights::upload_qwen4exp_layer_weights(Arc::clone(&self.stream), layers)?;
+        self.gpu_weights = Some(store);
+        Ok(())
+    }
+
     /// Check if GPU weights are loaded
     #[cfg(feature = "cuda")]
     pub fn has_gpu_weights(&self) -> bool {
         self.gpu_weights.is_some()
+    }
+
+    /// Whether a weight with `name` is resident in the loaded GPU store
+    /// (either the f32 or the quantized table). Used by upload tests to prove
+    /// every name the forward will dispatch actually resolved.
+    #[cfg(feature = "cuda")]
+    pub fn has_gpu_weight(&self, name: &str) -> bool {
+        self.gpu_weights.as_ref().is_some_and(|w| w.contains(name))
+    }
+
+    /// The dtype the loaded GPU store holds `name` at, or `None` if the name
+    /// is not resident.
+    ///
+    /// This is the *uploaded store entry's* dtype, not the source tensor's:
+    /// a weight the store holds as f32 reports [`DType::F32`] even when the
+    /// GGUF tensor was quantized and dequantized on the host before upload,
+    /// while one held in its compressed block format reports that block dtype.
+    /// It lets a test prove the arm exercised the quantized store and its
+    /// `vec_mat_q*` kernels rather than a silent dequantize-to-f32 fallback --
+    /// which [`Self::has_gpu_weight`] cannot, since it is true either way.
+    #[cfg(feature = "cuda")]
+    pub fn gpu_weight_dtype(&self, name: &str) -> Option<crate::tensor::DType> {
+        self.gpu_weights.as_ref().and_then(|w| w.weight_dtype(name))
     }
 
     /// Get VRAM usage of loaded weights
@@ -241,7 +383,12 @@ impl CudaBackend {
             .unwrap_or(0)
     }
 
-    /// Get GPU hit/miss statistics
+    /// Get GPU hit/miss statistics.
+    ///
+    /// Each counter is incremented once per dispatched op: `gpu_hits` for ops
+    /// that executed on the GPU, `cpu_fallbacks` for ops delegated to the CPU
+    /// backend. This is an op-level GPU-vs-CPU dispatch split, not a
+    /// weight-level count.
     #[cfg(feature = "cuda")]
     pub fn stats(&self) -> (usize, usize) {
         (
@@ -249,6 +396,25 @@ impl CudaBackend {
             self.cpu_fallbacks
                 .load(std::sync::atomic::Ordering::Relaxed),
         )
+    }
+
+    /// Record that an op executed on the GPU. Called once per GPU-executed op
+    /// so `gpu_stats()` reflects the real GPU-vs-CPU split (Step 1.6).
+    #[cfg(feature = "cuda")]
+    #[inline]
+    fn record_gpu_hit(&self) {
+        self.gpu_hits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record that an op fell back to the CPU backend. Called once per CPU
+    /// fallback so `gpu_stats()` surfaces how often the GPU path was missed
+    /// (the Tier 2 targets to drive to zero).
+    #[cfg(feature = "cuda")]
+    #[inline]
+    fn record_cpu_fallback(&self) {
+        self.cpu_fallbacks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Allocate GPU memory and copy data
@@ -628,9 +794,6 @@ impl Backend for CudaBackend {
         {
             // Try quantized GPU weight first (most MoE expert weights)
             if let Some(qw) = gpu_weights.get_quantized(weight_name) {
-                self.gpu_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
                 let a_data = a.as_f32()?;
                 let out_data = out.as_f32_mut()?;
 
@@ -711,8 +874,7 @@ impl Backend for CudaBackend {
                         &(n_out as i32)
                     ),
                     _ => {
-                        self.cpu_fallbacks
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        self.record_cpu_fallback();
                         return self.cpu_backend.vec_mat_q(a, b, out);
                     }
                 }
@@ -720,14 +882,12 @@ impl Backend for CudaBackend {
 
                 let result = self.device_to_host(&out_gpu)?;
                 out_data.copy_from_slice(&result);
+                self.record_gpu_hit();
                 return Ok(());
             }
 
             // Try f32 (dequantized) GPU weight
             if let Some(gpu_weight) = gpu_weights.get(weight_name) {
-                self.gpu_hits
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
                 let a_data = a.as_f32()?;
                 let out_data = out.as_f32_mut()?;
 
@@ -760,6 +920,7 @@ impl Backend for CudaBackend {
 
                 let result = self.device_to_host(&out_gpu)?;
                 out_data.copy_from_slice(&result);
+                self.record_gpu_hit();
                 return Ok(());
             }
         }
@@ -771,8 +932,7 @@ impl Backend for CudaBackend {
                 b.dtype()
             );
         }
-        self.cpu_fallbacks
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.record_cpu_fallback();
         self.cpu_backend.vec_mat_q(a, b, out)
     }
 
@@ -798,6 +958,7 @@ impl Backend for CudaBackend {
             (q_shape[0], q_shape[2])
         } else {
             // Fall back to CPU for complex shapes
+            self.record_cpu_fallback();
             return self
                 .cpu_backend
                 .rope(q, k, pos, freq_base, freq_scale, use_neox);
@@ -820,7 +981,9 @@ impl Backend for CudaBackend {
         // Launch kernel - one block per head, threads for dimension pairs
         let config = LaunchConfig {
             grid_dim: (num_heads as u32, 1, 1),
-            block_dim: ((head_dim / 2) as u32, 1, 1),
+            // The kernel strides its pairs, so cap the block like the fused
+            // engine does (an uncapped wide head would fail to launch).
+            block_dim: ((head_dim / 2).clamp(1, 256) as u32, 1, 1),
             shared_mem_bytes: 0,
         };
 
@@ -845,6 +1008,7 @@ impl Backend for CudaBackend {
         let k_result = self.device_to_host(&k_gpu)?;
         q_data.copy_from_slice(&q_result);
         k_data.copy_from_slice(&k_result);
+        self.record_gpu_hit();
 
         Ok(())
     }
@@ -905,6 +1069,7 @@ impl Backend for CudaBackend {
 
         let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
+        self.record_gpu_hit();
 
         Ok(())
     }
@@ -918,6 +1083,13 @@ impl Backend for CudaBackend {
         scale: f32,
         kv_len: usize,
     ) -> BackendResult<()> {
+        // The kernel reads V with the key stride; a value width different
+        // from the key width takes the exact host kernel instead.
+        if v_cache.shape().last() != k_cache.shape().last() {
+            return crate::backend::cpu::ops::attention_cached(
+                q, k_cache, v_cache, out, scale, kv_len,
+            );
+        }
         let q_shape = q.shape();
         let k_shape = k_cache.shape();
 
@@ -925,6 +1097,8 @@ impl Backend for CudaBackend {
         let head_dim = q_shape[2];
         let num_kv_heads = k_shape[0];
         let max_seq_len = k_shape[1];
+        // Value heads may be narrower or wider than key heads.
+        let v_dim = v_cache.shape().get(2).copied().unwrap_or(head_dim);
 
         let q_data = q.as_f32()?;
         let k_data = k_cache.as_f32()?;
@@ -934,11 +1108,11 @@ impl Backend for CudaBackend {
         let q_gpu = self.to_device(q_data)?;
         let k_gpu = self.to_device(k_data)?;
         let v_gpu = self.to_device(v_data)?;
-        let mut out_gpu = self.alloc_gpu(num_heads * head_dim)?;
+        let mut out_gpu = self.alloc_gpu(num_heads * v_dim)?;
 
-        // Flash Attention — O(head_dim) shared memory, supports any kv_len
+        // Flash Attention — O(v_dim) shared memory, supports any kv_len
         let block_size = 256u32;
-        let shared_bytes = (head_dim + 256 + 4) * 4;
+        let shared_bytes = (v_dim + 256 + 4) * 4;
         let config = LaunchConfig {
             grid_dim: (num_heads as u32, 1, 1),
             block_dim: (block_size, 1, 1),
@@ -956,9 +1130,12 @@ impl Backend for CudaBackend {
             &(num_heads as i32),
             &(num_kv_heads as i32),
             &(head_dim as i32),
+            &(v_dim as i32),
             &(max_seq_len as i32),
             &(kv_len as i32),
-            &scale
+            &scale,
+            &0i32,
+            &0.0f32
         )
         .map_err(|e| {
             BackendError::OperationFailed(format!("flash_attention_cached failed: {}", e))
@@ -967,6 +1144,7 @@ impl Backend for CudaBackend {
         // Download result
         let result = self.device_to_host(&out_gpu)?;
         out_data.copy_from_slice(&result);
+        self.record_gpu_hit();
 
         Ok(())
     }
@@ -1069,6 +1247,25 @@ impl Backend for CudaBackend {
         _scale: f32,
     ) -> BackendResult<()> {
         Err(BackendError::NotAvailable("CUDA".to_string()))
+    }
+}
+
+/// Shared test guard for every device test in the crate: returns whether a
+/// CUDA device is present. `LLAMA_RS_REQUIRE_CUDA=1` turns an absent device
+/// into a hard failure so a GPU host cannot go vacuously green, and the reason
+/// is logged on skip. Crate-wide so `engine.rs`/`model::qwen4exp` tests use the
+/// same policy as the `backend::cuda` ones.
+#[cfg(test)]
+pub(crate) fn cuda_present_or_skip(what: &str) -> bool {
+    match CudaBackend::new() {
+        Ok(_) => true,
+        Err(e) => {
+            if std::env::var("LLAMA_RS_REQUIRE_CUDA").ok().as_deref() == Some("1") {
+                panic!("LLAMA_RS_REQUIRE_CUDA=1 but no CUDA device for {what}: {e}");
+            }
+            eprintln!("skipping {what} (no CUDA device): {e}");
+            false
+        }
     }
 }
 

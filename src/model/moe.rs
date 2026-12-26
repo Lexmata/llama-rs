@@ -63,6 +63,113 @@ pub(crate) fn check_fused_expert_count(
 /// Shared diagnostic suffix appended when `legacy_axis_first_hint` fires.
 pub(crate) const LEGACY_AXIS_FIRST_HINT: &str = "; tensor appears to be expert-axis-first ([n_experts, ...]); expected ne-order ([in, out, n_experts])";
 
+/// Slice one layer's owned experts for a contiguous global range straight
+/// from the GGUF's memory-mapped bytes — the SINGLE range-loading path for
+/// V41 expert-parallel (Plan 3), shared by the expert worker
+/// (`distributed::expert_shard::load_expert_range`, which owns its range
+/// and serves it over gRPC) and the coordinator's local range
+/// (`deepseek_v41::build_deepseek_v41_model_for_expert_parallel`).
+///
+/// The fused `blk.{layer}.ffn_{gate,up,down}_exps` tensors are never
+/// materialized — not even transiently: each owned expert is an owned copy
+/// of its own mmap byte range via `TensorSpec::expert_slice_major` (the
+/// same equal-chunk math as `deepseek::split_experts`, mixed quant block
+/// sizes included — only the stamped per-expert `[in, out]` shape differs,
+/// cross-checked against the byte length). GGUF flat bytes are never
+/// reordered.
+///
+/// Returns the owned [`MoeExpert`]s for global ids `start..end`, in order.
+/// Missing/misshapen fused tensors and undecodable ranges fail as `Err`
+/// naming the layer, tensor, and expert; callers map into their own error
+/// type. Range validity (`end > start`, `end <= n_experts`) is
+/// caller-checked so each side keeps its own CLI/config-facing wording.
+//
+// `too_many_arguments` allowed: one call-site bundle (GGUF + layer +
+/// range + geometry + expert flags), mirroring the `v41_split_one_expert`
+/// bundle; folding would just move the same params down.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "distributed")]
+pub(crate) fn load_owned_expert_range(
+    gguf: &crate::gguf::GgufFile,
+    layer_idx: usize,
+    start: u32,
+    end: u32,
+    n_experts: u32,
+    hidden: usize,
+    inter: usize,
+    use_gelu: bool,
+    swiglu_limit: f32,
+) -> Result<Vec<MoeExpert>, String> {
+    let p = format!("blk.{layer_idx}");
+    // Per-projection owned experts for the range, copied straight from
+    // each fused tensor's mmap byte ranges.
+    let mut proj_experts: Vec<Vec<Tensor>> = Vec::with_capacity(3);
+    for proj in ["ffn_gate_exps", "ffn_up_exps", "ffn_down_exps"] {
+        let name = format!("{p}.{proj}");
+        let spec = gguf
+            .tensor_spec(&name)
+            .ok_or_else(|| format!("blk.{layer_idx}: fused tensor '{name}' is missing"))?;
+        // Confirm the fused tensor really encodes `n_experts` before
+        // slicing: `expert_slice_major` accepts EITHER axis, and a file
+        // whose NEITHER axis matches must fail named, not mis-slice.
+        let shape = spec.shape.clone();
+        if shape.len() != 3 || (shape[0] as u32 != n_experts && shape[2] as u32 != n_experts) {
+            return Err(format!(
+                "blk.{layer_idx}: fused tensor '{name}' shape {shape:?} encodes neither expert-major nor GGUF order for {n_experts} experts"
+            ));
+        }
+        let mut owned = Vec::with_capacity(end.saturating_sub(start) as usize);
+        for id in start..end {
+            let sub = spec
+                .expert_slice_major(id as usize, n_experts as usize)
+                .map_err(|e| {
+                    format!("blk.{layer_idx}: cannot slice expert {id} of '{name}': {e}")
+                })?;
+            let bytes = gguf
+                .tensor_slice(sub.shard, sub.offset, sub.len)
+                .ok_or_else(|| {
+                    format!("blk.{layer_idx}: expert {id} byte range of '{name}' is out of bounds")
+                })?;
+            let mut t = Tensor::new(bytes.to_vec(), sub.shape.clone(), sub.dtype).map_err(|e| {
+                format!("blk.{layer_idx}: expert {id} tensor of '{name}' is undecodable: {e}")
+            })?;
+            t.set_name(sub.name.clone());
+            owned.push(t);
+        }
+        proj_experts.push(owned);
+    }
+    let [gate, up, down]: [Vec<Tensor>; 3] = proj_experts
+        .try_into()
+        .map_err(|_| format!("blk.{layer_idx}: internal error building expert projections"))?;
+    // The stamped shapes are the contract with `MoeExpert::forward`:
+    // gate/up `[hidden, inter]`, down `[inter, hidden]`.
+    let mut out = Vec::with_capacity(end.saturating_sub(start) as usize);
+    for (i, ((g, u), d)) in gate.into_iter().zip(up).zip(down).enumerate() {
+        let id = start + i as u32;
+        if g.shape() != [hidden, inter] || u.shape() != [hidden, inter] {
+            return Err(format!(
+                "blk.{layer_idx}: expert {id} gate/up shape {:?}/{:?} is not [{hidden}, {inter}]",
+                g.shape(),
+                u.shape()
+            ));
+        }
+        if d.shape() != [inter, hidden] {
+            return Err(format!(
+                "blk.{layer_idx}: expert {id} down shape {:?} is not [{inter}, {hidden}]",
+                d.shape()
+            ));
+        }
+        out.push(MoeExpert {
+            gate_proj: g,
+            up_proj: u,
+            down_proj: d,
+            use_gelu,
+            swiglu_limit,
+        });
+    }
+    Ok(out)
+}
+
 /// A3: DeepSeek's fused expert tensors may be either expert-major
 /// (`shape[0] == n_experts`) or ne-order (`shape[2] == n_experts`) — see
 /// `TensorSpec::expert_slice_major`'s auto-detection, which the streaming
@@ -167,7 +274,10 @@ pub struct ExpertSelection {
 /// Router/Gating network for MoE
 #[derive(Debug)]
 pub struct MoeRouter {
-    /// Router weights [num_experts, hidden_dim]
+    /// Router weights, flat expert-major: expert `e` occupies
+    /// `weight[e*hidden_dim..(e+1)*hidden_dim]`. The declared shape is
+    /// `[hidden_dim, num_experts]` (the GGUF `ffn_gate_inp.weight` convention
+    /// `from_weight` receives and `route` reads its width from).
     pub weight: Tensor,
     /// Number of experts
     num_experts: usize,
@@ -189,7 +299,7 @@ impl MoeRouter {
         normalize: bool,
         renormalize_topk: bool,
     ) -> Self {
-        let weight = Tensor::zeros(vec![num_experts, hidden_dim], DType::F32);
+        let weight = Tensor::zeros(vec![hidden_dim, num_experts], DType::F32);
         Self {
             weight,
             num_experts,
@@ -200,7 +310,11 @@ impl MoeRouter {
     }
 
     /// Create from existing weight tensor.
-    /// GGML shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
+    /// Shape convention: `[hidden_dim, num_experts]` where dim 0 is fastest.
+    ///
+    /// Only a 2-D weight carries an expert count; a 1-D (or scalar) weight is
+    /// recorded with a best-effort count here so construction cannot panic, and
+    /// [`route`](Self::route) rejects it before any per-expert slice.
     pub fn from_weight(
         weight: Tensor,
         top_k: usize,
@@ -208,7 +322,11 @@ impl MoeRouter {
         renormalize_topk: bool,
     ) -> Self {
         let shape = weight.shape();
-        let num_experts = if shape.len() >= 2 { shape[1] } else { shape[0] };
+        let num_experts = match shape.len() {
+            0 => 0,
+            1 => shape[0],
+            _ => shape[1],
+        };
         Self {
             weight,
             num_experts,
@@ -229,7 +347,7 @@ impl MoeRouter {
     /// Route tokens to experts
     ///
     /// # Arguments
-    /// * `hidden_states` - Input tensor [batch_size, hidden_dim] or [hidden_dim]
+    /// * `hidden_states` - Input tensor `[batch_size, hidden_dim]` or `[hidden_dim]`
     ///
     /// # Returns
     /// Expert selection with indices and weights
@@ -237,11 +355,51 @@ impl MoeRouter {
         &self,
         hidden_states: &Tensor,
     ) -> Result<ExpertSelection, crate::backend::BackendError> {
+        // The per-expert slice below assumes the 2-D convention
+        // `[hidden_dim, num_experts]`. A 1-D weight makes `shape[0]` do double
+        // duty as both width and expert count, so the `e = 1` slice reads past
+        // the end; reject it before deriving `hidden_dim` from the shape.
+        let w_shape = self.weight.shape();
+        if w_shape.len() != 2 {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router weight must be 2-D [hidden_dim, num_experts], got shape {w_shape:?}"
+            )));
+        }
+        if self.top_k > self.num_experts {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router top_k {} exceeds num_experts {}",
+                self.top_k, self.num_experts
+            )));
+        }
         let h_data = hidden_states.as_f32()?;
         let w_data = self.weight.as_f32()?;
 
-        let hidden_dim = self.weight.shape()[0];
+        let hidden_dim = w_shape[0];
         let h_shape = hidden_states.shape();
+
+        // Belt-and-braces against a tensor whose buffer is shorter than its
+        // declared shape: every `e` slice must stay inside `w_data`.
+        if w_data.len() < self.num_experts.saturating_mul(hidden_dim) {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router weight holds {} values, fewer than num_experts {} * hidden_dim \
+                 {hidden_dim}",
+                w_data.len(),
+                self.num_experts
+            )));
+        }
+
+        // The loop below slices `h_data[..hidden_dim]` and walks a
+        // `hidden_dim`-wide stride, both read off the router weight's own
+        // `ne0`. A token narrower or wider than the weight (a router whose
+        // `ne0` disagrees with the model's `hidden_size`) would panic on the
+        // short slice or silently read across tokens. The batched caller
+        // checks its rows against `expected_hidden_dim`; the bare `[n_embd]`
+        // callers do not, so guard the router itself.
+        if h_shape.last() != Some(&hidden_dim) {
+            return Err(crate::backend::BackendError::InvalidArgument(format!(
+                "MoE router weight expects hidden width {hidden_dim}, got input shape {h_shape:?}"
+            )));
+        }
 
         // Handle both batched and unbatched inputs
         let (batch_size, h_offset_stride) = if h_shape.len() == 1 {
@@ -265,66 +423,7 @@ impl MoeRouter {
                 );
             }
 
-            // Optionally normalize logits
-            if self.normalize {
-                let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                for l in &mut logits {
-                    *l -= max_logit;
-                }
-            }
-
-            // Find top-k experts
-            let mut indexed_logits: Vec<(usize, f32)> =
-                logits.iter().cloned().enumerate().collect();
-            indexed_logits
-                .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-            let top_k_indices: Vec<usize> = indexed_logits[..self.top_k]
-                .iter()
-                .map(|(i, _)| *i)
-                .collect();
-            let top_k_logits: Vec<f32> = indexed_logits[..self.top_k]
-                .iter()
-                .map(|(_, l)| *l)
-                .collect();
-
-            // Routing weights for the selected experts.
-            let weights: Vec<f32> = if self.renormalize_topk {
-                // HF norm_topk_prob=true (default): softmax over the
-                // selected top-k logits only. This is mathematically
-                // equivalent to computing softmax over all experts and then
-                // renormalizing the selected subset to sum to 1.0 (the
-                // shared normalizer cancels), so it's expressed directly.
-                let max_val = top_k_logits
-                    .iter()
-                    .cloned()
-                    .fold(f32::NEG_INFINITY, f32::max);
-                let exp_sum: f32 = top_k_logits.iter().map(|&l| (l - max_val).exp()).sum();
-                top_k_logits
-                    .iter()
-                    .map(|&l| (l - max_val).exp() / exp_sum)
-                    .collect()
-            } else {
-                // HF norm_topk_prob=false: raw softmax-over-ALL-experts
-                // probabilities for the selected experts — these do NOT
-                // renormalize to sum to 1.0 over the selected subset.
-                //
-                // C3: always recompute the fold directly from `logits`,
-                // rather than special-casing `self.normalize` to skip it
-                // (provably a no-op there — `logits`' true max is exactly
-                // `0.0` after the subtraction above). The special case
-                // saved an O(num_experts) fold at the cost of coupling this
-                // branch's correctness to an invariant enforced several
-                // lines away; a negligible fold next to the O(num_experts)
-                // `exp()` sum immediately below isn't worth that coupling.
-                let max_all = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let exp_sum_all: f32 = logits.iter().map(|&l| (l - max_all).exp()).sum();
-                top_k_logits
-                    .iter()
-                    .map(|&l| (l - max_all).exp() / exp_sum_all)
-                    .collect()
-            };
-
+            let (top_k_indices, weights) = self.select(logits);
             all_indices.push(top_k_indices);
             all_weights.push(weights);
         }
@@ -334,6 +433,99 @@ impl MoeRouter {
             weights: all_weights,
         })
     }
+
+    /// Experts selected per token.
+    pub fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    /// Whether the selected top-k weights are renormalized to sum to 1.0
+    /// (HF `norm_topk_prob`).
+    pub fn renormalize_topk(&self) -> bool {
+        self.renormalize_topk
+    }
+
+    /// Top-k selection and routing weights from one token's router logits
+    /// (`num_experts` values): the experts to run, best first, and their
+    /// weights (softmax over the selected logits when `renormalize_topk`,
+    /// else the full-softmax probabilities). Shared by the host forward and
+    /// the fused CUDA engine, which computes the logits on the device.
+    pub fn select(&self, mut logits: Vec<f32>) -> (Vec<usize>, Vec<f32>) {
+        // `route` refuses `top_k > num_experts`; a device caller handing in
+        // fewer logits than `top_k` gets every expert rather than a panic.
+        let top_k = self.top_k.min(logits.len());
+        // Optionally normalize logits
+        if self.normalize {
+            let max_logit = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            for l in &mut logits {
+                *l -= max_logit;
+            }
+        }
+
+        // Find top-k experts
+        let mut indexed_logits: Vec<(usize, f32)> = logits.iter().cloned().enumerate().collect();
+        indexed_logits.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+        let top_k_indices: Vec<usize> = indexed_logits[..top_k].iter().map(|(i, _)| *i).collect();
+        let top_k_logits: Vec<f32> = indexed_logits[..top_k].iter().map(|(_, l)| *l).collect();
+
+        // Routing weights for the selected experts.
+        let weights: Vec<f32> = if self.renormalize_topk {
+            // HF norm_topk_prob=true (default): softmax over the
+            // selected top-k logits only. This is mathematically
+            // equivalent to computing softmax over all experts and then
+            // renormalizing the selected subset to sum to 1.0 (the
+            // shared normalizer cancels), so it's expressed directly.
+            let max_val = top_k_logits
+                .iter()
+                .cloned()
+                .fold(f32::NEG_INFINITY, f32::max);
+            let exp_sum: f32 = top_k_logits.iter().map(|&l| (l - max_val).exp()).sum();
+            top_k_logits
+                .iter()
+                .map(|&l| (l - max_val).exp() / exp_sum)
+                .collect()
+        } else {
+            // HF norm_topk_prob=false: raw softmax-over-ALL-experts
+            // probabilities for the selected experts — these do NOT
+            // renormalize to sum to 1.0 over the selected subset.
+            //
+            // C3: always recompute the fold directly from `logits`,
+            // rather than special-casing `self.normalize` to skip it
+            // (provably a no-op there — `logits`' true max is exactly
+            // `0.0` after the subtraction above). The special case
+            // saved an O(num_experts) fold at the cost of coupling this
+            // branch's correctness to an invariant enforced several
+            // lines away; a negligible fold next to the O(num_experts)
+            // `exp()` sum immediately below isn't worth that coupling.
+            let max_all = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let exp_sum_all: f32 = logits.iter().map(|&l| (l - max_all).exp()).sum();
+            top_k_logits
+                .iter()
+                .map(|&l| (l - max_all).exp() / exp_sum_all)
+                .collect()
+        };
+        (top_k_indices, weights)
+    }
+}
+
+/// Whether `moe`'s routed experts are resident (not a streamed bank), as
+/// the fused GPU engines require.
+pub fn experts_are_resident(moe: &MoeLayer) -> bool {
+    moe.experts.as_resident().is_some()
+}
+
+/// Whether any routed or shared expert of `moe` needs more than a plain
+/// SiLU-gated FFN (GELU gating or a SwiGLU clamp), which the fused GPU
+/// engines do not compute.
+pub fn experts_need_gelu_or_clamp(moe: &MoeLayer) -> bool {
+    // A streamed bank is refused separately (`experts_are_resident`).
+    moe.experts
+        .as_resident()
+        .into_iter()
+        .flatten()
+        .chain(moe.shared_experts.iter())
+        .any(|e| e.use_gelu || e.swiglu_limit > 0.0)
 }
 
 /// Single MoE expert (feed-forward network)
@@ -450,6 +642,25 @@ impl MoeExpert {
 
         Ok(output)
     }
+}
+
+/// Object-safe expert-execution boundary (DeepSeek V4.1 Task 4).
+///
+/// The layer wiring routes tokens first and then calls `run_experts` with
+/// the already-selected indices + weights; HOW the experts run (local and
+/// resident in Plan 2, remote in Plan 3) stays behind this trait so the
+/// callers never change. `x` is one token's hidden state; the returned
+/// vector is the routed weighted sum PLUS the shared-expert contribution.
+///
+/// The signature is frozen for Plan 3's `RemoteExpertExecutor`: do not add
+/// parameters (not even a backend — each impl carries its own).
+pub trait ExpertExecutor {
+    fn run_experts(
+        &self,
+        x: &[f32],
+        idx: &[usize],
+        weights: &[f32],
+    ) -> crate::model::error::ModelResult<Vec<f32>>;
 }
 
 /// Routed experts: fully resident (default) or streamed from disk on
@@ -720,7 +931,7 @@ pub struct MoeLayer {
     pub experts: ExpertBank,
     /// Shared experts (if any)
     pub shared_experts: Vec<MoeExpert>,
-    /// Optional shared expert gate weight [hidden_dim] for sigmoid gating
+    /// Optional shared expert gate weight `[hidden_dim]` for sigmoid gating
     pub shared_expert_gate: Option<Tensor>,
 }
 
@@ -755,7 +966,7 @@ impl MoeLayer {
     /// Forward pass through MoE layer
     ///
     /// # Arguments
-    /// * `hidden_states` - Input tensor [batch_size, hidden_dim] or [hidden_dim]
+    /// * `hidden_states` - Input tensor `[batch_size, hidden_dim]` or `[hidden_dim]`
     /// * `backend` - Backend for computation
     ///
     /// # Returns
@@ -1182,6 +1393,72 @@ mod tests {
         assert!((weight_sum - 1.0).abs() < 0.01);
     }
 
+    /// `from_weight` derives `num_experts` from the router weight's shape and
+    /// takes `top_k` separately, so a malformed config can declare more
+    /// selections than experts. `route` must return an error rather than
+    /// slicing `indexed_logits[..top_k]` past the end.
+    #[test]
+    fn router_rejects_top_k_above_num_experts() {
+        // Shape convention: [hidden_dim, num_experts] = [4, 2].
+        let weight = Tensor::zeros(vec![4, 2], DType::F32);
+        let router = MoeRouter::from_weight(weight, 3, false, false);
+        let hidden = Tensor::zeros(vec![4], DType::F32);
+        let err = router.route(&hidden).unwrap_err();
+        assert!(
+            matches!(err, crate::backend::BackendError::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+    }
+
+    /// The per-token path reads its slice width and stride off
+    /// `weight.shape()[0]`, so a token whose width disagrees with the router
+    /// weight must be an `InvalidArgument` error rather than an out-of-bounds
+    /// slice (too narrow) or a silent read across tokens (too wide). The
+    /// batched caller guards its own rows; `route` guards every caller.
+    #[test]
+    fn router_rejects_input_width_mismatch() {
+        // Shape convention: [hidden_dim, num_experts] = [4, 2].
+        let weight = Tensor::zeros(vec![4, 2], DType::F32);
+        let router = MoeRouter::from_weight(weight, 1, false, false);
+
+        for hidden in [
+            Tensor::zeros(vec![3], DType::F32),
+            Tensor::zeros(vec![1, 5], DType::F32),
+        ] {
+            let err = router.route(&hidden).unwrap_err();
+            assert!(
+                matches!(err, crate::backend::BackendError::InvalidArgument(_)),
+                "input shape {:?}: expected InvalidArgument, got {err:?}",
+                hidden.shape()
+            );
+        }
+
+        // The matching width still routes.
+        let hidden = Tensor::zeros(vec![4], DType::F32);
+        let selection = router.route(&hidden).unwrap();
+        assert_eq!(selection.indices[0].len(), 1);
+    }
+
+    /// A 1-D router weight makes `shape[0]` serve as both `hidden_dim` and
+    /// `num_experts`, so the per-expert slice for `e = 1` reads past the end.
+    /// The Round-17 input-width guard cannot see it (the input width matches
+    /// `shape[0]`), so `route` must reject the weight shape outright.
+    #[test]
+    fn router_rejects_non_2d_weight() {
+        let weight = Tensor::from_f32(&[1.0, 2.0, 3.0], vec![3]).unwrap();
+        let router = MoeRouter::from_weight(weight, 1, false, false);
+        let hidden = Tensor::zeros(vec![3], DType::F32);
+        let err = router.route(&hidden).unwrap_err();
+        assert!(
+            matches!(err, crate::backend::BackendError::InvalidArgument(_)),
+            "a 1-D router weight must be InvalidArgument, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("2-D"),
+            "the error must name the required rank, got: {err}"
+        );
+    }
+
     /// A1: `renormalize_topk=false` (HF `norm_topk_prob=false`) must yield
     /// the raw softmax-over-ALL-experts probability for each selected
     /// expert, NOT renormalized to sum to 1 over the selected top-k.
@@ -1190,7 +1467,7 @@ mod tests {
     /// values directly).
     #[test]
     fn test_moe_router_renormalize_topk_false_yields_raw_full_softmax() {
-        // GGML shape convention: [hidden_dim, num_experts] = [1, 3].
+        // Shape convention: [hidden_dim, num_experts] = [1, 3].
         let weight = Tensor::from_f32(&[2.0, 1.0, 0.0], vec![1, 3]).unwrap();
         let router = MoeRouter::from_weight(weight, 2, false, false);
         let hidden = Tensor::from_f32(&[1.0], vec![1]).unwrap();
@@ -1283,7 +1560,7 @@ mod tests {
         };
         let mut layer = MoeLayer::new(HIDDEN, config);
 
-        // Router weights: GGML shape [hidden_dim, num_experts], data laid out
+        // Router weights: shape [hidden_dim, num_experts], data laid out
         // expert-major ([e*hidden_dim..]). Deterministic, spread so different
         // tokens pick different top-2 experts.
         let router_w: Vec<f32> = (0..4 * HIDDEN).map(|i| ((i as f32) * 0.37).sin()).collect();
@@ -2052,6 +2329,29 @@ mod tests {
             heats.get(&(0, 1)).copied(),
             None,
             "an expert touched only by resolve_speculative() must record no heat"
+        );
+    }
+
+    /// Task 4 (V41 MoE): `ExpertExecutor` is object-safe — Plan 3's remote
+    /// impl slots behind `&dyn ExpertExecutor` without touching callers.
+    #[test]
+    fn test_expert_executor_dyn_dispatch() {
+        struct ScaleByTwo;
+        impl ExpertExecutor for ScaleByTwo {
+            fn run_experts(
+                &self,
+                x: &[f32],
+                idx: &[usize],
+                weights: &[f32],
+            ) -> crate::model::error::ModelResult<Vec<f32>> {
+                assert_eq!(idx.len(), weights.len());
+                Ok(x.iter().map(|v| 2.0 * v).collect())
+            }
+        }
+        let exec: &dyn ExpertExecutor = &ScaleByTwo;
+        assert_eq!(
+            exec.run_experts(&[1.0, 2.0], &[0], &[1.0]).unwrap(),
+            vec![2.0, 4.0]
         );
     }
 }

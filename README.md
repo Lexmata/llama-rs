@@ -286,7 +286,8 @@ llama-rs info model.onnx
 | Qwen2/Qwen2.5 | ✅ | Includes attention biases |
 | Qwen3 | ✅ | Dense model with QK norm, partial RoPE |
 | Qwen3Moe | ✅ | MoE with top-k expert routing |
-| Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers |
+| Qwen3Next | ✅ | Hybrid attention + DeltaNet recurrent layers; GGUF or SafeTensors (e.g. Qwen3-Coder-Next) |
+| Qwen3.5 (`qwen3_5_text`) | ✅ | Gated DeltaNet + gated attention hybrid, partial RoPE; SafeTensors with optional PEFT LoRA merge at load; CPU and CUDA (streaming hidden-only bf16 engine). Used by `llama-rs-server --jev` (JEV-9B) |
 | Mixtral | ✅ | MoE with top-2 expert routing |
 | TinyLlama | ✅ | GQA support |
 | DeepSeek-Coder | ✅ | Linear RoPE scaling |
@@ -466,6 +467,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 - **Metadata filtering**: Eq, In, Range, Contains, and compound AND/OR/NOT filters
 - **KnowledgeBase**: High-level API for document ingestion, chunking, and retrieve-and-generate
 - **Configuration**: TOML files with environment variable overrides
+
+### Server knowledge bases
+
+`llama-rs-server --rag-config rag.toml` (or `[server] rag_config` in `config.toml`) serves the knowledge bases the file declares, each isolated in its own table of the same database (`<embeddings.table_name>_<id>`), so documents ingested into one are never returned by another:
+
+```toml
+knowledge_bases = ["hr", "public"]   # before any [section]
+
+[database]
+connection_string = "postgres://user:pass@localhost:5432/mydb"
+```
+
+Ids are lowercase letters, digits and `_`, declared once each, and short enough that each table name fits Postgres's 63-byte limit (checked after environment overrides such as `RAG_TABLE_NAME`); a bad list, or a `--rag-config` path that does not exist, stops the server at startup. Without `--rag-config`, a `rag.toml` in the working directory is the settings file even when the URL comes from `RAG_DATABASE_URL` or `config.toml`. A file may declare only `knowledge_bases`, leaving the URL to those sources. With none declared there is one knowledge base, `default`. Missing tables are created in the background at startup, so a slow database never delays the server; an existing table is never altered, so tables an operator created in advance work under a role that may only read and write rows. A database that is down then is logged, and an ingest creates a table still missing. Indexes are built or repaired in the background after ingests (and at startup), one build per table at a time across all servers; an IVFFlat index waits until the table holds ten rows per list (1,000 with the default 100 lists), and until then searches scan the table, exactly. The `llama-rs rag kb-*` commands use the same tables for the same ids (`--config rag.toml`) and refuse an undeclared name. A `--rag-config` file with no database URL from any source (the file, `--rag-database-url` / `RAG_DATABASE_URL`, or `config.toml`) stops the server; `[server] rag_config` in `config.toml` with a missing file or no URL is a warning, and RAG stays off. Every `/v1/rag` route that takes a knowledge-base id answers `404` for an undeclared one; clients cannot create knowledge bases, and adding or removing one is a config edit and a restart. A `DELETE` clears that knowledge base's documents and leaves it declared.
 
 ### CLI
 
@@ -667,6 +681,35 @@ Prompts are rendered through the model's own GGUF chat template, and tool calls 
 `-n`/`--n-predict`, `-t`/`--temperature`, `--top-k`, `--top-p`, and `--repeat-penalty` take no CLI-level default — each is `Option<T>` in clap. The value actually used comes from this precedence: **CLI flag** (if passed) → **config file** (`[generation]` section, or `llama-rs init-config` for the template) → **built-in fallback** if no config file is loaded either. The built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_k` 40, `top_p` 0.95, `repeat_penalty` 1.1. `bench` follows the same precedence for its own options (`n_prompt` 512, `n_gen` 128, `repetitions` 3). There are no `-k` or `-s` short flags — `--top-k` and `--seed` are long-only.
 
 `chat` follows the same precedence with one exception: when connecting to a remote server with `--server` and no `[chat]` overrides in the config file, the built-in fallbacks are `n_predict` 512, `temperature` 0.7, `top_p` 0.9 (not 0.95) — a separate, narrower code path used only for remote chat.
+
+### Local Jev (`/v1/systemone`)
+
+`llama-rs-server --jev` serves a local, Jev-compatible `POST /v1/systemone` classification endpoint (plus `GET /health`) instead of the chat API. It needs the `server` feature, and `cuda` for `--gpu`:
+
+```bash
+cargo build --release --features "server cuda" --bin llama-rs-server
+llama-rs-server --jev --gpu --port 8787                 # default repo: autotrust/JEV-9B
+llama-rs-server --jev /path/to/JEV-9B --gpu --port 8787 # or a local checkpoint directory
+
+curl -s http://127.0.0.1:8787/v1/systemone -H 'Content-Type: application/json' -d '{
+  "state": "Customer says the parcel arrived damaged and wants their money back.",
+  "questions": {"refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"}}
+}'
+```
+
+`--jev` takes an optional Hugging Face repo id or local directory (default `autotrust/JEV-9B`). On first use the checkpoint (about 18 GB: the root-level SafeTensors shards, config and tokenizer, plus `adapter/`, `head.safetensors`, `calibration.json` and `judge_config.json`) is downloaded into the llama-rs cache (`~/.cache/llama-rs/models/autotrust--JEV-9B` on Linux) and reused afterwards. The PEFT adapter is merged into the base weights at load. With `--gpu` the merged layers are streamed to the GPU one at a time and kept in bf16 without the LM head; measured on an RTX 5090 Laptop (24 GB) this used about 13.2 GB of VRAM and a peak host RSS of about 3.6 GiB during load (about 2.2 GiB once serving), and a warm request took about 2.2 s at ~250 prompt tokens and about 9 s (8.5–10.6 s) at the 1,024-token cap. Without `--gpu` the backbone runs on the CPU and needs at least the checkpoint's ~18 GB in free RAM (it does not fit on a 15 GB machine, so that path was not measured there); the CPU path allocates one inference context at load (a KV cache for the full-attention layers only, sized for the context length, plus the DeltaNet state) and reuses it for every question; on Linux and Windows the server compares its estimated footprint, weights plus that context, with the available RAM before loading and exits with a message suggesting `--gpu` when it does not fit (on other platforms the check is skipped with a warning). `--ctx-len` (or `[generation].max_context_len` in the config file) sets the inference context (default 2,048); the effective length is the smaller of that and the model's own maximum, and must be at least 1,024. The model loads before the port binds; loading took about 2 minutes on the machine above. Progress is printed to stderr: what is being loaded (and downloaded), how long the load took, and the address once listening. Once the checkpoint is fully cached the server starts without contacting Hugging Face, so it works offline; a first download checks every file against the repository's published size and sha256.
+
+What to know:
+
+- **JEV-9B is not TypeSafe's Jev.** It is an independent community distillation published as `autotrust/JEV-9B` (a Qwen3.5 base, a LoRA adapter and a small decision head); answers approximate the hosted service and are not guaranteed to match it.
+- All three question types are supported: `noul` (yes/no probability), `choice` (2–16 options) and `score` (2–10 levels). JEV-9B was trained on 6-level scores; for any other level count the model's 0–5 distribution is rescaled linearly onto the caller's levels, which is an **approximation**.
+- Answers come back in **both shapes**: nested under `answers` (the published SystemOne shape) and copied to the top level under each question name. Because of that, the question names `id`, `object`, `created`, `model`, `answers` and `usage` are reserved and rejected with a 400 `invalid_request_error`.
+- Any `Authorization` header (or none) is accepted; keep the server on localhost or behind an authenticating proxy. The server sends no CORS headers and refuses (403 `permission_error`) any request carrying an `Origin` header, so a web page in the operator's browser can neither read answers nor occupy the inference slot. Responses report `model` as `<last path component, lowercased>-local` (`jev-9b-local` for the default).
+- Prompts longer than 1,024 tokens are truncated in the state only, keeping its first 60 % and last 40 %. The cut tokenizes the state's edges exactly as the untruncated prompt would.
+- One request runs at a time. Up to `--max-queue-depth` more wait, in arrival order (else `[server].jev_max_queue_depth` in the config file, else 8; `0` means no waiting, so a busy server answers 503 at once; the chat queue's `max_queue_depth` does not apply); beyond that a request gets an immediate `503` with error type `overloaded_error`, so clients should retry with backoff. A request whose client disconnects leaves the queue at once while waiting, or stops before its next question once running. `--max-concurrent` does not apply in Jev mode and prints a warning, like the other chat-only flags (`--streaming*`, `--dsa*`, RAG and cluster flags; a `--rag-config` file is not even read in Jev mode). `--jev` cannot be combined with a positional `MODEL`.
+- Request bodies are limited to 4 MiB (`413`, same JSON error envelope). Duplicate keys and unknown fields are rejected with a 400 `invalid_request_error`: a repeated question name, a repeated choice option, a repeated field, or a field the API does not define. Line breaks in `instructions`, in `noul` criteria and in choice option names and descriptions are folded to spaces in the prompt (the labels in the response keep your text).
+- Responses keep your order: `answers` (and the top-level copies) in question order, and each `probabilities` map in option order.
+- `GET /health` returns `{"status":"ok","model":...}` without waiting for a running request, or `503` with `"status":"error"` if a request panicked and no request's encoder pass has completed since (the next request whose forward pass runs clears it, even if that request then fails validation or is cancelled).
 
 ## Performance
 

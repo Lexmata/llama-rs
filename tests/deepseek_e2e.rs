@@ -571,3 +571,98 @@ fn vram_eviction_under_tight_budget() {
         "expected the 512 MiB budget to force at least one VRAM eviction: {stats:?}"
     );
 }
+
+/// CAI-65 Slice 1: the DeepSeek-V4.1-Flash fused CUDA forward must produce a
+/// greedy decode argmax-identical to the CPU forward.
+///
+/// Correctness bar mirrors the V4 fused contract (`test_deepseek_gguf_cpu_gpu_parity`):
+/// greedy (temperature 0.0) is deterministic, so identical output strings imply
+/// matching per-step argmax between the CPU path (`forward_with_cache`) and the
+/// fused CUDA path selected by `select_v41_model`. GPU is parity-tested, not
+/// bit-identical (different softmax reduction order), so equality is on the
+/// decoded token stream, not raw logits.
+///
+/// The `deepseek41` GGUF lives on the Spark hosts at
+/// `~/models/DeepSeek-V4.1-Flash-MXFP4/` (a 12-shard split GGUF; llama-rs
+/// resolves the set from shard 1 via `split.count`/`split.no`). MXFP4 is the
+/// recommended/validated pack per `docs/MODEL_COMPATIBILITY.md`. Skipped when
+/// absent. RUN ON A SPARK GB10 NODE (via `scripts/ci-local.sh` host).
+///
+/// While the fused V4.1 engine is still being built out (Slices 2-6), the
+/// `--gpu` load degrades to CPU/per-op rather than failing, so this test
+/// passes vacuously (cpu == gpu because both ran CPU) until the fused path is
+/// complete — at which point it becomes the real fused-vs-CPU gate. That
+/// degradation is the explicit Slice 1 contract, not a silent skip.
+#[cfg(feature = "cuda")]
+#[test]
+fn test_deepseek_v41_gguf_cpu_gpu_parity() {
+    let _guard = HEAVY_MODEL.lock().unwrap_or_else(|e| e.into_inner());
+    // OPT-IN ONLY. The validated V4.1 pack is the 12-shard MXFP4 GGUF at
+    // ~376 GB, and both arms of this test load it RESIDENT. A Spark GB10 node
+    // has ~121 GB, so on any single node this load is OOM-killed by the
+    // kernel (SIGKILL), which takes the whole integration binary down with it
+    // — every other test in this file included. Per MODEL_COMPATIBILITY the
+    // full model only runs expert-parallel across three nodes or with
+    // `--streaming`; that is the DISTRIBUTED forward, not the single-node
+    // fused engine.
+    //
+    // Single-node fused-vs-CPU parity is therefore covered where it can
+    // actually run: the cuda-gated tests in `backend::cuda::v41_gpu` drive the
+    // tiny synthetic V4.1 fixture (same discipline as the V4 kernel parity
+    // tests). This test stays for the host that genuinely has the memory or a
+    // small `deepseek41` pack, and must be asked for explicitly:
+    //
+    //   LLAMA_RS_V41_E2E=1 cargo test --features cuda --test deepseek_e2e
+    if std::env::var("LLAMA_RS_V41_E2E").ok().as_deref() != Some("1") {
+        eprintln!(
+            "Skipping V4.1 full-model parity: set LLAMA_RS_V41_E2E=1 to opt in \
+             (a resident 376 GB load OOM-kills a single 121 GB node)"
+        );
+        return;
+    }
+    let Some(home) = std::env::var("HOME").ok() else {
+        return;
+    };
+    // Split GGUF: load from shard 1; the loader pulls the rest via split.*.
+    // Accept either the sharded MXFP4 layout or a single-file gguf under a
+    // deepseek-v41-gguf dir, whichever the host has.
+    let candidates = [format!(
+        "{home}/models/DeepSeek-V4.1-Flash-MXFP4/DeepSeek-V4.1-Flash-MXFP4-00001-of-00012.gguf"
+    )];
+    let sharded = candidates
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
+    let dir_single = || {
+        let dir = format!("{home}/models/deepseek-v41-gguf");
+        std::fs::read_dir(&dir).ok().and_then(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .find(|p| p.extension().and_then(|x| x.to_str()) == Some("gguf"))
+                .map(|p| p.to_string_lossy().into_owned())
+        })
+    };
+    let Some(path) = sharded.or_else(dir_single) else {
+        eprintln!("Skipping: no DeepSeek-V4.1 GGUF found on this host");
+        return;
+    };
+    eprintln!("v4.1 fixture: {path}");
+
+    let run = |use_gpu: bool| {
+        llama_rs::Engine::load(llama_rs::EngineConfig {
+            model_path: path.clone(),
+            temperature: 0.0,
+            max_tokens: 16,
+            max_context_len: Some(256),
+            use_gpu,
+            ..Default::default()
+        })
+        .unwrap()
+        .generate("The capital of France is", 16)
+        .unwrap()
+    };
+    let cpu = run(false);
+    let gpu = run(true);
+    eprintln!("v4.1 cpu: {cpu:?}");
+    eprintln!("v4.1 gpu: {gpu:?}");
+    assert_eq!(cpu, gpu, "V4.1 CPU and fused-GPU greedy decodes diverged");
+}

@@ -4,7 +4,7 @@
 //! that uses tiling to reduce memory usage from O(n²) to O(n).
 //!
 //! Reference: "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness"
-//! https://arxiv.org/abs/2205.14135
+//! <https://arxiv.org/abs/2205.14135>
 
 use crate::backend::{BackendError, BackendResult};
 use crate::tensor::{DType, Tensor};

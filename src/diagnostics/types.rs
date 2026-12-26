@@ -57,7 +57,7 @@ impl MetadataValue {
 /// classifier treat this as the sole metadata interface.
 pub type MetadataBundle = BTreeMap<String, MetadataValue>;
 
-/// Unified tensor dtype vocabulary across GGUF (GGML types) and
+/// Unified tensor dtype vocabulary across GGUF (quantized types) and
 /// SafeTensors (torch dtypes). Unknown dtypes are carried as strings
 /// so the diagnostic can still report them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -73,7 +73,7 @@ pub enum TensorDtype {
     I8,
     U8,
     Bool,
-    /// GGML quantized formats; the payload is the format name (e.g. `"q4_k"`).
+    /// GGUF quantized formats; the payload is the format name (e.g. `"q4_k"`).
     Quantized(String),
     /// Anything we don't have a first-class variant for. Preserved as a
     /// string for reporting.

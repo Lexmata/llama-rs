@@ -4,14 +4,14 @@
 //! A 756 GB checkpoint does not fit anywhere convenient, so the loop pulls
 //! one shard, converts what depends on it, releases it, and moves on. That
 //! only works because the plan is computed first, from headers alone
-//! ([`super::plan`]), so the converter knows before it fetches anything which
+//! (`super::plan`), so the converter knows before it fetches anything which
 //! output shard each tensor belongs to -- and therefore when an input shard
 //! is finished with.
 //!
 //! Correctness rests on one invariant, asserted rather than assumed: an
 //! output shard must never need a tensor from an input shard already
 //! deleted. The planner preserves input order so that holds, and
-//! [`plan_is_delete_safe`] re-checks it here rather than trusting it, because
+//! `plan_is_delete_safe` re-checks it here rather than trusting it, because
 //! the consequence of being wrong is a half-converted checkpoint and a
 //! re-download.
 
@@ -423,7 +423,7 @@ fn restore_index(work_dir: &Path, original: Option<&str>) -> bool {
 /// machine with room for 5 GB of it.
 ///
 /// Output shards are aligned to input shards
-/// ([`super::plan::plan_by_input_shard`]) because the alternative -- a
+/// (`super::plan::plan_by_input_shard`) because the alternative -- a
 /// byte-cap partition -- can place one output shard's tensors across several
 /// inputs, which forces them all to be resident at once.
 pub fn convert_streaming(
@@ -589,6 +589,14 @@ fn map_to_internal_names(
     })?;
     let hf = crate::model::HfConfig::from_json(&config_text)
         .map_err(|e| GgufError::InvalidData(format!("cannot parse config.json: {e}")))?;
+    if hf.architecture() == crate::model::Architecture::Qwen4Exp {
+        return Err(GgufError::InvalidData(
+            "qwen4exp: the streaming (hub) converter does not expand the two fused \
+             sources into their companion tensors; convert a local checkpoint with \
+             `llama-rs convert <dir>` instead"
+                .into(),
+        ));
+    }
 
     let hf_names: Vec<String> = raw.iter().map(|t| t.name.clone()).collect();
     let mapper =

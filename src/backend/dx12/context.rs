@@ -3,15 +3,95 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::System::Threading::{CreateEventA, INFINITE, WaitForSingleObject};
+use windows::Win32::System::Threading::{CreateEventA, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::backend::BackendError;
+
+/// How long `Drop` waits for the GPU to go idle before giving up. A wedged or
+/// removed device must not hang process shutdown.
+const DEVICE_TEARDOWN_TIMEOUT_MS: u32 = 5_000;
+
+/// Upper bound on a single dispatch/upload fence wait. A lost or wedged device
+/// must surface as an error, not an infinite hang. Generous enough for a large
+/// grid-stride dequant on the WARP software rasterizer.
+const DISPATCH_TIMEOUT_MS: u32 = 120_000;
+
+/// True when a fence wait completed successfully.
+pub(crate) fn fence_wait_ok(status: windows::Win32::Foundation::WAIT_EVENT) -> bool {
+    status == WAIT_OBJECT_0
+}
+
+/// Word-aligned allocation size and padding for a raw byte buffer, rejecting
+/// sizes that cannot be addressed by 32-bit shader offsets.
+pub(crate) fn raw_buffer_allocation(len: usize) -> Result<(u64, usize), BackendError> {
+    let len = len as u64;
+    if len > (u32::MAX - 3) as u64 {
+        return Err(BackendError::AllocationFailed(format!(
+            "raw buffer of {len} bytes exceeds the 32-bit addressable limit"
+        )));
+    }
+    let size = (len + 3) & !3u64;
+    Ok((size, (size - len) as usize))
+}
+
+/// Whether a failed hardware adapter/device attempt should fall back to WARP.
+/// An explicit WARP request, an explicit non-zero device index, and a prior
+/// fallback are all terminal.
+pub(crate) fn warp_fallback_allowed(
+    prefer_warp: bool,
+    device_index: usize,
+    already_warp: bool,
+) -> bool {
+    !prefer_warp && !already_warp && device_index == 0
+}
+
+/// Lock a submission mutex, treating a poisoned lock (a panic while it was
+/// held) as device poisoning, then reject an already-poisoned device. The
+/// poison verdict comes from the `lock()` result itself, so it cannot be
+/// raced by a concurrent panic between a check and the acquisition.
+pub(crate) fn lock_healthy_impl<'a>(
+    fence_value: &'a Mutex<u64>,
+    health: &DeviceHealth,
+) -> Result<std::sync::MutexGuard<'a, u64>, BackendError> {
+    let guard = match fence_value.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            health.poison();
+            poisoned.into_inner()
+        }
+    };
+    health.ensure_ok()?;
+    Ok(guard)
+}
+
+/// Poison flag for a device context, set once a fence signal/wait fails. Kept
+/// separate from the COM objects so its state machine is unit-testable without
+/// a device.
+#[derive(Default)]
+pub(crate) struct DeviceHealth(std::sync::atomic::AtomicBool);
+
+impl DeviceHealth {
+    /// Mark the device unusable.
+    pub(crate) fn poison(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Reject use of a poisoned device.
+    pub(crate) fn ensure_ok(&self) -> Result<(), BackendError> {
+        if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(BackendError::OperationFailed(
+                "DX12 device poisoned by an earlier fence-wait failure".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Core DX12 context holding device, command queue, pipelines, and synchronization primitives.
 pub struct Dx12Context {
@@ -22,6 +102,17 @@ pub struct Dx12Context {
     pub fence: ID3D12Fence,
     pub fence_value: Mutex<u64>,
     pub fence_event: HANDLE,
+    /// Name of the adapter the device was actually created on (WARP included).
+    pub device_name: String,
+    /// True when the device runs on the WARP software rasterizer, either
+    /// because it was requested or because the hardware adapter rejected D3D12.
+    pub using_warp: bool,
+    /// Set once a fence signal/wait fails. The context must not be reused:
+    /// the auto-reset `fence_event` can retain a stale signal that makes the
+    /// next wait succeed before its work has run, and resetting the command
+    /// allocator while a timed-out list is still in flight is a D3D12
+    /// violation.
+    health: DeviceHealth,
 }
 
 /// A compiled compute pipeline with root signature and PSO.
@@ -63,21 +154,47 @@ impl Dx12Context {
                 BackendError::InitializationFailed(format!("CreateDXGIFactory2 failed: {}", e))
             })?;
 
-        // Select adapter
-        let adapter = if prefer_warp {
-            factory.EnumWarpAdapter().map_err(|e| {
-                BackendError::InitializationFailed(format!("WARP adapter not available: {}", e))
-            })?
+        // Select an adapter. Prefer a hardware adapter (or WARP when
+        // requested), but fall back to WARP when the chosen adapter cannot
+        // create a D3D12 device — some virtual/display adapters advertise
+        // DXGI without supporting feature level 12.0. WARP is available on
+        // every Windows 10+ machine, so the DX12 path stays usable instead of
+        // the caller silently dropping to CPU.
+        let mut using_warp = prefer_warp;
+        let mut adapter = if prefer_warp {
+            Self::warp_adapter(&factory)?
         } else {
-            Self::select_adapter(&factory, device_index)?
+            match Self::select_adapter(&factory, device_index) {
+                Ok(adapter) => adapter,
+                Err(e) => {
+                    if !warp_fallback_allowed(prefer_warp, device_index, using_warp) {
+                        return Err(e);
+                    }
+                    tracing::warn!("no DX12 hardware adapter ({}); using WARP", e);
+                    using_warp = true;
+                    Self::warp_adapter(&factory)?
+                }
+            }
         };
 
-        // Create device
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| {
-            BackendError::InitializationFailed(format!("D3D12CreateDevice failed: {}", e))
-        })?;
-        let device = device.unwrap();
+        // Create the device, falling back to WARP only when a hardware adapter
+        // rejected feature level 12.0. An explicit WARP request, an already-WARP
+        // adapter, or a non-zero device index is terminal.
+        let device = match Self::create_device(&adapter) {
+            Ok(device) => device,
+            Err(e) => {
+                if !warp_fallback_allowed(prefer_warp, device_index, using_warp) {
+                    return Err(e);
+                }
+                tracing::warn!(
+                    "DX12 hardware adapter rejected feature level 12.0 ({}); using WARP",
+                    e
+                );
+                using_warp = true;
+                adapter = Self::warp_adapter(&factory)?;
+                Self::create_device(&adapter)?
+            }
+        };
 
         // Create compute command queue
         let queue_desc = D3D12_COMMAND_QUEUE_DESC {
@@ -111,14 +228,9 @@ impl Dx12Context {
         let mut pipelines = HashMap::new();
         Self::load_pipelines(&device, &mut pipelines)?;
 
-        let adapter_desc = {
-            let adapter: IDXGIAdapter1 = adapter.cast().map_err(|e| {
-                BackendError::InitializationFailed(format!("Adapter cast failed: {}", e))
-            })?;
-            adapter.GetDesc1().map_err(|e| {
-                BackendError::InitializationFailed(format!("GetDesc1 failed: {}", e))
-            })?
-        };
+        let adapter_desc = adapter
+            .GetDesc1()
+            .map_err(|e| BackendError::InitializationFailed(format!("GetDesc1 failed: {}", e)))?;
 
         let device_name = String::from_utf16_lossy(
             &adapter_desc.Description[..adapter_desc
@@ -128,11 +240,19 @@ impl Dx12Context {
                 .unwrap_or(adapter_desc.Description.len())],
         );
 
-        tracing::info!(
-            "DX12 backend initialized: {} ({} pipelines)",
-            device_name.trim(),
-            pipelines.len()
-        );
+        if using_warp {
+            tracing::warn!(
+                "DX12 is running on the WARP software adapter: {} ({} pipelines)",
+                device_name.trim(),
+                pipelines.len()
+            );
+        } else {
+            tracing::info!(
+                "DX12 backend initialized: {} ({} pipelines)",
+                device_name.trim(),
+                pipelines.len()
+            );
+        }
 
         Ok(Self {
             device,
@@ -142,6 +262,70 @@ impl Dx12Context {
             fence,
             fence_value: Mutex::new(0),
             fence_event,
+            device_name: device_name.trim().to_string(),
+            using_warp,
+            health: DeviceHealth::default(),
+        })
+    }
+
+    /// Acquire the submission lock and reject a poisoned context while holding
+    /// it. A panic in another thread's critical section (poisoned lock) also
+    /// poisons the device, so the recovered guard is never used.
+    fn lock_healthy(&self) -> Result<std::sync::MutexGuard<'_, u64>, BackendError> {
+        lock_healthy_impl(&self.fence_value, &self.health)
+    }
+
+    /// Signal the fence at `value` and block until the GPU reaches it.
+    ///
+    /// Reports a failed signal or wait (lost/removed device) instead of
+    /// returning as if the work had completed, and poisons the context so a
+    /// stale auto-reset signal cannot be mistaken for a later op's completion.
+    fn signal_and_wait(&self, value: u64) -> Result<(), BackendError> {
+        // SAFETY: operates on this context's live queue/fence/event, all
+        // created together in `init`; a failure poisons the context so it is
+        // never reused.
+        unsafe {
+            if let Err(e) = self.command_queue.Signal(&self.fence, value) {
+                self.health.poison();
+                return Err(BackendError::OperationFailed(format!(
+                    "Signal fence failed: {}",
+                    e
+                )));
+            }
+            if let Err(e) = self.fence.SetEventOnCompletion(value, self.fence_event) {
+                self.health.poison();
+                return Err(BackendError::OperationFailed(format!(
+                    "SetEventOnCompletion failed: {}",
+                    e
+                )));
+            }
+            let status = WaitForSingleObject(self.fence_event, DISPATCH_TIMEOUT_MS);
+            if !fence_wait_ok(status) {
+                self.health.poison();
+                return Err(BackendError::OperationFailed(format!(
+                    "fence wait failed (status {:?}, fence {})",
+                    status, value
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The WARP software adapter.
+    unsafe fn warp_adapter(factory: &IDXGIFactory4) -> Result<IDXGIAdapter1, BackendError> {
+        factory.EnumWarpAdapter().map_err(|e| {
+            BackendError::InitializationFailed(format!("WARP adapter not available: {}", e))
+        })
+    }
+
+    /// Create a D3D12 device at feature level 12.0 on `adapter`.
+    unsafe fn create_device(adapter: &IDXGIAdapter1) -> Result<ID3D12Device, BackendError> {
+        let mut device: Option<ID3D12Device> = None;
+        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(|e| {
+            BackendError::InitializationFailed(format!("D3D12CreateDevice failed: {}", e))
+        })?;
+        device.ok_or_else(|| {
+            BackendError::InitializationFailed("D3D12CreateDevice returned no device".to_string())
         })
     }
 
@@ -281,7 +465,7 @@ impl Dx12Context {
                 include_bytes!(concat!(env!("OUT_DIR"), "/rope.cso")),
                 0,
                 2,
-                7,
+                10,
             ),
             // Dequant pipelines: HLSL binds `ByteAddressBuffer raw : register(t0)` (SRV) for the
             // packed input, `RWStructuredBuffer<float> result : register(u0)` (UAV) for the f32
@@ -308,10 +492,18 @@ impl Dx12Context {
                 1,
                 1,
             ),
+            (
+                "dequant_q5_0",
+                include_bytes!(concat!(env!("OUT_DIR"), "/dequant_q5_0.cso")),
+                1,
+                1,
+                1,
+            ),
             // UAV-only matmul/matvec/attention pipelines. Counts verified against each
             // shader's HLSL: matmul binds a/b/result (u0..u2) + {m,K,n} constants; matvec
-            // binds a/x/result (u0..u2) + {mm,n}; attention/attention_cached bind
-            // q/k/v/out (u0..u3) + 6 constants (5 int + 1 float scale = 6 DWORDs).
+            // binds a/x/result (u0..u2) + {mm,n}; attention binds q/k/v/out (u0..u3) + 6
+            // constants; attention_cached binds q/k/v/out + 8 constants (num_heads,
+            // num_kv_heads, kv_len, max_seq_len, head_dim, scale, softcap, sliding_window).
             (
                 "matmul",
                 include_bytes!(concat!(env!("OUT_DIR"), "/matmul.cso")),
@@ -338,7 +530,7 @@ impl Dx12Context {
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_cached.cso")),
                 0,
                 4,
-                6,
+                8,
             ),
         ];
 
@@ -497,86 +689,38 @@ impl Dx12Context {
     // Buffer management
     // =========================================================================
 
-    /// Create a GPU buffer and upload f32 data to it.
     /// Create a GPU buffer from raw bytes.
+    ///
+    /// The allocation is rounded up to a 4-byte boundary (zero-padded): the
+    /// dequant shaders read the raw buffer in 32-bit words, so a block whose
+    /// last byte is not word-aligned would otherwise issue an out-of-bounds
+    /// word load.
     pub fn create_buffer_with_raw_bytes(&self, data: &[u8]) -> Result<GpuBuffer, BackendError> {
-        let size = data.len() as u64;
-        unsafe {
-            let upload_resource = self.create_committed_resource(
-                D3D12_HEAP_TYPE_UPLOAD,
-                size,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )?;
-
-            let mut mapped_ptr = std::ptr::null_mut();
-            upload_resource
-                .Map(0, None, Some(&mut mapped_ptr))
-                .map_err(|e| BackendError::AllocationFailed(format!("Map upload failed: {}", e)))?;
-            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped_ptr as *mut u8, data.len());
-            upload_resource.Unmap(0, None);
-
-            let default_resource = self.create_committed_resource(
-                D3D12_HEAP_TYPE_DEFAULT,
-                size,
-                D3D12_RESOURCE_STATE_COMMON,
-            )?;
-
-            Ok(GpuBuffer {
-                default_resource,
-                upload_resource: Some(upload_resource),
-                readback_resource: None,
-                size,
-                num_elements: data.len(),
-            })
-        }
+        self.create_uploaded_buffer(data, data.len(), false)
     }
 
+    /// Create a GPU buffer and upload f32 data to it.
     pub fn create_buffer_with_data(&self, data: &[f32]) -> Result<GpuBuffer, BackendError> {
-        let size = (data.len() * std::mem::size_of::<f32>()) as u64;
-        let byte_data = bytemuck::cast_slice(data);
-
-        unsafe {
-            // Create upload heap
-            let upload_resource = self.create_committed_resource(
-                D3D12_HEAP_TYPE_UPLOAD,
-                size,
-                D3D12_RESOURCE_STATE_GENERIC_READ,
-            )?;
-
-            // Map and copy data to upload heap
-            let mut mapped_ptr = std::ptr::null_mut();
-            upload_resource
-                .Map(0, None, Some(&mut mapped_ptr))
-                .map_err(|e| BackendError::AllocationFailed(format!("Map upload failed: {}", e)))?;
-            std::ptr::copy_nonoverlapping(
-                byte_data.as_ptr(),
-                mapped_ptr as *mut u8,
-                byte_data.len(),
-            );
-            upload_resource.Unmap(0, None);
-
-            // Create default heap (UAV)
-            let default_resource = self.create_committed_resource(
-                D3D12_HEAP_TYPE_DEFAULT,
-                size,
-                D3D12_RESOURCE_STATE_COMMON,
-            )?;
-
-            Ok(GpuBuffer {
-                default_resource,
-                upload_resource: Some(upload_resource),
-                readback_resource: None,
-                size,
-                num_elements: data.len(),
-            })
-        }
+        self.create_uploaded_buffer(bytemuck::cast_slice(data), data.len(), false)
     }
 
     /// Create a read-write GPU buffer (upload + default UAV + readback).
     /// Used for in-place operations like RoPE that modify input data and need to read it back.
     pub fn create_readwrite_buffer(&self, data: &[f32]) -> Result<GpuBuffer, BackendError> {
-        let size = (data.len() * std::mem::size_of::<f32>()) as u64;
-        let byte_data = bytemuck::cast_slice(data);
+        self.create_uploaded_buffer(bytemuck::cast_slice(data), data.len(), true)
+    }
+
+    /// Create a buffer whose `bytes` are uploaded to both an upload heap and a
+    /// default-heap resource (plus an optional readback resource). The default
+    /// heap is seeded from the upload heap so both dispatch paths see the data.
+    /// The allocation is rounded up to a 4-byte boundary and zero-padded.
+    fn create_uploaded_buffer(
+        &self,
+        bytes: &[u8],
+        num_elements: usize,
+        with_readback: bool,
+    ) -> Result<GpuBuffer, BackendError> {
+        let (size, padding) = raw_buffer_allocation(bytes.len())?;
 
         unsafe {
             let upload_resource = self.create_committed_resource(
@@ -589,11 +733,10 @@ impl Dx12Context {
             upload_resource
                 .Map(0, None, Some(&mut mapped_ptr))
                 .map_err(|e| BackendError::AllocationFailed(format!("Map upload failed: {}", e)))?;
-            std::ptr::copy_nonoverlapping(
-                byte_data.as_ptr(),
-                mapped_ptr as *mut u8,
-                byte_data.len(),
-            );
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped_ptr as *mut u8, bytes.len());
+            if padding > 0 {
+                std::ptr::write_bytes((mapped_ptr as *mut u8).add(bytes.len()), 0, padding);
+            }
             upload_resource.Unmap(0, None);
 
             let default_resource = self.create_committed_resource(
@@ -602,19 +745,27 @@ impl Dx12Context {
                 D3D12_RESOURCE_STATE_COMMON,
             )?;
 
-            let readback_resource = self.create_committed_resource(
-                D3D12_HEAP_TYPE_READBACK,
-                size,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )?;
+            let readback_resource = if with_readback {
+                Some(self.create_committed_resource(
+                    D3D12_HEAP_TYPE_READBACK,
+                    size,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                )?)
+            } else {
+                None
+            };
 
-            Ok(GpuBuffer {
+            let buf = GpuBuffer {
                 default_resource,
                 upload_resource: Some(upload_resource),
-                readback_resource: Some(readback_resource),
+                readback_resource,
                 size,
-                num_elements: data.len(),
-            })
+                num_elements,
+            };
+            // Seed the default heap (what compute shaders read) from the upload
+            // heap; both dispatch paths then see the data.
+            self.copy_upload_to_default(&buf)?;
+            Ok(buf)
         }
     }
 
@@ -647,6 +798,7 @@ impl Dx12Context {
 
     /// Read float data back from a GPU buffer's readback heap.
     pub fn read_buffer(&self, buf: &GpuBuffer) -> Result<Vec<f32>, BackendError> {
+        self.health.ensure_ok()?;
         let readback = buf.readback_resource.as_ref().ok_or_else(|| {
             BackendError::OperationFailed("Buffer has no readback resource".to_string())
         })?;
@@ -740,7 +892,7 @@ impl Dx12Context {
 
         unsafe {
             // Lock for mutable state (allocator reset, fence value)
-            let mut fence_val = self.fence_value.lock().unwrap();
+            let mut fence_val = self.lock_healthy()?;
 
             // Reset command allocator
             self.command_allocator.Reset().map_err(|e| {
@@ -771,36 +923,15 @@ impl Dx12Context {
                 }
             };
 
-            // Copy upload → default for buffers with upload resources
+            // Buffers created from data already hold it in their default heap
+            // (see `create_uploaded_buffer`); transition COMMON → compute state.
             for (i, buf) in buffers.iter().enumerate() {
-                let state = compute_state(i);
-                if let Some(ref upload) = buf.upload_resource {
-                    // Barrier: COMMON → COPY_DEST
-                    let barrier = Self::transition_barrier(
-                        &buf.default_resource,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    );
-                    command_list.ResourceBarrier(&[barrier]);
-
-                    command_list.CopyResource(&buf.default_resource, upload);
-
-                    // Barrier: COPY_DEST → compute state (UAV or SRV)
-                    let barrier = Self::transition_barrier(
-                        &buf.default_resource,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                        state,
-                    );
-                    command_list.ResourceBarrier(&[barrier]);
-                } else {
-                    // Output/scratch buffer: COMMON → compute state
-                    let barrier = Self::transition_barrier(
-                        &buf.default_resource,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        state,
-                    );
-                    command_list.ResourceBarrier(&[barrier]);
-                }
+                let barrier = Self::transition_barrier(
+                    &buf.default_resource,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    compute_state(i),
+                );
+                command_list.ResourceBarrier(&[barrier]);
             }
 
             // Set pipeline state and root signature
@@ -891,19 +1022,7 @@ impl Dx12Context {
 
             // Signal and wait on fence
             *fence_val += 1;
-            self.command_queue
-                .Signal(&self.fence, *fence_val)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("Signal fence failed: {}", e))
-                })?;
-
-            self.fence
-                .SetEventOnCompletion(*fence_val, self.fence_event)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("SetEventOnCompletion failed: {}", e))
-                })?;
-
-            WaitForSingleObject(self.fence_event, INFINITE);
+            self.signal_and_wait(*fence_val)?;
         }
 
         Ok(())
@@ -933,6 +1052,18 @@ impl Dx12Context {
     pub fn workgroup_count_1d(n: usize, local_size: u32) -> (u32, u32, u32) {
         let count = ((n as u32) + local_size - 1) / local_size;
         (count, 1, 1)
+    }
+
+    /// Dispatch grid for the block-per-workgroup dequant shaders.
+    ///
+    /// Each `Dispatch` dimension is capped at 65535, but a large quantized
+    /// weight easily has more blocks than that. The shaders grid-stride over
+    /// blocks by `DEQUANT_BLOCK_STRIDE` (see `dequant_common.hlsli`, which must
+    /// match `MAX` here), so this caps the launch and each workgroup processes
+    /// several blocks.
+    pub fn dequant_grid(num_blocks: u32) -> (u32, u32, u32) {
+        const MAX: u32 = 65535;
+        (num_blocks.clamp(1, MAX), 1, 1)
     }
 
     // =========================================================================
@@ -1018,7 +1149,7 @@ impl Dx12Context {
         })?;
 
         unsafe {
-            let mut fence_val = self.fence_value.lock().unwrap();
+            let mut fence_val = self.lock_healthy()?;
             self.command_allocator.Reset().map_err(|e| {
                 BackendError::OperationFailed(format!("Reset allocator failed: {}", e))
             })?;
@@ -1059,17 +1190,7 @@ impl Dx12Context {
             self.command_queue.ExecuteCommandLists(&cmd_lists);
 
             *fence_val += 1;
-            self.command_queue
-                .Signal(&self.fence, *fence_val)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("Signal fence failed: {}", e))
-                })?;
-            self.fence
-                .SetEventOnCompletion(*fence_val, self.fence_event)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("SetEventOnCompletion failed: {}", e))
-                })?;
-            WaitForSingleObject(self.fence_event, INFINITE);
+            self.signal_and_wait(*fence_val)?;
         }
 
         Ok(())
@@ -1083,7 +1204,7 @@ impl Dx12Context {
         size_bytes: u64,
     ) -> Result<(), BackendError> {
         unsafe {
-            let mut fence_val = self.fence_value.lock().unwrap();
+            let mut fence_val = self.lock_healthy()?;
             self.command_allocator.Reset().map_err(|e| {
                 BackendError::OperationFailed(format!("Reset allocator failed: {}", e))
             })?;
@@ -1140,17 +1261,7 @@ impl Dx12Context {
             self.command_queue.ExecuteCommandLists(&cmd_lists);
 
             *fence_val += 1;
-            self.command_queue
-                .Signal(&self.fence, *fence_val)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("Signal fence failed: {}", e))
-                })?;
-            self.fence
-                .SetEventOnCompletion(*fence_val, self.fence_event)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("SetEventOnCompletion failed: {}", e))
-                })?;
-            WaitForSingleObject(self.fence_event, INFINITE);
+            self.signal_and_wait(*fence_val)?;
         }
 
         Ok(())
@@ -1167,7 +1278,7 @@ impl Dx12Context {
         })?;
 
         unsafe {
-            let mut fence_val = self.fence_value.lock().unwrap();
+            let mut fence_val = self.lock_healthy()?;
             self.command_allocator.Reset().map_err(|e| {
                 BackendError::OperationFailed(format!("Reset allocator failed: {}", e))
             })?;
@@ -1208,17 +1319,7 @@ impl Dx12Context {
             self.command_queue.ExecuteCommandLists(&cmd_lists);
 
             *fence_val += 1;
-            self.command_queue
-                .Signal(&self.fence, *fence_val)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("Signal fence failed: {}", e))
-                })?;
-            self.fence
-                .SetEventOnCompletion(*fence_val, self.fence_event)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("SetEventOnCompletion failed: {}", e))
-                })?;
-            WaitForSingleObject(self.fence_event, INFINITE);
+            self.signal_and_wait(*fence_val)?;
 
             let mut mapped_ptr = std::ptr::null_mut();
             readback.Map(0, None, Some(&mut mapped_ptr)).map_err(|e| {
@@ -1251,7 +1352,7 @@ impl Dx12Context {
         })?;
 
         unsafe {
-            let mut fence_val = self.fence_value.lock().unwrap();
+            let mut fence_val = self.lock_healthy()?;
             self.command_allocator.Reset().map_err(|e| {
                 BackendError::OperationFailed(format!("Reset allocator failed: {}", e))
             })?;
@@ -1357,18 +1458,7 @@ impl Dx12Context {
             self.command_queue.ExecuteCommandLists(&cmd_lists);
 
             *fence_val += 1;
-            self.command_queue
-                .Signal(&self.fence, *fence_val)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("Signal fence failed: {}", e))
-                })?;
-            self.fence
-                .SetEventOnCompletion(*fence_val, self.fence_event)
-                .map_err(|e| {
-                    BackendError::OperationFailed(format!("SetEventOnCompletion failed: {}", e))
-                })?;
-
-            WaitForSingleObject(self.fence_event, INFINITE);
+            self.signal_and_wait(*fence_val)?;
         }
 
         Ok(())
@@ -1379,12 +1469,27 @@ impl Drop for Dx12Context {
     fn drop(&mut self) {
         unsafe {
             // Wait for GPU idle. Use catch_unwind to prevent access violations
-            // during process exit when COM objects may already be partially released.
+            // during process exit when COM objects may already be partially
+            // released. The wait is bounded so a wedged/lost device cannot hang
+            // shutdown.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let fence_val = *self.fence_value.lock().unwrap() + 1;
-                let _ = self.command_queue.Signal(&self.fence, fence_val);
-                let _ = self.fence.SetEventOnCompletion(fence_val, self.fence_event);
-                WaitForSingleObject(self.fence_event, INFINITE);
+                let fence_val = *self.fence_value.lock().unwrap_or_else(|p| p.into_inner()) + 1;
+                if self.command_queue.Signal(&self.fence, fence_val).is_err()
+                    || self
+                        .fence
+                        .SetEventOnCompletion(fence_val, self.fence_event)
+                        .is_err()
+                {
+                    tracing::error!("DX12 teardown could not signal fence; device may be lost");
+                    return;
+                }
+                let status = WaitForSingleObject(self.fence_event, DEVICE_TEARDOWN_TIMEOUT_MS);
+                if !fence_wait_ok(status) {
+                    tracing::error!(
+                        "DX12 teardown fence wait did not complete (status {:?}); continuing",
+                        status
+                    );
+                }
             }));
 
             if !self.fence_event.is_invalid() {

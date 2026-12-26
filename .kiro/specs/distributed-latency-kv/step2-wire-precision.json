@@ -1,0 +1,29 @@
+{
+  "note": "Step 2 (Req 1.1) reduced-precision-wire measurement. Produced by `examples/distributed_baseline.rs -- <shards> <layers> <prompt> <gen> <wire>` on the develop branch after landing WireDtype. The harness runs the real shard pipeline end-to-end at each precision; wire-byte counts are the encoded ForwardRequest size per shard (prost encoded_len). tokens/s is a mechanics number (synthetic layers), not a model number.",
+  "geometry": {
+    "hidden_size": 256,
+    "num_kv_heads": 8,
+    "head_dim": 32,
+    "max_seq_len": 512
+  },
+  "config": { "shards": 2, "layers": 8, "prompt_tokens": 16, "gen_tokens": 32 },
+  "runs": [
+    { "wire_dtype": "f32",  "decode_wire_bytes_per_token": 2080, "prefill_wire_bytes_total": 32802, "tokens_per_s": 22.9441 },
+    { "wire_dtype": "bf16", "decode_wire_bytes_per_token": 1060, "prefill_wire_bytes_total": 16418, "tokens_per_s": 22.4868 },
+    { "wire_dtype": "f16",  "decode_wire_bytes_per_token": 1060, "prefill_wire_bytes_total": 16418, "tokens_per_s": 22.6627 }
+  ],
+  "wire_byte_reduction": {
+    "decode_per_token": "2080 -> 1060 (~49%); the hidden-state payload (256*4=1024 B) halves to 512 B, the residual ~20 B is proto framing/position/seq_len/sequence_id that does not shrink",
+    "prefill_total": "32802 -> 16418 (~50%)"
+  },
+  "accuracy_tolerance": {
+    "f32": "byte-identical to the historical wire (verified: tensor_to_proto_as(_, F32) produces identical bytes to tensor_to_proto; unit test f32_wire_is_byte_identical_to_plain_proto)",
+    "bf16": "per-element |err| <= |x|/128 + 1e-6 (7 mantissa bits); measured hidden-state MAE < 0.02 over values spanning ~[-2.2, 2.2] (unit test bf16_wire_halves_bytes_and_stays_within_tolerance)",
+    "f16": "10 mantissa bits, tighter than bf16; measured hidden-state MAE < 0.002 (unit test f16_wire_halves_bytes_and_stays_within_tolerance). NOTE: f16 has a narrower exponent range than bf16; very large activations could overflow to inf, so bf16 is the recommended reduced-precision default for large models."
+  },
+  "safety": {
+    "default": "F32 (byte-identical); wire_dtype only changes numerics when explicitly configured",
+    "negotiation": "coordinator sends ConfigureRequest.wire_dtype; shard decodes via WireDtype::from_u32 and refuses an invalid value loudly. PROTOCOL_VERSION bumped 2->3 so a version-2 peer (which ignores the field) is refused at Configure rather than silently mismatching precision.",
+    "symmetry": "applied to both directions: coordinator encodes outgoing hidden at wire_dtype, shard decodes to F32 for compute and re-encodes its response at the same wire_dtype (Req 1.1.3)"
+  }
+}

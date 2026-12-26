@@ -11,6 +11,8 @@ cbuffer Params : register(b0) {
     int max_seq_len;
     int head_dim;
     float scale;
+    float softcap;        // Gemma2 logit softcap; <= 0 disables
+    int sliding_window;  // local attention window; <= 0 = full attention
 };
 
 RWStructuredBuffer<float> q_data : register(u0);
@@ -45,6 +47,11 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint q_base = head * (uint)head_dim;
 
     for (uint kv_pos = 0; kv_pos < (uint)kv_len; kv_pos++) {
+        // Sliding-window masking: the current token is at kv_len - 1; a
+        // window of w keeps the last w keys, the current one included.
+        if (sliding_window > 0 && (int)(kv_len - 1 - kv_pos) >= sliding_window) {
+            continue;
+        }
         float local_dot = 0.0;
         uint k_base = kv_head * (uint)max_seq_len * (uint)head_dim + kv_pos * (uint)head_dim;
         for (uint d = tid; d < (uint)head_dim; d += nt) {
@@ -61,6 +68,9 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         }
 
         float score = reduction[0] * scale;
+        if (softcap > 0.0) {
+            score = softcap * tanh(score / softcap);
+        }
 
         if (tid == 0) {
             float old_max = s_max_score;
