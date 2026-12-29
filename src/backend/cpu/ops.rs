@@ -5,11 +5,11 @@
 
 use crate::backend::{BackendError, BackendResult};
 use crate::tensor::quant::{
-    BlockIQ2XXS, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K, BlockQ5_0,
-    BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K, dequantize_iq2_xxs,
-    dequantize_mxfp4, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0, dequantize_q4_1,
-    dequantize_q4_k, dequantize_q5_0, dequantize_q5_1, dequantize_q5_k, dequantize_q6_k,
-    dequantize_q8_0, dequantize_q8_1, dequantize_q8_k,
+    BlockIQ2XXS, BlockIQ4NL, BlockMxfp4, BlockQ2K, BlockQ3K, BlockQ4_0, BlockQ4_1, BlockQ4K,
+    BlockQ5_0, BlockQ5_1, BlockQ5K, BlockQ6K, BlockQ8_0, BlockQ8_1, BlockQ8K, dequantize_iq2_xxs,
+    dequantize_iq4_nl, dequantize_mxfp4, dequantize_q2_k, dequantize_q3_k, dequantize_q4_0,
+    dequantize_q4_1, dequantize_q4_k, dequantize_q5_0, dequantize_q5_1, dequantize_q5_k,
+    dequantize_q6_k, dequantize_q8_0, dequantize_q8_1, dequantize_q8_k,
 };
 use crate::tensor::{DType, Tensor};
 use rayon::prelude::*;
@@ -675,6 +675,7 @@ pub fn dequantize(src: &Tensor, out: &mut Tensor) -> BackendResult<()> {
         DType::Q8_0 => dequant_blocks_32::<BlockQ8_0>(src, out, dequantize_q8_0),
         DType::Q8_1 => dequant_blocks_32::<BlockQ8_1>(src, out, dequantize_q8_1),
         DType::MXFP4 => dequant_blocks_32::<BlockMxfp4>(src, out, dequantize_mxfp4),
+        DType::IQ4NL => dequant_blocks_32::<BlockIQ4NL>(src, out, dequantize_iq4_nl),
         DType::Q2K => {
             let blocks: &[BlockQ2K] = bytemuck::cast_slice(src.data());
             let out_data = out.as_f32_mut()?;
@@ -2017,6 +2018,28 @@ mod tests {
         assert_eq!(o[16], -6.0);
         assert!(o[1..16].iter().all(|&v| v == 0.0));
         assert!(o[17..].iter().all(|&v| v == 0.0));
+    }
+
+    /// IQ4_NL dispatches to the block decoder (Qwen4-35B-A3B stores its PLE
+    /// table IQ4_NL): `dequantize` on a two-block tensor equals the per-block
+    /// decoder, block by block.
+    #[test]
+    fn test_dequantize_iq4_nl_dispatch() {
+        use crate::tensor::quant::quantize_iq4_nl;
+        let a: [f32; 32] = std::array::from_fn(|i| i as f32 * 0.1 - 1.5);
+        let b: [f32; 32] = std::array::from_fn(|i| (31 - i) as f32 * -0.07);
+        let blocks = [quantize_iq4_nl(&a), quantize_iq4_nl(&b)];
+        let bytes: Vec<u8> = bytemuck::cast_slice(&blocks).to_vec();
+        let src = Tensor::new(bytes, vec![64], DType::IQ4NL).unwrap();
+        let mut out = Tensor::zeros(vec![64], DType::F32);
+        dequantize(&src, &mut out).unwrap();
+        let o = out.as_f32().unwrap();
+        let mut want = [0.0f32; 32];
+        dequantize_iq4_nl(&blocks[0], &mut want);
+        assert_eq!(&o[..32], &want);
+        dequantize_iq4_nl(&blocks[1], &mut want);
+        assert_eq!(&o[32..], &want);
+        assert!(o.iter().any(|&v| v != 0.0));
     }
 
     /// A trailing partial MXFP4 block must fail, not dequantize short

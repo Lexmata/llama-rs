@@ -42,6 +42,7 @@ pub mod mla_v4;
 pub mod moe;
 pub mod paged;
 pub mod qwen4exp;
+mod qwen4exp_upstream;
 pub mod rope_yarn;
 pub mod speculative;
 pub mod streaming;
