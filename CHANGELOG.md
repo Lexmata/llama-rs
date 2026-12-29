@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-29
+
 ### Added
 
 - **Qwen4-35B-A3B.** The published `qwen4exp` GGUFs (`ggml-org/Qwen4-35B-A3B-GGUF`) load and run on CPU and on the fused CUDA engine. Their layout fuses the hyper-connection down/inject, GDN qkv/z and beta/alpha projections and tiles the GDN value heads over the key heads; a load-time adapter (`model/qwen4exp_upstream.rs`) splits them and restores the HF head order, so every forward path sees the layout the HF oracle pins; `published_layout_matches_the_hf_reference` rewrites the tiny HF fixture into the published layout and passes the same HF-parity assertions. A K-quant `ssm_out` (whose 256-element blocks straddle the 128-wide heads) is dequantized to F32 for the reorder; the published Q4_K_M stores it Q8_0, which reorders in place. On the Q4_K_M with an RTX 4090, CPU and fused CUDA greedy streams are byte-identical (logits ≤ 1.7e-6 relative) and fused decode is 1.9× faster than CPU.
